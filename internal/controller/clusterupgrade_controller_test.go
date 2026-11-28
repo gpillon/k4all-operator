@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -327,6 +328,54 @@ func TestClusterUpgrade_DrainNamesThePDBThatRefuses(t *testing.T) {
 	}
 	if !strings.Contains(cu.Status.Message, "PDB default/app-pdb") {
 		t.Errorf("message = %q, want the PodDisruptionBudget named", cu.Status.Message)
+	}
+}
+
+// From v0.7.0 a refused eviction is also a structured blocker, while the
+// drain goes on: EvictionRefused, the budget, reason DrainBlocked, Events on
+// the ClusterUpgrade and on the budget.
+func TestClusterUpgrade_RefusedEvictionIsABlockerWhileTheDrainGoesOn(t *testing.T) {
+	b := newUpgradeTestbed(t,
+		upgradeNode("cu-cp", "bootstrap", "v2.5.0"),
+		upgradeNode("cu-w", "worker", "v2.5.0"))
+	events := &eventLog{}
+	b.r.Recorder = events
+	b.reconcile()
+	app := b.pod("app")
+	b.runningPod(app, map[string]string{"app": "pdb-guarded"})
+	// Short of healthy pods: no finding holds the cordon, the eviction is refused.
+	b.pdb("app-pdb", map[string]string{"app": "pdb-guarded"}, policyv1.PodDisruptionBudgetStatus{
+		DisruptionsAllowed: 0, CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 1})
+	b.targetNextRelease()
+	b.reconcile() // cordon
+	events.take()
+
+	cu := b.reconcile()
+	cp := cu.Status.Nodes[0]
+	pdb := k4allv1alpha1.ObjectRef{Group: "policy", Kind: "PodDisruptionBudget", Namespace: "default", Name: "app-pdb"}
+	if cp.Phase != k4allv1alpha1.NodeUpgradeDraining || cp.Reason != k4allv1alpha1.NodeReasonDrainBlocked ||
+		len(cp.Blockers) != 1 || cp.Blockers[0].Kind != "EvictionRefused" || cp.Blockers[0].Object != pdb ||
+		!strings.HasPrefix(cp.Blockers[0].Message, "the eviction of pod default/app is refused: PDB default/app-pdb needs 1 healthy pods") {
+		t.Errorf("cu-cp = %s/%s %+v", cp.Phase, cp.Reason, cp.Blockers)
+	}
+	if !strings.HasPrefix(cp.Message, "1 pods left: default/app; PDB default/app-pdb needs 1 healthy pods") {
+		t.Errorf("cu-cp message = %q, want the drain's words as before", cp.Message)
+	}
+	if c := meta.FindStatusCondition(cu.Status.Conditions, k4allv1alpha1.ConditionBlocked); c == nil ||
+		c.Status != metav1.ConditionTrue || c.Reason != string(k4allv1alpha1.NodeReasonDrainBlocked) {
+		t.Errorf("Blocked = %+v", c)
+	}
+	got := events.take()
+	want := map[string]bool{"ClusterUpgrade k4all": true, "PodDisruptionBudget default/app-pdb": true}
+	for _, e := range got {
+		delete(want, e.regarding)
+	}
+	if len(got) != 2 || len(want) != 0 {
+		t.Errorf("events %+v, want one on the ClusterUpgrade and one on the budget", got)
+	}
+	b.reconcile()
+	if again := events.take(); len(again) != 0 {
+		t.Errorf("events again: %+v", again)
 	}
 }
 

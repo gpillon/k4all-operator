@@ -188,6 +188,7 @@ func main() {
 		Graphs:    &upgradegraph.Fetcher{},
 		Self:      self,
 		Lock:      nodeLock,
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterUpgrade")
 		os.Exit(1)
