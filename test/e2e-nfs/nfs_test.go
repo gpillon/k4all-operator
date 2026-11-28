@@ -245,7 +245,8 @@ var _ = Describe("NFS StorageClasses", Ordered, func() {
 	It("keeps the driver while its volumes exist, and removes k4all's objects after", func() {
 		kubectlMustSucceed("patch", "clusterconfig", clusterConfig, "--type=merge",
 			"-p", `{"spec":{"features":{"nfs":{"enabled":false}}}}`)
-		refused := `^Installed/uninstall refused: \d+ PersistentVolumes? ` +
+		// The reconciler names the component of the group that refuses.
+		refused := `^Installed/uninstall refused: (csi-driver-nfs: )?\d+ PersistentVolumes? ` +
 			`(and \d+ VolumeSnapshotContents? )?of nfs\.csi\.k8s\.io exists?`
 		Eventually(func() string { return component("csi-driver-nfs") }, 3*time.Minute, pollInterval).
 			Should(MatchRegexp(refused))
