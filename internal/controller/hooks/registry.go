@@ -9,6 +9,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/gpillon/k4all-operator/internal/engine"
@@ -109,9 +110,30 @@ type Remover interface {
 // which operators up to v0.6.0 left (#45). The reconciler calls
 // SweepRemoved for the component already Removed, once per operator start;
 // it deletes, best effort and only logged, what Remove would delete now,
-// with the same checks.
+// with the same checks. It returns the CRDs it deleted, each with why it
+// could: the reconciler records an Event for each on the ReleaseManifest.
 type RemovedSweeper interface {
-	SweepRemoved(ctx context.Context)
+	SweepRemoved(ctx context.Context) []SweptCRD
+}
+
+// SweptCRD is a CRD a SweepRemoved deleted, and why it was safe to
+// ("no Image left").
+type SweptCRD struct {
+	Name   string
+	Reason string
+}
+
+// ValuesSettings is implemented by a hook whose component's Helm values
+// k4all sets from ClusterConfig fields of its own (Cilium:
+// networking.cni.cilium). When a takeover would drop such a value
+// (ValuesDropRefused), the reconciler names that field next to it: the admin
+// keeps the value by setting the field, which componentOverrides would
+// otherwise fight.
+type ValuesSettings interface {
+	// ValuesSetting is the ClusterConfig field, from spec, that sets the
+	// Helm value at path (dotted, as engine.ValuesDropError.Paths); ""
+	// when none does.
+	ValuesSetting(path string) string
 }
 
 // HeldFeatures are the feature gates the ClusterConfig turns off while
@@ -191,12 +213,21 @@ type Registry struct {
 // Option configures a Registry.
 type Option func(*options)
 
-type options struct{ restConfig *rest.Config }
+type options struct {
+	restConfig *rest.Config
+	recorder   events.EventRecorder
+}
 
 // WithRestConfig lets hooks read the API server directly, e.g. to tell
 // whether a namespace a removed component left is empty.
 func WithRestConfig(cfg *rest.Config) Option {
 	return func(o *options) { o.restConfig = cfg }
+}
+
+// WithEventRecorder lets hooks record Events (events.k8s.io/v1) on the
+// objects they look after: Cilium on its cilium-config. None when nil.
+func WithEventRecorder(rec events.EventRecorder) Option {
+	return func(o *options) { o.recorder = rec }
 }
 
 func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
@@ -209,7 +240,9 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	}
 	r.hooks["kubevirt"] = NewVirtHook(c, log.WithName("hook-virt"))
 	r.hooks["cdi"] = NewCDIHook(c)
-	r.hooks["cilium"] = NewCiliumHook(c, log.WithName("hook-cilium"))
+	cilium := NewCiliumHook(c, log.WithName("hook-cilium"))
+	cilium.recorder = o.recorder
+	r.hooks["cilium"] = cilium
 	r.hooks["headlamp"] = NewHeadlampHook(c, log.WithName("hook-headlamp"))
 	nginx := NewIngressNginxHook(c, log.WithName("hook-ingress-nginx"))
 	nginx.restConfig = o.restConfig

@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -62,6 +63,9 @@ type ReleaseReconciler struct {
 	// APIReader reads the ClusterConfig past the cache before its status is
 	// written; the Client when nil.
 	APIReader client.Reader
+	// Recorder writes the ReleaseManifest's Events (events.k8s.io/v1); none
+	// when nil.
+	Recorder events.EventRecorder
 
 	engine  *engine.Engine
 	hookReg *hooks.Registry
@@ -87,6 +91,7 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations;validatingwebhookconfigurations,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses;ingressclasses;networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses;csidrivers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 const ForceResyncAnnotation = "k4all.magesgate.com/force-resync"
 
@@ -204,7 +209,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
 	}
 	if r.hookReg == nil {
-		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig))
+		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
+			hooks.WithEventRecorder(r.Recorder))
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -603,6 +609,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		st, err := r.engine.ReconcileComponent(ctx, name, toApply, extraValues, opts...)
 		var dropped *engine.ValuesDropError
 		if goerrors.As(err, &dropped) {
+			nameSettings(dropped, r.hookReg.Get(name))
 			// Nothing was applied: the release runs as it was, until a
 			// person carries its values or accepts the drop.
 			log.Info("not taking over a helm release written by another manager", "name", name,
@@ -853,10 +860,35 @@ func refusedTakeover(prev k4allv1alpha1.ComponentStatus, name string, dropped *e
 		st.State = k4allv1alpha1.ComponentStateFailed
 		st.LastTransitionTime = metav1.Now()
 	}
-	st.Message = fmt.Sprintf("%s%s (to keep them, carry them in the ClusterConfig's componentOverrides.%s values; "+
-		"to drop them, annotate the ReleaseManifest with %s: %s=%d)",
-		valuesDropRefusedPrefix, dropped.Error(), name, AllowValuesDropAnnotation, name, dropped.Revision)
+	keep := fmt.Sprintf("carry them in the ClusterConfig's componentOverrides.%s values", name)
+	switch named := dropped.SettingsNamed(); {
+	case named > 0 && named == len(dropped.Paths):
+		keep = "set the ClusterConfig's fields named"
+	case named > 0:
+		keep = fmt.Sprintf("set the ClusterConfig's fields named, and carry the others in its "+
+			"componentOverrides.%s values", name)
+	}
+	st.Message = fmt.Sprintf("%s%s (to keep them, %s; to drop them, annotate the ReleaseManifest with %s: %s=%d)",
+		valuesDropRefusedPrefix, dropped.Error(), keep, AllowValuesDropAnnotation, name, dropped.Revision)
 	return st
+}
+
+// nameSettings fills dropped.Settings from hook, when it is a
+// hooks.ValuesSettings: the ClusterConfig field k4all sets each dropped
+// value from, if any.
+func nameSettings(dropped *engine.ValuesDropError, hook hooks.Hook) {
+	namer, ok := hook.(hooks.ValuesSettings)
+	if !ok {
+		return
+	}
+	for _, path := range dropped.Paths {
+		if field := namer.ValuesSetting(path); field != "" {
+			if dropped.Settings == nil {
+				dropped.Settings = map[string]string{}
+			}
+			dropped.Settings[path] = field
+		}
+	}
 }
 
 // valuesDropAllowed tells whether the AllowValuesDropAnnotation value has the
@@ -957,7 +989,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			}
 			r.markSwept(name) // Remove did what a sweep would do
 		} else if hasPrev && prevStatus.State == k4allv1alpha1.ComponentStateRemoved {
-			r.sweepRemoved(ctx, name)
+			r.sweepRemoved(ctx, rm, name)
 		}
 		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStateRemoved,
@@ -971,13 +1003,35 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 // sweepRemoved runs the SweepRemoved of the hook of name, a component
 // already Removed, if it is a RemovedSweeper, once per operator start: what
 // an earlier operator's removal left (#45) goes after the operator upgrade.
-func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, name string) {
+// Each CRD it deletes gets an Event on rm (removedCRDDeletedReason).
+func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string) {
 	sweeper, ok := r.hookReg.Get(name).(hooks.RemovedSweeper)
 	if !ok || r.swept[name] {
 		return
 	}
 	r.markSwept(name)
-	sweeper.SweepRemoved(ctx)
+	for _, crd := range sweeper.SweepRemoved(ctx) {
+		r.event(rm, corev1.EventTypeNormal, removedCRDDeletedReason, removeComponentAction,
+			fmt.Sprintf("%s is Removed: its CRD %s is deleted, %s", name, crd.Name, crd.Reason))
+	}
+}
+
+const (
+	// removedCRDDeletedReason is the reason of the Event of a CRD a Removed
+	// component left, deleted by its sweep.
+	removedCRDDeletedReason = "RemovedCRDDeleted"
+	// removeComponentAction is the action of the Events about a component's
+	// removal.
+	removeComponentAction = "RemoveComponent"
+)
+
+// event records an Event on rm, its note cut to what the API server takes;
+// nothing without a Recorder.
+func (r *ReleaseReconciler) event(rm *k4allv1alpha1.ReleaseManifest, eventType, reason, action, note string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(rm, nil, eventType, reason, action, "%s", eventNote(note))
 }
 
 func (r *ReleaseReconciler) markSwept(name string) {

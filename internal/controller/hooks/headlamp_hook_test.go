@@ -9,6 +9,8 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -22,7 +24,7 @@ import (
 )
 
 const (
-	dashboardNodeIP      = "192.168.6.10"
+	dashboardNodeIP      = "10.11.12.10"
 	dashboardFQDN        = "dashboard.k4all.example.com"
 	middlewareAnnotation = "traefik.ingress.kubernetes.io/router.middlewares"
 	traefikClass         = "traefik"
@@ -143,7 +145,7 @@ func TestHeadlampHook_DashboardOnNginxBeforeTraefik(t *testing.T) {
 
 func TestHeadlampHook_DashboardOnTraefik(t *testing.T) {
 	for name, tc := range map[string]struct{ dedicatedIP, host string }{
-		"dedicated IP": {"192.168.6.193", "dashboard.192.168.6.193.nip.io"},
+		"dedicated IP": {"10.11.12.13", "dashboard.10.11.12.13.nip.io"},
 		"node ports":   {"", "dashboard." + dashboardNodeIP + ".nip.io"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -169,10 +171,10 @@ func TestHeadlampHook_DashboardOnTraefik(t *testing.T) {
 // host names the IP that serves it, as update-routes.sh does.
 func TestHeadlampHook_DashboardOnTheNginxDedicatedIP(t *testing.T) {
 	ing := dashboard(t, k4allv1alpha1.ClusterConfigSpec{Ingress: k4allv1alpha1.IngressConfig{
-		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false},
+		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "10.11.12.13", IsDefault: false},
 	}}, releaseManifest("ingress-nginx"))
 
-	if want := []string{"dashboard.192.168.6.193.nip.io"}; !reflect.DeepEqual(hosts(ing), want) {
+	if want := []string{"dashboard.10.11.12.13.nip.io"}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)
 	}
 }
@@ -237,12 +239,12 @@ func TestHeadlampHook_MovesItsRuleWhenTheIPChanges(t *testing.T) {
 		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: old}, {Host: dashboardFQDN}}},
 	}
 
-	ing := dashboard(t, traefikOn("192.168.6.193"), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"), redirectMiddleware(), existing)
+	ing := dashboard(t, traefikOn("10.11.12.13"), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"), redirectMiddleware(), existing)
 
-	if want := []string{"dashboard.192.168.6.193.nip.io", dashboardFQDN}; !reflect.DeepEqual(hosts(ing), want) {
+	if want := []string{"dashboard.10.11.12.13.nip.io", dashboardFQDN}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)
 	}
-	if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != "dashboard.192.168.6.193.nip.io" {
+	if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != "dashboard.10.11.12.13.nip.io" {
 		t.Errorf("%s = %q, want the new host", hooks.DashboardHostAnnotation, v)
 	}
 }
@@ -324,5 +326,162 @@ func TestHeadlampHook_ANewDashboardIsOnNginxWithoutTraefik(t *testing.T) {
 
 	if class(ing) != nginxClass {
 		t.Errorf("ingressClassName = %q, want nginx", class(ing))
+	}
+}
+
+// The dashboard login is the token of ServiceAccount headlamp/headlamp-admin:
+// cluster-admin through the operator's own binding.
+const loginBinding = "k4all-headlamp-admin"
+
+var loginSubject = rbacv1.Subject{Kind: "ServiceAccount", Name: "headlamp-admin", Namespace: "headlamp"}
+
+var clusterAdmin = rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "cluster-admin"}
+
+// chartAdminBinding is the binding the Headlamp chart writes under the
+// name headlamp-admin (clusterRoleBinding.create), for the pod's
+// ServiceAccount.
+func chartAdminBinding() *rbacv1.ClusterRoleBinding {
+	return &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "headlamp-admin", Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"}},
+		RoleRef:    clusterAdmin,
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "headlamp", Namespace: "headlamp"}},
+	}
+}
+
+func headlampCluster(objs ...client.Object) client.Client {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "cp1"},
+		Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: dashboardNodeIP}}},
+	}
+	return fake.NewClientBuilder().WithScheme(operatorscheme.New()).WithObjects(append(objs, node)...).Build()
+}
+
+func binding(t *testing.T, c client.Client, name string) *rbacv1.ClusterRoleBinding {
+	t.Helper()
+	crb := &rbacv1.ClusterRoleBinding{}
+	err := c.Get(context.Background(), types.NamespacedName{Name: name}, crb)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return crb
+}
+
+// expectLoginBinding checks that k4all-headlamp-admin gives the login's
+// ServiceAccount cluster-admin, and nothing else.
+func expectLoginBinding(t *testing.T, c client.Client) {
+	t.Helper()
+	crb := binding(t, c, loginBinding)
+	if crb == nil {
+		t.Fatalf("no ClusterRoleBinding %s", loginBinding)
+	}
+	if crb.RoleRef != clusterAdmin {
+		t.Errorf("%s roleRef = %+v, want ClusterRole cluster-admin", loginBinding, crb.RoleRef)
+	}
+	if want := []rbacv1.Subject{loginSubject}; !reflect.DeepEqual(crb.Subjects, want) {
+		t.Errorf("%s subjects = %+v, want %+v", loginBinding, crb.Subjects, want)
+	}
+}
+
+// Before the Helm step, so that a failed or partial Helm upgrade never
+// leaves the login token without its rights (#64): PreInstall writes the
+// binding, and passes the values on as they are.
+func TestHeadlampHook_TheLoginHasItsBindingBeforeTheHelmStep(t *testing.T) {
+	c := headlampCluster()
+	values := map[string]interface{}{"replicaCount": 1}
+
+	got, err := hooks.NewRegistry(c, logr.Discard()).Get("headlamp").PreInstall(context.Background(), "headlamp",
+		k4allv1alpha1.ComponentSpec{Namespace: "headlamp"}, k4allv1alpha1.ClusterConfigSpec{}, values)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(got, map[string]interface{}{"replicaCount": 1}) {
+		t.Errorf("values = %v, want them as given", got)
+	}
+	expectLoginBinding(t, c)
+}
+
+// The binding's roleRef and subject are put back when they changed: the
+// roleRef cannot change in place, so the binding is made again.
+func TestHeadlampHook_TheLoginBindingIsPutBack(t *testing.T) {
+	view := rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "view"}
+	other := rbacv1.Subject{Kind: "ServiceAccount", Name: "someone", Namespace: "default"}
+	for name, crb := range map[string]*rbacv1.ClusterRoleBinding{
+		"another role":    {RoleRef: view, Subjects: []rbacv1.Subject{loginSubject}},
+		"another subject": {RoleRef: clusterAdmin, Subjects: []rbacv1.Subject{other}},
+		"one more":        {RoleRef: clusterAdmin, Subjects: []rbacv1.Subject{loginSubject, other}},
+		"no subject":      {RoleRef: clusterAdmin},
+	} {
+		t.Run(name, func(t *testing.T) {
+			crb.Name = loginBinding
+			c := headlampCluster(crb)
+
+			hook := hooks.NewRegistry(c, logr.Discard()).Get("headlamp")
+			if _, err := hook.PreInstall(context.Background(), "headlamp",
+				k4allv1alpha1.ComponentSpec{Namespace: "headlamp"}, k4allv1alpha1.ClusterConfigSpec{}, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			expectLoginBinding(t, c)
+		})
+	}
+}
+
+// After the Helm step too. The binding headlamp-admin is the chart's: the
+// operator no longer writes it, and an existing cluster keeps it as it is.
+func TestHeadlampHook_LeavesTheChartsBindingAlone(t *testing.T) {
+	c := headlampCluster(chartAdminBinding())
+
+	if err := hooks.NewRegistry(c, logr.Discard()).Get("headlamp").PostInstall(context.Background(),
+		k4allv1alpha1.ComponentSpec{Namespace: "headlamp"}, k4allv1alpha1.ClusterConfigSpec{}); err != nil {
+		t.Fatal(err)
+	}
+
+	expectLoginBinding(t, c)
+	chart := binding(t, c, "headlamp-admin")
+	if chart == nil {
+		t.Fatal("ClusterRoleBinding headlamp-admin deleted")
+	}
+	want := chartAdminBinding()
+	if !reflect.DeepEqual(chart.Subjects, want.Subjects) || !reflect.DeepEqual(chart.Labels, want.Labels) {
+		t.Errorf("headlamp-admin = %+v %v, want the chart's %+v %v", chart.Subjects, chart.Labels, want.Subjects, want.Labels)
+	}
+}
+
+// Headlamp uninstalled: the login's binding goes. Of headlamp-admin only the
+// one an operator up to v0.6.1 created (its label says so): with its
+// ServiceAccount gone it would give cluster-admin to whoever made one with
+// that name again.
+func TestHeadlampHook_CleanupDeletesTheLoginBinding(t *testing.T) {
+	legacy := chartAdminBinding()
+	legacy.Labels = map[string]string{"app.kubernetes.io/managed-by": "k4all-operator"}
+	legacy.Subjects = []rbacv1.Subject{loginSubject}
+	for name, tc := range map[string]struct {
+		headlampAdmin *rbacv1.ClusterRoleBinding
+		kept          bool
+	}{
+		"the operator's headlamp-admin": {legacy, false},
+		"the chart's headlamp-admin":    {chartAdminBinding(), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			login := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: loginBinding}, RoleRef: clusterAdmin,
+				Subjects: []rbacv1.Subject{loginSubject}}
+			c := headlampCluster(login, tc.headlampAdmin.DeepCopy())
+
+			if err := hooks.NewRegistry(c, logr.Discard()).Get("headlamp").Cleanup(context.Background(), "headlamp",
+				k4allv1alpha1.ClusterConfigSpec{}); err != nil {
+				t.Fatal(err)
+			}
+
+			if binding(t, c, loginBinding) != nil {
+				t.Errorf("ClusterRoleBinding %s kept", loginBinding)
+			}
+			if kept := binding(t, c, "headlamp-admin") != nil; kept != tc.kept {
+				t.Errorf("ClusterRoleBinding headlamp-admin kept: %v, want %v", kept, tc.kept)
+			}
+		})
 	}
 }

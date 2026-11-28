@@ -54,12 +54,37 @@ type ValuesDropError struct {
 	// dotted paths (a dot inside a key is escaped, as `helm --set` does),
 	// sorted.
 	Paths []string
+	// Settings maps a path of Paths that k4all sets from a ClusterConfig
+	// field of its own to that field (l2announcements.enabled ->
+	// networking.cni.cilium.l2announcements): the value is kept by setting
+	// the field, not through componentOverrides. Error names it next to the
+	// path. The engine leaves it empty; the caller knows the fields.
+	Settings map[string]string
 }
 
 func (e *ValuesDropError) Error() string {
+	paths := make([]string, len(e.Paths))
+	for i, p := range e.Paths {
+		paths[i] = p
+		if field := e.Settings[p]; field != "" {
+			paths[i] = fmt.Sprintf("%s (the ClusterConfig's %s)", p, field)
+		}
+	}
 	return fmt.Sprintf("revision %d of the Helm release %s was written by %s, not by k4all-operator, "+
 		"and the values k4all applies would drop or change these of its values: %s",
-		e.Revision, e.Release, e.writer(), strings.Join(e.Paths, ", "))
+		e.Revision, e.Release, e.writer(), strings.Join(paths, ", "))
+}
+
+// SettingsNamed tells how many of Paths have a ClusterConfig field in
+// Settings.
+func (e *ValuesDropError) SettingsNamed() int {
+	named := 0
+	for _, p := range e.Paths {
+		if e.Settings[p] != "" {
+			named++
+		}
+	}
+	return named
 }
 
 func (e *ValuesDropError) writer() string {

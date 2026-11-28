@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,15 +28,26 @@ const (
 	headlampDefaultNamespace = "headlamp"
 	// headlampReleaseName is the name of the Helm-managed ServiceAccount, Service and Ingress.
 	headlampReleaseName = "headlamp"
-	// headlampAdminName is the name of the operator-managed admin ServiceAccount and ClusterRoleBinding.
+	// headlampAdminName is the name of the operator-managed admin
+	// ServiceAccount, whose token is the dashboard's login.
 	headlampAdminName = "headlamp-admin"
+	// headlampAdminBinding is the operator's ClusterRoleBinding that gives
+	// that ServiceAccount cluster-admin. Not headlamp-admin: the chart
+	// writes its own binding under that name ("<fullname>-admin", for the
+	// pod's ServiceAccount), and each Helm upgrade put the chart's subject
+	// back in the binding the operator shared with it (#64).
+	headlampAdminBinding = "k4all-headlamp-admin"
+	// managedByLabel marks what the operator writes.
+	managedByLabel    = "app.kubernetes.io/managed-by"
+	managedByOperator = "k4all-operator"
 )
 
 // HeadlampHook configures the Headlamp dashboard:
 //   - Gives it the plugins of the release whose feature is on or held,
 //     merged with those of componentOverrides.headlamp (MergeOverride,
 //     headlamp_plugins.go)
-//   - Creates admin ServiceAccount + ClusterRoleBinding
+//   - Creates admin ServiceAccount + ClusterRoleBinding (the binding before
+//     the Helm step too, PreInstall)
 //   - Creates long-lived token Secret
 //   - Publishes the dashboard on dashboard.<ingress IP>.nip.io, through
 //     Traefik from k4all v2.6.0 and NGINX before (ensureIngress)
@@ -49,11 +61,28 @@ func NewHeadlampHook(c client.Client, log logr.Logger) *HeadlampHook {
 	return &HeadlampHook{client: c, log: log}
 }
 
-func (h *HeadlampHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error {
-	ns := spec.Namespace
-	if ns == "" {
-		ns = headlampDefaultNamespace
+// headlampNamespace is where Headlamp runs.
+func headlampNamespace(spec k4allv1alpha1.ComponentSpec) string {
+	if spec.Namespace != "" {
+		return spec.Namespace
 	}
+	return headlampDefaultNamespace
+}
+
+// PreInstall gives the login token's ServiceAccount its rights before the
+// Helm step, which PostInstall does again after it: a Helm step that fails,
+// or stops half way, leaves them in place (#64). On a new cluster the
+// binding names a ServiceAccount PostInstall creates.
+func (h *HeadlampHook) PreInstall(ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec,
+	_ k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
+	if err := h.ensureClusterRoleBinding(ctx, headlampNamespace(spec)); err != nil {
+		return nil, fmt.Errorf("headlamp cluster role binding: %w", err)
+	}
+	return values, nil
+}
+
+func (h *HeadlampHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error {
+	ns := headlampNamespace(spec)
 
 	if err := h.ensureAdminSA(ctx, ns); err != nil {
 		return fmt.Errorf("headlamp admin SA: %w", err)
@@ -100,22 +129,25 @@ func (h *HeadlampHook) ensureAdminSA(ctx context.Context, namespace string) erro
 	return nil
 }
 
+// ensureClusterRoleBinding gives the login token's ServiceAccount
+// cluster-admin through the operator's own binding, k4all-headlamp-admin:
+// created when missing, its roleRef and subject put back when they changed.
+// The binding headlamp-admin is the chart's, and left to it: operators up to
+// v0.6.1 wrote the login's binding under that name.
 func (h *HeadlampHook) ensureClusterRoleBinding(ctx context.Context, namespace string) error {
 	desired := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: headlampAdminName,
-			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "k4all-operator",
-			},
+			Name:   headlampAdminBinding,
+			Labels: map[string]string{managedByLabel: managedByOperator},
 		},
 		RoleRef: rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
+			APIGroup: rbacv1.GroupName,
 			Kind:     "ClusterRole",
 			Name:     "cluster-admin",
 		},
 		Subjects: []rbacv1.Subject{
 			{
-				Kind:      "ServiceAccount",
+				Kind:      rbacv1.ServiceAccountKind,
 				Name:      headlampAdminName,
 				Namespace: namespace,
 			},
@@ -125,27 +157,29 @@ func (h *HeadlampHook) ensureClusterRoleBinding(ctx context.Context, namespace s
 	existing := &rbacv1.ClusterRoleBinding{}
 	if err := h.client.Get(ctx, types.NamespacedName{Name: desired.Name}, existing); err != nil {
 		if errors.IsNotFound(err) {
+			h.log.Info("creating the ClusterRoleBinding of the dashboard login", "clusterRoleBinding", desired.Name)
 			return h.client.Create(ctx, desired)
 		}
 		return err
 	}
 
-	if existing.RoleRef.Name != "cluster-admin" {
-		if err := h.client.Delete(ctx, existing); err != nil {
+	if existing.RoleRef != desired.RoleRef {
+		// roleRef cannot change: the binding is made again.
+		h.log.Info("ClusterRoleBinding of the dashboard login points at another role: made again",
+			"clusterRoleBinding", desired.Name, "roleRef", existing.RoleRef.Kind+"/"+existing.RoleRef.Name)
+		if err := h.client.Delete(ctx, existing, client.Preconditions{UID: &existing.UID}); err != nil && !errors.IsNotFound(err) {
 			return err
 		}
 		return h.client.Create(ctx, desired)
 	}
 
-	found := false
-	for _, s := range existing.Subjects {
-		if s.Kind == "ServiceAccount" && s.Name == headlampAdminName && s.Namespace == namespace {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !equality.Semantic.DeepEqual(existing.Subjects, desired.Subjects) ||
+		existing.Labels[managedByLabel] != managedByOperator {
 		existing.Subjects = desired.Subjects
+		if existing.Labels == nil {
+			existing.Labels = map[string]string{}
+		}
+		existing.Labels[managedByLabel] = managedByOperator
 		return h.client.Update(ctx, existing)
 	}
 	return nil
@@ -402,6 +436,9 @@ func (h *HeadlampHook) redirectMiddlewareExists(ctx context.Context) (bool, erro
 	return false, fmt.Errorf("read Middleware traefik/redirect-https: %w", err)
 }
 
+// Cleanup deletes what the hook wrote, best effort, after Helm uninstalled
+// the chart. Of the binding headlamp-admin, only one an operator up to
+// v0.6.1 created (its label says so): the chart's went with the chart.
 func (h *HeadlampHook) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.ClusterConfigSpec) error {
 	ns := headlampDefaultNamespace
 	h.log.Info("cleaning up headlamp resources", "namespace", ns)
@@ -421,10 +458,11 @@ func (h *HeadlampHook) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.Cl
 	}
 
 	crb := &rbacv1.ClusterRoleBinding{}
-	crb.Name = headlampAdminName
+	crb.Name = headlampAdminBinding
 	if err := h.client.Delete(ctx, crb); err != nil && !errors.IsNotFound(err) {
 		h.log.V(1).Info("headlamp CRB delete (best-effort)", "error", err)
 	}
+	h.deleteLegacyAdminBinding(ctx)
 
 	podCrb := &rbacv1.ClusterRoleBinding{}
 	podCrb.Name = "headlamp-pod-admin"
@@ -441,6 +479,27 @@ func (h *HeadlampHook) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.Cl
 
 	h.log.Info("headlamp cleanup complete")
 	return nil
+}
+
+// deleteLegacyAdminBinding deletes the ClusterRoleBinding headlamp-admin
+// when an operator up to v0.6.1 created it (labelled managed-by
+// k4all-operator), best effort: with the ServiceAccount gone it would give
+// cluster-admin to whoever makes a ServiceAccount of that name again. The
+// chart's own binding of that name is the chart's.
+func (h *HeadlampHook) deleteLegacyAdminBinding(ctx context.Context) {
+	legacy := &rbacv1.ClusterRoleBinding{}
+	if err := h.client.Get(ctx, types.NamespacedName{Name: headlampAdminName}, legacy); err != nil {
+		if !errors.IsNotFound(err) {
+			h.log.V(1).Info("headlamp legacy CRB read (best-effort)", "error", err)
+		}
+		return
+	}
+	if legacy.Labels[managedByLabel] != managedByOperator {
+		return
+	}
+	if err := h.client.Delete(ctx, legacy, client.Preconditions{UID: &legacy.UID}); err != nil && !errors.IsNotFound(err) {
+		h.log.V(1).Info("headlamp legacy CRB delete (best-effort)", "error", err)
+	}
 }
 
 func (h *HeadlampHook) detectClusterIP(ctx context.Context) (string, error) {

@@ -3,11 +3,13 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -18,6 +20,14 @@ type CiliumHook struct {
 	BaseHook
 	client client.Client
 	log    logr.Logger
+	// recorder writes the Event of a cilium-config change; none when nil.
+	recorder events.EventRecorder
+	// preApply is the hash of cilium-config's data before the apply under
+	// way (PreInstall), "" when unknown: the first apply of an operator
+	// that never annotated it can still tell a change.
+	preApply string
+	// now is the clock; time.Now when nil (tests set it).
+	now func() time.Time
 }
 
 func NewCiliumHook(c client.Client, log logr.Logger) *CiliumHook {
@@ -51,6 +61,10 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 	}
 	for k, v := range extra {
 		values[k] = v
+	}
+	h.preApply = ""
+	if cm, err := h.ciliumConfig(ctx, spec); err == nil && cm != nil {
+		h.preApply = configHash(cm.Data)
 	}
 	return values, nil
 }

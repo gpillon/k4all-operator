@@ -465,6 +465,65 @@ spec:
                     description: How the operator rolls a change of these settings
                       out.
                     properties:
+                      approvals:
+                        description: |-
+                          Answers to the remediations the rollout's drains wait for. An approval
+                          for another settingsHash than status.nodes.settingsHash is ignored.
+                        items:
+                          description: |-
+                            NodeRolloutApproval is a person's answer to one remediation of one object,
+                            for one change of the node settings: apply it, or accept going on without
+                            it. As a ClusterUpgrade's approval, bound to a settings hash, not a release.
+                          properties:
+                            decision:
+                              description: |-
+                                Apply runs the remediation. Accept goes on without it: the disruption
+                                happens; for a finding that blocks, the node is cordoned and drained
+                                anyway. Left out: Apply.
+                              enum:
+                              - Apply
+                              - Accept
+                              type: string
+                            node:
+                              description: 'Only for this node''s drain. Empty: every
+                                node of the rollout.'
+                              type: string
+                            remediation:
+                              description: The remediation's id in the catalog, e.g.
+                                pdb-scale-up.
+                              type: string
+                            settingsHash:
+                              description: |-
+                                The status.nodes.settingsHash it was given for. An approval for another
+                                hash is ignored: approvals never carry over to the next change of
+                                spec.nodes.
+                              pattern: ^[0-9a-f]{16}$
+                              type: string
+                            target:
+                              description: The object the remediation changes.
+                              properties:
+                                group:
+                                  description: API group; empty for the core group.
+                                  type: string
+                                kind:
+                                  type: string
+                                name:
+                                  type: string
+                                namespace:
+                                  description: Empty for a cluster-scoped object.
+                                  type: string
+                              required:
+                              - kind
+                              - name
+                              type: object
+                          required:
+                          - remediation
+                          - settingsHash
+                          - target
+                          type: object
+                        maxItems: 256
+                        type: array
+                        x-kubernetes-list-type: atomic
                       paused:
                         description: |-
                           Stop the rollout before the next node; the node in progress finishes.
@@ -484,6 +543,31 @@ spec:
                     type: string
                   noProxy:
                     type: string
+                type: object
+              upgrades:
+                description: |-
+                  How the operator's drains (ClusterUpgrade, node-settings rollout) treat
+                  what the readiness check finds. Absent: the catalog defaults.
+                properties:
+                  remediations:
+                    additionalProperties:
+                      description: |-
+                        RemediationMode is how the drains use one remediation of the catalog.
+                        auto: apply without asking (only remediations the catalog marks
+                        autoAllowed); ask: apply once a person approves it for the object; off:
+                        report only.
+                      enum:
+                      - auto
+                      - ask
+                      - "off"
+                      type: string
+                    description: |-
+                      Mode of each remediation of the catalog, by id. Left out: the catalog
+                      default. An id the catalog does not know, or auto on a remediation the
+                      catalog does not allow in auto, is ignored (read as the default) and
+                      named in the UnknownRemediation condition. In YAML, quote "off":
+                      unquoted, it reads as false.
+                    type: object
                 type: object
             required:
             - cluster
@@ -585,6 +669,113 @@ spec:
                             Settings hash the node last reported applied (its
                             k4all.magesgate.com/node-settings-applied annotation).
                           type: string
+                        blockers:
+                          description: |-
+                            What holds this node's drain now: findings that block, or that wait
+                            for an answer.
+                          items:
+                            description: Finding is one thing the readiness check
+                              found.
+                            properties:
+                              count:
+                                description: Objects folded into an aggregated finding
+                                  (Info).
+                                format: int32
+                                type: integer
+                              kind:
+                                description: |-
+                                  What was found: PDBNeverAllows, CNPGSingleInstance, VMShutdown, ...
+                                  Kinds come with rules, so this is no enum: a reader shows a kind it
+                                  does not know with its message.
+                                type: string
+                              message:
+                                type: string
+                              object:
+                                description: The object the finding is about.
+                                properties:
+                                  group:
+                                    description: API group; empty for the core group.
+                                    type: string
+                                  kind:
+                                    type: string
+                                  name:
+                                    type: string
+                                  namespace:
+                                    description: Empty for a cluster-scoped object.
+                                    type: string
+                                required:
+                                - kind
+                                - name
+                                type: object
+                              remediations:
+                                description: The remediations that remove or soften
+                                  the finding.
+                                items:
+                                  description: RemediationOption is a remediation
+                                    a finding offers, for one object.
+                                  properties:
+                                    mode:
+                                      description: |-
+                                        The mode in effect: ClusterConfig spec.upgrades.remediations, else the
+                                        catalog default.
+                                      enum:
+                                      - auto
+                                      - ask
+                                      - "off"
+                                      type: string
+                                    remediation:
+                                      description: The remediation's id in the catalog.
+                                      type: string
+                                    risk:
+                                      description: RemediationRisk is what a remediation
+                                        costs the workload.
+                                      enum:
+                                      - None
+                                      - Downtime
+                                      type: string
+                                    summary:
+                                      description: What it does, in words.
+                                      type: string
+                                    target:
+                                      description: The object the remediation changes.
+                                      properties:
+                                        group:
+                                          description: API group; empty for the core
+                                            group.
+                                          type: string
+                                        kind:
+                                          type: string
+                                        name:
+                                          type: string
+                                        namespace:
+                                          description: Empty for a cluster-scoped
+                                            object.
+                                          type: string
+                                      required:
+                                      - kind
+                                      - name
+                                      type: object
+                                  required:
+                                  - mode
+                                  - remediation
+                                  - risk
+                                  - target
+                                  type: object
+                                type: array
+                              severity:
+                                description: FindingSeverity is how much a finding
+                                  matters to a drain.
+                                enum:
+                                - Blocks
+                                - Disrupts
+                                - Info
+                                type: string
+                            required:
+                            - kind
+                            - object
+                            - severity
+                            type: object
+                          type: array
                         message:
                           description: What the node does or waits for, or why it
                             refuses the settings.
@@ -602,6 +793,84 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                  remediations:
+                    description: |-
+                      What the rollout changed on other objects for a drain and must put
+                      back. A view: the durable copy is on each target (annotation
+                      k4all.magesgate.com/remediations).
+                    items:
+                      description: |-
+                        RemediationRecordStatus is what k4all changed on an object for a drain and
+                        must put back. A view: the durable copy is on the target (annotation
+                        k4all.magesgate.com/remediations).
+                      properties:
+                        appliedAt:
+                          format: date-time
+                          type: string
+                        by:
+                          description: RemediationTrigger is what made the operator
+                            apply a remediation.
+                          enum:
+                          - approval
+                          - auto
+                          type: string
+                        hop:
+                          description: |-
+                            The hop it was applied for (its release), or the node-settings
+                            rollout's change.
+                          type: string
+                        id:
+                          description: |-
+                            rm- and a short hash of remediation, target, node and hop: the same
+                            for every operator that computes it.
+                          type: string
+                        message:
+                          description: What k4all changed, or why it failed.
+                          type: string
+                        node:
+                          description: The node whose drain it was applied for.
+                          type: string
+                        phase:
+                          description: RemediationPhase is where a remediation record
+                            stands.
+                          enum:
+                          - Applying
+                          - Applied
+                          - Restoring
+                          - Restored
+                          - Superseded
+                          - Failed
+                          type: string
+                        remediation:
+                          description: The remediation's id in the catalog.
+                          type: string
+                        target:
+                          description: The object k4all changed.
+                          properties:
+                            group:
+                              description: API group; empty for the core group.
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              description: Empty for a cluster-scoped object.
+                              type: string
+                          required:
+                          - kind
+                          - name
+                          type: object
+                      required:
+                      - by
+                      - hop
+                      - id
+                      - node
+                      - phase
+                      - remediation
+                      - target
+                      type: object
+                    type: array
                   rollout:
                     description: The rollout across the nodes.
                     properties:

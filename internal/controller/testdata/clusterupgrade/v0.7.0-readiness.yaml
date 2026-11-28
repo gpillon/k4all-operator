@@ -1,0 +1,95 @@
+# The ClusterUpgrade of the upgrade readiness API (k4all-operator v0.7.0,
+# gpillon/k4all-operator#57): approvals, confirmDisruptions, the readiness
+# report, live blockers and remediation records.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterUpgrade
+metadata:
+  name: k4all
+spec:
+  targetRelease: v2.8.0
+  drain:
+    timeoutMinutes: 30
+    settleMinutes: 10
+    confirmDisruptions: true
+  approvals:
+    - remediation: cnpg-maintenance-window
+      target: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg}
+      decision: Apply
+      release: v2.8.0
+    - remediation: vm-stop-start
+      target: {group: kubevirt.io, kind: VirtualMachine, namespace: vms, name: gpu-01}
+      release: v2.8.0
+    - remediation: vm-stop-start
+      target: {group: kubevirt.io, kind: VirtualMachine, namespace: vms, name: web-01}
+      node: worker-1.example.lan
+      decision: Accept
+      release: v2.8.0
+status:
+  phase: Progressing
+  currentRelease: v2.7.2
+  currentHop: v2.8.0
+  readiness:
+    checkedAt: "2026-11-24T01:12:25Z"
+    release: v2.8.0
+    hops: 1
+    dryRun: true
+    summary: {blocks: 1, disrupts: 18, info: 14, vmShutdowns: 10, vmsDownUntilNodeBack: 7}
+    message: "1 thing will stop the upgrade; 10 VMs will shut down, 7 of them until their node is back"
+    cluster:
+      - {severity: Info, kind: CephHealthy, object: {group: ceph.rook.io, kind: CephCluster, namespace: rook-ceph, name: rook-ceph}, message: HEALTH_OK}
+    nodes:
+      - name: bootstrap.example.lan
+        summary: {blocks: 1, disrupts: 12, info: 5, vmShutdowns: 7, vmsDownUntilNodeBack: 5}
+        findings:
+          - severity: Blocks
+            kind: CNPGSingleInstance
+            object: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg}
+            message: "single-instance primary app-pg-1: PDB app-pg-primary allows no disruption"
+            remediations:
+              - {remediation: cnpg-maintenance-window, target: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg},
+                 mode: ask, risk: Downtime, summary: "the database is down until the node is back"}
+              - {remediation: cnpg-add-replica, target: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg},
+                 mode: ask, risk: None}
+          - severity: Info
+            kind: PodRestarts
+            object: {group: apps, kind: Deployment, namespace: shop, name: api}
+            count: 14
+        truncated: 2
+      - name: worker-1.example.lan
+        summary: {}
+  nodes:
+    - name: bootstrap.example.lan
+      phase: Pending
+      reason: WaitingForApproval
+      message: "waiting for an answer to cnpg-maintenance-window for db/app-pg"
+      blockers:
+        - severity: Blocks
+          kind: CNPGSingleInstance
+          object: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg}
+          message: "single-instance primary app-pg-1: PDB app-pg-primary allows no disruption"
+          remediations:
+            - {remediation: cnpg-maintenance-window, target: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg},
+               mode: ask, risk: Downtime}
+  remediations:
+    - id: rm-4c1f9a
+      remediation: cnpg-maintenance-window
+      target: {group: postgresql.cnpg.io, kind: Cluster, namespace: db, name: app-pg}
+      node: bootstrap.example.lan
+      hop: v2.8.0
+      by: approval
+      phase: Applied
+      appliedAt: "2026-11-24T01:20:00Z"
+      message: "set spec.nodeMaintenanceWindow {inProgress: true, reusePVC: true}"
+    - id: rm-0b7e21
+      remediation: vm-migrate-first
+      target: {group: kubevirt.io, kind: VirtualMachine, namespace: vms, name: db-01}
+      node: bootstrap.example.lan
+      hop: v2.8.0
+      by: auto
+      phase: Restored
+  conditions:
+    - type: Blocked
+      status: "True"
+      reason: WaitingForApproval
+      message: "waiting for an answer to cnpg-maintenance-window for db/app-pg"
+      lastTransitionTime: "2026-11-24T01:12:25Z"
