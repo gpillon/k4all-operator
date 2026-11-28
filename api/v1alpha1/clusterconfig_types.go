@@ -440,23 +440,57 @@ type RookConfig struct {
 	Enabled bool `json:"enabled,omitempty"`
 	// Which disks become OSDs, read once, when k4all creates the CephCluster.
 	// Absent: every blank device of every node (a device with a filesystem
-	// or an LVM signature, as the OS disk and TopoLVM's, is skipped).
+	// or an LVM signature, as the OS disk and TopoLVM's, is skipped). A
+	// logical volume becomes an OSD only when storage.nodes names it.
 	// +optional
 	Storage *RookStorage `json:"storage,omitempty"`
-	// What to do below 3 nodes: Refuse (nothing is created, the status says
-	// why) or Allow (one mon, pool size the node count, no redundancy).
-	// Empty means Refuse.
+	// What to do below 3 nodes, or below 3 named nodes with storage.nodes:
+	// Refuse (nothing is created, the status says why) or Allow (one mon
+	// below 3 nodes, one replica per node, no redundancy). Empty means
+	// Refuse.
 	// +optional
 	// +kubebuilder:validation:Enum=Refuse;Allow
 	SmallCluster string `json:"smallCluster,omitempty"`
 }
 
-// RookStorage selects the disks of the CephCluster k4all creates.
+// RookStorage selects the disks of the CephCluster k4all creates: a device
+// filter on every node, or the devices of named nodes, not both.
+// +kubebuilder:validation:XValidation:rule="!(has(self.deviceFilter) && has(self.nodes))",message="deviceFilter and nodes are exclusive"
 type RookStorage struct {
 	// Regular expression on device names ("^sdb$", "^nvme[01]n1$"), as
-	// Rook's storage.deviceFilter. Absent: every blank device.
+	// Rook's storage.deviceFilter. Absent: every blank device. Rook never
+	// takes a logical volume this way: name it in nodes instead.
 	// +optional
 	DeviceFilter string `json:"deviceFilter,omitempty"`
+	// The nodes that get OSDs and their devices, as Rook's storage.nodes.
+	// Set: only these devices become OSDs (useAllNodes and useAllDevices
+	// false), one OSD per device, and vm-pool counts these nodes for its
+	// size, one replica per host. k4all creates the CephCluster once every
+	// named node is in the cluster with no taint that keeps Rook's pods away.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	Nodes []RookStorageNode `json:"nodes,omitempty"`
+}
+
+// RookStorageNode is a node and its devices that become OSDs.
+type RookStorageNode struct {
+	// The Node's name.
+	Name string `json:"name"`
+	// The node's devices that become OSDs, one OSD each.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	Devices []RookDevice `json:"devices"`
+}
+
+// RookDevice is a device that becomes an OSD. A logical volume must be thick
+// (not in a thin pool, as TopoLVM's are) and carry no signature: Rook's OSD
+// prepare job refuses one that does.
+type RookDevice struct {
+	// A device path: /dev/<vg>/<lv>, /dev/disk/by-id/<id> or /dev/<name>.
+	// +kubebuilder:validation:Pattern=`^/dev/[A-Za-z0-9._/:+-]+$`
+	Name string `json:"name"`
 }
 
 type ArgoCDConfig struct {

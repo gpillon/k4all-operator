@@ -143,9 +143,10 @@ spec:
                         type: boolean
                       smallCluster:
                         description: |-
-                          What to do below 3 nodes: Refuse (nothing is created, the status says
-                          why) or Allow (one mon, pool size the node count, no redundancy).
-                          Empty means Refuse.
+                          What to do below 3 nodes, or below 3 named nodes with storage.nodes:
+                          Refuse (nothing is created, the status says why) or Allow (one mon
+                          below 3 nodes, one replica per node, no redundancy). Empty means
+                          Refuse.
                         enum:
                         - Refuse
                         - Allow
@@ -154,14 +155,62 @@ spec:
                         description: |-
                           Which disks become OSDs, read once, when k4all creates the CephCluster.
                           Absent: every blank device of every node (a device with a filesystem
-                          or an LVM signature, as the OS disk and TopoLVM's, is skipped).
+                          or an LVM signature, as the OS disk and TopoLVM's, is skipped). A
+                          logical volume becomes an OSD only when storage.nodes names it.
                         properties:
                           deviceFilter:
                             description: |-
                               Regular expression on device names ("^sdb$", "^nvme[01]n1$"), as
-                              Rook's storage.deviceFilter. Absent: every blank device.
+                              Rook's storage.deviceFilter. Absent: every blank device. Rook never
+                              takes a logical volume this way: name it in nodes instead.
                             type: string
+                          nodes:
+                            description: |-
+                              The nodes that get OSDs and their devices, as Rook's storage.nodes.
+                              Set: only these devices become OSDs (useAllNodes and useAllDevices
+                              false), one OSD per device, and vm-pool counts these nodes for its
+                              size, one replica per host. k4all creates the CephCluster once every
+                              named node is in the cluster with no taint that keeps Rook's pods away.
+                            items:
+                              description: RookStorageNode is a node and its devices
+                                that become OSDs.
+                              properties:
+                                devices:
+                                  description: The node's devices that become OSDs,
+                                    one OSD each.
+                                  items:
+                                    description: |-
+                                      RookDevice is a device that becomes an OSD. A logical volume must be thick
+                                      (not in a thin pool, as TopoLVM's are) and carry no signature: Rook's OSD
+                                      prepare job refuses one that does.
+                                    properties:
+                                      name:
+                                        description: 'A device path: /dev/<vg>/<lv>,
+                                          /dev/disk/by-id/<id> or /dev/<name>.'
+                                        pattern: ^/dev/[A-Za-z0-9._/:+-]+$
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  maxItems: 32
+                                  minItems: 1
+                                  type: array
+                                name:
+                                  description: The Node's name.
+                                  type: string
+                              required:
+                              - devices
+                              - name
+                              type: object
+                            maxItems: 64
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
                         type: object
+                        x-kubernetes-validations:
+                        - message: deviceFilter and nodes are exclusive
+                          rule: '!(has(self.deviceFilter) && has(self.nodes))'
                     type: object
                   virt:
                     description: Virtualization feature (KubeVirt + CDI + the Hangar

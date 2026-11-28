@@ -303,14 +303,16 @@ func rookSeeds(settings RookSettings, image string) []rookSeed {
 	}
 }
 
-// plan is the Ceph plan for the nodes the cluster has now. A refusal
-// (too few nodes) is Waiting: the CephCluster comes once the nodes do.
+// plan is the Ceph plan for the nodes the cluster has now. A refusal (too
+// few nodes, a named node or device that cannot hold an OSD) is Waiting:
+// the CephCluster comes once the nodes do, or the ClusterConfig names usable
+// ones.
 func (h *RookHook) plan(ctx context.Context, settings RookSettings) (rookPlan, error) {
 	nodes := &corev1.NodeList{}
 	if err := h.client.List(ctx, nodes); err != nil {
 		return rookPlan{}, fmt.Errorf("list nodes: %w", err)
 	}
-	plan, err := planRook(cephNodes(nodes.Items), settings)
+	plan, err := planRookFor(nodes.Items, settings)
 	var refusal rookRefusal
 	if errors.As(err, &refusal) {
 		return rookPlan{}, Waiting{Reason: refusal.reason}

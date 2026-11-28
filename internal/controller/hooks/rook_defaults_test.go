@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -81,7 +83,7 @@ func TestPlanRook(t *testing.T) {
 		{name: "no node", nodes: 0, settings: allow, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := planRook(tc.nodes, tc.settings)
+			got, err := planRook(tc.nodes, tc.nodes, tc.settings)
 			if tc.refused {
 				var refusal rookRefusal
 				if !errors.As(err, &refusal) {
@@ -103,9 +105,133 @@ func TestPlanRook(t *testing.T) {
 	}
 }
 
-// The ClusterConfig's creation inputs: storage.deviceFilter and smallCluster
-// (empty is Refuse, D5). Without features.rook, or without the fields, the
-// defaults: every blank device, nothing below 3 nodes.
+// With storage.nodes the named nodes hold the OSDs: vm-pool counts them, one
+// replica per OSD host, and the small-cluster rule counts them too; the mons
+// and mgrs still count every node that can run them.
+func TestPlanRook_NamedNodes(t *testing.T) {
+	named := func(small string, n int) RookSettings {
+		s := RookSettings{SmallCluster: small}
+		for i := range n {
+			s.Nodes = append(s.Nodes, RookNodeDevices{Name: fmt.Sprintf("n%d", i), Devices: []string{"/dev/vg/ceph0"}})
+		}
+		return s
+	}
+	refuse, allow := k4allv1alpha1.RookSmallClusterRefuse, k4allv1alpha1.RookSmallClusterAllow
+	for _, tc := range []struct {
+		name            string
+		nodes, osdHosts int
+		settings        RookSettings
+		want            rookPlan
+		refused         string
+	}{
+		{name: "3 of 5 nodes named", nodes: 5, osdHosts: 3, settings: named(refuse, 3),
+			want: rookPlan{Mons: 5, Mgrs: 2, PoolSize: 3}},
+		{name: "2 of 5 nodes named, refuse", nodes: 5, osdHosts: 2, settings: named(refuse, 2),
+			refused: "Ceph needs 3 OSD hosts for 3 replicas on separate hosts, features.rook.storage.nodes names 2"},
+		{name: "2 of 5 nodes named, allowed: 2 replicas, 5 mons", nodes: 5, osdHosts: 2, settings: named(allow, 2),
+			want: rookPlan{Mons: 5, Mgrs: 2, PoolSize: 2}},
+		{name: "1 of 3 nodes named, allowed: a single copy", nodes: 3, osdHosts: 1, settings: named(allow, 1),
+			want: rookPlan{Mons: 3, Mgrs: 2, PoolSize: 1}},
+		{name: "a single node named, allowed", nodes: 1, osdHosts: 1, settings: named(allow, 1),
+			want: rookPlan{Mons: 1, Mgrs: 1, PoolSize: 1}},
+		{name: "4 of 4 nodes named", nodes: 4, osdHosts: 4, settings: named(refuse, 4),
+			want: rookPlan{Mons: 3, Mgrs: 2, PoolSize: 3}},
+		{name: "pool size above the named hosts", nodes: 5, osdHosts: 2,
+			settings: RookSettings{SmallCluster: allow, PoolSize: 3, Nodes: named(allow, 2).Nodes},
+			refused:  "vm-pool size 3 needs 3 OSD hosts, one replica per host; features.rook.storage.nodes names 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := planRook(tc.nodes, tc.osdHosts, tc.settings)
+			if tc.refused != "" {
+				var refusal rookRefusal
+				if !errors.As(err, &refusal) || !strings.Contains(refusal.reason, tc.refused) {
+					t.Fatalf("planRook = %+v, %v; want a refusal with %q", got, err, tc.refused)
+				}
+				if refusal.namedNodes {
+					t.Error("too few named nodes is a refusal for the node count, not of the named nodes")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("planRook: %v", err)
+			}
+			got.Warning = ""
+			if got != tc.want {
+				t.Errorf("planRook = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Before it creates the CephCluster, k4all checks what it can see of the
+// named nodes: each is in the cluster, and no taint keeps Rook's pods away
+// (cephNodes' rule); each device path is one, named once. Otherwise nothing
+// is created, and RookReady says what is wrong.
+func TestPlanRookFor_NamedNodes(t *testing.T) {
+	node := func(name string, taints ...corev1.Taint) corev1.Node {
+		return corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: corev1.NodeSpec{Taints: taints}}
+	}
+	gpu := corev1.Taint{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule}
+	cordoned := corev1.Taint{Key: "node.kubernetes.io/unschedulable", Effect: corev1.TaintEffectNoSchedule}
+	nodes := []corev1.Node{node("a"), node("b", cordoned), node("c"), node("d"), node("gpu-1", gpu)}
+	settings := func(named ...RookNodeDevices) RookSettings {
+		return RookSettings{SmallCluster: k4allv1alpha1.RookSmallClusterAllow, Nodes: named}
+	}
+	lv := func(name string, devices ...string) RookNodeDevices {
+		if len(devices) == 0 {
+			devices = []string{"/dev/vg_data/ceph0"}
+		}
+		return RookNodeDevices{Name: name, Devices: devices}
+	}
+	for _, tc := range []struct {
+		name     string
+		settings RookSettings
+		want     rookPlan
+		refused  []string
+	}{
+		{name: "named nodes that can hold OSDs; a cordoned one still counts", settings: settings(lv("a"), lv("b")),
+			want: rookPlan{Mons: 3, Mgrs: 2, PoolSize: 2}},
+		{name: "a node the cluster does not have", settings: settings(lv("a"), lv("e")),
+			refused: []string{"features.rook.storage.nodes: node e is not in the cluster"}},
+		{name: "a node whose taint keeps Rook's pods away", settings: settings(lv("gpu-1")),
+			refused: []string{"node gpu-1 has a taint that keeps Rook's pods away (dedicated=gpu:NoSchedule)"}},
+		{name: "a device path that is not one", settings: settings(lv("a", "sdb")),
+			refused: []string{`device "sdb" of node a is not a /dev path`}},
+		{name: "a device named twice", settings: settings(lv("a", "/dev/sdb", "/dev/disk/by-id/wwn-0x5000c5", "/dev/sdb")),
+			refused: []string{"device /dev/sdb of node a is named twice"}},
+		{name: "every problem at once", settings: settings(lv("e"), lv("gpu-1", "/dev/../sdb x")),
+			refused: []string{"node e is not in the cluster; node gpu-1 has a taint", `device "/dev/../sdb x" of node gpu-1`,
+				"k4all creates the CephCluster once every named node can hold its OSDs"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := planRookFor(nodes, tc.settings)
+			if len(tc.refused) > 0 {
+				var refusal rookRefusal
+				if !errors.As(err, &refusal) || !refusal.namedNodes {
+					t.Fatalf("planRookFor = %+v, %v; want a refusal of the named nodes", got, err)
+				}
+				for _, f := range tc.refused {
+					if !strings.Contains(refusal.reason, f) {
+						t.Errorf("refusal %q\nlacks %q", refusal.reason, f)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("planRookFor: %v", err)
+			}
+			got.Warning = ""
+			if got != tc.want {
+				t.Errorf("planRookFor = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The ClusterConfig's creation inputs: storage.deviceFilter or
+// storage.nodes, and smallCluster (empty is Refuse, D5). Without
+// features.rook, or without the fields, the defaults: every blank device,
+// nothing below 3 nodes.
 func TestRookSettingsFrom(t *testing.T) {
 	rook := func(r *k4allv1alpha1.RookConfig) k4allv1alpha1.ClusterConfigSpec {
 		return k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{Rook: r}}
@@ -126,8 +252,17 @@ func TestRookSettingsFrom(t *testing.T) {
 		{"Refuse", rook(&k4allv1alpha1.RookConfig{Enabled: true, SmallCluster: refuse}), RookSettings{SmallCluster: refuse}},
 		{"Allow", rook(&k4allv1alpha1.RookConfig{Enabled: true, SmallCluster: k4allv1alpha1.RookSmallClusterAllow}),
 			RookSettings{SmallCluster: k4allv1alpha1.RookSmallClusterAllow}},
+		{"named nodes", rook(&k4allv1alpha1.RookConfig{Enabled: true, Storage: &k4allv1alpha1.RookStorage{
+			Nodes: []k4allv1alpha1.RookStorageNode{
+				{Name: "kube-a", Devices: []k4allv1alpha1.RookDevice{{Name: "/dev/vg_data/ceph0"}}},
+				{Name: "kube-b", Devices: []k4allv1alpha1.RookDevice{{Name: "/dev/sdb"}, {Name: "/dev/disk/by-id/nvme-x"}}},
+			},
+		}}), RookSettings{SmallCluster: refuse, Nodes: []RookNodeDevices{
+			{Name: "kube-a", Devices: []string{"/dev/vg_data/ceph0"}},
+			{Name: "kube-b", Devices: []string{"/dev/sdb", "/dev/disk/by-id/nvme-x"}},
+		}}},
 	} {
-		if got := rookSettingsFrom(tc.config); got != tc.want {
+		if got := rookSettingsFrom(tc.config); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
@@ -177,6 +312,35 @@ func TestCephClusterObject(t *testing.T) {
 		if got := fieldAt(t, filtered.Object, path); got != want {
 			t.Errorf("with a device filter: %s = %#v, want %#v", path, got, want)
 		}
+	}
+}
+
+// With named nodes the CephCluster takes only their devices, one OSD each:
+// Rook's useAllNodes and useAllDevices off, no deviceFilter, and the nodes
+// as Rook's storage.nodes.
+func TestCephClusterObject_NamedNodes(t *testing.T) {
+	settings := RookSettings{Nodes: []RookNodeDevices{
+		{Name: "kube-a", Devices: []string{"/dev/vg_data/ceph0"}},
+		{Name: "kube-b", Devices: []string{"/dev/sdb", "/dev/disk/by-id/nvme-x"}},
+	}}
+	cluster := cephClusterObject(rookPlan{Mons: 3, Mgrs: 2, PoolSize: 2}, settings, "quay.io/ceph/ceph:v20.2.4")
+	storage, _, _ := unstructured.NestedMap(cluster.Object, "spec", "storage")
+	want := map[string]interface{}{
+		"useAllNodes":   false,
+		"useAllDevices": false,
+		"config":        map[string]interface{}{"osdsPerDevice": "1"},
+		"nodes": []interface{}{
+			map[string]interface{}{"name": "kube-a", "devices": []interface{}{
+				map[string]interface{}{"name": "/dev/vg_data/ceph0"},
+			}},
+			map[string]interface{}{"name": "kube-b", "devices": []interface{}{
+				map[string]interface{}{"name": "/dev/sdb"},
+				map[string]interface{}{"name": "/dev/disk/by-id/nvme-x"},
+			}},
+		},
+	}
+	if !reflect.DeepEqual(storage, want) {
+		t.Errorf("spec.storage = %#v\nwant %#v", storage, want)
 	}
 }
 
