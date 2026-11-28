@@ -109,9 +109,17 @@ type Remover interface {
 // which operators up to v0.6.0 left (#45). The reconciler calls
 // SweepRemoved for the component already Removed, once per operator start;
 // it deletes, best effort and only logged, what Remove would delete now,
-// with the same checks.
+// with the same checks. It returns the CRDs it deleted, each with why it
+// could: the reconciler records an Event for each on the ReleaseManifest.
 type RemovedSweeper interface {
-	SweepRemoved(ctx context.Context)
+	SweepRemoved(ctx context.Context) []SweptCRD
+}
+
+// SweptCRD is a CRD a SweepRemoved deleted, and why it was safe to
+// ("no Image left").
+type SweptCRD struct {
+	Name   string
+	Reason string
 }
 
 // HeldFeatures are the feature gates the ClusterConfig turns off while

@@ -2,10 +2,13 @@ package hooks
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -159,6 +162,84 @@ func TestKubevirtManagerRemoval_KeepsAnImageCatalogWithImages(t *testing.T) {
 	}
 	if !exists(t, c, image) {
 		t.Error("image default/fedora-cloud deleted")
+	}
+}
+
+// logLines is a logger that keeps each Info line it is given, as its
+// message followed by its key/value pairs.
+func logLines() (logr.Logger, *[]string) {
+	var lines []string
+	return funcr.New(func(prefix, args string) {
+		lines = append(lines, prefix+" "+args)
+	}, funcr.Options{}), &lines
+}
+
+// sweepCatalog runs kubevirt-manager's sweep of an already Removed
+// component on c, as the reconciler does at the operator's start.
+func sweepCatalog(t *testing.T, c client.Client) ([]SweptCRD, []string) {
+	t.Helper()
+	log, lines := logLines()
+	h := NewKubevirtManagerHook(c, log)
+	return h.SweepRemoved(context.Background()), *lines
+}
+
+// crdDeletedLines are the lines of lines that say a CRD was deleted.
+func crdDeletedLines(lines []string) []string {
+	var deleted []string
+	for _, l := range lines {
+		if strings.Contains(l, `"msg"="CRD deleted"`) {
+			deleted = append(deleted, l)
+		}
+	}
+	return deleted
+}
+
+// The sweep says what it deleted: one Info line naming the CRD and why, and
+// the CRD for the reconciler's Event (#51). Support can tell when it went.
+func TestKubevirtManagerSweep_LogsTheCRDItDeletes(t *testing.T) {
+	c := kubevirtCluster(t, imagesCRD.DeepCopy())
+
+	swept, lines := sweepCatalog(t, c)
+
+	if exists(t, c, imagesCRD.DeepCopy()) {
+		t.Fatal("CRD images.kubevirt-manager.io kept with no image in it")
+	}
+	want := []SweptCRD{{Name: "images.kubevirt-manager.io", Reason: "no Image left"}}
+	if !reflect.DeepEqual(swept, want) {
+		t.Errorf("swept %+v, want %+v", swept, want)
+	}
+	deleted := crdDeletedLines(lines)
+	if len(deleted) != 1 {
+		t.Fatalf("%d \"CRD deleted\" lines, want one; log: %q", len(deleted), lines)
+	}
+	for _, kv := range []string{`"crd"="images.kubevirt-manager.io"`, `"reason"="no Image left"`} {
+		if !strings.Contains(deleted[0], kv) {
+			t.Errorf("the line %q does not say %s", deleted[0], kv)
+		}
+	}
+}
+
+// A sweep that deletes nothing says nothing was deleted: the catalog holds
+// an image, or the CRD is gone already.
+func TestKubevirtManagerSweep_SaysNothingWhenItDeletesNothing(t *testing.T) {
+	image := &unstructured.Unstructured{}
+	image.SetGroupVersionKind(imageGVK)
+	image.SetNamespace("default")
+	image.SetName("fedora-cloud")
+	for name, c := range map[string]client.Client{
+		"with an image": kubevirtCluster(t, imagesCRD.DeepCopy(), image),
+		"CRD gone":      kubevirtCluster(t),
+	} {
+		t.Run(name, func(t *testing.T) {
+			swept, lines := sweepCatalog(t, c)
+
+			if len(swept) != 0 {
+				t.Errorf("swept %+v, want nothing", swept)
+			}
+			if deleted := crdDeletedLines(lines); len(deleted) != 0 {
+				t.Errorf("logged %q with nothing deleted", deleted)
+			}
+		})
 	}
 }
 
