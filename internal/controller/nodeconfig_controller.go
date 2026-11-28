@@ -83,12 +83,22 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 
+	ovs, err := r.reconcileOVSBridge(ctx, log, node)
+	if err != nil {
+		log.Error(err, "OVS bridge reconciliation failed")
+	}
+
 	nc.Status.NodeName = node.Name
 	nc.Status.NodeType = resolveNodeType(node)
 	nc.Status.AvailableInterfaces = extractInterfaces(node)
 	nc.Status.NetworkInterface = k4allv1alpha1.NetworkInterfaceStatus{
-		State:          "Ready",
+		State:          networkInterfaceReady,
 		LastUpdateTime: metav1.Now(),
+	}
+	if ovs.phase != "" {
+		nc.Status.NetworkInterface.State = ovs.state
+		nc.Status.NetworkInterface.Phase = ovs.phase
+		nc.Status.NetworkInterface.Message = ovs.message
 	}
 
 	if err := r.Status().Update(ctx, nc); err != nil {
@@ -96,13 +106,12 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 
-	waiting, err := r.reconcileOVSBridge(ctx, log, node)
-	if err != nil {
-		log.Error(err, "OVS bridge reconciliation failed")
-	}
-	if waiting || err != nil {
+	switch {
+	case ovs.waiting || err != nil:
 		// The Node may not change for minutes: come back for the bridge.
 		return ctrl.Result{RequeueAfter: ovsBridgeRetry}, nil
+	case ovs.retry > 0:
+		return ctrl.Result{RequeueAfter: ovs.retry}, nil
 	}
 	return ctrl.Result{}, nil
 }
@@ -110,6 +119,16 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 // ovsBridgeRetry is how soon the bridge is tried again while nmstate is not
 // ready for it.
 const ovsBridgeRetry = 30 * time.Second
+
+// ovsBridgeRecheck is how soon a node whose uplink the bridge cannot take is
+// looked at again: its network may have changed.
+const ovsBridgeRecheck = 5 * time.Minute
+
+// The NodeConfig's status.networkInterface states (its CRD enum).
+const (
+	networkInterfaceReady = "Ready"
+	networkInterfaceError = "Error"
+)
 
 func (r *NodeConfigReconciler) handleNodeDeletion(ctx context.Context, name string) (ctrl.Result, error) {
 	nc := &k4allv1alpha1.NodeConfig{}
@@ -125,7 +144,7 @@ func (r *NodeConfigReconciler) handleNodeDeletion(ctx context.Context, name stri
 	r.Log.Info("deleted NodeConfig for removed node", "node", name)
 
 	nncp := &unstructured.Unstructured{}
-	nncp.SetGroupVersionKind(schema.GroupVersionKind{Group: "nmstate.io", Version: "v1", Kind: "NodeNetworkConfigurationPolicy"})
+	nncp.SetGroupVersionKind(nncpGVK)
 	nncp.SetName(nncpName(name))
 	if err := r.Delete(ctx, nncp); err != nil && !errors.IsNotFound(err) && !isNoMatchError(err) {
 		r.Log.V(1).Info("NNCP delete on node removal (best-effort)", "node", name, "error", err)
@@ -156,139 +175,166 @@ func (r *NodeConfigReconciler) getClusterConfig(ctx context.Context) (*k4allv1al
 	return &list.Items[0], nil
 }
 
-// reconcileOVSBridge creates the node's OVS bridge NNCP when the feature is
-// on. It reports waiting while nmstate is not ready for it yet: no nmstate
-// CRDs, or no default route in the node's NodeNetworkState.
-func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.Logger, node *corev1.Node) (bool, error) {
+// reconcileOVSBridge gives the node the OVS bridge when the feature is on
+// (k4all#116):
+//   - a node that has the bridge already (a node restored from 1.x, set up
+//     by hand) is adopted: no NNCP is written, and the NodeConfig says so;
+//   - a k4all NNCP that failed to configure while the bridge is up is
+//     deleted: it can never apply, and deleting a policy leaves the node's
+//     network as it is;
+//   - otherwise it creates the node's NNCP once, on the interface of the
+//     default route, taken only when it is a NIC, a bond or a VLAN that is
+//     no bridge's port: never an OVS internal interface. The bridge gets the
+//     uplink's addressing (static addresses, routes and DNS, or DHCP).
+//
+// It reports waiting while nmstate is not ready for it yet: no nmstate CRDs,
+// or no default route in the node's NodeNetworkState.
+func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.Logger, node *corev1.Node) (ovsBridgeOutcome, error) {
 	config, err := r.getClusterConfig(ctx)
 	if err != nil {
-		return false, nil
+		return ovsBridgeOutcome{}, nil
 	}
 
 	if !config.Spec.Features.OVSBridge.Enabled {
-		return false, nil
+		return ovsBridgeOutcome{}, nil
 	}
 
 	name := nncpName(node.Name)
 	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "nmstate.io", Version: "v1", Kind: "NodeNetworkConfigurationPolicy"})
-	if err := r.APIReader.Get(ctx, types.NamespacedName{Name: name}, existing); err == nil {
-		return false, nil
-	} else if isNoMatchError(err) {
+	existing.SetGroupVersionKind(nncpGVK)
+	switch err := r.APIReader.Get(ctx, types.NamespacedName{Name: name}, existing); {
+	case isNoMatchError(err):
 		log.V(1).Info("nmstate CRDs not available yet, OVS bridge waits")
-		return true, nil
-	} else if !errors.IsNotFound(err) {
-		return false, fmt.Errorf("check existing NNCP: %w", err)
+		return ovsBridgeOutcome{waiting: true}, nil
+	case errors.IsNotFound(err):
+		existing = nil
+	case err != nil:
+		return ovsBridgeOutcome{}, fmt.Errorf("check existing NNCP: %w", err)
 	}
 
-	nicName, err := r.detectDefaultNIC(ctx, node.Name)
+	if existing != nil && (!managedByOperator(existing) || !nncpFailed(existing)) {
+		return ovsBridgeOutcome{}, nil
+	}
+	state, err := r.nodeNetworkState(ctx, node.Name)
 	if err != nil {
-		return false, fmt.Errorf("detect default NIC for %s: %w", node.Name, err)
-	}
-	if nicName == "" {
-		log.Info("no default route interface found in NodeNetworkState yet, OVS bridge waits", "node", node.Name)
-		return true, nil
+		return ovsBridgeOutcome{}, fmt.Errorf("read the NodeNetworkState of %s: %w", node.Name, err)
 	}
 
-	nncp := buildOVSBridgeNNCP(name, node.Name, nicName)
-	if err := r.Create(ctx, nncp); err != nil {
-		return false, fmt.Errorf("create NNCP %s: %w", name, err)
+	if existing != nil {
+		if state == nil || !state.bridgeUp() {
+			return ovsBridgeOutcome{}, nil
+		}
+		uid := existing.GetUID()
+		if err := r.Delete(ctx, existing, client.Preconditions{UID: &uid}); err != nil && !errors.IsNotFound(err) {
+			return ovsBridgeOutcome{}, fmt.Errorf("delete the failed NNCP %s: %w", name, err)
+		}
+		log.Info("deleted the failed OVS bridge NNCP: the node has the bridge, up; its network is left as it is",
+			"nncp", name, "node", node.Name)
 	}
-	log.Info("created OVS bridge NNCP", "nncp", name, "nic", nicName, "node", node.Name)
-	return false, nil
+
+	if state == nil {
+		log.Info("no NodeNetworkState yet, OVS bridge waits", "node", node.Name)
+		return ovsBridgeOutcome{waiting: true}, nil
+	}
+	if ports, ok := state.bridge(); ok {
+		return ovsBridgeOutcome{
+			state: networkInterfaceReady, phase: ovsBridgeAdopted,
+			message: fmt.Sprintf("the node has the OVS bridge %s already, with the ports %s: k4all writes no "+
+				"NodeNetworkConfigurationPolicy for it", ovsBridgeName, strings.Join(ports, ", ")),
+		}, nil
+	}
+
+	uplink := state.defaultRouteInterface()
+	if uplink == "" {
+		log.Info("no default route interface found in NodeNetworkState yet, OVS bridge waits", "node", node.Name)
+		return ovsBridgeOutcome{waiting: true}, nil
+	}
+	nic, why := state.uplink(uplink)
+	if why != "" {
+		log.Info("no NNCP for the OVS bridge: the default route's interface cannot be its uplink",
+			"node", node.Name, "interface", uplink, "reason", why)
+		return ovsBridgeOutcome{
+			state: networkInterfaceError, phase: ovsBridgeNoUplink, retry: ovsBridgeRecheck,
+			message: fmt.Sprintf("no OVS bridge: the default route goes through %s, which %s; k4all takes "+
+				"only an ethernet, bond or vlan interface that is no bridge's port as the uplink", uplink, why),
+		}, nil
+	}
+
+	nncp := buildOVSBridgeNNCP(name, node.Name, nic, state)
+	if err := r.Create(ctx, nncp); err != nil {
+		return ovsBridgeOutcome{}, fmt.Errorf("create NNCP %s: %w", name, err)
+	}
+	log.Info("created OVS bridge NNCP", "nncp", name, "nic", nic.name, "node", node.Name)
+	return ovsBridgeOutcome{}, nil
 }
 
-func (r *NodeConfigReconciler) detectDefaultNIC(ctx context.Context, nodeName string) (string, error) {
+// ovsBridgeOutcome is what reconcileOVSBridge found, for the reconcile and
+// the NodeConfig's status.
+type ovsBridgeOutcome struct {
+	// waiting: nmstate is not ready for the bridge yet; come back soon.
+	waiting bool
+	// retry: come back after it, for a node whose network may change.
+	retry time.Duration
+	// state, phase and message go into status.networkInterface; no phase
+	// leaves the status as without the bridge.
+	state, phase, message string
+}
+
+// The NodeConfig's status.networkInterface phases for the OVS bridge.
+const (
+	// ovsBridgeAdopted: the node has the bridge already, and k4all writes
+	// no NNCP for it.
+	ovsBridgeAdopted = "Adopted"
+	// ovsBridgeNoUplink: the default route's interface cannot be the
+	// bridge's uplink, and k4all writes no NNCP.
+	ovsBridgeNoUplink = "NoUplink"
+)
+
+var (
+	nncpGVK = schema.GroupVersionKind{Group: "nmstate.io", Version: "v1", Kind: "NodeNetworkConfigurationPolicy"}
+	nnsGVK  = schema.GroupVersionKind{Group: "nmstate.io", Version: "v1beta1", Kind: "NodeNetworkState"}
+)
+
+// nodeNetworkState is the node's NodeNetworkState; nil when nmstate has not
+// written it yet, or nmstate is not installed.
+func (r *NodeConfigReconciler) nodeNetworkState(ctx context.Context, nodeName string) (*networkState, error) {
 	nns := &unstructured.Unstructured{}
-	nns.SetGroupVersionKind(schema.GroupVersionKind{Group: "nmstate.io", Version: "v1beta1", Kind: "NodeNetworkState"})
+	nns.SetGroupVersionKind(nnsGVK)
 	if err := r.APIReader.Get(ctx, types.NamespacedName{Name: nodeName}, nns); err != nil {
 		if errors.IsNotFound(err) || isNoMatchError(err) {
-			return "", nil
+			return nil, nil
 		}
-		return "", err
+		return nil, err
 	}
-
-	// The NodeNetworkState stores currentState as a nested JSON string in some
-	// versions.  Try the direct nested path first, then fall back to parsing
-	// the currentState as a raw JSON string.
-	routes, found, err := unstructured.NestedSlice(nns.Object, "status", "currentState", "routes", "running")
-	if err != nil || !found || len(routes) == 0 {
-		return "", nil
+	current, found, err := unstructured.NestedMap(nns.Object, "status", "currentState")
+	if err != nil || !found {
+		return nil, nil
 	}
-
-	for _, route := range routes {
-		routeMap, ok := route.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		dest, _ := routeMap["destination"].(string)
-		if dest == "0.0.0.0/0" {
-			iface, _ := routeMap["next-hop-interface"].(string)
-			return iface, nil
-		}
-	}
-	return "", nil
+	return &networkState{current: current}, nil
 }
 
-func buildOVSBridgeNNCP(name, nodeName, nicName string) *unstructured.Unstructured {
-	nncp := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "nmstate.io/v1",
-			"kind":       "NodeNetworkConfigurationPolicy",
-			"metadata": map[string]interface{}{
-				"name": name,
-				"labels": map[string]interface{}{
-					"app.kubernetes.io/managed-by": "k4all-operator",
-				},
-			},
-			"spec": map[string]interface{}{
-				"nodeSelector": map[string]interface{}{
-					"kubernetes.io/hostname": nodeName,
-				},
-				"desiredState": map[string]interface{}{
-					"interfaces": []interface{}{
-						map[string]interface{}{
-							"name":  nicName,
-							"type":  "ethernet",
-							"state": "up",
-							"ipv4":  map[string]interface{}{"enabled": false},
-							"ipv6":  map[string]interface{}{"enabled": false},
-						},
-						map[string]interface{}{
-							"name":          "ovs-bridge",
-							"type":          "ovs-interface",
-							"state":         "up",
-							"copy-mac-from": nicName,
-							"ipv4": map[string]interface{}{
-								"enabled": true,
-								"dhcp":    true,
-							},
-							"ipv6": map[string]interface{}{
-								"enabled":  true,
-								"dhcp":     true,
-								"autoconf": true,
-							},
-						},
-						map[string]interface{}{
-							"name":  "ovs-bridge",
-							"type":  "ovs-bridge",
-							"state": "up",
-							"bridge": map[string]interface{}{
-								"options": map[string]interface{}{
-									"stp": false,
-								},
-								"port": []interface{}{
-									map[string]interface{}{"name": nicName},
-									map[string]interface{}{"name": "ovs-bridge"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
+// managedByOperator tells whether obj is labelled as k4all-operator's.
+func managedByOperator(obj *unstructured.Unstructured) bool {
+	return obj.GetLabels()["app.kubernetes.io/managed-by"] == "k4all-operator"
+}
+
+// nncpFailed tells whether nmstate failed to apply the NNCP: Degraded, or
+// FailedToConfigure.
+func nncpFailed(nncp *unstructured.Unstructured) bool {
+	conditions, _, _ := unstructured.NestedSlice(nncp.Object, "status", "conditions")
+	for _, c := range conditions {
+		cond, _ := c.(map[string]interface{})
+		status, _ := cond["status"].(string)
+		if status != string(metav1.ConditionTrue) {
+			continue
+		}
+		condType, _ := cond["type"].(string)
+		reason, _ := cond["reason"].(string)
+		if condType == "Degraded" || reason == "FailedToConfigure" {
+			return true
+		}
 	}
-	return nncp
+	return false
 }
 
 func resolveNodeType(node *corev1.Node) string {
