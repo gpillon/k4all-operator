@@ -1,0 +1,31 @@
+# Rook-Ceph (ceph.rook.io). Ceph's daemons on a node stop until it is back:
+# Ceph runs degraded meanwhile, which is what it is built for, so they are no
+# pinned pods or missing replicas. Rook manages its OSD budgets during a
+# drain (managePodBudgets: true): it lets the OSDs of the drained failure
+# domain go and holds the others, so those budgets never block. Rook's mon
+# and mgr budgets are ordinary budgets (one pod per node allowed). Ceph's
+# health gate is the operator's (CephNotHealthy, ceph.yaml).
+apiVersion: drain-rules.k4all.magesgate.com/v1
+rules:
+  - id: CephDaemonsHere
+    severity: Info
+    when: >-
+      pod.metadata.?labels[?'app'].orValue('') in ['rook-ceph-mon', 'rook-ceph-osd', 'rook-ceph-mgr', 'rook-ceph-mds']
+    supersedes: [PinnedToNode, NodeBoundVolume, NoRoomElsewhere, AllReplicasHere, EmptyDir]
+    message: >-
+      'Ceph ' + (
+        pod.metadata.labels.app == 'rook-ceph-osd' ? 'osd.' + pod.metadata.labels[?'ceph-osd-id'].orValue('?') :
+        pod.metadata.labels.app == 'rook-ceph-mon' ? 'mon.' + pod.metadata.labels[?'mon'].orValue('?') :
+        pod.metadata.labels.app == 'rook-ceph-mgr' ? 'mgr.' + pod.metadata.labels[?'mgr'].orValue('?') :
+        'mds.' + pod.metadata.labels[?'mds'].orValue('?')
+      ) + ' stops until the node is back; Ceph runs degraded meanwhile'
+
+  - id: RookOSDBudget
+    severity: Info
+    when: >-
+      pod.metadata.?labels[?'app'].orValue('') == 'rook-ceph-osd' &&
+      pdbs.exists(b, b.name.startsWith('rook-ceph-osd') && (b.neverAllows || b.exhausted || b.here > b.allowed))
+    supersedes: [PDBNeverAllows, PDBExhausted, PDBSequential]
+    message: >-
+      'Rook manages OSD budget ' + pdbs.filter(b, b.name.startsWith('rook-ceph-osd'))[0].name +
+      ' during the drain (managePodBudgets): it lets this node\'s OSDs go and holds the others'

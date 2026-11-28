@@ -42,6 +42,15 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - persistentvolumeclaims
+  - persistentvolumes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
   - pods/eviction
   verbs:
   - create
@@ -105,6 +114,22 @@ rules:
   - update
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - autoscaling
+  resources:
+  - horizontalpodautoscalers
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - batch
   resources:
   - jobs
@@ -115,6 +140,15 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - ceph.rook.io
+  resources:
+  - cephblockpools
+  - cephclusters
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - cilium.io
@@ -183,6 +217,8 @@ rules:
 - apiGroups:
   - kubevirt.io
   resources:
+  - kubevirts
+  - virtualmachineinstances
   - virtualmachines
   verbs:
   - get
@@ -226,6 +262,14 @@ rules:
   - policy
   resources:
   - poddisruptionbudgets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - postgresql.cnpg.io
+  resources:
+  - clusters
   verbs:
   - get
   - list
