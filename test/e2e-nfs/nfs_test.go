@@ -142,6 +142,13 @@ var _ = Describe("NFS StorageClasses", Ordered, func() {
 		By("running an NFS server in the cluster")
 		kubectlMustSucceed("apply", "-f", "test/e2e-nfs/testdata/nfs-server.yaml")
 		kubectlMustSucceed("rollout", "status", "deployment/nfs-server", "-n", "nfs-server", "--timeout=5m")
+		By("waiting until a pod reaches it through its Service, as the operator's probe does")
+		kubectlMustSucceed("run", "nfs-server-check", "-n", "nfs-server", "--restart=Never",
+			"--image=registry.k8s.io/e2e-test-images/busybox:1.36.1-1", "--",
+			"sh", "-c", "until nc -z -w 2 10.96.200.49 2049; do sleep 1; done")
+		kubectlMustSucceed("wait", "-n", "nfs-server", "--for=jsonpath={.status.phase}=Succeeded",
+			"pod/nfs-server-check", "--timeout=3m")
+		kubectlMustSucceed("delete", "pod", "nfs-server-check", "-n", "nfs-server", "--wait=false")
 
 		By("installing the ClusterConfig and the ReleaseManifest")
 		kubectlMustSucceed("apply", "-f", "test/e2e-nfs/testdata/clusterconfig.yaml")
