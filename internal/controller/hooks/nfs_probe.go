@@ -335,35 +335,15 @@ func (h *NFSHook) syncProbes(ctx context.Context, synced, entries []k4allv1alpha
 	started := map[string]bool{}
 	var after time.Duration
 	for _, e := range synced {
-		rec := readProbeRecord(st, e.Name)
-		hash := nfsProbeHash(e)
-		switch {
-		case rec != nil && rec.Step != "" && rec.Hash != hash:
-			h.log.Info("the class changed during its probe: starting it again", "storageClass", e.Name)
-			if err := h.stopProbes(ctx, []string{e.Name}); err != nil {
-				return after, err
-			}
-			rec = h.startProbe(ctx, e, hash)
-			started[e.Name] = true
-		case rec.measuring():
-			started[e.Name] = true
-			if rec, err = h.advanceProbe(ctx, e, rec); err != nil {
-				return after, err
-			}
-		case rec != nil && rec.Step == stepCleanup:
-			if rec, err = h.advanceProbe(ctx, e, rec); err != nil {
-				return after, err
-			}
-		case rec == nil || rec.Hash != hash || asked[e.Name]:
-			if err := h.stopProbes(ctx, []string{e.Name}); err != nil {
-				return after, err
-			}
-			rec = h.startProbe(ctx, e, hash)
-			started[e.Name] = true
-		default:
+		rec, start, write, err := h.syncProbe(ctx, e, readProbeRecord(st, e.Name), asked[e.Name])
+		if err != nil {
+			return after, err
+		}
+		started[e.Name] = start
+		if !write {
 			continue
 		}
-		if rec.Step != "" {
+		if rec.Step != "" || (asked[e.Name] && !start) {
 			after = probeRecheck
 		}
 		if err := h.writeProbeRecord(ctx, st, e.Name, rec); err != nil {
@@ -375,6 +355,39 @@ func (h *NFSHook) syncProbes(ctx context.Context, synced, entries []k4allv1alpha
 		probed[e.Name] = true
 	}
 	return after, h.probesStarted(ctx, config, asked, started, probed)
+}
+
+// syncProbe moves the probe of e on from its record rec, and starts a new
+// one when e changed or asked says so. It returns the record, whether a
+// probe runs now for e's settings (started, for the request), and whether
+// the record is to be written.
+func (h *NFSHook) syncProbe(ctx context.Context, e k4allv1alpha1.NFSClass, rec *probeRecord, asked bool) (
+	_ *probeRecord, started, write bool, err error) {
+	hash := nfsProbeHash(e)
+	// A probe that only cleans up finishes first: a request for a new one,
+	// or a change, can then start it in this same Sync.
+	if rec != nil && rec.Step == stepCleanup && rec.Hash == hash {
+		if rec, err = h.advanceProbe(ctx, e, rec); err != nil {
+			return rec, false, false, err
+		}
+		write = true
+	}
+	switch {
+	case rec != nil && rec.Step != "" && rec.Hash != hash:
+		h.log.Info("the class changed during its probe: starting it again", "storageClass", e.Name)
+	case rec.measuring():
+		rec, err = h.advanceProbe(ctx, e, rec)
+		return rec, true, true, err
+	case rec != nil && rec.Step == stepCleanup:
+		return rec, false, write, nil // still cleaning up
+	case rec == nil || rec.Hash != hash || asked:
+	default:
+		return rec, false, write, nil
+	}
+	if err := h.stopProbes(ctx, []string{e.Name}); err != nil {
+		return rec, false, write, err
+	}
+	return h.startProbe(ctx, e, hash), true, true, nil
 }
 
 // probesAsked reads the ClusterConfig's nfs-probe annotation: the entries it

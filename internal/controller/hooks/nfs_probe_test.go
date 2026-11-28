@@ -131,11 +131,11 @@ func (pc *probeCluster) bind(entry string, reclaim corev1.PersistentVolumeReclai
 }
 
 // podEnds is the kubelet: the probe pod index ran and wrote report.
-func (pc *probeCluster) podEnds(entry string, index int, report string) *corev1.Pod {
+func (pc *probeCluster) podEnds(index int, report string) *corev1.Pod {
 	pc.t.Helper()
 	ctx := context.Background()
 	pod := &corev1.Pod{}
-	if err := pc.c.Get(ctx, types.NamespacedName{Namespace: nfsNamespace, Name: probePodName(entry, index)}, pod); err != nil {
+	if err := pc.c.Get(ctx, types.NamespacedName{Namespace: nfsNamespace, Name: probePodName(testClass, index)}, pod); err != nil {
 		pc.t.Fatalf("probe pod %d: %v", index, err)
 	}
 	pod.Status.Phase = corev1.PodSucceeded
@@ -153,11 +153,11 @@ func (pc *probeCluster) podEnds(entry string, index int, report string) *corev1.
 
 // claimFreed removes the pvc-protection finalizer of the probe's claim, as
 // the controller does once no pod uses it.
-func (pc *probeCluster) claimFreed(entry string) {
+func (pc *probeCluster) claimFreed() {
 	pc.t.Helper()
 	ctx := context.Background()
 	claim := &corev1.PersistentVolumeClaim{}
-	key := types.NamespacedName{Namespace: nfsNamespace, Name: probePrefix + entry}
+	key := types.NamespacedName{Namespace: nfsNamespace, Name: probePrefix + testClass}
 	if err := pc.c.Get(ctx, key, claim); apierrors.IsNotFound(err) {
 		return
 	} else if err != nil {
@@ -243,9 +243,9 @@ func TestNFSProbe_TwoNodes(t *testing.T) {
 
 	pc.bind(testClass, corev1.PersistentVolumeReclaimRetain)
 	pc.sync(config)
-	expectPodOn(t, pc.podEnds(testClass, 1, numericReport1), "node-a", "CHOWN")
+	expectPodOn(t, pc.podEnds(1, numericReport1), "node-a", "CHOWN")
 	pc.sync(config)
-	expectPodOn(t, pc.podEnds(testClass, 2, numericReport2), "node-b")
+	expectPodOn(t, pc.podEnds(2, numericReport2), "node-b")
 
 	pc.sync(config) // the result, and the cleanup
 	if err := pc.c.Get(context.Background(), client.ObjectKeyFromObject(claim), claim); err != nil {
@@ -258,7 +258,7 @@ func TestNFSProbe_TwoNodes(t *testing.T) {
 	if v.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
 		t.Errorf("the probe's volume reclaim %s, want Delete before the claim goes", v.Spec.PersistentVolumeReclaimPolicy)
 	}
-	pc.claimFreed(testClass)
+	pc.claimFreed()
 	if after := pc.sync(config); after != 0 {
 		t.Errorf("Sync asks to run again in %s once the probe is done", after)
 	}
@@ -294,7 +294,7 @@ func TestNFSProbe_OneNode(t *testing.T) {
 	pc.sync(config)
 	pc.bind(testClass, corev1.PersistentVolumeReclaimDelete)
 	pc.sync(config)
-	pod := pc.podEnds(testClass, 1, numericReport1+"remove=ok\n")
+	pod := pc.podEnds(1, numericReport1+"remove=ok\n")
 	if !slices.ContainsFunc(pod.Spec.Containers[0].Env, func(e corev1.EnvVar) bool { return e.Name == "K4ALL_PROBE_REMOVE" }) {
 		t.Error("pod 1 on a single node does not remove the file")
 	}
@@ -302,7 +302,7 @@ func TestNFSProbe_OneNode(t *testing.T) {
 	if pod2, err := getUnstructured(context.Background(), pc.c, "v1", "Pod", nfsNamespace, probePodName(testClass, 2)); err != nil || pod2 != nil {
 		t.Errorf("pod 2 %v, %v: want none on a single node", pod2 != nil, err)
 	}
-	pc.claimFreed(testClass)
+	pc.claimFreed()
 	pc.sync(config)
 	if p := pc.probe(config); p == nil || p.Owners != "numeric" {
 		t.Errorf("status %+v, want numeric from one node", p)
@@ -371,7 +371,7 @@ func TestNFSProbe_NotProvisioned(t *testing.T) {
 	}
 	pc.clock = pc.clock.Add(2 * time.Minute)
 	pc.sync(config)
-	pc.claimFreed(testClass)
+	pc.claimFreed()
 	pc.sync(config)
 	p := pc.probe(config)
 	if p == nil || p.Owners != "broken" || !strings.Contains(p.Message, "ProvisioningFailed: failed to provision volume") {
@@ -379,23 +379,53 @@ func TestNFSProbe_NotProvisioned(t *testing.T) {
 	}
 }
 
-// The ClusterConfig annotation k4all.magesgate.com/nfs-probe asks for a new
-// probe of the classes it names; the operator removes it once they started.
-func TestNFSProbe_OnDemand(t *testing.T) {
-	pc := newProbeCluster(t, "node-a")
-	_, cfg := envtestClient(t)
+// withClusterConfigCRD installs the ClusterConfig CRD for the test.
+func (pc *probeCluster) withClusterConfigCRD() {
+	pc.t.Helper()
+	_, cfg := envtestClient(pc.t)
 	opts := envtest.CRDInstallOptions{
 		Paths:              []string{filepath.Join("..", "..", "..", "config", "crd", "bases", "k4all.magesgate.com_clusterconfigs.yaml")},
 		ErrorIfPathMissing: true,
 	}
 	if _, err := envtest.InstallCRDs(cfg, opts); err != nil {
-		t.Fatal(err)
+		pc.t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	pc.t.Cleanup(func() {
 		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
-			t.Errorf("uninstall the ClusterConfig CRD: %v", err)
+			pc.t.Errorf("uninstall the ClusterConfig CRD: %v", err)
 		}
 	})
+}
+
+// askProbe creates a ClusterConfig whose nfs-probe annotation is names.
+func (pc *probeCluster) askProbe(names string) *k4allv1alpha1.ClusterConfig {
+	pc.t.Helper()
+	cc := &k4allv1alpha1.ClusterConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "nfs-probe-on-demand",
+			Annotations: map[string]string{k4allv1alpha1.NFSProbeAnnotation: names}},
+		Spec: k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{
+			CNI: k4allv1alpha1.CNIConfig{Type: "calico"}}},
+	}
+	err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, time.Minute, true,
+		func(ctx context.Context) (bool, error) { return pc.c.Create(ctx, cc) == nil, nil })
+	if err != nil {
+		pc.t.Fatalf("create the ClusterConfig: %v", err)
+	}
+	pc.t.Cleanup(func() {
+		_ = pc.c.Delete(context.Background(), cc)
+		_ = wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, time.Minute, true,
+			func(ctx context.Context) (bool, error) {
+				return apierrors.IsNotFound(pc.c.Get(ctx, client.ObjectKeyFromObject(cc), &k4allv1alpha1.ClusterConfig{})), nil
+			})
+	})
+	return cc
+}
+
+// The ClusterConfig annotation k4all.magesgate.com/nfs-probe asks for a new
+// probe of the classes it names; the operator removes it once they started.
+func TestNFSProbe_OnDemand(t *testing.T) {
+	pc := newProbeCluster(t, "node-a")
+	pc.withClusterConfigCRD()
 	pc.h.dial = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("refused") }
 	config := withEntries(nasEntry())
 	pc.sync(config)
@@ -403,18 +433,7 @@ func TestNFSProbe_OnDemand(t *testing.T) {
 		t.Fatal("dials counted with the refusing dialer")
 	}
 
-	cc := &k4allv1alpha1.ClusterConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: "nfs-probe-on-demand",
-			Annotations: map[string]string{k4allv1alpha1.NFSProbeAnnotation: "nas, nosuchclass"}},
-		Spec: k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{
-			CNI: k4allv1alpha1.CNIConfig{Type: "calico"}}},
-	}
-	err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, time.Minute, true,
-		func(ctx context.Context) (bool, error) { return pc.c.Create(ctx, cc) == nil, nil })
-	if err != nil {
-		t.Fatalf("create the ClusterConfig: %v", err)
-	}
-	t.Cleanup(func() { _ = pc.c.Delete(context.Background(), cc) })
+	cc := pc.askProbe("nas, nosuchclass")
 
 	before := pc.record()
 	pc.clock = pc.clock.Add(time.Minute)
@@ -422,6 +441,37 @@ func TestNFSProbe_OnDemand(t *testing.T) {
 	after := pc.record()
 	if after == nil || after.Result == nil || !after.Result.At.After(before.Result.At) {
 		t.Errorf("record %+v after the request, want a new probe (was %+v)", after, before)
+	}
+	if err := pc.c.Get(context.Background(), client.ObjectKeyFromObject(cc), cc); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := cc.Annotations[k4allv1alpha1.NFSProbeAnnotation]; ok {
+		t.Errorf("annotation %q kept, want it removed once the probe started", v)
+	}
+}
+
+// A request that comes while the probe cleans up starts the next probe in
+// the Sync that ends the cleanup, and the annotation goes then.
+func TestNFSProbe_AskedDuringTheCleanup(t *testing.T) {
+	pc := newProbeCluster(t, "node-a")
+	pc.withClusterConfigCRD()
+	config := withEntries(nasEntry())
+	pc.sync(config)
+	pc.sync(config)
+	pc.bind(testClass, corev1.PersistentVolumeReclaimDelete)
+	pc.sync(config)
+	pc.podEnds(1, numericReport1+"remove=ok\n")
+	pc.sync(config) // the result; the claim stays until it is freed
+	if rec := pc.record(); rec.Step != stepCleanup {
+		t.Fatalf("step %q, want the cleanup", rec.Step)
+	}
+
+	cc := pc.askProbe(testClass)
+	pc.claimFreed()
+	pc.clock = pc.clock.Add(time.Minute)
+	pc.sync(config)
+	if rec := pc.record(); !rec.measuring() || !rec.Started.Equal(pc.clock) {
+		t.Errorf("record %+v, want a new probe started at %s", rec, pc.clock)
 	}
 	if err := pc.c.Get(context.Background(), client.ObjectKeyFromObject(cc), cc); err != nil {
 		t.Fatal(err)
