@@ -113,6 +113,12 @@ func (h *MetalLBHook) patchKubeProxyStrictARP(ctx context.Context) error {
 	return nil
 }
 
+// ensureIPAddressPool writes k4all-ingress-pool with the ingress's
+// dedicated IPs. They are the ingress's alone: the pool does not
+// auto-assign, so a LoadBalancer Service that asks for no address (a VM's,
+// a user's) never takes one of them (#54). The ingress Services ask for
+// theirs with loadBalancerIP, which MetalLB serves from any pool. A pool
+// written before gets autoAssign at the next PostInstall (merge patch).
 func (h *MetalLBHook) ensureIPAddressPool(ctx context.Context, ips []string) error {
 	addresses := make([]interface{}, 0, len(ips))
 	for _, ip := range ips {
@@ -128,7 +134,8 @@ func (h *MetalLBHook) ensureIPAddressPool(ctx context.Context, ips []string) err
 				"namespace": "metallb-system",
 			},
 			"spec": map[string]interface{}{
-				"addresses": addresses,
+				"addresses":  addresses,
+				"autoAssign": false,
 			},
 		},
 	}
