@@ -4,6 +4,7 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/remediation"
 )
 
 // CheckInterval is how often the readiness is checked while a release is
@@ -36,6 +37,15 @@ type ReadinessPlan struct {
 // from the state Decide works from (in.Readiness is not read).
 func PlanReadiness(in Input) ReadinessPlan {
 	in.Readiness = nil
+	// The records' conditions are read on this check's facts: plan as if
+	// they held, so that the node a restore lets start next is checked with
+	// its dry runs. Decide, with the check, is the one that waits.
+	records := make([]remediation.Observed, len(in.Records))
+	for i, o := range in.Records {
+		o.Ready, o.Restored, o.RestoreWhen, o.Failure = true, true, true, ""
+		records[i] = o
+	}
+	in.Records = records
 	status, actions, _ := decide(in)
 	var p ReadinessPlan
 	for _, a := range actions {

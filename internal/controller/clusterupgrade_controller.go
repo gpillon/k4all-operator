@@ -42,6 +42,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/readiness"
+	"github.com/gpillon/k4all-operator/internal/remediation"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
@@ -74,6 +75,10 @@ type ClusterUpgradeReconciler struct {
 
 	// selfEvictTried is the node whose drain evicted the operator's pod once.
 	selfEvictTried string
+	// restoreStarted is when each record being restored was put back: its
+	// restoredWhen is awaited from then (after a restart, from the first
+	// reconcile that sees it).
+	restoreStarted map[string]metav1.Time
 }
 
 // leavingRequeue is how soon a leader that evicted its own pod looks again,
@@ -91,7 +96,9 @@ const leavingRequeue = 10 * time.Second
 
 // Reconcile moves the ClusterUpgrade one step on. Before each node's cordon
 // it checks that node's readiness, with dry-run evictions, and refreshes the
-// report; a finding that blocks holds the node, not cordoned (Decide).
+// report; a finding that blocks holds the node, not cordoned, unless an
+// answer lets it go or a remediation is applied for it (Decide). The
+// remediation records are read back from their targets at every reconcile.
 func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req.Name != k4allv1alpha1.ClusterUpgradeName {
 		return ctrl.Result{}, nil
@@ -159,19 +166,34 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	in.UnhealthyPDBs = pdbs
 
+	// The remediation records, from their targets: what an earlier leader
+	// applied is put back by this one.
+	if rules, err := readiness.Builtin(); err == nil {
+		in.Catalog = rules
+	}
+	act := r.actuator()
+	if in.Records, err = r.readRecords(ctx, act, cu); err != nil {
+		return ctrl.Result{}, err
+	}
+	restoreAsk, askedRestore := cu.Annotations[k4allv1alpha1.ClusterUpgradeRestoreAnnotation]
+	in.Restore = restoreAsk
+
 	_, wantCheck := cu.Annotations[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation]
 	plan := clusterupgrade.PlanReadiness(in)
-	report, err := r.readinessCheck(ctx, d, in, plan, wantCheck)
+	report, err := r.readinessCheck(ctx, d, in, plan, wantCheck, recordsNeedFacts(in.Records, in.Nodes))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if report != nil {
 		in.Readiness = report.res
 	}
+	if err := r.observeRecords(ctx, act, &in, report); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	status, actions := clusterupgrade.Decide(in)
 	// Actions first: the status must never claim a step the Nodes do not show.
-	more, err := r.runActions(ctx, d, in, plan, report, &status, actions)
+	more, err := r.runActions(ctx, d, act, in, plan, report, &status, actions)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -184,12 +206,14 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, fmt.Errorf("patch ClusterUpgrade status: %w", err)
 	}
 	r.announce(cu, base.Status, checks)
+	r.announceRemediations(ctx, act, cu, base.Status.Remediations)
+	recordUpgradeMetrics(cu.Status)
 	if report != nil {
 		if err := writeDrainReadiness(ctx, r.Client, report.res, nodeList.Items); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if err := r.consumeAsks(ctx, cu, in.Retry, wantCheck); err != nil {
+	if err := r.consumeAsks(ctx, cu, in.Retry, wantCheck, askedRestore); err != nil {
 		return ctrl.Result{}, err
 	}
 	after := requeueAfter(status)
@@ -203,7 +227,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // runActions runs Decide's actions on the Nodes and notes in status the
 // evictions refused. It returns the checks it ran to read the refusals.
-func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, in clusterupgrade.Input,
+func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, act remediation.Actuator, in clusterupgrade.Input,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
 	log := logf.FromContext(ctx)
@@ -211,6 +235,22 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, in
 	for _, a := range actions {
 		log.Info("cluster upgrade step", "action", a.Kind, "node", a.Node, "release", a.Release)
 		switch a.Kind {
+		case clusterupgrade.ApplyRemediation, clusterupgrade.RestoreRemediation:
+			log.Info("remediation", "record", a.Record.ID, "remediation", a.Record.Remediation,
+				"target", a.Record.Target.Kind+" "+objectText(a.Record.Target))
+			live := report
+			if a.Kind == clusterupgrade.ApplyRemediation && (live == nil || live.res.Node(a.Node) == nil) {
+				// An answer given while the node drains: its facts (the
+				// budget's pods there, for PDBRelax) from a check of it.
+				var err error
+				if live, err = d.check(ctx, nil, readiness.Options{Release: plan.Release, Hops: plan.Hops,
+					Order: []string{a.Node}, Now: in.Now}); err != nil {
+					return checks, err
+				}
+				checks = append(checks, live)
+				report = live
+			}
+			r.runRemediation(ctx, act, in, live, status, a)
 		case clusterupgrade.Evict:
 			refused, err := d.evictions(ctx, a.Pods)
 			if err != nil {
@@ -245,15 +285,18 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, in
 	return checks, nil
 }
 
-// consumeAsks removes the admin's asks this reconcile answered: the retry
-// and check-readiness annotations.
-func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1alpha1.ClusterUpgrade, retry, check bool) error {
+// consumeAsks removes the admin's asks this reconcile answered: the retry,
+// check-readiness and restore annotations.
+func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1alpha1.ClusterUpgrade, retry, check, restore bool) error {
 	consumed := map[string]interface{}{}
 	if retry {
 		consumed[k4allv1alpha1.ClusterUpgradeRetryAnnotation] = nil
 	}
 	if check {
 		consumed[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation] = nil
+	}
+	if restore {
+		consumed[k4allv1alpha1.ClusterUpgradeRestoreAnnotation] = nil
 	}
 	if len(consumed) == 0 {
 		return nil
@@ -263,7 +306,7 @@ func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1a
 		return err
 	}
 	if err := r.Patch(ctx, cu, client.RawPatch(types.MergePatchType, patch)); err != nil {
-		return fmt.Errorf("remove the retry and check-readiness annotations: %w", err)
+		return fmt.Errorf("remove the retry, check-readiness and restore annotations: %w", err)
 	}
 	return nil
 }
@@ -271,11 +314,12 @@ func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1a
 // readinessCheck runs the readiness check this reconcile needs, nil when
 // none is due: before the next node's cordon (with a dry-run eviction of each
 // of its pods), when asked with the check-readiness annotation (of every
-// node's pods), and every CheckInterval while a release is available or an
-// upgrade runs (no dry run). A single node is not drained: its checks send no
+// node's pods), every CheckInterval while a release is available or an
+// upgrade runs, and while a remediation record's conditions are awaited
+// (facts; no dry run). A single node is not drained: its checks send no
 // dry run.
 func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer, in clusterupgrade.Input,
-	plan clusterupgrade.ReadinessPlan, asked bool) (*readinessCheck, error) {
+	plan clusterupgrade.ReadinessPlan, asked, facts bool) (*readinessCheck, error) {
 	multi := len(in.Nodes) > 1
 	var dryRun []string
 	switch {
@@ -287,7 +331,7 @@ func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer
 		}
 	case plan.Next != "" && multi:
 		dryRun = []string{plan.Next}
-	case asked, plan.Next != "", plan.Due:
+	case asked, plan.Next != "", plan.Due, facts:
 	default:
 		return nil, nil
 	}
@@ -352,6 +396,13 @@ func requeueAfter(status k4allv1alpha1.ClusterUpgradeStatus) time.Duration {
 	}
 	if status.Phase == k4allv1alpha1.ClusterUpgradeProgressing {
 		return 30 * time.Second
+	}
+	// A record whose change is awaited, or being put back, is looked at
+	// again as often as a node held (paused, or stopped, too).
+	for _, rec := range status.Remediations {
+		if rec.Phase == k4allv1alpha1.RemediationApplying || rec.Phase == k4allv1alpha1.RemediationRestoring {
+			return 30 * time.Second
+		}
 	}
 	return 10 * time.Minute
 }

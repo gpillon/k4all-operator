@@ -1301,6 +1301,7 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookMonitoring)
 	}
 	r.setKubeVirtSettings(ctx, config)
+	setUnknownRemediation(config)
 	if cond, ok := metadataServiceCondition(config, rm); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {

@@ -82,6 +82,12 @@ type Result struct {
 	Problems []Problem
 
 	facts map[string]Facts
+	// What TargetFacts builds the facts of an object from: the snapshot as
+	// read (st.snap), the nodes done, whether the cluster has one node.
+	st       *state
+	done     map[string]bool
+	single   bool
+	osdHosts int
 }
 
 // Node is the result of node name; nil when it was not checked.
@@ -173,7 +179,7 @@ func Evaluate(s *Snapshot, rs *RuleSet, o Options) *Result {
 	c.single = len(st.nodeNames) == 1
 	c.osdHosts = osdHosts(st)
 
-	res := &Result{facts: c.facts}
+	res := &Result{facts: c.facts, st: st, done: c.done, single: c.single, osdHosts: c.osdHosts}
 	res.Cluster = c.clusterFindings()
 	for _, name := range c.order() {
 		res.Nodes = append(res.Nodes, c.node(name))
@@ -265,7 +271,7 @@ func (c *checker) clusterFindings() []Finding {
 				pdbShortMessage(p.Status.CurrentHealthy, p.Status.DesiredHealthy)))
 		}
 	}
-	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist)...)
+	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist, c.cephOffers)...)
 	out = append(out, cephPools(c.st.snap, c.osdHosts)...)
 	sortFindings(out)
 	return out

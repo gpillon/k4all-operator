@@ -3,8 +3,9 @@
 # node is cordoned CNPG switches over to a ready replica on another node, and
 # the drain goes through; a single instance has none to switch to, and its
 # drain would wait for ever. On a single node nothing is drained: no rule.
-# The remediations (cnpg-disable-pdb, cnpg-maintenance-window,
-# cnpg-add-replica) come with the seed catalog.
+# Its remediations come in CloudNativePG's own order: its Kubernetes-upgrade
+# guide recommends enablePDB over the maintenance window, which it keeps
+# mainly for backward compatibility.
 apiVersion: drain-rules.k4all.magesgate.com/v1
 rules:
   - id: CNPGSingleInstance
@@ -23,6 +24,7 @@ rules:
       'single-instance CloudNativePG primary ' + pod.metadata.name + ': PDB ' +
       pdbs.filter(b, b.neverAllows)[0].name + ' allows no disruption' +
       (volumes.exists(v, v.nodeBound) ? '; its volume is bound to this node' : '')
+    remediations: [cnpg-disable-pdb, cnpg-maintenance-window, cnpg-add-replica]
 
   - id: CNPGSwitchover
     severity: Info
@@ -41,3 +43,66 @@ rules:
         p.metadata.labels[?'cnpg.io/cluster'].orValue('') == pod.metadata.labels[?'cnpg.io/cluster'].orValue('') &&
         p.metadata.labels[?'cnpg.io/instanceRole'].orValue('') == 'replica' && p.ready && p.node != node.name
       )[0].metadata.name + ' once the node is cordoned'
+
+remediations:
+  # CloudNativePG deletes its budgets; the drain evicts the primary. On
+  # network storage CloudNativePG starts it again on another node with the
+  # same volume; on a volume bound to the node it waits for the node.
+  - id: cnpg-disable-pdb
+    title: Turn the cluster's disruption budgets off for the hop
+    risk: Downtime
+    defaultMode: ask
+    autoAllowed: true
+    target: owner
+    action:
+      type: MergePatch
+      set: {spec: {enablePDB: false}}
+    readyWhen: "!pdbs.exists(b, b.neverAllows)"
+    restoreWhen: node.done
+    # Every instance ready again; CloudNativePG recreated the budgets.
+    restoredWhen: owner.?status.?readyInstances.orValue(0) == owner.?spec.?instances.orValue(1)
+    summary: >-
+      enablePDB false for the hop: the database is down until its pod runs again (seconds on network
+      storage, the whole reboot on a volume bound to the node), then back to what it was
+
+  # With reusePVC false a single instance's drain is refused by
+  # CloudNativePG itself (the data would be lost): the window keeps the
+  # volume, always.
+  - id: cnpg-maintenance-window
+    title: CloudNativePG maintenance window for the hop
+    risk: Downtime
+    defaultMode: ask
+    autoAllowed: true
+    target: owner
+    action:
+      type: MergePatch
+      set: {spec: {nodeMaintenanceWindow: {inProgress: true, reusePVC: true}}}
+    readyWhen: "!pdbs.exists(b, b.neverAllows)"
+    restoreWhen: node.done
+    restoredWhen: owner.?status.?readyInstances.orValue(0) == owner.?spec.?instances.orValue(1)
+    summary: >-
+      a maintenance window for the hop: the database is down until the node is back, also on network
+      storage; its volume is kept (reusePVC)
+
+  # At the cordon CloudNativePG switches over to the replica. Back to one
+  # instance after the hop: CloudNativePG removes the newest, and the
+  # primary may stay where it went.
+  - id: cnpg-add-replica
+    title: A second instance for the hop
+    risk: None
+    defaultMode: ask
+    target: owner
+    action:
+      type: MergePatch
+      set: {spec: {instances: 2}}
+    readyWhen: >-
+      namespacePods.exists(p,
+        p.metadata.labels[?'cnpg.io/cluster'].orValue('') == owner.metadata.name &&
+        p.metadata.labels[?'cnpg.io/instanceRole'].orValue('') == 'replica' && p.ready && p.node != node.name)
+    # A replica copies the whole database first.
+    readyTimeoutMinutes: 30
+    restoreWhen: node.done
+    restoredWhen: owner.?status.?readyInstances.orValue(0) == owner.?spec.?instances.orValue(1)
+    summary: >-
+      instances 1 to 2 before the hop and back to 1 after: no downtime, needs room for a second volume and
+      the replica's catch-up time

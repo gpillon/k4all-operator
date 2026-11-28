@@ -258,6 +258,29 @@ func TestRemediationRecords_EncodeFillsTheFormat(t *testing.T) {
 	}
 }
 
+// by is optional: a record without it (as the approved example) reads back
+// with no trigger, and one with it keeps it.
+func TestRemediationRecords_ByIsOptional(t *testing.T) {
+	value := `[{"v":1,"id":"rm-1","remediation":"vm-stop-start","node":"worker-1","hop":"v2.8.0",` +
+		`"at":"2026-11-24T01:12:25Z","saved":{},"set":{}},` +
+		`{"v":1,"id":"rm-2","remediation":"cnpg-disable-pdb","node":"worker-1","hop":"v2.8.0",` +
+		`"at":"2026-11-24T01:12:25Z","by":"auto","saved":{},"set":{}}]`
+	got, err := DecodeRemediationRecords(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].By != "" || got[1].By != RemediationByAuto {
+		t.Errorf("by = %q, %q; want none, auto", got[0].By, got[1].By)
+	}
+	again, err := EncodeRemediationRecords(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != value {
+		t.Errorf("encoded back:\n%s\nwant:\n%s", again, value)
+	}
+}
+
 func TestRemediationRecords_RefusesAnotherFormat(t *testing.T) {
 	for _, value := range []string{
 		`[{"v":1,"id":"rm-1","at":"2026-11-24T01:12:25Z","saved":{},"set":{}},{"v":2,"id":"rm-2"}]`,
