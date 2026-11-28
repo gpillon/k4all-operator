@@ -162,6 +162,7 @@ func main() {
 		ToolsImage: toolsImage,
 		Log:        ctrl.Log.WithName("controllers").WithName("Release"),
 		APIReader:  mgr.GetAPIReader(),
+		Recorder:   mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Release")
 		os.Exit(1)

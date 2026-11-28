@@ -97,18 +97,25 @@ func (h *KubevirtManagerHook) Remove(ctx context.Context, _ k4allv1alpha1.Compon
 // it is still empty. Operators up to v0.6.0 could not delete it (their
 // manager's scheme lacked apiextensions/v1, #45), and kubevirt-manager was
 // Removed already: its Remove does not run again.
-func (h *KubevirtManagerHook) SweepRemoved(ctx context.Context) {
-	h.removeImageCatalog(ctx)
+func (h *KubevirtManagerHook) SweepRemoved(ctx context.Context) []SweptCRD {
+	if !h.removeImageCatalog(ctx) {
+		return nil
+	}
+	return []SweptCRD{{Name: imageCatalogCRD, Reason: imageCatalogEmpty}}
 }
 
 // imageCatalogCRD is kubevirt-manager's image catalog; its Images are the user's.
 const imageCatalogCRD = "images.kubevirt-manager.io"
 
+// imageCatalogEmpty is why the image catalog CRD may go.
+const imageCatalogEmpty = "no Image left"
+
 var imageListGVK = schema.GroupVersionKind{Group: "kubevirt-manager.io", Version: "v1", Kind: "ImageList"}
 
 // removeImageCatalog deletes the CRD of kubevirt-manager's image catalog,
-// unless an Image is in it: deleting the CRD would delete them.
-func (h *KubevirtManagerHook) removeImageCatalog(ctx context.Context) {
+// unless an Image is in it: deleting the CRD would delete them. It tells
+// whether it deleted the CRD now: false when it kept it, or found it gone.
+func (h *KubevirtManagerHook) removeImageCatalog(ctx context.Context) bool {
 	images := &unstructured.UnstructuredList{}
 	images.SetGroupVersionKind(imageListGVK)
 	err := h.client.List(ctx, images, client.Limit(1))
@@ -116,15 +123,21 @@ func (h *KubevirtManagerHook) removeImageCatalog(ctx context.Context) {
 	case err == nil && len(images.Items) > 0:
 		h.log.Info("CRD kept: the image catalog holds images", "crd", imageCatalogCRD,
 			"image", images.Items[0].GetNamespace()+"/"+images.Items[0].GetName())
-		return
+		return false
 	case err != nil && !notServed(err):
 		h.log.Info("CRD kept: cannot tell whether the image catalog is empty", "crd", imageCatalogCRD, "error", err.Error())
-		return
+		return false
 	}
 	crd := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: imageCatalogCRD}}
-	if err := h.client.Delete(ctx, crd); err != nil && !apierrors.IsNotFound(err) {
+	switch err := h.client.Delete(ctx, crd); {
+	case apierrors.IsNotFound(err):
+		return false
+	case err != nil:
 		h.log.Info("cannot delete the image catalog CRD", "crd", imageCatalogCRD, "error", err.Error())
+		return false
 	}
+	h.log.Info("CRD deleted", "crd", imageCatalogCRD, "reason", imageCatalogEmpty)
+	return true
 }
 
 // kubevirtManagerPriorityClasses are the PriorityClasses kubevirt-manager

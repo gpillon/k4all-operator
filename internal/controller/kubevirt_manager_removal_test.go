@@ -2,11 +2,13 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -85,13 +87,29 @@ func TestReconcile_KubevirtManagerRemovalDeletesAnEmptyImageCatalog(t *testing.T
 	}
 }
 
+// recordedEvents are the Events rec holds, read without waiting.
+func recordedEvents(rec *events.FakeRecorder) []string {
+	var got []string
+	for {
+		select {
+		case e := <-rec.Events:
+			got = append(got, e)
+		default:
+			return got
+		}
+	}
+}
+
 // A cluster that v0.6.0 moved to v2.7.0: kubevirt-manager Removed, its
 // empty image catalog CRD left. The first reconcile of the new operator
-// deletes it, and the next ones do not look again.
+// deletes it, says so in an Event on the ReleaseManifest (#51), and the
+// next ones do not look again.
 func TestReconcile_TheImageCatalogV060LeftIsDeleted(t *testing.T) {
 	c, r := kubevirtManagerRemoved(t, k4allv1alpha1.ComponentStatus{
 		State: k4allv1alpha1.ComponentStateRemoved, Message: "removed by management policy", LastTransitionTime: metav1.Now(),
 	})
+	rec := events.NewFakeRecorder(10)
+	r.Recorder = rec
 	base, err := client.NewWithWatch(envtestConfig(t), client.Options{Scheme: gateScheme(t)})
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +133,11 @@ func TestReconcile_TheImageCatalogV060LeftIsDeleted(t *testing.T) {
 	if lists != 1 {
 		t.Errorf("the image catalog listed %d times in two reconciles, want once per operator start", lists)
 	}
+	want := []string{"Normal RemovedCRDDeleted kubevirt-manager is Removed: its CRD " + imageCatalogCRD +
+		" is deleted, no Image left"}
+	if got := recordedEvents(rec); !reflect.DeepEqual(got, want) {
+		t.Errorf("Events %q, want %q", got, want)
+	}
 	if st := componentStatus(t, c, "kubevirt-manager"); st.State != k4allv1alpha1.ComponentStateRemoved {
 		t.Errorf("kubevirt-manager %s (%s), want Removed", st.State, st.Message)
 	}
@@ -126,10 +149,15 @@ func TestReconcile_TheImageCatalogV060LeftStaysWithImages(t *testing.T) {
 		State: k4allv1alpha1.ComponentStateRemoved, Message: "removed by management policy", LastTransitionTime: metav1.Now(),
 	})
 	image(t, c)
+	rec := events.NewFakeRecorder(10)
+	r.Recorder = rec
 
 	reconcileProbe(t, r)
 
 	if !imageCatalogExists(t, c) {
 		t.Errorf("CRD %s deleted with the image default/fedora-cloud in it", imageCatalogCRD)
+	}
+	if got := recordedEvents(rec); len(got) != 0 {
+		t.Errorf("Events %q with the CRD kept, want none", got)
 	}
 }

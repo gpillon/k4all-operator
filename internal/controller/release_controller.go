@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -62,6 +63,9 @@ type ReleaseReconciler struct {
 	// APIReader reads the ClusterConfig past the cache before its status is
 	// written; the Client when nil.
 	APIReader client.Reader
+	// Recorder writes the ReleaseManifest's Events (events.k8s.io/v1); none
+	// when nil.
+	Recorder events.EventRecorder
 
 	engine  *engine.Engine
 	hookReg *hooks.Registry
@@ -87,6 +91,7 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations;validatingwebhookconfigurations,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses;ingressclasses;networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses;csidrivers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 const ForceResyncAnnotation = "k4all.magesgate.com/force-resync"
 
@@ -957,7 +962,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			}
 			r.markSwept(name) // Remove did what a sweep would do
 		} else if hasPrev && prevStatus.State == k4allv1alpha1.ComponentStateRemoved {
-			r.sweepRemoved(ctx, name)
+			r.sweepRemoved(ctx, rm, name)
 		}
 		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStateRemoved,
@@ -971,13 +976,35 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 // sweepRemoved runs the SweepRemoved of the hook of name, a component
 // already Removed, if it is a RemovedSweeper, once per operator start: what
 // an earlier operator's removal left (#45) goes after the operator upgrade.
-func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, name string) {
+// Each CRD it deletes gets an Event on rm (removedCRDDeletedReason).
+func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string) {
 	sweeper, ok := r.hookReg.Get(name).(hooks.RemovedSweeper)
 	if !ok || r.swept[name] {
 		return
 	}
 	r.markSwept(name)
-	sweeper.SweepRemoved(ctx)
+	for _, crd := range sweeper.SweepRemoved(ctx) {
+		r.event(rm, corev1.EventTypeNormal, removedCRDDeletedReason, removeComponentAction,
+			fmt.Sprintf("%s is Removed: its CRD %s is deleted, %s", name, crd.Name, crd.Reason))
+	}
+}
+
+const (
+	// removedCRDDeletedReason is the reason of the Event of a CRD a Removed
+	// component left, deleted by its sweep.
+	removedCRDDeletedReason = "RemovedCRDDeleted"
+	// removeComponentAction is the action of the Events about a component's
+	// removal.
+	removeComponentAction = "RemoveComponent"
+)
+
+// event records an Event on rm, its note cut to what the API server takes;
+// nothing without a Recorder.
+func (r *ReleaseReconciler) event(rm *k4allv1alpha1.ReleaseManifest, eventType, reason, action, note string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(rm, nil, eventType, reason, action, "%s", eventNote(note))
 }
 
 func (r *ReleaseReconciler) markSwept(name string) {
