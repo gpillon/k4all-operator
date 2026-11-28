@@ -1,0 +1,20 @@
+# A ClusterConfig with one NFS class on the in-cluster server, nothing else
+# on: the snapshots gate comes with nfs alone.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: k4all-cluster-config
+spec:
+  networking:
+    cni:
+      type: calico
+  features:
+    nfs:
+      enabled: true
+      classes:
+        - name: nfs-e2e
+          server: nfs-server.nfs-server.svc.cluster.local
+          share: /
+  cluster:
+    ha:
+      type: none

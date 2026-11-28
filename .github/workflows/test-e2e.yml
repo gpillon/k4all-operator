@@ -59,6 +59,14 @@ jobs:
             node-image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
             cluster-config: test/e2e/testdata/clusterconfig-v2.6.yaml
             release-manifest: test/e2e/testdata/releasemanifest-v2.6.yaml
+          # NFS StorageClasses on two nodes, against an NFS server in the
+          # cluster (test/e2e-nfs): csi-driver-nfs and the snapshot
+          # controller of k4all v2.7.2, which runs Kubernetes 1.36.
+          - kubernetes: "1.36"
+            suite: nfs
+            node-image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+            kind-config: test/e2e-nfs/kind.yaml
+            e2e-suite: ./test/e2e-nfs/
           - kubernetes: "1.37"
             node-image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
             cluster-config: test/e2e/testdata/clusterconfig-v2.6-dedicated-ip.yaml
@@ -142,6 +150,19 @@ jobs:
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
           kind version
+
+      # The NFS server of the nfs suite is the kernel's nfsd, in a pod: the
+      # runner's kernel needs its modules (and the client's).
+      - name: Load the NFS kernel modules
+        if: matrix.suite == 'nfs'
+        run: |
+          if ! sudo modprobe nfsd; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe nfsd
+          fi
+          sudo modprobe nfs
+          lsmod | grep -E '^nfs'
 
       # 'make setup-test-e2e' (called by test-e2e) skips creation when the
       # cluster already exists, so the pinned node image is used.

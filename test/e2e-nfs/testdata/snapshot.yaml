@@ -1,0 +1,49 @@
+# A snapshot of the shared volume (a tar.gz on the server, VolumeSnapshotClass
+# nfs, which the operator creates) and a volume restored from it.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: shared-snap
+  namespace: nfs-e2e
+spec:
+  volumeSnapshotClassName: nfs
+  source:
+    persistentVolumeClaimName: shared
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: restored
+  namespace: nfs-e2e
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-e2e
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: shared-snap
+  resources:
+    requests:
+      storage: 10Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: restored-reader
+  namespace: nfs-e2e
+spec:
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: reader
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: ["/bin/sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: restored
