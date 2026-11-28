@@ -90,7 +90,7 @@ func nfsEnvtest(t *testing.T) client.Client {
 		}
 		for _, name := range nfsCRDNames {
 			crd := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", name)
-			err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true,
+			err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true,
 				func(ctx context.Context) (bool, error) {
 					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
 				})

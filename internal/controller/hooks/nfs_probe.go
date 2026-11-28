@@ -454,123 +454,150 @@ func (h *NFSHook) startProbe(ctx context.Context, e k4allv1alpha1.NFSClass, hash
 
 // advanceProbe moves a running probe on by what the cluster has now.
 func (h *NFSHook) advanceProbe(ctx context.Context, e k4allv1alpha1.NFSClass, rec *probeRecord) (*probeRecord, error) {
-	now := h.now()
-	next := func(step string) {
-		rec.Step = step
-		rec.Since = now
-	}
-	finish := func(first probeOutput, second *probeOutput) {
-		owners, labeled, message := probeOutcome(first, second)
-		rec.Result = &probeResult{Reachable: true, Owners: owners, LabeledNFS: labeled, At: now, Message: message}
-		rec.First = nil
-		next(stepCleanup)
-	}
-	broken := func(message string) { finish(probeOutput{Fault: message}, nil) }
-	claim := probePrefix + e.Name
-
+	p := probeStep{rec: rec, now: h.now()}
+	var err error
 	switch rec.Step {
 	case stepDriver:
-		why, err := h.driverRuns(ctx)
-		if err != nil {
-			return rec, err
-		}
-		if why != "" {
-			if now.Sub(rec.Since) > driverTimeout {
-				broken(fmt.Sprintf("csi-driver-nfs did not run within %s: %s", driverTimeout, why))
-				break
-			}
-			return rec, nil
-		}
-		if err := h.client.Create(ctx, probeClaim(e, rec.Hash)); err != nil && !apierrors.IsAlreadyExists(err) {
-			return rec, fmt.Errorf("create the probe's PersistentVolumeClaim %s/%s: %w", nfsNamespace, claim, err)
-		}
-		next(stepClaim)
-		return rec, nil
+		err = h.advanceDriver(ctx, e, &p)
 	case stepClaim:
-		pvc := &corev1.PersistentVolumeClaim{}
-		found, err := h.getTyped(ctx, "PersistentVolumeClaim", nfsNamespace, claim, pvc)
-		if err != nil {
-			return rec, err
-		}
-		switch {
-		case !found:
-			// Deleted under the probe (the uninstall guard stops probes).
-			h.log.Info("the probe's claim is gone: starting the probe again", "storageClass", e.Name)
-			return h.startProbe(ctx, e, rec.Hash), nil
-		case pvc.Status.Phase != corev1.ClaimBound:
-			if now.Sub(rec.Since) > claimTimeout {
-				broken(fmt.Sprintf("the volume was not provisioned within %s: %s", claimTimeout,
-					h.lastEvent(ctx, "PersistentVolumeClaim", claim, "no event from the provisioner")))
-			}
-		default:
-			nodes, err := h.probeNodes(ctx)
-			if err != nil {
-				return rec, err
-			}
-			if len(nodes) == 0 {
-				if now.Sub(rec.Since) > probePodTimeout {
-					broken("no schedulable node runs csi-nfs-node Ready")
-				}
-				return rec, nil
-			}
-			rec.Nodes = nodes
-			if err := h.createProbePod(ctx, e, 1, nodes[0], len(nodes) == 1); err != nil {
-				return rec, err
-			}
-			next(stepFirst)
-		}
-		if rec.Step != stepCleanup {
-			return rec, nil
-		}
+		err = h.advanceClaim(ctx, e, &p)
 	case stepFirst, stepSecond:
-		index := 1
-		if rec.Step == stepSecond {
-			index = 2
-		}
-		out, done, err := h.probePodOutput(ctx, e.Name, index, rec.Nodes[index-1])
-		if errors.Is(err, errProbePodGone) {
-			h.log.Info("the probe's pod is gone: starting the probe again", "storageClass", e.Name)
-			if err := h.stopProbes(ctx, []string{e.Name}); err != nil {
-				return rec, err
-			}
-			return h.startProbe(ctx, e, rec.Hash), nil
-		}
-		if err != nil {
-			return rec, err
-		}
-		if !done {
-			if now.Sub(rec.Since) > probePodTimeout {
-				broken(fmt.Sprintf("the probe pod on %s did not finish within %s: %s",
-					rec.Nodes[index-1], probePodTimeout, out.Fault))
-			}
-			return rec, nil
-		}
-		switch {
-		case index == 2:
-			finish(*rec.First, &out)
-		case len(rec.Nodes) < 2 || out.Fault != "" || out.Create != "ok":
-			finish(out, nil)
-		default:
-			rec.First = &out
-			if err := h.createProbePod(ctx, e, 2, rec.Nodes[1], true); err != nil {
-				return rec, err
-			}
-			next(stepSecond)
-			return rec, nil
-		}
+		err = h.advancePod(ctx, e, &p)
 	}
-	if rec.Step == stepCleanup {
-		gone, err := h.cleanupProbe(ctx, e.Name)
-		if err != nil {
-			return rec, err
-		}
-		if gone {
-			rec.Step = ""
-			h.log.Info("NFS probe done", "storageClass", e.Name, "owners", rec.Result.Owners,
-				"labeledNFS", rec.Result.LabeledNFS, "message", rec.Result.Message)
-		}
+	if err != nil || p.rec.Step != stepCleanup {
+		return p.rec, err
 	}
-	return rec, nil
+	gone, err := h.cleanupProbe(ctx, e.Name)
+	if err != nil {
+		return p.rec, err
+	}
+	if gone {
+		p.rec.Step = ""
+		h.log.Info("NFS probe done", "storageClass", e.Name, "owners", p.rec.Result.Owners,
+			"labeledNFS", p.rec.Result.LabeledNFS, "message", p.rec.Result.Message)
+	}
+	return p.rec, nil
+}
+
+// probeStep is a running probe's record as one Sync moves it on, at now.
+type probeStep struct {
+	rec *probeRecord
+	now time.Time
+}
+
+func (p *probeStep) next(step string) {
+	p.rec.Step = step
+	p.rec.Since = p.now
+}
+
+// overdue tells whether the step has run longer than limit.
+func (p *probeStep) overdue(limit time.Duration) bool {
+	return p.now.Sub(p.rec.Since) > limit
+}
+
+// finish records the outcome of the reports, and moves to the cleanup.
+func (p *probeStep) finish(first probeOutput, second *probeOutput) {
+	owners, labeled, message := probeOutcome(first, second)
+	p.rec.Result = &probeResult{Reachable: true, Owners: owners, LabeledNFS: labeled, At: p.now, Message: message}
+	p.rec.First = nil
+	p.next(stepCleanup)
+}
+
+func (p *probeStep) broken(message string) { p.finish(probeOutput{Fault: message}, nil) }
+
+// advanceDriver waits for csi-driver-nfs to run, then makes the claim.
+func (h *NFSHook) advanceDriver(ctx context.Context, e k4allv1alpha1.NFSClass, p *probeStep) error {
+	why, err := h.driverRuns(ctx)
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		if p.overdue(driverTimeout) {
+			p.broken(fmt.Sprintf("csi-driver-nfs did not run within %s: %s", driverTimeout, why))
+		}
+		return nil
+	}
+	if err := h.client.Create(ctx, probeClaim(e, p.rec.Hash)); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create the probe's PersistentVolumeClaim %s/%s%s: %w", nfsNamespace, probePrefix, e.Name, err)
+	}
+	p.next(stepClaim)
+	return nil
+}
+
+// advanceClaim waits for the claim to be bound, then starts pod 1.
+func (h *NFSHook) advanceClaim(ctx context.Context, e k4allv1alpha1.NFSClass, p *probeStep) error {
+	claim := probePrefix + e.Name
+	pvc := &corev1.PersistentVolumeClaim{}
+	found, err := h.getTyped(ctx, "PersistentVolumeClaim", nfsNamespace, claim, pvc)
+	switch {
+	case err != nil:
+		return err
+	case !found:
+		// Deleted under the probe (the uninstall guard stops probes).
+		h.log.Info("the probe's claim is gone: starting the probe again", "storageClass", e.Name)
+		p.rec = h.startProbe(ctx, e, p.rec.Hash)
+		return nil
+	case pvc.Status.Phase != corev1.ClaimBound:
+		if p.overdue(claimTimeout) {
+			p.broken(fmt.Sprintf("the volume was not provisioned within %s: %s", claimTimeout,
+				h.lastEvent(ctx, "PersistentVolumeClaim", claim, "no event from the provisioner")))
+		}
+		return nil
+	}
+	nodes, err := h.probeNodes(ctx)
+	if err != nil {
+		return err
+	}
+	if len(nodes) == 0 {
+		if p.overdue(probePodTimeout) {
+			p.broken("no schedulable node runs csi-nfs-node Ready")
+		}
+		return nil
+	}
+	p.rec.Nodes = nodes
+	if err := h.createProbePod(ctx, e, 1, nodes[0], len(nodes) == 1); err != nil {
+		return err
+	}
+	p.next(stepFirst)
+	return nil
+}
+
+// advancePod reads the running pod's report once it ended: pod 1's starts
+// pod 2 on the second node, the last one gives the result.
+func (h *NFSHook) advancePod(ctx context.Context, e k4allv1alpha1.NFSClass, p *probeStep) error {
+	index := 1
+	if p.rec.Step == stepSecond {
+		index = 2
+	}
+	node := p.rec.Nodes[index-1]
+	out, done, err := h.probePodOutput(ctx, e.Name, index, node)
+	switch {
+	case errors.Is(err, errProbePodGone):
+		h.log.Info("the probe's pod is gone: starting the probe again", "storageClass", e.Name)
+		if err := h.stopProbes(ctx, []string{e.Name}); err != nil {
+			return err
+		}
+		p.rec = h.startProbe(ctx, e, p.rec.Hash)
+		return nil
+	case err != nil:
+		return err
+	case !done:
+		if p.overdue(probePodTimeout) {
+			p.broken(fmt.Sprintf("the probe pod on %s did not finish within %s: %s", node, probePodTimeout, out.Fault))
+		}
+		return nil
+	case index == 2:
+		p.finish(*p.rec.First, &out)
+	case len(p.rec.Nodes) < 2 || out.Fault != "" || out.Create != "ok":
+		p.finish(out, nil)
+	default:
+		p.rec.First = &out
+		if err := h.createProbePod(ctx, e, 2, p.rec.Nodes[1], true); err != nil {
+			return err
+		}
+		p.next(stepSecond)
+	}
+	return nil
 }
 
 // driverRuns says what csi-driver-nfs still lacks for a probe: its

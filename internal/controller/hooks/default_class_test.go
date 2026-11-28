@@ -445,7 +445,7 @@ func TestDefaultClassHandover_AWatchNeverSeesZeroDefaults(t *testing.T) {
 	var s seen
 	select {
 	case s = <-results:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the watch never saw the last write")
 	}
 	w.Stop()

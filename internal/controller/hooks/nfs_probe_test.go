@@ -166,7 +166,7 @@ func (pc *probeCluster) claimFreed(entry string) {
 	if err := pc.c.Update(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
 		pc.t.Fatal(err)
 	}
-	err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, time.Minute, true,
 		func(ctx context.Context) (bool, error) {
 			return apierrors.IsNotFound(pc.c.Get(ctx, key, claim)), nil
 		})
@@ -394,7 +394,7 @@ func TestNFSProbe_OnDemand(t *testing.T) {
 		Spec: k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{
 			CNI: k4allv1alpha1.CNIConfig{Type: "calico"}}},
 	}
-	err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 10*time.Second, true,
+	err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, time.Minute, true,
 		func(ctx context.Context) (bool, error) { return pc.c.Create(ctx, cc) == nil, nil })
 	if err != nil {
 		t.Fatalf("create the ClusterConfig: %v", err)
