@@ -352,7 +352,8 @@ func TestNodeSettings_WaitsWhileAClusterUpgradeHasChangesToPutBack(t *testing.T)
 
 	cc := b.reconcile()
 	cond := rolloutCondition(cc)
-	if cond == nil || cond.Reason != nodesettings.ReasonUpgradeInProgress || !strings.Contains(cond.Message, "pdb-scale-up on Deployment default/api for ns-w") {
+	if cond == nil || cond.Reason != nodesettings.ReasonUpgradeInProgress || !strings.Contains(cond.Message, "pdb-scale-up on Deployment default/api for ns-w") ||
+		!strings.Contains(cond.Message, "fix the cause, then annotate the ClusterUpgrade with "+k4allv1alpha1.ClusterUpgradeRetryAnnotation) {
 		t.Fatalf("condition %+v", cond)
 	}
 	if len(cc.Status.Nodes.Remediations) != 0 {
@@ -361,4 +362,95 @@ func TestNodeSettings_WaitsWhileAClusterUpgradeHasChangesToPutBack(t *testing.T)
 	if b.node("ns-w").Spec.Unschedulable {
 		t.Error("ns-w cordoned while the upgrade has changes to put back")
 	}
+}
+
+// remediatedDeployment creates default/api at 2 replicas, with the record of
+// pdb-scale-up for node in hop on it, as k4all leaves it before the restore.
+func remediatedDeployment(t *testing.T, c client.Client, node, hop string) string {
+	t.Helper()
+	id := remediation.ID("pdb-scale-up", apiDeployment, node, hop)
+	value, err := k4allv1alpha1.EncodeRemediationRecords([]k4allv1alpha1.RemediationRecord{{V: 1, ID: id, Remediation: "pdb-scale-up",
+		Node: node, Hop: hop, At: metav1.Now(), By: k4allv1alpha1.RemediationByApproval,
+		Saved: map[string]interface{}{"spec": map[string]interface{}{"replicas": int64(1)}},
+		Set:   map[string]interface{}{"spec": map[string]interface{}{"replicas": int64(2)}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]string{"app": "api"}
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "api",
+		Labels:      map[string]string{k4allv1alpha1.RemediatedLabel: "true"},
+		Annotations: map[string]string{k4allv1alpha1.RemediationsAnnotation: value}},
+		Spec: appsv1.DeploymentSpec{Replicas: ptrTo(int32(2)), Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}}}}}
+	if err := c.Create(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Delete(context.Background(), d) })
+	return id
+}
+
+// restoredOnceThenDropped checks, over the statuses of three reconciles,
+// that a record is put back, shows Restored as the operation ends (with its
+// RemediationRestored Event on the operation and on the Deployment), and is
+// dropped at the next one.
+func restoredOnceThenDropped(t *testing.T, c client.Client, events *eventLog, regarding string, reconcile func() []k4allv1alpha1.RemediationRecordStatus, id string) {
+	t.Helper()
+	find := func(recs []k4allv1alpha1.RemediationRecordStatus) *k4allv1alpha1.RemediationRecordStatus {
+		for i := range recs {
+			if recs[i].ID == id {
+				return &recs[i]
+			}
+		}
+		return nil
+	}
+	if rec := find(reconcile()); rec == nil || rec.Phase != k4allv1alpha1.RemediationRestoring {
+		t.Fatalf("record %+v, want Restoring", rec)
+	}
+	d := &appsv1.Deployment{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "api"}, d); err != nil {
+		t.Fatal(err)
+	}
+	if *d.Spec.Replicas != 1 {
+		t.Fatalf("replicas %d, want the saved 1 back", *d.Spec.Replicas)
+	}
+	if rec := find(reconcile()); rec == nil || rec.Phase != k4allv1alpha1.RemediationRestored {
+		t.Fatalf("record %+v: the last one put back shows Restored as the operation ends", rec)
+	}
+	got := events.take()
+	if !hasEvent(got, "RemediationRestored", regarding) || !hasEvent(got, "RemediationRestored", "Deployment default/api") {
+		t.Errorf("RemediationRestored Events %+v, want on %s and on the Deployment", got, regarding)
+	}
+	if rec := find(reconcile()); rec != nil {
+		t.Errorf("record %+v: dropped once the operation has ended", rec)
+	}
+}
+
+// The rollout's last record put back has its RemediationRestored Event.
+func TestNodeSettings_TheLastRestoreHasItsEvent(t *testing.T) {
+	b := newSettingsTestbed(t, settingsNode("ns-only", "bootstrap"))
+	events := &eventLog{}
+	b.r.Recorder = events
+	spec := &k4allv1alpha1.NodesConfig{Hugepages: map[string]int32{"1Gi": 2}}
+	hash := nodesettings.FromSpec(spec).Hash()
+	b.agentApplies("ns-only", hash)
+	id := remediatedDeployment(t, b.c, "ns-only", remediation.RolloutHop(hash))
+	b.setNodes(spec)
+	restoredOnceThenDropped(t, b.c, events, "ClusterConfig "+b.config, func() []k4allv1alpha1.RemediationRecordStatus {
+		return b.reconcile().Status.Nodes.Remediations
+	}, id)
+}
+
+// The ClusterUpgrade's last record put back has its RemediationRestored
+// Event.
+func TestClusterUpgrade_TheLastRestoreHasItsEvent(t *testing.T) {
+	b := newUpgradeTestbed(t, upgradeNode("cu-cp", "bootstrap", nextRelease), upgradeNode("cu-w", "worker", nextRelease))
+	events := &eventLog{}
+	b.r.Recorder = events
+	b.reconcile()
+	id := remediatedDeployment(t, b.c, "cu-cp", nextRelease)
+	b.targetNextRelease()
+	restoredOnceThenDropped(t, b.c, events, "ClusterUpgrade k4all", func() []k4allv1alpha1.RemediationRecordStatus {
+		return b.reconcile().Status.Remediations
+	}, id)
 }
