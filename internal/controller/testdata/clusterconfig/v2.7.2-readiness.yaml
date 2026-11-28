@@ -1,0 +1,60 @@
+# The ClusterConfig fields of the upgrade readiness (k4all-operator v0.7.0,
+# gpillon/k4all-operator#57 and #61): the modes, the node-settings rollout's
+# approvals, blockers and remediation records.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: k4all-cluster-config
+spec:
+  networking:
+    cni:
+      type: cilium
+  features: {}
+  cluster: {}
+  nodes:
+    kubelet:
+      cpuManagerPolicy: static
+      reservedSystemCPUs: "0-1"
+    rollout:
+      approvals:
+        - remediation: pdb-scale-up
+          target: {group: apps, kind: Deployment, namespace: shop, name: api}
+          decision: Apply
+          settingsHash: 3f9c0a1b2c3d4e5f
+        - remediation: vm-stop-start
+          target: {group: kubevirt.io, kind: VirtualMachine, namespace: vms, name: gpu-01}
+          node: worker-1.example.lan
+          settingsHash: 3f9c0a1b2c3d4e5f
+  upgrades:
+    remediations:
+      cnpg-maintenance-window: auto
+      vm-migrate-first: auto
+      vm-stop-start: ask
+      pdb-relax-for-node: "off"
+status:
+  nodes:
+    settingsHash: 3f9c0a1b2c3d4e5f
+    rollout:
+      phase: Blocked
+      currentNode: worker-1.example.lan
+      message: "worker-1.example.lan waits for an answer"
+    perNode:
+      - name: worker-1.example.lan
+        appliedHash: "0011223344556677"
+        phase: Pending
+        blockers:
+          - severity: Blocks
+            kind: PDBNeverAllows
+            object: {group: policy, kind: PodDisruptionBudget, namespace: shop, name: api}
+            message: "PDB api allows no disruption: 1 replica, minAvailable 1"
+            remediations:
+              - {remediation: pdb-scale-up, target: {group: apps, kind: Deployment, namespace: shop, name: api},
+                 mode: ask, risk: None, summary: "replicas 1 -> 2 before the drain, back to 1 after"}
+    remediations:
+      - id: rm-77d0e2
+        remediation: pdb-scale-up
+        target: {group: apps, kind: Deployment, namespace: shop, name: api}
+        node: worker-1.example.lan
+        hop: nodes-3f9c0a1b2c3d4e5f
+        by: approval
+        phase: Applying
