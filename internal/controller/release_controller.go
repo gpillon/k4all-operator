@@ -47,6 +47,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -210,7 +211,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if r.hookReg == nil {
 		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
-			hooks.WithEventRecorder(r.Recorder))
+			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage))
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -510,6 +511,19 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
 		hash := r.appliedHash(name, spec, config, held)
+		if stater, ok := r.hookReg.Get(name).(hooks.ValuesStater); ok {
+			state, err := stater.ValuesState(ctx, config)
+			switch {
+			case err != nil:
+				// Unknown: the component stays as it was applied.
+				log.Error(err, "cannot read the cluster state the values follow", "name", name)
+				if currentStatus.AppliedHash != "" {
+					hash = currentStatus.AppliedHash
+				}
+			case state != "":
+				hash = r.appliedHashWithState(name, spec, config, held, state)
+			}
+		}
 
 		// A static pod whose manifest the operator did not write stays left
 		// alone until the component's spec changes.
@@ -1231,7 +1245,14 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	config.Status.ActiveCNI = config.Spec.Networking.CNI.Type
 	config.Status.LastReconcileTime = metav1.Now()
 
+	previousNFS := config.Status.Features.NFS
 	config.Status.Features = k4allv1alpha1.FeaturesStatus{}
+	if nfs, err := hooks.ReadNFSStatus(ctx, r.Client, config.Spec, previousNFS); err != nil {
+		r.Log.Error(err, "cannot read the NFS classes: status.features.nfs kept as it was")
+		config.Status.Features.NFS = previousNFS
+	} else {
+		config.Status.Features.NFS = nfs
+	}
 	if config.Spec.Features.Virt.Enabled {
 		config.Status.Features.VirtReady = isComponentInstalled(rm, "kubevirt")
 	}
@@ -1375,6 +1396,15 @@ func (r *ReleaseReconciler) getClusterConfig(ctx context.Context) (*k4allv1alpha
 func (r *ReleaseReconciler) appliedHash(
 	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
 ) string {
+	return r.appliedHashWithState(name, spec, config, held, "")
+}
+
+// appliedHashWithState is appliedHash with the state of the cluster a
+// hook's values follow (hooks.ValuesStater); "" is left out of the hash.
+func (r *ReleaseReconciler) appliedHashWithState(
+	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+	state string,
+) string {
 	inputs := struct {
 		Spec     k4allv1alpha1.ComponentSpec      `json:"spec"`
 		Override *k4allv1alpha1.ComponentOverride `json:"override,omitempty"`
@@ -1386,7 +1416,10 @@ func (r *ReleaseReconciler) appliedHash(
 		// The held features the hook's values follow (Headlamp's consoles).
 		// None (left out) for every hook while nothing is held.
 		Held hooks.HeldFeatures `json:"held,omitempty"`
-	}{Spec: spec}
+		// The cluster state the hook's values follow (TopoLVM: not the
+		// default class). Empty (left out) unless a hook has one.
+		State string `json:"state,omitempty"`
+	}{Spec: spec, State: state}
 	if override, ok := config.ComponentOverrides[name]; ok {
 		inputs.Override = &override
 	}
@@ -1436,10 +1469,24 @@ func (r *ReleaseReconciler) componentValues(
 	return engine.ApplyOverride(values, override)
 }
 
+// nfsProbeAsked passes a ClusterConfig update that sets the nfs-probe
+// annotation, or gives it another value: the NFS hook starts the probes it
+// names at the reconcile.
+var nfsProbeAsked = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		asked, ok := e.ObjectNew.GetAnnotations()[k4allv1alpha1.NFSProbeAnnotation]
+		return ok && asked != e.ObjectOld.GetAnnotations()[k4allv1alpha1.NFSProbeAnnotation]
+	},
+}
+
 // SetupWithManager watches the ReleaseManifests and the ClusterConfig's
-// spec. Not its status: every reconcile writes it (lastReconcileTime), and a
-// reconcile that ran into the next second would start the next one at once,
-// trying a failed component again with no backoff.
+// spec, and its nfs-probe annotation. Not its status: every reconcile writes
+// it (lastReconcileTime), and a reconcile that ran into the next second
+// would start the next one at once, trying a failed component again with no
+// backoff.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&k4allv1alpha1.ReleaseManifest{}).
@@ -1457,7 +1504,7 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return requests
 			},
-		), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		), builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, nfsProbeAsked))).
 		Named("release").
 		Complete(r)
 }

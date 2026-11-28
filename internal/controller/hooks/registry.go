@@ -63,6 +63,16 @@ type ValuesRevisioner interface {
 	ValuesRevision() string
 }
 
+// ValuesStater is implemented by a hook whose PreInstall values follow the
+// state of the cluster, not only the ClusterConfig (TopoLVM: isDefaultClass
+// false once the class spec.storage.defaultClass names is the default). The
+// reconciler adds the state to the component's appliedHash, so the component
+// is applied again when the state changes. An empty state is left out of the
+// hash: a hook that has none keeps the hash it had.
+type ValuesStater interface {
+	ValuesState(ctx context.Context, config k4allv1alpha1.ClusterConfigSpec) (string, error)
+}
+
 // UninstallGuard is implemented by a hook whose component must not be
 // uninstalled while something still needs it (Rook: a CephCluster holds
 // data, and without the operator its daemons and finalizers are stranded).
@@ -216,6 +226,7 @@ type Option func(*options)
 type options struct {
 	restConfig *rest.Config
 	recorder   events.EventRecorder
+	toolsImage string
 }
 
 // WithRestConfig lets hooks read the API server directly, e.g. to tell
@@ -228,6 +239,12 @@ func WithRestConfig(cfg *rest.Config) Option {
 // objects they look after: Cilium on its cilium-config. None when nil.
 func WithEventRecorder(rec events.EventRecorder) Option {
 	return func(o *options) { o.recorder = rec }
+}
+
+// WithToolsImage is the image of the operator's helper pods (--tools-image),
+// which the NFS probe runs.
+func WithToolsImage(image string) Option {
+	return func(o *options) { o.toolsImage = image }
 }
 
 func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
@@ -261,6 +278,11 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
 	r.hooks["ceph-csi-drivers"] = NewCephCSIDriversHook(c)
 	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))
+	nfs := NewNFSHook(c, log.WithName("hook-nfs"))
+	if o.toolsImage != "" {
+		nfs.toolsImage = o.toolsImage
+	}
+	r.hooks[NFSComponent] = nfs
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
 	r.hooks[MetadataComponent] = md
