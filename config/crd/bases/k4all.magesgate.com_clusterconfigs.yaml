@@ -157,6 +157,45 @@ spec:
                           Install Rook and create the Ceph cluster. Turning it off does not remove
                           Rook while a CephCluster exists, and k4all never wipes disks.
                         type: boolean
+                      filesystem:
+                        description: |-
+                          The CephFS filesystem and its RWX StorageClass. Absent: created with a
+                          CephCluster k4all creates.
+                        properties:
+                          enabled:
+                            description: |-
+                              Create the CephFS filesystem rook-ceph/cephfs, its StorageClass
+                              ceph-cephfs and VolumeSnapshotClass ceph-cephfs-snapshot, once, as
+                              the CephCluster: from then on they are their admins'. Absent: they
+                              come with a CephCluster k4all creates (k4all v2.7.2 and later), not on
+                              one created before. true: created now if missing. false: never
+                              created; k4all deletes none either. The CephFS CSI driver runs while
+                              the filesystem is wanted or a volume of it exists.
+                            type: boolean
+                        type: object
+                      monitoring:
+                        description: 'The Ceph metrics for the cluster''s Prometheus.
+                          Absent: off.'
+                        properties:
+                          enabled:
+                            description: |-
+                              Turn the metrics on: Rook's ServiceMonitors (the mgr's prometheus
+                              module, ceph-exporter) and k4all's Ceph alert rules (PrometheusRule
+                              rook-ceph/k4all-ceph-alerts). They need the Prometheus Operator's
+                              ServiceMonitor and PrometheusRule APIs: without them nothing is
+                              created, and the RookMonitoring condition says so. false or absent:
+                              off, and k4all removes what it had created.
+                            type: boolean
+                          labels:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              Labels of the ServiceMonitors and the PrometheusRule: what the
+                              cluster's Prometheus selects them by (e.g. release:
+                              kube-prometheus-stack). Absent: none.
+                            maxProperties: 8
+                            type: object
+                        type: object
                       smallCluster:
                         description: |-
                           What to do below 3 nodes: Refuse (nothing is created, the status says

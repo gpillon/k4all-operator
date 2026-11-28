@@ -652,24 +652,37 @@ func componentOverrideValues(config k4allv1alpha1.ClusterConfigSpec, component s
 	return values
 }
 
-// ClusterInputs names the image set the drivers must name: the component is
-// applied again when the image rule chooses another build. Empty while
-// k4all sets no image, or the install waits.
+// ClusterInputs names the image set the drivers must name, and whether the
+// CephFS driver runs: the component is applied again when the image rule
+// chooses another build, or the CephFS driver comes or goes. Empty while
+// k4all sets no image and no CephFS driver, or the install waits.
 func (h *CephCSIDriversHook) ClusterInputs(
 	ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 ) (string, error) {
 	image, err := h.Image(ctx, spec, config)
-	if err != nil || image.Variant == "" {
+	if err != nil {
 		return "", err
 	}
-	return "cephcsi=" + image.ImageSet, nil
+	cephFS, err := h.cephFSDriverWanted(ctx, config)
+	if err != nil {
+		return "", err
+	}
+	var inputs []string
+	if image.Variant != "" {
+		inputs = append(inputs, "cephcsi="+image.ImageSet)
+	}
+	if cephFS {
+		inputs = append(inputs, "cephfs=on")
+	}
+	return strings.Join(inputs, ";"), nil
 }
 
-// PreInstall writes the image-set ConfigMap of the build the image rule
-// chooses, and names it as the imageSet of the RBD and CephFS drivers (a
-// driver that is off renders no Driver, and ignores it). It waits (Waiting)
-// while no driver runs and a node has not reported its level yet. A
-// componentOverride that sets the image: nothing.
+// PreInstall turns the CephFS driver on while it is wanted
+// (cephFSDriverWanted), writes the image-set ConfigMap of the build the
+// image rule chooses, and names it as the imageSet of the RBD and CephFS
+// drivers (a driver that is off renders no Driver, and ignores it). It
+// waits (Waiting) while no driver runs and a node has not reported its level
+// yet. A componentOverride that sets the image: no image set.
 func (h *CephCSIDriversHook) PreInstall(
 	ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	values map[string]interface{},
@@ -680,7 +693,15 @@ func (h *CephCSIDriversHook) PreInstall(
 		return nil, err
 	case image.Wait:
 		return nil, Waiting{Reason: image.Message}
-	case image.Variant == "":
+	}
+	cephFS, err := h.cephFSDriverWanted(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	if cephFS {
+		cephFSDriverValues(values)
+	}
+	if image.Variant == "" {
 		return values, nil
 	}
 	if err := h.applyImageSet(ctx, cephCSINamespace(spec), image); err != nil {
