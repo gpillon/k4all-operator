@@ -218,9 +218,14 @@ var _ = Describe("NFS StorageClasses", Ordered, func() {
 			return out
 		}, 2*time.Minute, pollInterval).Should(HavePrefix("written-on-"))
 
-		nfs := nfsStatus()
-		Expect(nfs).NotTo(BeNil())
-		Expect(nfs.Classes[0].PersistentVolumes).To(BeNumerically("==", 1), "status: %+v", nfs)
+		// The count is written by a reconcile after the volume is bound: no
+		// event of the volume starts one, the resync (5 minutes) does.
+		Eventually(func(g Gomega) {
+			nfs := nfsStatus()
+			g.Expect(nfs).NotTo(BeNil())
+			g.Expect(nfs.Classes).NotTo(BeEmpty(), "status: %+v", nfs)
+			g.Expect(nfs.Classes[0].PersistentVolumes).To(BeNumerically("==", 1), "status: %+v", nfs)
+		}, 7*time.Minute, pollInterval).Should(Succeed())
 	})
 
 	It("snapshots the volume and restores it", func() {

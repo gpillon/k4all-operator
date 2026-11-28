@@ -1,0 +1,22 @@
+# What holds the first worker's drain in the readiness specs: a
+# single-instance CloudNativePG cluster on kind's local-path class
+# ("standard"), whose volume the provisioner binds to the node the instance
+# first runs on. CloudNativePG gives its primary a budget that allows no
+# disruption, and it has no replica to switch over to. The suite places it
+# by cordoning the other worker while it starts: no node selector, so the
+# volume alone ties it to the node.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: k4all-e2e-readiness
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+  namespace: k4all-e2e-readiness
+spec:
+  instances: 1
+  storage:
+    size: 1Gi
+    storageClass: standard

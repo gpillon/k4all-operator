@@ -16,7 +16,11 @@ limitations under the License.
 
 // Package e2eupgrade runs a ClusterUpgrade on a multi-node kind cluster
 // (kind.yaml). A fake k4all-upgrade in the test process plays the nodes'
-// side of the protocol through the same Node annotations.
+// side of the protocol through the same Node annotations. Two sets of specs
+// run in turn on one cluster, each with its label: "upgrade", a plain
+// upgrade from v2.5.0 to v2.6.1, and "readiness" (readiness_test.go), what
+// holds a node's drain and its remediations, from v2.6.1 on. Run alone,
+// the readiness specs start the nodes at v2.6.1.
 package e2eupgrade
 
 import (
@@ -105,6 +109,7 @@ type hopRecord struct {
 	cordoned      bool
 	podsLeft      []string // pods the drain should have moved
 	back          []string // pods that tolerate the cordon, there when the hop started
+	unscheduled   []string // pods Pending on no node, in every namespace
 	otherTargets  []string // other nodes asked for a hop at the same time
 	syncPod       string   // bootstrap only: how the SYNC pod ended, Ready or Pending
 }
@@ -117,13 +122,42 @@ type hopRecord struct {
 // components of the release; past syncTimeout it goes to HOLD.
 type fakeAgent struct {
 	roles map[string]string // node -> node-type it reports
+	from  string            // the release of a node that reports none yet
 	stop  chan struct{}
 	done  chan struct{}
 
 	mu      sync.Mutex
 	hops    []hopRecord
 	running map[string]*hopRun // node -> its running hop
+	held    map[string]bool    // nodes whose next hop waits for release()
 	errs    []string
+}
+
+// hold keeps the next hop of node from starting, its upgrade-target
+// unanswered, until release.
+func (a *fakeAgent) hold(node string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.held[node] = true
+}
+
+func (a *fakeAgent) release(node string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.held, node)
+}
+
+// hopsTo are the hops the agent started towards release, in order.
+func (a *fakeAgent) hopsTo(release string) []hopRecord {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []hopRecord
+	for _, h := range a.hops {
+		if h.release == release {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // hopRun is a hop the fake agent is running on a node.
@@ -180,18 +214,21 @@ func (a *fakeAgent) pass() error {
 func (a *fakeAgent) step(n corev1.Node, nodes *corev1.NodeList) error {
 	ann := n.Annotations
 	if ann[k4allv1alpha1.NodeReleaseAnnotation] == "" {
-		return annotate(n.Name, k4allv1alpha1.NodeReleaseAnnotation+"="+startRelease,
+		return annotate(n.Name, k4allv1alpha1.NodeReleaseAnnotation+"="+a.from,
 			k4allv1alpha1.NodeTypeAnnotation+"="+a.roles[n.Name])
 	}
 	target, release := ann[k4allv1alpha1.NodeUpgradeTargetAnnotation], ann[k4allv1alpha1.NodeReleaseAnnotation]
 	a.mu.Lock()
 	hop, running := a.running[n.Name]
+	held := a.held[n.Name]
 	a.mu.Unlock()
 	switch {
 	case target == "" || ann[k4allv1alpha1.NodeUpgradeDoneAnnotation] == target:
 		return nil
 	case target == release && !running:
 		return annotate(n.Name, k4allv1alpha1.NodeUpgradeDoneAnnotation+"="+target)
+	case !running && held:
+		return nil
 	case !running:
 		a.start(n, target, nodes)
 		return annotate(n.Name, "k4all.magesgate.com/upgrade-in-progress="+release+"->"+target,
@@ -318,6 +355,13 @@ func (a *fakeAgent) start(n corev1.Node, target string, nodes *corev1.NodeList) 
 			}
 		}
 	}
+	waiting := &corev1.PodList{}
+	err := getJSON(waiting, "get", "pods", "-A", "--field-selector", "spec.nodeName=,status.phase=Pending")
+	if err == nil {
+		for _, p := range waiting.Items {
+			rec.unscheduled = append(rec.unscheduled, p.Namespace+"/"+p.Name)
+		}
+	}
 	a.mu.Lock()
 	a.hops = append(a.hops, rec)
 	a.running[n.Name] = &hopRun{started: time.Now(), record: len(a.hops) - 1}
@@ -357,6 +401,12 @@ func movable(p corev1.Pod) bool {
 
 // ── Specs ───────────────────────────────────────────────────────────────
 
+// The labels of the two sets of specs.
+const (
+	labelUpgrade   = "upgrade"
+	labelReadiness = "readiness"
+)
+
 var _ = Describe("ClusterUpgrade", Ordered, func() {
 	var agent *fakeAgent
 	var order []string // nodes in upgrade order: bootstrap, control, worker
@@ -395,10 +445,23 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 		}
 		roles[workers[0]], roles[workers[1]] = roleControl, roleWorker
 		order = append(order, workers...)
+		// The readiness specs go on from where the plain upgrade ends.
+		from := startRelease
+		if !Label(labelUpgrade).MatchesLabelFilter(GinkgoLabelFilter()) {
+			from = targetRelease
+		}
 		agent = &fakeAgent{
-			roles: roles, stop: make(chan struct{}), done: make(chan struct{}), running: map[string]*hopRun{},
+			roles: roles, from: from, stop: make(chan struct{}), done: make(chan struct{}),
+			running: map[string]*hopRun{}, held: map[string]bool{},
 		}
 		go agent.run()
+
+		By("pointing the ClusterUpgrade the operator created at the test graph")
+		Eventually(func() error {
+			_, err := kubectl("patch", "clusterupgrade", k4allv1alpha1.ClusterUpgradeName, "--type=merge",
+				"-p", `{"spec":{"graphUrl":"`+graphURL+`"}}`)
+			return err
+		}, 2*time.Minute, pollInterval).Should(Succeed(), "the operator never created the ClusterUpgrade")
 	})
 
 	AfterAll(func() {
@@ -406,8 +469,9 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 			close(agent.stop)
 			<-agent.done
 			for _, h := range agent.hops {
-				_, _ = fmt.Fprintf(GinkgoWriter, "hop %s on %s: cordoned=%v podsLeft=%v back=%v others=%v syncPod=%s\n",
-					h.release, h.node, h.cordoned, h.podsLeft, h.back, h.otherTargets, h.syncPod)
+				_, _ = fmt.Fprintf(GinkgoWriter,
+					"hop %s on %s: cordoned=%v podsLeft=%v back=%v unscheduled=%v others=%v syncPod=%s\n",
+					h.release, h.node, h.cordoned, h.podsLeft, h.back, h.unscheduled, h.otherTargets, h.syncPod)
 			}
 			for _, e := range agent.errs {
 				_, _ = fmt.Fprintf(GinkgoWriter, "fake agent: %s\n", e)
@@ -425,99 +489,100 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 		}
 	})
 
-	It("should report the cluster's release and the releases it can move to", func() {
-		By("pointing the ClusterUpgrade the operator created at the test graph")
-		Eventually(func() error {
-			_, err := kubectl("patch", "clusterupgrade", k4allv1alpha1.ClusterUpgradeName, "--type=merge",
-				"-p", `{"spec":{"graphUrl":"`+graphURL+`"}}`)
-			return err
-		}, 2*time.Minute, pollInterval).Should(Succeed(), "the operator never created the ClusterUpgrade")
+	// Nothing holds a drain.
+	Context("from v2.5.0 to v2.6.1", Label(labelUpgrade), func() {
+		It("should report the cluster's release and the releases it can move to", func() {
+			Eventually(func(g Gomega) {
+				cu, err := clusterUpgrade()
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cu.Status.Phase).To(Equal(k4allv1alpha1.ClusterUpgradeIdle))
+				g.Expect(cu.Status.CurrentRelease).To(Equal(startRelease))
+				available := make([]string, 0, len(cu.Status.AvailableReleases))
+				for _, r := range cu.Status.AvailableReleases {
+					available = append(available, r.Version)
+				}
+				g.Expect(available).To(Equal([]string{"v2.6.0", targetRelease, approvalsRelease, autoRelease}))
+				g.Expect(cu.Status.Nodes).To(HaveLen(3))
+			}, 3*time.Minute, pollInterval).Should(Succeed())
+		})
 
-		Eventually(func(g Gomega) {
-			cu, err := clusterUpgrade()
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cu.Status.Phase).To(Equal(k4allv1alpha1.ClusterUpgradeIdle))
-			g.Expect(cu.Status.CurrentRelease).To(Equal(startRelease))
-			available := make([]string, 0, len(cu.Status.AvailableReleases))
-			for _, r := range cu.Status.AvailableReleases {
-				available = append(available, r.Version)
+		It("should upgrade one drained node at a time, bootstrap first, every node a hop before the next", func() {
+			kubectlMustSucceed("patch", "clusterupgrade", k4allv1alpha1.ClusterUpgradeName, "--type=merge",
+				// A drain stuck on comes-back fails in minutes, not after the default 30.
+				"-p", `{"spec":{"targetRelease":"`+targetRelease+`","drain":{"timeoutMinutes":3}}}`)
+
+			Eventually(func(g Gomega) {
+				cu, err := clusterUpgrade()
+				g.Expect(err).NotTo(HaveOccurred())
+				if cu.Status.Phase == k4allv1alpha1.ClusterUpgradeFailed {
+					StopTrying("the upgrade failed: " + cu.Status.Message).Now()
+				}
+				g.Expect(cu.Status.Phase).To(Equal(k4allv1alpha1.ClusterUpgradeSucceeded),
+					"%s: %s", cu.Status.Phase, cu.Status.Message)
+			}, 20*time.Minute, pollInterval).Should(Succeed())
+
+			By("checking the order of the hops")
+			agent.mu.Lock()
+			hops := append([]hopRecord(nil), agent.hops...)
+			agent.mu.Unlock()
+			got := make([]string, 0, len(hops))
+			want := make([]string, 0, 2*len(order))
+			for _, h := range hops {
+				got = append(got, h.release+" "+h.node)
 			}
-			g.Expect(available).To(Equal([]string{"v2.6.0", targetRelease}))
-			g.Expect(cu.Status.Nodes).To(HaveLen(3))
-		}, 3*time.Minute, pollInterval).Should(Succeed())
+			for _, release := range []string{"v2.6.0", targetRelease} {
+				for _, n := range order {
+					want = append(want, release+" "+n)
+				}
+			}
+			Expect(got).To(Equal(want))
+
+			By("checking each node was cordoned and drained, alone, when its hop started")
+			for _, h := range hops {
+				Expect(h.cordoned).To(BeTrue(), "%s started %s uncordoned", h.node, h.release)
+				Expect(h.podsLeft).To(BeEmpty(), "%s started %s with pods to move", h.node, h.release)
+				Expect(h.otherTargets).To(BeEmpty(), "%s started %s while other nodes had a hop", h.node, h.release)
+			}
+
+			By("checking the bootstrap node took pods again in its SYNC, past the reboot")
+			for _, h := range hops {
+				if h.node == order[0] {
+					Expect(h.syncPod).To(Equal("Ready"), "the SYNC pod of %s on %s", h.release, h.node)
+				}
+			}
+
+			By("checking the nodes are uncordoned and the protocol annotations cleared")
+			nodes := &corev1.NodeList{}
+			Expect(getJSON(nodes, "get", "nodes")).To(Succeed())
+			for _, n := range nodes.Items {
+				Expect(n.Spec.Unschedulable).To(BeFalse(), "%s left cordoned", n.Name)
+				Expect(n.Annotations).To(HaveKeyWithValue(k4allv1alpha1.NodeReleaseAnnotation, targetRelease))
+				for _, key := range []string{
+					k4allv1alpha1.NodeUpgradeTargetAnnotation,
+					k4allv1alpha1.NodeUpgradeDoneAnnotation,
+					k4allv1alpha1.NodeUpgradeCordonedAnnotation,
+				} {
+					Expect(n.Annotations).NotTo(HaveKey(key), "%s keeps %s", n.Name, key)
+				}
+			}
+
+			cu, err := clusterUpgrade()
+			Expect(err).NotTo(HaveOccurred())
+			path := make([]string, 0, len(cu.Status.Path))
+			for _, h := range cu.Status.Path {
+				Expect(h.StartedAt).NotTo(BeNil(), "hop %s has no startedAt", h.Release)
+				Expect(h.CompletedAt).NotTo(BeNil(), "hop %s has no completedAt", h.Release)
+				path = append(path, h.Release+" "+h.Kind+" "+string(h.Phase))
+			}
+			Expect(path).To(Equal([]string{"v2.6.0 minor Done", targetRelease + " patch Done"}))
+			Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionSucceeded)).To(BeTrue())
+			Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionGraphAvailable)).To(BeTrue())
+			kubectlMustSucceed("rollout", "status", "-n", testNamespace, "deployment/workload", "--timeout=3m")
+		})
 	})
 
-	It("should upgrade one drained node at a time, bootstrap first, every node a hop before the next", func() {
-		kubectlMustSucceed("patch", "clusterupgrade", k4allv1alpha1.ClusterUpgradeName, "--type=merge",
-			// A drain stuck on comes-back fails in minutes, not after the default 30.
-			"-p", `{"spec":{"targetRelease":"`+targetRelease+`","drain":{"timeoutMinutes":3}}}`)
-
-		Eventually(func(g Gomega) {
-			cu, err := clusterUpgrade()
-			g.Expect(err).NotTo(HaveOccurred())
-			if cu.Status.Phase == k4allv1alpha1.ClusterUpgradeFailed {
-				StopTrying("the upgrade failed: " + cu.Status.Message).Now()
-			}
-			g.Expect(cu.Status.Phase).To(Equal(k4allv1alpha1.ClusterUpgradeSucceeded),
-				"%s: %s", cu.Status.Phase, cu.Status.Message)
-		}, 20*time.Minute, pollInterval).Should(Succeed())
-
-		By("checking the order of the hops")
-		agent.mu.Lock()
-		hops := append([]hopRecord(nil), agent.hops...)
-		agent.mu.Unlock()
-		got := make([]string, 0, len(hops))
-		want := make([]string, 0, 2*len(order))
-		for _, h := range hops {
-			got = append(got, h.release+" "+h.node)
-		}
-		for _, release := range []string{"v2.6.0", targetRelease} {
-			for _, n := range order {
-				want = append(want, release+" "+n)
-			}
-		}
-		Expect(got).To(Equal(want))
-
-		By("checking each node was cordoned and drained, alone, when its hop started")
-		for _, h := range hops {
-			Expect(h.cordoned).To(BeTrue(), "%s started %s uncordoned", h.node, h.release)
-			Expect(h.podsLeft).To(BeEmpty(), "%s started %s with pods to move", h.node, h.release)
-			Expect(h.otherTargets).To(BeEmpty(), "%s started %s while other nodes had a hop", h.node, h.release)
-		}
-
-		By("checking the bootstrap node took pods again in its SYNC, past the reboot")
-		for _, h := range hops {
-			if h.node == order[0] {
-				Expect(h.syncPod).To(Equal("Ready"), "the SYNC pod of %s on %s", h.release, h.node)
-			}
-		}
-
-		By("checking the nodes are uncordoned and the protocol annotations cleared")
-		nodes := &corev1.NodeList{}
-		Expect(getJSON(nodes, "get", "nodes")).To(Succeed())
-		for _, n := range nodes.Items {
-			Expect(n.Spec.Unschedulable).To(BeFalse(), "%s left cordoned", n.Name)
-			Expect(n.Annotations).To(HaveKeyWithValue(k4allv1alpha1.NodeReleaseAnnotation, targetRelease))
-			for _, key := range []string{
-				k4allv1alpha1.NodeUpgradeTargetAnnotation,
-				k4allv1alpha1.NodeUpgradeDoneAnnotation,
-				k4allv1alpha1.NodeUpgradeCordonedAnnotation,
-			} {
-				Expect(n.Annotations).NotTo(HaveKey(key), "%s keeps %s", n.Name, key)
-			}
-		}
-
-		cu, err := clusterUpgrade()
-		Expect(err).NotTo(HaveOccurred())
-		path := make([]string, 0, len(cu.Status.Path))
-		for _, h := range cu.Status.Path {
-			Expect(h.StartedAt).NotTo(BeNil(), "hop %s has no startedAt", h.Release)
-			Expect(h.CompletedAt).NotTo(BeNil(), "hop %s has no completedAt", h.Release)
-			path = append(path, h.Release+" "+h.Kind+" "+string(h.Phase))
-		}
-		Expect(path).To(Equal([]string{"v2.6.0 minor Done", targetRelease + " patch Done"}))
-		Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionSucceeded)).To(BeTrue())
-		Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionGraphAvailable)).To(BeTrue())
-		kubectlMustSucceed("rollout", "status", "-n", testNamespace, "deployment/workload", "--timeout=3m")
+	// What holds a drain, and the remediations (readiness_test.go).
+	Context("readiness and remediations, from v2.6.1", Label(labelReadiness), func() {
+		readinessSpecs(&agent, &order)
 	})
 })
