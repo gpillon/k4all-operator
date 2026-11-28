@@ -77,13 +77,19 @@ func kubectlMustSucceed(args ...string) string {
 	return out
 }
 
+// jsonPath reads one field of an object.
 func jsonPath(path string, object ...string) string {
-	out, _ := kubectl(append(append([]string{"get"}, object...), "-o", "jsonpath={"+path+"}")...)
+	return jsonTemplate("{"+path+"}", object...)
+}
+
+// jsonTemplate prints an object through a JSONPath template.
+func jsonTemplate(template string, object ...string) string {
+	out, _ := kubectl(append(append([]string{"get"}, object...), "-o", "jsonpath="+template)...)
 	return out
 }
 
 func component(name string) string {
-	return jsonPath(fmt.Sprintf(".status.components.%s.state}/{.status.components.%s.message", name, name),
+	return jsonTemplate(fmt.Sprintf("{.status.components.%s.state}/{.status.components.%s.message}", name, name),
 		"releasemanifest", releaseManifest)
 }
 
@@ -156,7 +162,7 @@ var _ = Describe("NFS StorageClasses", Ordered, func() {
 
 	It("makes the class, its Secret and the VolumeSnapshotClass nfs", func() {
 		Eventually(func() string {
-			return jsonPath(`{.provisioner} {.metadata.labels.k4all\.magesgate\.com/component} `+
+			return jsonTemplate(`{.provisioner} {.metadata.labels.k4all\.magesgate\.com/component} `+
 				`{.metadata.annotations.k4all\.magesgate\.com/nfs-class} {.mountOptions}`, "storageclass", class)
 		}, 2*time.Minute, pollInterval).Should(Equal(`nfs.csi.k8s.io csi-driver-nfs nfs-e2e ["nfsvers=4.1","hard"]`))
 		Expect(jsonPath(".data.mountOptions", "secret", class+"-mount-options", "-n", "csi-nfs")).
@@ -274,6 +280,9 @@ var _ = Describe("NFS StorageClasses", Ordered, func() {
 			{"get", "events", "-n", "csi-nfs", "--sort-by=.lastTimestamp"},
 			{"logs", "-n", operatorNamespace, "deployment/" + operatorName, "--tail=300"},
 			{"logs", "-n", "csi-nfs", "deployment/csi-nfs-controller", "-c", "nfs", "--tail=100"},
+			{"logs", "-n", "nfs-server", "deployment/nfs-server", "--tail=50"},
+			{"logs", "-n", "nfs-server", "deployment/nfs-server", "--previous", "--tail=50"},
+			{"describe", "pods", "-n", "nfs-server"},
 		} {
 			out, _ := kubectl(args...)
 			_, _ = fmt.Fprintf(GinkgoWriter, "\n=== kubectl %s ===\n%s\n", strings.Join(args, " "), out)

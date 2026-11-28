@@ -353,7 +353,21 @@ func TestNFSProbe_NotProvisioned(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.c.Delete(context.Background(), event) })
+	waiting := event.DeepCopy()
+	waiting.Name, waiting.Type, waiting.Reason = "k4all-nfs-probe-nas.2", corev1.EventTypeNormal, "ExternalProvisioning"
+	waiting.Message = "Waiting for a volume to be created either by the external provisioner 'nfs.csi.k8s.io'"
+	waiting.LastTimestamp = metav1.NewTime(time.Now().Add(time.Second))
+	waiting.ResourceVersion, waiting.UID = "", ""
+	if err := pc.c.Create(context.Background(), waiting); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.c.Delete(context.Background(), waiting) })
 
+	pc.clock = pc.clock.Add(time.Minute)
+	pc.sync(config)
+	if rec := pc.record(testClass); rec.Step != stepClaim {
+		t.Errorf("step %q a minute in, want still waiting for the claim (the driver's mount timeout is 110 s)", rec.Step)
+	}
 	pc.clock = pc.clock.Add(2 * time.Minute)
 	pc.sync(config)
 	pc.claimFreed(testClass)

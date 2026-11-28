@@ -13,7 +13,7 @@ spec:
       enabled: true
       classes:
         - name: nfs-e2e
-          server: nfs-server.nfs-server.svc.cluster.local
+          server: 10.96.200.49  # the nfs-server Service of testdata/nfs-server.yaml
           share: /
   cluster:
     ha:

@@ -1,6 +1,7 @@
 # An NFS server in the cluster, as csi-driver-nfs's own e2e runs one
 # (deploy/example/nfs-provisioner/nfs-server.yaml at v4.13.6): the kernel's
-# nfsd behind a ClusterIP Service, exporting / (fsid=0, no_root_squash).
+# nfsd behind a ClusterIP Service, exporting / (fsid=0, no_root_squash),
+# from an emptyDir (see volumes).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -15,6 +16,9 @@ metadata:
     app: nfs-server
 spec:
   type: ClusterIP
+  # A fixed address in kind's service range, the class's server: the
+  # driver mounts from the nodes' network, with no dependency on CoreDNS.
+  clusterIP: 10.96.200.49
   selector:
     app: nfs-server
   ports:
@@ -65,8 +69,10 @@ spec:
             - name: udp-111
               containerPort: 111
               protocol: UDP
+      # An emptyDir, not upstream's hostPath /nfs-vol: a kind node's root is
+      # overlayfs, which knfsd cannot export ("does not support NFS
+      # export"); its /var, where the kubelet keeps emptyDirs, is a volume
+      # of the runner's own filesystem.
       volumes:
         - name: nfs-vol
-          hostPath:
-            path: /nfs-vol
-            type: DirectoryOrCreate
+          emptyDir: {}

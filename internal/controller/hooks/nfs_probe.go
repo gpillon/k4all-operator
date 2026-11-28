@@ -52,7 +52,11 @@ const (
 	nfsDialTimeout  = 3 * time.Second
 	probeRecheck    = 5 * time.Second
 	driverTimeout   = 10 * time.Minute
-	claimTimeout    = time.Minute
+	// claimTimeout is longer than the driver's own timeout of a mount in
+	// CreateVolume (110 s, csi-driver-nfs v4.13.6): before it, a server
+	// that takes the connection but never answers the mount has no
+	// ProvisioningFailed event to show yet.
+	claimTimeout = 150 * time.Second
 	probePodTimeout = 5 * time.Minute
 
 	// probePrefix names the probe's claim (probePrefix + entry) and pods
@@ -855,7 +859,15 @@ func (h *NFSHook) lastEvent(ctx context.Context, kind, name, none string) string
 		return e.CreationTimestamp.Time
 	}
 	sort.SliceStable(events.Items, func(i, j int) bool { return when(events.Items[i]).Before(when(events.Items[j])) })
+	// The newest warning says more than the newest event ("Waiting for a
+	// volume to be created" comes after every failure).
 	e := events.Items[len(events.Items)-1]
+	for i := len(events.Items) - 1; i >= 0; i-- {
+		if events.Items[i].Type == corev1.EventTypeWarning {
+			e = events.Items[i]
+			break
+		}
+	}
 	return e.Reason + ": " + e.Message
 }
 
