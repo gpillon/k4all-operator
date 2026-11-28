@@ -467,6 +467,39 @@ const (
 // with the host (k4all ADR-0006).
 const NodeX86LevelAnnotation = "k4all.magesgate.com/x86-64-level"
 
+// RookMonitoring turns on the Ceph metrics for a Prometheus Operator the
+// cluster runs (k4all ships none).
+type RookMonitoring struct {
+	// Turn the metrics on: Rook's ServiceMonitors (the mgr's prometheus
+	// module, ceph-exporter) and k4all's Ceph alert rules (PrometheusRule
+	// rook-ceph/k4all-ceph-alerts). They need the Prometheus Operator's
+	// ServiceMonitor and PrometheusRule APIs: without them nothing is
+	// created, and the RookMonitoring condition says so. false or absent:
+	// off, and k4all removes what it had created.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// Labels of the ServiceMonitors and the PrometheusRule: what the
+	// cluster's Prometheus selects them by (e.g. release:
+	// kube-prometheus-stack). Absent: none.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=8
+	Labels map[string]string `json:"labels,omitempty"`
+}
+
+// RookFilesystem configures the CephFS filesystem k4all creates, a shared
+// (RWX) Filesystem StorageClass next to ceph-rbd.
+type RookFilesystem struct {
+	// Create the CephFS filesystem rook-ceph/cephfs, its StorageClass
+	// ceph-cephfs and VolumeSnapshotClass ceph-cephfs-snapshot, once, as
+	// the CephCluster: from then on they are their admins'. Absent: they
+	// come with a CephCluster k4all creates (k4all v2.7.2 and later), not on
+	// one created before. true: created now if missing. false: never
+	// created; k4all deletes none either. The CephFS CSI driver runs while
+	// the filesystem is wanted or a volume of it exists.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
 // RookConfig configures the optional Rook/Ceph storage. k4all creates the
 // CephCluster, its pool and StorageClass once; from then on they belong to
 // the Cairn console, and a change to storage here does not reach them.
@@ -475,6 +508,13 @@ type RookConfig struct {
 	// Rook while a CephCluster exists, and k4all never wipes disks.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+	// The Ceph metrics for the cluster's Prometheus. Absent: off.
+	// +optional
+	Monitoring *RookMonitoring `json:"monitoring,omitempty"`
+	// The CephFS filesystem and its RWX StorageClass. Absent: created with a
+	// CephCluster k4all creates.
+	// +optional
+	Filesystem *RookFilesystem `json:"filesystem,omitempty"`
 	// Which disks become OSDs, read once, when k4all creates the CephCluster.
 	// Absent: every blank device of every node (a device with a filesystem
 	// or an LVM signature, as the OS disk and TopoLVM's, is skipped). A
@@ -623,6 +663,10 @@ const (
 	// when it does not fit a node (a forced Standard build on a node below
 	// x86-64-v3).
 	ConditionRookCSIImage = "RookCSIImage"
+	// ConditionRookMonitoring reports spec.features.rook.monitoring: True
+	// (Enabled) while k4all runs the metrics, False when off (Disabled) or
+	// without a Prometheus Operator (PrometheusOperatorMissing).
+	ConditionRookMonitoring = "RookMonitoring"
 	// ConditionUnknownRemediation is True while an entry of
 	// spec.upgrades.remediations is ignored, with reason UnknownId or
 	// AutoNotAllowed; the message names the ignored entries.
@@ -651,6 +695,13 @@ const (
 	// A componentOverride sets the cephcsi image (rook-ceph's csi.cephcsi, an
 	// imageSet of ceph-csi-drivers): k4all sets none.
 	ReasonCephCSIComponentOverride = "ComponentOverride"
+)
+
+// Reasons of the RookMonitoring condition.
+const (
+	ReasonRookMonitoringEnabled     = "Enabled"
+	ReasonRookMonitoringDisabled    = "Disabled"
+	ReasonPrometheusOperatorMissing = "PrometheusOperatorMissing"
 )
 
 // Reasons of the UnknownRemediation condition.
