@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -227,7 +229,9 @@ var middlewareGVK = schema.GroupVersionKind{Group: "traefik.io", Version: "v1alp
 
 // ensureIngress publishes the dashboard on dashboard.<ingress IP>.nip.io,
 // the controller's dedicated IP or else the node's: through Traefik once the
-// ReleaseManifest has it, through NGINX before.
+// cluster has Traefik's IngressClass (traefikClass), through NGINX before.
+// Without that IngressClass an existing Ingress keeps the class it has, and
+// a new one gets nginx.
 // It manages that rule, the class and its own annotations; other rules, the
 // tls entries and other annotations on the Ingress are left as they are.
 func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, config k4allv1alpha1.ClusterConfigSpec) error {
@@ -236,10 +240,11 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 		h.log.Error(err, "cannot detect cluster IP for headlamp ingress, skipping")
 		return nil
 	}
-	onTraefik, err := h.traefikActive(ctx)
+	traefikIngressClass, err := h.traefikClass(ctx)
 	if err != nil {
 		return err
 	}
+	onTraefik := traefikIngressClass != ""
 	// The controller's dedicated IP, when it has one, is where it listens.
 	dedicated := config.Ingress.NginxSettings().DedicatedIP
 	if onTraefik {
@@ -276,9 +281,12 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 		ing.Annotations = map[string]string{}
 	}
 
-	className := "nginx"
+	className := nginxClass
+	if !create && ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName != "" {
+		className = *ing.Spec.IngressClassName
+	}
 	if onTraefik {
-		className = "traefik"
+		className = traefikIngressClass
 		for key := range ing.Annotations {
 			if strings.HasPrefix(key, nginxAnnotationPrefix) {
 				delete(ing.Annotations, key)
@@ -289,8 +297,11 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 		} else if ing.Annotations[traefikMiddlewaresAnnotation] == dashboardRedirect {
 			delete(ing.Annotations, traefikMiddlewaresAnnotation)
 		}
-	} else {
+	} else if className == nginxClass {
 		ing.Annotations[nginxAnnotationPrefix+"backend-protocol"] = "HTTP"
+	} else {
+		h.log.Info("no IngressClass of Traefik's controller: the dashboard Ingress keeps its class",
+			"ingress", namespace+"/"+headlampReleaseName, "class", className)
 	}
 	ing.Spec.IngressClassName = &className
 	ing.Spec.Rules = withDashboardRule(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host)
@@ -339,18 +350,40 @@ func withDashboardRule(rules []networkingv1.IngressRule, owned, host string) []n
 	return out
 }
 
-// traefikActive says whether the ReleaseManifest installs Traefik.
-func (h *HeadlampHook) traefikActive(ctx context.Context) (bool, error) {
-	manifests := &k4allv1alpha1.ReleaseManifestList{}
-	if err := h.client.List(ctx, manifests); err != nil {
-		return false, fmt.Errorf("list ReleaseManifests: %w", err)
+const (
+	// traefikController is the controller of Traefik's IngressClass.
+	traefikController = "traefik.io/ingress-controller"
+	// traefikClassName is the IngressClass the k4all Traefik chart creates.
+	traefikClassName = "traefik"
+	// nginxClass is the class of the dashboard before Traefik.
+	nginxClass = "nginx"
+)
+
+// traefikClass is the IngressClass Traefik serves: one whose controller is
+// Traefik's, traefik first, else the first by name; "" when the cluster has
+// none. It decides from the cluster, not from the ReleaseManifest: a cluster
+// restored from 1.x lists Traefik in its release while the 1.x controller
+// still serves, and has no such IngressClass. An Ingress of class traefik
+// would be served by nobody there (#65).
+func (h *HeadlampHook) traefikClass(ctx context.Context) (string, error) {
+	classes := &networkingv1.IngressClassList{}
+	if err := h.client.List(ctx, classes); err != nil {
+		return "", fmt.Errorf("list IngressClasses: %w", err)
 	}
-	for _, rm := range manifests.Items {
-		if c, ok := rm.Spec.Components["traefik"]; ok && c.Management != k4allv1alpha1.ComponentManagementRemoved {
-			return true, nil
+	var names []string
+	for _, c := range classes.Items {
+		if c.Spec.Controller == traefikController && c.DeletionTimestamp == nil {
+			names = append(names, c.Name)
 		}
 	}
-	return false, nil
+	if len(names) == 0 {
+		return "", nil
+	}
+	if slices.Contains(names, traefikClassName) {
+		return traefikClassName, nil
+	}
+	sort.Strings(names)
+	return names[0], nil
 }
 
 // redirectMiddlewareExists: Traefik drops a router whose middleware is
