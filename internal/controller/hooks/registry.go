@@ -63,6 +63,16 @@ type ValuesRevisioner interface {
 	ValuesRevision() string
 }
 
+// ClusterInputs is implemented by a hook whose PreInstall values follow the
+// cluster, not only the ClusterConfig (ceph-csi-drivers: the cephcsi build
+// the nodes' CPUs run). The reconciler calls ClusterInputs at every
+// reconcile of the active component and adds what it returns to the
+// component's appliedHash: the component is applied again when it changes.
+// Empty adds nothing. It reads, and changes nothing in the cluster.
+type ClusterInputs interface {
+	ClusterInputs(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error)
+}
+
 // UninstallGuard is implemented by a hook whose component must not be
 // uninstalled while something still needs it (Rook: a CephCluster holds
 // data, and without the operator its daemons and finalizers are stranded).
@@ -259,7 +269,7 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	agent.restConfig = o.restConfig
 	r.hooks["hangar-node-agent"] = agent
 	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
-	r.hooks["ceph-csi-drivers"] = NewCephCSIDriversHook(c)
+	r.hooks[CephCSIDriversComponent] = NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers"))
 	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig

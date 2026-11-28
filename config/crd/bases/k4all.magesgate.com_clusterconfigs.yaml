@@ -136,6 +136,22 @@ spec:
                       Rook/Ceph storage, with the Cairn console. Optional: absent or not
                       enabled, k4all installs no Rook.
                     properties:
+                      csi:
+                        description: |-
+                          The Ceph CSI drivers k4all installs. Absent: the defaults (the cephcsi
+                          build chosen as imageVariant Auto does).
+                        properties:
+                          imageVariant:
+                            description: |-
+                              Which cephcsi build the drivers run. Auto: the build for CPUs below
+                              x86-64-v3 when any amd64 node needs it or cannot tell, else the
+                              standard one. Standard / OlderCPUs force one. Absent means Auto.
+                            enum:
+                            - Auto
+                            - Standard
+                            - OlderCPUs
+                            type: string
+                        type: object
                       enabled:
                         description: |-
                           Install Rook and create the Ceph cluster. Turning it off does not remove

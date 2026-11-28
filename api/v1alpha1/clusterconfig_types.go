@@ -430,6 +430,37 @@ const (
 	RookSmallClusterAllow = "Allow"
 )
 
+// RookCSI configures the Ceph CSI drivers k4all installs.
+type RookCSI struct {
+	// Which cephcsi build the drivers run. Auto: the build for CPUs below
+	// x86-64-v3 when any amd64 node needs it or cannot tell, else the
+	// standard one. Standard / OlderCPUs force one. Absent means Auto.
+	// +optional
+	// +kubebuilder:validation:Enum=Auto;Standard;OlderCPUs
+	ImageVariant string `json:"imageVariant,omitempty"`
+}
+
+// Values of RookCSI.ImageVariant.
+const (
+	// RookCSIImageAuto picks the build from the nodes' CPUs (the
+	// RookCSIImage condition says which and why). An empty imageVariant
+	// means this.
+	RookCSIImageAuto = "Auto"
+	// RookCSIImageStandard is upstream's standard cephcsi build, which needs
+	// x86-64-v3 on amd64.
+	RookCSIImageStandard = "Standard"
+	// RookCSIImageOlderCPUs is the build for CPUs below x86-64-v3 (upstream's
+	// -rocky9 tags), the same ceph-csi version.
+	RookCSIImageOlderCPUs = "OlderCPUs"
+)
+
+// NodeX86LevelAnnotation is the x86-64 microarchitecture level a node's
+// CPU supports ("v1" to "v4"), which k4all's host tool publishes on its
+// Node: on x86_64 nodes only, and removed when the host cannot tell. Nodes on
+// k4all releases before v2.7.2 never write it. A protocol constant shared
+// with the host (k4all ADR-0006).
+const NodeX86LevelAnnotation = "k4all.magesgate.com/x86-64-level"
+
 // RookConfig configures the optional Rook/Ceph storage. k4all creates the
 // CephCluster, its pool and StorageClass once; from then on they belong to
 // the Cairn console, and a change to storage here does not reach them.
@@ -449,6 +480,10 @@ type RookConfig struct {
 	// +optional
 	// +kubebuilder:validation:Enum=Refuse;Allow
 	SmallCluster string `json:"smallCluster,omitempty"`
+	// The Ceph CSI drivers k4all installs. Absent: the defaults (the cephcsi
+	// build chosen as imageVariant Auto does).
+	// +optional
+	CSI *RookCSI `json:"csi,omitempty"`
 }
 
 // RookStorage selects the disks of the CephCluster k4all creates.
@@ -543,10 +578,39 @@ const (
 	// ConditionMetadataService reports the metadata service of
 	// spec.features.virt.metadata.
 	ConditionMetadataService = "MetadataService"
+	// ConditionRookCSIImage reports the cephcsi build the Ceph CSI drivers
+	// run (spec.features.rook.csi.imageVariant), and why: True, or False
+	// when it does not fit a node (a forced Standard build on a node below
+	// x86-64-v3).
+	ConditionRookCSIImage = "RookCSIImage"
 	// ConditionUnknownRemediation is True while an entry of
 	// spec.upgrades.remediations is ignored, with reason UnknownId or
 	// AutoNotAllowed; the message names the ignored entries.
 	ConditionUnknownRemediation = "UnknownRemediation"
+)
+
+// Reasons of the RookCSIImage condition.
+const (
+	// The standard build: every amd64 node runs x86-64-v3 or later (it says
+	// so, or the standard build ran on it), or there is no amd64 node.
+	ReasonCephCSIStandardImage = "StandardImage"
+	// The build for older CPUs: an amd64 node reports a level below
+	// x86-64-v3.
+	ReasonCephCSIOlderCPUNode = "OlderCPUNode"
+	// The build for older CPUs: an amd64 node reports no level (a release
+	// before v2.7.2, or a node k4all did not install), and the standard
+	// build has not run on it.
+	ReasonCephCSINodeLevelUnknown = "NodeLevelUnknown"
+	// The build the drivers run now is kept: a node turned Ready less than 5
+	// minutes ago and has not reported its level yet, or every node runs
+	// x86-64-v3 for less than 10 minutes. Without drivers yet, their install
+	// waits.
+	ReasonCephCSINodeLevelPending = "NodeLevelPending"
+	// The build spec.features.rook.csi.imageVariant forces.
+	ReasonCephCSIOverride = "Override"
+	// A componentOverride sets the cephcsi image (rook-ceph's csi.cephcsi, an
+	// imageSet of ceph-csi-drivers): k4all sets none.
+	ReasonCephCSIComponentOverride = "ComponentOverride"
 )
 
 // Reasons of the UnknownRemediation condition.
