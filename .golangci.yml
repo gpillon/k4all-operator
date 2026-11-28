@@ -28,8 +28,8 @@ linters:
       # composite literals: the keys and values of the unstructured objects
       # the hooks build. Left out, it finds what it found before.
       exclude-types:
-        - call
-        - compositelit
+        - Call
+        - CompositeLit
     revive:
       rules:
         - name: comment-spacings
