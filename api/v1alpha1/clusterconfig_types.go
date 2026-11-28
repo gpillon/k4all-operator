@@ -51,6 +51,10 @@ type ClusterConfigSpec struct {
 	// goes, if it had none), and the kernel arguments k4all added are removed.
 	// +optional
 	Nodes *NodesConfig `json:"nodes,omitempty"`
+	// How the operator's drains (ClusterUpgrade, node-settings rollout) treat
+	// what the readiness check finds. Absent: the catalog defaults.
+	// +optional
+	Upgrades *UpgradesConfig `json:"upgrades,omitempty"`
 }
 
 // NodesConfig is the node settings k4all owns. Every field is optional and
@@ -122,7 +126,66 @@ type NodeRollout struct {
 	// false or absent: the rollout goes on, one node at a time.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
+	// Answers to the remediations the rollout's drains wait for. An approval
+	// for another settingsHash than status.nodes.settingsHash is ignored.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=256
+	Approvals []NodeRolloutApproval `json:"approvals,omitempty"`
 }
+
+// NodeRolloutApproval is a person's answer to one remediation of one object,
+// for one change of the node settings: apply it, or accept going on without
+// it. As a ClusterUpgrade's approval, bound to a settings hash, not a release.
+type NodeRolloutApproval struct {
+	// The remediation's id in the catalog, e.g. pdb-scale-up.
+	Remediation string `json:"remediation"`
+	// The object the remediation changes.
+	Target ObjectRef `json:"target"`
+	// Only for this node's drain. Empty: every node of the rollout.
+	// +optional
+	Node string `json:"node,omitempty"`
+	// Apply runs the remediation. Accept goes on without it: the disruption
+	// happens; for a finding that blocks, the node is cordoned and drained
+	// anyway. Left out: Apply.
+	// +optional
+	Decision ApprovalDecision `json:"decision,omitempty"`
+	// The status.nodes.settingsHash it was given for. An approval for another
+	// hash is ignored: approvals never carry over to the next change of
+	// spec.nodes.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{16}$`
+	SettingsHash string `json:"settingsHash"`
+}
+
+// EffectiveDecision is the approval's decision, Apply when it is left out.
+func (a NodeRolloutApproval) EffectiveDecision() ApprovalDecision {
+	return a.Decision.OrDefault()
+}
+
+// UpgradesConfig is how the operator's drains (upgrades, node settings) treat
+// what they find.
+type UpgradesConfig struct {
+	// Mode of each remediation of the catalog, by id. Left out: the catalog
+	// default. An id the catalog does not know, or auto on a remediation the
+	// catalog does not allow in auto, is ignored (read as the default) and
+	// named in the UnknownRemediation condition. In YAML, quote "off":
+	// unquoted, it reads as false.
+	// +optional
+	Remediations map[string]RemediationMode `json:"remediations,omitempty"`
+}
+
+// RemediationMode is how the drains use one remediation of the catalog.
+// auto: apply without asking (only remediations the catalog marks
+// autoAllowed); ask: apply once a person approves it for the object; off:
+// report only.
+// +kubebuilder:validation:Enum=auto;ask;off
+type RemediationMode string
+
+const (
+	RemediationModeAuto RemediationMode = "auto"
+	RemediationModeAsk  RemediationMode = "ask"
+	RemediationModeOff  RemediationMode = "off"
+)
 
 // IngressConfig defines the desired ingress controller settings.
 type IngressConfig struct {
@@ -480,6 +543,18 @@ const (
 	// ConditionMetadataService reports the metadata service of
 	// spec.features.virt.metadata.
 	ConditionMetadataService = "MetadataService"
+	// ConditionUnknownRemediation is True while an entry of
+	// spec.upgrades.remediations is ignored, with reason UnknownId or
+	// AutoNotAllowed; the message names the ignored entries.
+	ConditionUnknownRemediation = "UnknownRemediation"
+)
+
+// Reasons of the UnknownRemediation condition.
+const (
+	// An id the catalog does not know.
+	ReasonUnknownRemediationID = "UnknownId"
+	// auto on a remediation the catalog does not mark autoAllowed.
+	ReasonAutoNotAllowed = "AutoNotAllowed"
 )
 
 // Values of NodeRolloutStatus.Phase.
@@ -509,6 +584,11 @@ type NodesStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	PerNode []NodeSettingsStatus `json:"perNode,omitempty"`
+	// What the rollout changed on other objects for a drain and must put
+	// back. A view: the durable copy is on each target (annotation
+	// k4all.magesgate.com/remediations).
+	// +optional
+	Remediations []RemediationRecordStatus `json:"remediations,omitempty"`
 }
 
 // NodeRolloutStatus is where the rollout of the node settings is.
@@ -538,6 +618,10 @@ type NodeSettingsStatus struct {
 	// What the node does or waits for, or why it refuses the settings.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// What holds this node's drain now: findings that block, or that wait
+	// for an answer.
+	// +optional
+	Blockers []Finding `json:"blockers,omitempty"`
 }
 
 // FeaturesStatus reports the observed state of each feature toggle.

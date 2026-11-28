@@ -59,12 +59,72 @@ spec:
           spec:
             description: ClusterUpgradeSpec is the release the cluster should reach.
             properties:
+              approvals:
+                description: |-
+                  Answers to the remediations of the readiness report, for this upgrade.
+                  An approval for another release than targetRelease is ignored.
+                items:
+                  description: |-
+                    RemediationApproval is a person's answer to one remediation of one object,
+                    for one upgrade: apply it, or accept going on without it.
+                  properties:
+                    decision:
+                      description: |-
+                        Apply runs the remediation. Accept goes on without it: the disruption
+                        happens; for a finding that blocks, the node is cordoned and drained
+                        anyway, up to drain.timeoutMinutes. Left out: Apply.
+                      enum:
+                      - Apply
+                      - Accept
+                      type: string
+                    node:
+                      description: 'Only for this node''s drain. Empty: every node
+                        of the upgrade.'
+                      type: string
+                    release:
+                      description: |-
+                        The targetRelease it was given for. An approval for another release is
+                        ignored: approvals never carry over to the next upgrade.
+                      pattern: ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$
+                      type: string
+                    remediation:
+                      description: The remediation's id in the catalog, e.g. cnpg-maintenance-window.
+                      type: string
+                    target:
+                      description: The object the remediation changes.
+                      properties:
+                        group:
+                          description: API group; empty for the core group.
+                          type: string
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                        namespace:
+                          description: Empty for a cluster-scoped object.
+                          type: string
+                      required:
+                      - kind
+                      - name
+                      type: object
+                  required:
+                  - release
+                  - remediation
+                  - target
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
               drain:
                 default: {}
                 description: |-
                   DrainSpec sets how a node is drained before its hop. A cluster with a
                   single node is only cordoned: its pods have nowhere to go.
                 properties:
+                  confirmDisruptions:
+                    description: Wait for an answer (an approval) also for findings
+                      that only disrupt.
+                    type: boolean
                   continueOnTimeout:
                     description: |-
                       Run the hop anyway when the drain times out. The pods left on the node
@@ -148,6 +208,8 @@ spec:
                   Progressing, Succeeded, Failed, True in the phase of the same name.
                   Their reason is machine-readable: the phase, a NodeUpgradeReason, or
                   for Failed without a node NoPath, Downgrade, NodeNotReported.
+                  Blocked: True while the next node waits on a blocker or an answer.
+                  RulesInvalid: True while a readiness rule does not compile or fails.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -249,6 +311,110 @@ spec:
                 items:
                   description: NodeUpgradeStatus is one node's part in the upgrade.
                   properties:
+                    blockers:
+                      description: |-
+                        What holds this node now: findings that block, or that wait for an
+                        answer.
+                      items:
+                        description: Finding is one thing the readiness check found.
+                        properties:
+                          count:
+                            description: Objects folded into an aggregated finding
+                              (Info).
+                            format: int32
+                            type: integer
+                          kind:
+                            description: |-
+                              What was found: PDBNeverAllows, CNPGSingleInstance, VMShutdown, ...
+                              Kinds come with rules, so this is no enum: a reader shows a kind it
+                              does not know with its message.
+                            type: string
+                          message:
+                            type: string
+                          object:
+                            description: The object the finding is about.
+                            properties:
+                              group:
+                                description: API group; empty for the core group.
+                                type: string
+                              kind:
+                                type: string
+                              name:
+                                type: string
+                              namespace:
+                                description: Empty for a cluster-scoped object.
+                                type: string
+                            required:
+                            - kind
+                            - name
+                            type: object
+                          remediations:
+                            description: The remediations that remove or soften the
+                              finding.
+                            items:
+                              description: RemediationOption is a remediation a finding
+                                offers, for one object.
+                              properties:
+                                mode:
+                                  description: |-
+                                    The mode in effect: ClusterConfig spec.upgrades.remediations, else the
+                                    catalog default.
+                                  enum:
+                                  - auto
+                                  - ask
+                                  - "off"
+                                  type: string
+                                remediation:
+                                  description: The remediation's id in the catalog.
+                                  type: string
+                                risk:
+                                  description: RemediationRisk is what a remediation
+                                    costs the workload.
+                                  enum:
+                                  - None
+                                  - Downtime
+                                  type: string
+                                summary:
+                                  description: What it does, in words.
+                                  type: string
+                                target:
+                                  description: The object the remediation changes.
+                                  properties:
+                                    group:
+                                      description: API group; empty for the core group.
+                                      type: string
+                                    kind:
+                                      type: string
+                                    name:
+                                      type: string
+                                    namespace:
+                                      description: Empty for a cluster-scoped object.
+                                      type: string
+                                  required:
+                                  - kind
+                                  - name
+                                  type: object
+                              required:
+                              - mode
+                              - remediation
+                              - risk
+                              - target
+                              type: object
+                            type: array
+                          severity:
+                            description: FindingSeverity is how much a finding matters
+                              to a drain.
+                            enum:
+                            - Blocks
+                            - Disrupts
+                            - Info
+                            type: string
+                        required:
+                        - kind
+                        - object
+                        - severity
+                        type: object
+                      type: array
                     completedAt:
                       description: When the node finished its latest hop.
                       format: date-time
@@ -287,6 +453,11 @@ spec:
                       - TargetRejected
                       - RollbackRebooted
                       - NodeNotReady
+                      - DrainBlocked
+                      - WaitingForApproval
+                      - Remediating
+                      - Restoring
+                      - RestoreFailed
                       type: string
                     release:
                       description: Release the node runs (the release annotation).
@@ -349,6 +520,390 @@ spec:
                 - Succeeded
                 - Failed
                 type: string
+              readiness:
+                description: What each node's drain and reboot would do now. Written
+                  by the operator.
+                properties:
+                  checkedAt:
+                    description: When the check ran.
+                    format: date-time
+                    type: string
+                  cluster:
+                    description: Findings about the whole cluster (Ceph health, nodes
+                      not Ready).
+                    items:
+                      description: Finding is one thing the readiness check found.
+                      properties:
+                        count:
+                          description: Objects folded into an aggregated finding (Info).
+                          format: int32
+                          type: integer
+                        kind:
+                          description: |-
+                            What was found: PDBNeverAllows, CNPGSingleInstance, VMShutdown, ...
+                            Kinds come with rules, so this is no enum: a reader shows a kind it
+                            does not know with its message.
+                          type: string
+                        message:
+                          type: string
+                        object:
+                          description: The object the finding is about.
+                          properties:
+                            group:
+                              description: API group; empty for the core group.
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              description: Empty for a cluster-scoped object.
+                              type: string
+                          required:
+                          - kind
+                          - name
+                          type: object
+                        remediations:
+                          description: The remediations that remove or soften the
+                            finding.
+                          items:
+                            description: RemediationOption is a remediation a finding
+                              offers, for one object.
+                            properties:
+                              mode:
+                                description: |-
+                                  The mode in effect: ClusterConfig spec.upgrades.remediations, else the
+                                  catalog default.
+                                enum:
+                                - auto
+                                - ask
+                                - "off"
+                                type: string
+                              remediation:
+                                description: The remediation's id in the catalog.
+                                type: string
+                              risk:
+                                description: RemediationRisk is what a remediation
+                                  costs the workload.
+                                enum:
+                                - None
+                                - Downtime
+                                type: string
+                              summary:
+                                description: What it does, in words.
+                                type: string
+                              target:
+                                description: The object the remediation changes.
+                                properties:
+                                  group:
+                                    description: API group; empty for the core group.
+                                    type: string
+                                  kind:
+                                    type: string
+                                  name:
+                                    type: string
+                                  namespace:
+                                    description: Empty for a cluster-scoped object.
+                                    type: string
+                                required:
+                                - kind
+                                - name
+                                type: object
+                            required:
+                            - mode
+                            - remediation
+                            - risk
+                            - target
+                            type: object
+                          type: array
+                        severity:
+                          description: FindingSeverity is how much a finding matters
+                            to a drain.
+                          enum:
+                          - Blocks
+                          - Disrupts
+                          - Info
+                          type: string
+                      required:
+                      - kind
+                      - object
+                      - severity
+                      type: object
+                    type: array
+                  dryRun:
+                    description: This check sent dry-run evictions.
+                    type: boolean
+                  hops:
+                    description: Hops of the path to release. Every hop drains and
+                      reboots every node.
+                    format: int32
+                    type: integer
+                  message:
+                    description: The report in one sentence.
+                    type: string
+                  nodes:
+                    description: One entry per node, in upgrade order.
+                    items:
+                      description: NodeReadiness is one node's part of the readiness
+                        report.
+                      properties:
+                        findings:
+                          description: What this node's drain and reboot would do,
+                            Blocks first.
+                          items:
+                            description: Finding is one thing the readiness check
+                              found.
+                            properties:
+                              count:
+                                description: Objects folded into an aggregated finding
+                                  (Info).
+                                format: int32
+                                type: integer
+                              kind:
+                                description: |-
+                                  What was found: PDBNeverAllows, CNPGSingleInstance, VMShutdown, ...
+                                  Kinds come with rules, so this is no enum: a reader shows a kind it
+                                  does not know with its message.
+                                type: string
+                              message:
+                                type: string
+                              object:
+                                description: The object the finding is about.
+                                properties:
+                                  group:
+                                    description: API group; empty for the core group.
+                                    type: string
+                                  kind:
+                                    type: string
+                                  name:
+                                    type: string
+                                  namespace:
+                                    description: Empty for a cluster-scoped object.
+                                    type: string
+                                required:
+                                - kind
+                                - name
+                                type: object
+                              remediations:
+                                description: The remediations that remove or soften
+                                  the finding.
+                                items:
+                                  description: RemediationOption is a remediation
+                                    a finding offers, for one object.
+                                  properties:
+                                    mode:
+                                      description: |-
+                                        The mode in effect: ClusterConfig spec.upgrades.remediations, else the
+                                        catalog default.
+                                      enum:
+                                      - auto
+                                      - ask
+                                      - "off"
+                                      type: string
+                                    remediation:
+                                      description: The remediation's id in the catalog.
+                                      type: string
+                                    risk:
+                                      description: RemediationRisk is what a remediation
+                                        costs the workload.
+                                      enum:
+                                      - None
+                                      - Downtime
+                                      type: string
+                                    summary:
+                                      description: What it does, in words.
+                                      type: string
+                                    target:
+                                      description: The object the remediation changes.
+                                      properties:
+                                        group:
+                                          description: API group; empty for the core
+                                            group.
+                                          type: string
+                                        kind:
+                                          type: string
+                                        name:
+                                          type: string
+                                        namespace:
+                                          description: Empty for a cluster-scoped
+                                            object.
+                                          type: string
+                                      required:
+                                      - kind
+                                      - name
+                                      type: object
+                                  required:
+                                  - mode
+                                  - remediation
+                                  - risk
+                                  - target
+                                  type: object
+                                type: array
+                              severity:
+                                description: FindingSeverity is how much a finding
+                                  matters to a drain.
+                                enum:
+                                - Blocks
+                                - Disrupts
+                                - Info
+                                type: string
+                            required:
+                            - kind
+                            - object
+                            - severity
+                            type: object
+                          type: array
+                        name:
+                          description: Node name.
+                          type: string
+                        summary:
+                          description: This node's findings, counted (the ones left
+                            out too).
+                          properties:
+                            blocks:
+                              description: Findings that block.
+                              format: int32
+                              type: integer
+                            disrupts:
+                              description: Findings that disrupt.
+                              format: int32
+                              type: integer
+                            info:
+                              description: Findings worth knowing.
+                              format: int32
+                              type: integer
+                            vmShutdowns:
+                              description: VMs that shut down at least once in a hop.
+                              format: int32
+                              type: integer
+                            vmsDownUntilNodeBack:
+                              description: Of those, the VMs that start again only
+                                when their node is back.
+                              format: int32
+                              type: integer
+                          type: object
+                        truncated:
+                          description: Findings left out over the cap (Info first).
+                          format: int32
+                          type: integer
+                      required:
+                      - name
+                      - summary
+                      type: object
+                    type: array
+                  release:
+                    description: 'The release checked: targetRelease, else the newest
+                      of availableReleases.'
+                    type: string
+                  summary:
+                    description: The findings of the whole report, counted.
+                    properties:
+                      blocks:
+                        description: Findings that block.
+                        format: int32
+                        type: integer
+                      disrupts:
+                        description: Findings that disrupt.
+                        format: int32
+                        type: integer
+                      info:
+                        description: Findings worth knowing.
+                        format: int32
+                        type: integer
+                      vmShutdowns:
+                        description: VMs that shut down at least once in a hop.
+                        format: int32
+                        type: integer
+                      vmsDownUntilNodeBack:
+                        description: Of those, the VMs that start again only when
+                          their node is back.
+                        format: int32
+                        type: integer
+                    type: object
+                required:
+                - checkedAt
+                - hops
+                - release
+                - summary
+                type: object
+              remediations:
+                description: |-
+                  What k4all changed on other objects for a drain and must put back. A
+                  view: the durable copy is on each target (annotation
+                  k4all.magesgate.com/remediations).
+                items:
+                  description: |-
+                    RemediationRecordStatus is what k4all changed on an object for a drain and
+                    must put back. A view: the durable copy is on the target (annotation
+                    k4all.magesgate.com/remediations).
+                  properties:
+                    appliedAt:
+                      format: date-time
+                      type: string
+                    by:
+                      description: RemediationTrigger is what made the operator apply
+                        a remediation.
+                      enum:
+                      - approval
+                      - auto
+                      type: string
+                    hop:
+                      description: |-
+                        The hop it was applied for (its release), or the node-settings
+                        rollout's change.
+                      type: string
+                    id:
+                      description: |-
+                        rm- and a short hash of remediation, target, node and hop: the same
+                        for every operator that computes it.
+                      type: string
+                    message:
+                      description: What k4all changed, or why it failed.
+                      type: string
+                    node:
+                      description: The node whose drain it was applied for.
+                      type: string
+                    phase:
+                      description: RemediationPhase is where a remediation record
+                        stands.
+                      enum:
+                      - Applying
+                      - Applied
+                      - Restoring
+                      - Restored
+                      - Superseded
+                      - Failed
+                      type: string
+                    remediation:
+                      description: The remediation's id in the catalog.
+                      type: string
+                    target:
+                      description: The object k4all changed.
+                      properties:
+                        group:
+                          description: API group; empty for the core group.
+                          type: string
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                        namespace:
+                          description: Empty for a cluster-scoped object.
+                          type: string
+                      required:
+                      - kind
+                      - name
+                      type: object
+                  required:
+                  - by
+                  - hop
+                  - id
+                  - node
+                  - phase
+                  - remediation
+                  - target
+                  type: object
+                type: array
             type: object
         type: object
         x-kubernetes-validations:
