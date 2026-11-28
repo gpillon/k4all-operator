@@ -11,6 +11,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/operatorscheme"
@@ -343,5 +345,182 @@ func TestKubevirtManagerRemoval_KeepsANamespaceWithTheUsersObjects(t *testing.T)
 	}
 	if !exists(t, c, mine) {
 		t.Error("ConfigMap auth-config deleted")
+	}
+}
+
+// legacyIngress is the Ingress k4all 1.x wrote for kubevirt-manager
+// (virt-ingress-routes.yaml), as migration 1 left it: class traefik, two
+// hosts, each routed to the console's Service.
+func legacyIngress(ns string) *networkingv1.Ingress {
+	traefik := "traefik"
+	prefix := networkingv1.PathTypePrefix
+	rule := func(host string) networkingv1.IngressRule {
+		return networkingv1.IngressRule{Host: host, IngressRuleValue: networkingv1.IngressRuleValue{
+			HTTP: &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{
+				Path: "/", PathType: &prefix,
+				Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+					Name: "kubevirt-manager", Port: networkingv1.ServiceBackendPort{Number: 8080},
+				}},
+			}}},
+		}}
+	}
+	return &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns, Name: "kubevirt-manager",
+			Annotations: map[string]string{"k4all.magesgate.com/migrated-from-class": "nginx"},
+		},
+		Spec: networkingv1.IngressSpec{
+			IngressClassName: &traefik,
+			Rules:            []networkingv1.IngressRule{rule("kubevirt.192.0.2.10.nip.io"), rule("kubevirt.node.example.com")},
+		},
+	}
+}
+
+// withBackend is ing with one more path, to the Service service.
+func withBackend(ing *networkingv1.Ingress, service string) *networkingv1.Ingress {
+	ing = ing.DeepCopy()
+	path := ing.Spec.Rules[0].HTTP.Paths[0]
+	path.Path = "/" + service
+	path.Backend = networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+		Name: service, Port: networkingv1.ServiceBackendPort{Number: 80},
+	}}
+	ing.Spec.Rules[0].HTTP.Paths = append(ing.Spec.Rules[0].HTTP.Paths, path)
+	return ing
+}
+
+// On a cluster restored from 1.x the namespace also holds the Ingress 1.x
+// wrote. Once the console's Service is gone its hosts answer 404, and it
+// kept the namespace: it goes with the console (#53). An Ingress that routes
+// anywhere else, or has another name, is the user's and stays.
+func TestKubevirtManagerRemoval_DeletesTheIngress1xWrote(t *testing.T) {
+	ns := "kubevirt-manager"
+	renamed := legacyIngress(ns)
+	renamed.Name = "my-console"
+	defaultOnly := legacyIngress(ns)
+	defaultOnly.Spec.Rules = nil
+	defaultOnly.Spec.DefaultBackend = &networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+		Name: "kubevirt-manager", Port: networkingv1.ServiceBackendPort{Number: 8080},
+	}}
+	toResource := withBackend(legacyIngress(ns), "x")
+	toResource.Spec.Rules[0].HTTP.Paths[1].Backend = networkingv1.IngressBackend{
+		Resource: &corev1.TypedLocalObjectReference{Kind: "StorageBucket", Name: "assets"},
+	}
+	noBackend := legacyIngress(ns)
+	noBackend.Spec.Rules = nil
+	for name, tc := range map[string]struct {
+		ingress *networkingv1.Ingress
+		deleted bool
+	}{
+		"the 1.x Ingress":            {legacyIngress(ns), true},
+		"its default backend only":   {defaultOnly, true},
+		"another Service too":        {withBackend(legacyIngress(ns), "grafana"), false},
+		"a resource backend too":     {toResource, false},
+		"no backend":                 {noBackend, false},
+		"another name, same backend": {renamed, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := kubevirtCluster(t, append(kubevirtManagerObjects(), tc.ingress)...)
+
+			removeKubevirtManager(t, c)
+
+			if got := !exists(t, c, tc.ingress.DeepCopy()); got != tc.deleted {
+				t.Errorf("Ingress %s/%s deleted: %v, want %v", ns, tc.ingress.Name, got, tc.deleted)
+			}
+		})
+	}
+}
+
+// The namespace of a cluster restored from 1.x: what the removal finds, and
+// the 1.x Ingress. With the Ingress gone nothing is left, and the namespace
+// goes; with an Ingress of the user's it stays.
+func TestKubevirtManagerRemoval_DeletesTheNamespaceThe1xIngressKept(t *testing.T) {
+	for name, tc := range map[string]struct {
+		users   bool
+		emptied bool
+	}{
+		"only the 1.x Ingress":         {users: false, emptied: true},
+		"and an Ingress of the user's": {users: true, emptied: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, cfg := envtestClient(t)
+			ns := envtestNamespace("kubevirt-manager-1x")
+			kubevirtManagerNamespaceLeft(t, c, ns)
+			legacy := legacyIngress(ns)
+			objs := []client.Object{legacy}
+			mine := withBackend(legacyIngress(ns), "grafana")
+			mine.Name = "grafana"
+			if tc.users {
+				objs = append(objs, mine)
+			}
+			for _, o := range objs {
+				if err := c.Create(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := &KubevirtManagerHook{client: c, log: logr.Discard(), restConfig: cfg, namespace: ns,
+				settle: time.Second, poll: 200 * time.Millisecond}
+
+			if err := h.Remove(context.Background(), k4allv1alpha1.ComponentSpec{}, k4allv1alpha1.ClusterConfigSpec{}); err != nil {
+				t.Fatal(err)
+			}
+			if exists(t, c, legacy.DeepCopy()) {
+				t.Errorf("the 1.x Ingress %s/kubevirt-manager kept", ns)
+			}
+			if got := deleting(t, c, ns); got != tc.emptied {
+				t.Errorf("namespace %s deleted: %v, want %v", ns, got, tc.emptied)
+			}
+			if tc.users && !exists(t, c, mine.DeepCopy()) {
+				t.Errorf("the user's Ingress %s/grafana deleted", ns)
+			}
+		})
+	}
+}
+
+// kubevirt-manager Removed by v0.6.0 or v0.6.1 on a cluster restored from
+// 1.x: Remove does not run again, and the 1.x Ingress kept the namespace.
+// The sweep at the operator's start deletes both (#53).
+func TestKubevirtManagerSweep_DeletesThe1xIngressAndItsNamespace(t *testing.T) {
+	c, cfg := envtestClient(t)
+	ns := envtestNamespace("kubevirt-manager-swept")
+	ctx := context.Background()
+	for _, o := range []client.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kube-root-ca.crt"}},
+		legacyIngress(ns),
+	} {
+		if err := c.Create(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &KubevirtManagerHook{client: c, log: logr.Discard(), restConfig: cfg, namespace: ns,
+		settle: time.Second, poll: 200 * time.Millisecond}
+
+	h.SweepRemoved(ctx)
+
+	if exists(t, c, legacyIngress(ns)) {
+		t.Errorf("the 1.x Ingress %s/kubevirt-manager kept", ns)
+	}
+	if !deleting(t, c, ns) {
+		t.Errorf("namespace %s kept, holding nothing", ns)
+	}
+}
+
+// Most clusters: Remove deleted the namespace. The sweep does not look in it.
+func TestKubevirtManagerSweep_NoNamespaceNothingToDo(t *testing.T) {
+	c := kubevirtCluster(t)
+	reads := 0
+	h := NewKubevirtManagerHook(interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*networkingv1.Ingress); ok {
+				reads++
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	}), logr.Discard())
+
+	h.SweepRemoved(context.Background())
+
+	if reads != 0 {
+		t.Errorf("the sweep read the Ingress %d times with no namespace", reads)
 	}
 }
