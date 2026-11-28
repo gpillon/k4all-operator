@@ -187,6 +187,13 @@ spec:
                           Settings of the Hangar console, which k4all installs with virt.
                           Absent: the release's defaults.
                         properties:
+                          guestBridge:
+                            description: |-
+                              Install Hangar's guest bridge (the aggregated API
+                              subresources.hangar.magesgate.com, one pod per node), needed by
+                              Hangar's Guest and Files tabs. Absent: the release's default, which
+                              installs it with virt. false uninstalls it.
+                            type: boolean
                           nodeAgent:
                             description: |-
                               Install Hangar's privileged node agent (host inventory, device

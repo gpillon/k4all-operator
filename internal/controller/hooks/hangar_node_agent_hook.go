@@ -22,8 +22,9 @@ import (
 // nodeAgent false, or virt off) without the namespace it shares with
 // Hangar: the ConfigMap hangar-passthrough there is Hangar's (the PCI
 // devices given to VMs), and a RoleBinding of hangar-hardware-admin the
-// admin's (R7). Deleting every object of the manifest, as for any
-// component, would delete the namespace hangar-system and them with it.
+// admin's (R7); the guest bridge (hangar-guest-bridge) is installed there
+// too. Deleting every object of the manifest, as for any component, would
+// delete the namespace hangar-system and them with it.
 type HangarNodeAgentHook struct {
 	BaseHook
 	client client.Client
@@ -48,9 +49,10 @@ const (
 
 // Remove deletes the objects of the agent's manifest (the release's file at
 // the component's version) but its Namespace, and the script ConfigMaps of
-// earlier versions; then the namespace, once nothing k4all did not create
-// is left in it. Without the manifest it deletes nothing and fails: the
-// component stays, and the next reconcile tries again.
+// earlier versions; then the namespace, unless the guest bridge has objects
+// in it or anything else k4all did not create is left in it
+// (deleteHangarNamespace). Without the manifest it deletes nothing and
+// fails: the component stays, and the next reconcile tries again.
 func (h *HangarNodeAgentHook) Remove(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
 	objects, err := engine.ManifestObjects(ctx, spec)
 	if err != nil {
@@ -78,7 +80,7 @@ func (h *HangarNodeAgentHook) Remove(ctx context.Context, spec k4allv1alpha1.Com
 		return err
 	}
 	for _, ns := range namespaces {
-		deleteNamespaceIfEmpty(ctx, h.client, h.restConfig, h.log, ns, h.settle, h.poll)
+		deleteHangarNamespace(ctx, h.client, h.restConfig, h.log, ns, hangarNodeAgentLabel, h.settle, h.poll)
 	}
 	return nil
 }

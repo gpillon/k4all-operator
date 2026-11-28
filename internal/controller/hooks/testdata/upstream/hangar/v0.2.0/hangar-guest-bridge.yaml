@@ -1,0 +1,298 @@
+# Hangar's guest bridge, from distribution/guest-bridge (https://github.com/kalik1/hangar):
+# the aggregated API subresources.hangar.magesgate.com, a DaemonSet in hangar-system.
+# Remove the APIService v1alpha1.subresources.hangar.magesgate.com first.
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    app.kubernetes.io/part-of: hangar
+    pod-security.kubernetes.io/enforce: privileged
+  name: hangar-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+  namespace: hangar-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+  namespace: hangar-system
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - hangar-guest-bridge-tls
+  resources:
+  - secrets
+  verbs:
+  - get
+  - update
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+- apiGroups:
+  - coordination.k8s.io
+  resourceNames:
+  - hangar-guest-bridge
+  resources:
+  - leases
+  verbs:
+  - get
+  - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+rules:
+- apiGroups:
+  - kubevirt.io
+  resources:
+  - virtualmachineinstances
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - apiregistration.k8s.io
+  resourceNames:
+  - v1alpha1.subresources.hangar.magesgate.com
+  resources:
+  - apiservices
+  verbs:
+  - get
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+  namespace: hangar-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hangar-guest-bridge
+subjects:
+- kind: ServiceAccount
+  name: hangar-guest-bridge
+  namespace: hangar-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge:extension-apiserver-authentication-reader
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+- kind: ServiceAccount
+  name: hangar-guest-bridge
+  namespace: hangar-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: hangar-guest-bridge
+subjects:
+- kind: ServiceAccount
+  name: hangar-guest-bridge
+  namespace: hangar-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge:auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: hangar-guest-bridge
+  namespace: hangar-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+  namespace: hangar-system
+spec:
+  ports:
+  - name: https
+    port: 443
+    protocol: TCP
+    targetPort: https
+  selector:
+    app.kubernetes.io/name: hangar-guest-bridge
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: v1alpha1.subresources.hangar.magesgate.com
+spec:
+  group: subresources.hangar.magesgate.com
+  groupPriorityMinimum: 1000
+  service:
+    name: hangar-guest-bridge
+    namespace: hangar-system
+    port: 443
+  version: v1alpha1
+  versionPriority: 15
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  labels:
+    app.kubernetes.io/name: hangar-guest-bridge
+    app.kubernetes.io/part-of: hangar
+  name: hangar-guest-bridge
+  namespace: hangar-system
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hangar-guest-bridge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hangar-guest-bridge
+        app.kubernetes.io/part-of: hangar
+    spec:
+      containers:
+      - env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        image: ghcr.io/kalik1/hangar-guest-bridge:0.2.0
+        imagePullPolicy: IfNotPresent
+        name: bridge
+        ports:
+        - containerPort: 8443
+          name: https
+        readinessProbe:
+          failureThreshold: 2
+          httpGet:
+            path: /readyz
+            port: https
+            scheme: HTTPS
+          periodSeconds: 5
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            add:
+            - DAC_OVERRIDE
+            drop:
+            - ALL
+          privileged: false
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /var/lib/kubelet/pods
+          name: kubelet-pods
+          readOnly: true
+        - mountPath: /var/run/secrets/hangar-guest-bridge
+          name: peer-token
+          readOnly: true
+      nodeSelector:
+        kubernetes.io/os: linux
+      securityContext:
+        runAsGroup: 0
+        runAsUser: 0
+        seLinuxOptions:
+          type: spc_t
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: hangar-guest-bridge
+      terminationGracePeriodSeconds: 30
+      tolerations:
+      - operator: Exists
+      volumes:
+      - hostPath:
+          path: /var/lib/kubelet/pods
+          type: Directory
+        name: kubelet-pods
+      - name: peer-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              audience: hangar-guest-bridge
+              expirationSeconds: 3600
+              path: token
+  updateStrategy:
+    rollingUpdate:
+      maxUnavailable: 1
+    type: RollingUpdate

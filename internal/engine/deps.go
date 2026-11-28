@@ -172,8 +172,12 @@ func rookEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 	return config.Features.Rook != nil && config.Features.Rook.Enabled
 }
 
-// hangarNodeAgent is the component of Hangar's privileged node agent.
-const hangarNodeAgent = "hangar-node-agent"
+// The components of Hangar's two bundles in hangar-system: its privileged
+// node agent and its guest bridge.
+const (
+	hangarNodeAgent   = "hangar-node-agent"
+	hangarGuestBridge = "hangar-guest-bridge"
+)
 
 // hangarNodeAgentWanted says whether the ClusterConfig keeps Hangar's node
 // agent: yes unless features.virt.hangar.nodeAgent is false. Absent is the
@@ -181,6 +185,14 @@ const hangarNodeAgent = "hangar-node-agent"
 func hangarNodeAgentWanted(config k4allv1alpha1.ClusterConfigSpec) bool {
 	hangar := config.Features.Virt.Hangar
 	return hangar == nil || hangar.NodeAgent == nil || *hangar.NodeAgent
+}
+
+// hangarGuestBridgeWanted says whether the ClusterConfig keeps Hangar's
+// guest bridge, as hangarNodeAgentWanted: yes unless
+// features.virt.hangar.guestBridge is false.
+func hangarGuestBridgeWanted(config k4allv1alpha1.ClusterConfigSpec) bool {
+	hangar := config.Features.Virt.Hangar
+	return hangar == nil || hangar.GuestBridge == nil || *hangar.GuestBridge
 }
 
 // CNI types accepted by ClusterConfig.spec.networking.cni.type.
@@ -212,8 +224,12 @@ func shouldInstall(name string, spec k4allv1alpha1.ComponentSpec, config k4allv1
 		}
 	}
 
-	// Hangar's node agent: with its feature gate (virt), unless left out.
+	// Hangar's node agent and guest bridge: with their feature gate (virt),
+	// unless left out.
 	if name == hangarNodeAgent && !hangarNodeAgentWanted(config) {
+		return false
+	}
+	if name == hangarGuestBridge && !hangarGuestBridgeWanted(config) {
 		return false
 	}
 
