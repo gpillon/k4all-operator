@@ -26,13 +26,6 @@ const (
 // and no mgr module list: Rook 1.21 disables the "rook" module on Ceph 20
 // whatever the list says.
 func cephClusterObject(plan rookPlan, settings RookSettings, image string) *unstructured.Unstructured {
-	storage := map[string]interface{}{
-		"useAllNodes":   true,
-		"useAllDevices": settings.DeviceFilter == "",
-	}
-	if settings.DeviceFilter != "" {
-		storage["deviceFilter"] = settings.DeviceFilter
-	}
 	resources := func(cpu, memory, limit string) map[string]interface{} {
 		return map[string]interface{}{
 			"requests": map[string]interface{}{"cpu": cpu, "memory": memory},
@@ -57,7 +50,7 @@ func cephClusterObject(plan rookPlan, settings RookSettings, image string) *unst
 			"dashboard":      map[string]interface{}{"enabled": true, "ssl": false},
 			"crashCollector": map[string]interface{}{"disable": true},
 			"monitoring":     map[string]interface{}{"enabled": false},
-			"storage":        storage,
+			"storage":        cephStorage(settings),
 			"resources": map[string]interface{}{
 				"mon": resources("100m", "512Mi", "1Gi"),
 				"mgr": resources("100m", "512Mi", "1Gi"),
@@ -71,6 +64,37 @@ func cephClusterObject(plan rookPlan, settings RookSettings, image string) *unst
 			"disruptionManagement": map[string]interface{}{"managePodBudgets": true},
 		},
 	}}
+}
+
+// cephStorage is the CephCluster's spec.storage: every blank device of
+// every node, the devices matching DeviceFilter, or only the devices of the
+// named nodes, one OSD each (Rook's limit for logical volumes; k4all sets no
+// encryption, which they cannot have either).
+func cephStorage(settings RookSettings) map[string]interface{} {
+	if len(settings.Nodes) > 0 {
+		nodes := make([]interface{}, 0, len(settings.Nodes))
+		for _, node := range settings.Nodes {
+			devices := make([]interface{}, 0, len(node.Devices))
+			for _, device := range node.Devices {
+				devices = append(devices, map[string]interface{}{"name": device})
+			}
+			nodes = append(nodes, map[string]interface{}{"name": node.Name, "devices": devices})
+		}
+		return map[string]interface{}{
+			"useAllNodes":   false,
+			"useAllDevices": false,
+			"config":        map[string]interface{}{"osdsPerDevice": "1"},
+			"nodes":         nodes,
+		}
+	}
+	storage := map[string]interface{}{
+		"useAllNodes":   true,
+		"useAllDevices": settings.DeviceFilter == "",
+	}
+	if settings.DeviceFilter != "" {
+		storage["deviceFilter"] = settings.DeviceFilter
+	}
+	return storage
 }
 
 // The pool and classes VMs use on Ceph.
