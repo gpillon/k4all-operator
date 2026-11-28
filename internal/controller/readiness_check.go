@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -101,10 +102,9 @@ func (d drainer) dryRunEvict(ctx context.Context, namespace, name string) (readi
 
 // writeDrainReadiness writes on each Node the check looked at its part of
 // the report: the annotation drain-readiness, for k4all-upgrade there. A
-// merge patch of that key only, at every check, so its "at" tells a fresh
-// verdict from an old one. It is never removed: k4all-upgrade judges it by
-// its age, so a node the check left out (done with the hop) keeps its last
-// one.
+// merge patch of that key only, when drainReadinessValue says so. It is
+// never removed: k4all-upgrade judges it by its age, so a node the check left
+// out (done with the hop) keeps its last one.
 func writeDrainReadiness(ctx context.Context, c client.Writer, res *readiness.Result, nodes []corev1.Node) error {
 	log := logf.FromContext(ctx)
 	for _, n := range nodes {
@@ -112,9 +112,13 @@ func writeDrainReadiness(ctx context.Context, c client.Writer, res *readiness.Re
 		if !ok {
 			continue
 		}
-		value, err := d.Encode()
+		existing, had := n.Annotations[k4allv1alpha1.NodeDrainReadinessAnnotation]
+		value, write, err := drainReadinessValue(d, existing, had)
 		if err != nil {
 			log.Error(err, "cannot write the drain-readiness annotation", "node", n.Name)
+			continue
+		}
+		if !write {
 			continue
 		}
 		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{
@@ -128,6 +132,38 @@ func writeDrainReadiness(ctx context.Context, c client.Writer, res *readiness.Re
 		}
 	}
 	return nil
+}
+
+// drainReadinessRefresh is how old the drain-readiness annotation may get
+// before a check writes it again with the same verdict. k4all-upgrade takes
+// a verdict as fresh for 35 minutes: this keeps a wide margin, and a node
+// held before its cordon, checked every 30 s, is not written at each check.
+const drainReadinessRefresh = 10 * time.Minute
+
+// drainReadinessValue is the annotation value of d, and whether to write it
+// over existing (had: the node has one): when the verdict changed (all but
+// at), when existing is drainReadinessRefresh old or ahead of d.At, and when
+// it cannot be read (malformed, another format version).
+func drainReadinessValue(d k4allv1alpha1.DrainReadiness, existing string, had bool) (string, bool, error) {
+	value, err := d.Encode()
+	if err != nil {
+		return "", false, err
+	}
+	if !had {
+		return value, true, nil
+	}
+	old, err := k4allv1alpha1.DecodeDrainReadiness(existing)
+	if err != nil {
+		return value, true, nil
+	}
+	age := d.At.Sub(old.At.Time)
+	if age < 0 || age >= drainReadinessRefresh {
+		return value, true, nil
+	}
+	same := d
+	same.At = old.At
+	unchanged, err := same.Encode()
+	return value, err != nil || unchanged != existing, nil
 }
 
 // onlyDrainReadinessChanged tells whether a Node update changed nothing but
