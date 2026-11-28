@@ -47,7 +47,7 @@ func TestAppliedHash_TopoLVMFollowsTheDefaultClass(t *testing.T) {
 	}
 	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "17.3.1"}
 	var config k4allv1alpha1.ClusterConfigSpec
-	got, err := r.appliedHashWithInputs(context.Background(), "topolvm", spec, config, nil)
+	got, _, err := r.appliedHashWithInputs(context.Background(), "topolvm", spec, config, nil)
 	if err != nil || got != r.appliedHash("topolvm", spec, config, nil) {
 		t.Errorf("hash %s, %v: want the one without spec.storage", got, err)
 	}

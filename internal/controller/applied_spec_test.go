@@ -145,3 +145,82 @@ func TestAppliedHash_HookRevisionReappliesOnlyThatComponent(t *testing.T) {
 		t.Errorf("topolvm: the hash changed without a hook revision, every cluster would re-apply it")
 	}
 }
+
+// hookedComponents are the components with a hook: their appliedHash
+// covers the ClusterConfig spec.
+var hookedComponents = []string{"kubevirt", "cdi", "cilium", "headlamp", "ingress-nginx", "traefik", "metallb", "topolvm",
+	"calico", "nmstate", "kubevirt-manager", "hangar-node-agent", "hangar-guest-bridge", "rook-ceph", "snapshot-controller"}
+
+// How the drains treat what they find (spec.upgrades) and the rollout's own
+// controls (spec.nodes.rollout) are no input of any component: a remediation
+// mode, an approval or a paused rollout applies none again. A setting a hook
+// reads still does.
+func TestAppliedHash_RemediationModesAndRolloutApplyNoComponentAgain(t *testing.T) {
+	r := &ReleaseReconciler{Log: logr.Discard()}
+	r.hookReg = hooks.NewRegistry(nil, logr.Discard())
+	var config k4allv1alpha1.ClusterConfigSpec
+	config.Networking.CNI.Type = ciliumCNI
+	config.Features.Virt.Enabled = true
+	config.Nodes = &k4allv1alpha1.NodesConfig{}
+	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "1.0.0"}
+
+	modes := config
+	modes.Upgrades = &k4allv1alpha1.UpgradesConfig{Remediations: map[string]k4allv1alpha1.RemediationMode{
+		"cnpg-maintenance-window": k4allv1alpha1.RemediationModeAuto, "vm-stop-start": k4allv1alpha1.RemediationModeOff}}
+	rollout := config
+	rollout.Nodes = &k4allv1alpha1.NodesConfig{Rollout: &k4allv1alpha1.NodeRollout{Paused: true,
+		Approvals: []k4allv1alpha1.NodeRolloutApproval{{Remediation: "pdb-scale-up", SettingsHash: "0011223344556677",
+			Target: k4allv1alpha1.ObjectRef{Group: "apps", Kind: "Deployment", Namespace: "a", Name: "b"}}}}}
+	real := config
+	real.Networking.CNI.Type = calicoCNI
+
+	for _, name := range hookedComponents {
+		if r.hookReg.Get(name) == nil {
+			t.Fatalf("%s has no hook", name)
+		}
+		base := r.appliedHash(name, spec, config, nil)
+		if got := r.appliedHash(name, spec, modes, nil); got != base {
+			t.Errorf("%s: a remediation mode changes its appliedHash", name)
+		}
+		if got := r.appliedHash(name, spec, rollout, nil); got != base {
+			t.Errorf("%s: a paused rollout or a rollout approval changes its appliedHash", name)
+		}
+		if got := r.appliedHash(name, spec, real, nil); got == base {
+			t.Errorf("%s: a setting it reads leaves its appliedHash", name)
+		}
+	}
+}
+
+// v06AppliedHash is the hash operator v0.6.x recorded for a hooked component:
+// the spec with spec.nodes.rollout, no spec.upgrades.
+func v06AppliedHash(r *ReleaseReconciler, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) string {
+	hookConfig := config
+	hookConfig.ComponentOverrides = nil
+	return r.hashInputs(name, spec, config, nil, hookConfig)
+}
+
+// A cluster whose spec.nodes.rollout is set (paused once) keeps its
+// components at the upgrade from v0.6.x: the hash v0.6.x recorded is read
+// as the new one, nothing is applied again. Without a rollout the hash is
+// the same anyway.
+func TestAppliedHash_TheUpgradeFromV06AppliesNothingAgain(t *testing.T) {
+	r := &ReleaseReconciler{Log: logr.Discard()}
+	r.hookReg = hooks.NewRegistry(nil, logr.Discard())
+	var config k4allv1alpha1.ClusterConfigSpec
+	config.Networking.CNI.Type = ciliumCNI
+	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "1.0.0"}
+
+	hash, v06, err := r.appliedHashWithInputs(context.Background(), ciliumCNI, spec, config, nil)
+	if err != nil || v06 != "" || hash != v06AppliedHash(r, ciliumCNI, spec, config) {
+		t.Errorf("no rollout: hash %s, v0.6 %q: want the v0.6 hash itself", hash, v06)
+	}
+
+	config.Nodes = &k4allv1alpha1.NodesConfig{Rollout: &k4allv1alpha1.NodeRollout{Paused: false}}
+	hash, v06, err = r.appliedHashWithInputs(context.Background(), ciliumCNI, spec, config, nil)
+	if err != nil || v06 != v06AppliedHash(r, ciliumCNI, spec, config) || hash == v06 {
+		t.Errorf("with a rollout: hash %s, v0.6 %q, want %s", hash, v06, v06AppliedHash(r, ciliumCNI, spec, config))
+	}
+	if _, v06, _ := r.appliedHashWithInputs(context.Background(), "probe", spec, config, nil); v06 != "" {
+		t.Errorf("a component without a hook has a v0.6 hash %q", v06)
+	}
+}
