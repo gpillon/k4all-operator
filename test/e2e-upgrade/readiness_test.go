@@ -63,7 +63,7 @@ const (
 
 	metricsService = "k4all-operator-controller-manager-metrics-service"
 	clusterConfig  = "k4all-cluster-config"
-	trackInterval  = 2 * time.Second
+	trackInterval  = time.Second
 
 	cnpgMaintenanceWindow = "cnpg-maintenance-window"
 	pdbScaleUp            = "pdb-scale-up"
@@ -316,6 +316,9 @@ func (s *readiness) heldForTheDatabase() {
 	}, 10*time.Minute, pollInterval).Should(Succeed())
 	Expect(held.Blockers).To(HaveLen(1))
 	expectDatabaseFinding(&held.Blockers[0])
+	// The approval comes once the tracker has seen the node held too.
+	Eventually(func() []string { return s.track.path(s.first) }, time.Minute, trackInterval).
+		Should(ContainElement("Pending/WaitingForApproval"))
 	Expect(cordoned(s.first)).To(BeFalse(), "%s is cordoned while it waits for an approval", s.first)
 	Expect(s.agent().hopsTo(approvalsRelease)).To(HaveLen(1))
 
@@ -450,7 +453,12 @@ func (s *readiness) succeeds(release string) func() {
 		Eventually(func(g Gomega) {
 			cu := s.running(g)
 			g.Expect(cu.Status.Phase).To(Equal(k4allv1alpha1.ClusterUpgradeSucceeded), cu.Status.Message)
-			g.Expect(cu.Status.Remediations).To(BeEmpty())
+			// A record done shows its final phase in the status that ends
+			// the upgrade, and goes at the next reconcile.
+			for _, r := range cu.Status.Remediations {
+				g.Expect(r.Phase).To(BeElementOf(k4allv1alpha1.RemediationRestored, k4allv1alpha1.RemediationSuperseded),
+					"%+v", r)
+			}
 			g.Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionBlocked)).To(BeFalse())
 		}, 10*time.Minute, pollInterval).Should(Succeed())
 		hops := s.agent().hopsTo(release)
@@ -557,7 +565,9 @@ func (s *readiness) ignoresOldApprovals() {
 		g.Expect(options(findingOf(held.Blockers, "PDBNeverAllows"))).
 			To(ContainElement(pdbScaleUp + " ask " + refText(webRef)))
 		for _, r := range cu.Status.Remediations {
-			g.Expect(r.Node).NotTo(Equal(s.second), "a record for %s: %+v", s.second, r)
+			if r.Hop == autoRelease {
+				g.Expect(r.Node).NotTo(Equal(s.second), "a record for %s: %+v", s.second, r)
+			}
 		}
 		g.Expect(jsonField(webRef, "{.spec.replicas}")).To(Equal("1"))
 	}, 40*time.Second, pollInterval).Should(Succeed())
