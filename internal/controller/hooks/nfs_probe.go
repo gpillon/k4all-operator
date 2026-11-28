@@ -48,15 +48,15 @@ import (
 // The pods report through their termination message, so the operator reads
 // no logs. Their image is the operator's tools image.
 const (
-	nfsProbePort    = "2049"
-	nfsDialTimeout  = 3 * time.Second
-	probeRecheck    = 5 * time.Second
-	driverTimeout   = 10 * time.Minute
+	nfsProbePort   = "2049"
+	nfsDialTimeout = 3 * time.Second
+	probeRecheck   = 5 * time.Second
+	driverTimeout  = 10 * time.Minute
 	// claimTimeout is longer than the driver's own timeout of a mount in
 	// CreateVolume (110 s, csi-driver-nfs v4.13.6): before it, a server
 	// that takes the connection but never answers the mount has no
 	// ProvisioningFailed event to show yet.
-	claimTimeout = 150 * time.Second
+	claimTimeout    = 150 * time.Second
 	probePodTimeout = 5 * time.Minute
 
 	// probePrefix names the probe's claim (probePrefix + entry) and pods

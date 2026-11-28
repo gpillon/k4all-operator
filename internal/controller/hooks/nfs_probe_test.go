@@ -95,13 +95,14 @@ func (pc *probeCluster) sync(config k4allv1alpha1.ClusterConfigSpec) time.Durati
 	return syncNFS(pc.t, pc.h, config)
 }
 
-func (pc *probeCluster) record(entry string) *probeRecord {
+// record is the probe record of the test's class.
+func (pc *probeCluster) record() *probeRecord {
 	pc.t.Helper()
 	st, err := pc.h.readState(context.Background())
 	if err != nil {
 		pc.t.Fatal(err)
 	}
-	return readProbeRecord(st, entry)
+	return readProbeRecord(st, testClass)
 }
 
 // bind is the provisioner: a volume for the probe's claim, of the class's
@@ -261,7 +262,7 @@ func TestNFSProbe_TwoNodes(t *testing.T) {
 	if after := pc.sync(config); after != 0 {
 		t.Errorf("Sync asks to run again in %s once the probe is done", after)
 	}
-	if rec := pc.record(testClass); rec == nil || rec.Step != "" {
+	if rec := pc.record(); rec == nil || rec.Step != "" {
 		t.Errorf("record %+v, want the probe over", rec)
 	}
 	p := pc.probe(config)
@@ -365,7 +366,7 @@ func TestNFSProbe_NotProvisioned(t *testing.T) {
 
 	pc.clock = pc.clock.Add(time.Minute)
 	pc.sync(config)
-	if rec := pc.record(testClass); rec.Step != stepClaim {
+	if rec := pc.record(); rec.Step != stepClaim {
 		t.Errorf("step %q a minute in, want still waiting for the claim (the driver's mount timeout is 110 s)", rec.Step)
 	}
 	pc.clock = pc.clock.Add(2 * time.Minute)
@@ -415,10 +416,10 @@ func TestNFSProbe_OnDemand(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pc.c.Delete(context.Background(), cc) })
 
-	before := pc.record(testClass)
+	before := pc.record()
 	pc.clock = pc.clock.Add(time.Minute)
 	pc.sync(config)
-	after := pc.record(testClass)
+	after := pc.record()
 	if after == nil || after.Result == nil || !after.Result.At.After(before.Result.At) {
 		t.Errorf("record %+v after the request, want a new probe (was %+v)", after, before)
 	}
