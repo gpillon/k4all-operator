@@ -13,3 +13,17 @@ cephHealthAllowlist:
   # with features.rook.smallCluster: Allow (the Rook seed record says so).
   - POOL_NO_REDUNDANCY
   - TOO_FEW_OSDS
+
+remediations:
+  # The health gate as a catalog entry: it changes nothing and is never
+  # forced. Offered on a HEALTH_WARN outside the allowlist only: an Accept
+  # of it for one node (node set) lets that node go on. HEALTH_ERR is never
+  # accepted.
+  - id: ceph-wait-health
+    title: Wait for Ceph to be healthy
+    risk: None
+    defaultMode: ask
+    target: object
+    action: {type: WaitFor}
+    for: [CephNotHealthy]
+    summary: no node is drained until Ceph is HEALTH_OK (warnings a reboot cannot make worse aside)

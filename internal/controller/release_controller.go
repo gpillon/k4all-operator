@@ -510,7 +510,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 	for _, name := range order {
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
-		hash, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
+		hash, v06, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
 		if inputsErr != nil {
 			// The values cannot be told from the cluster now: nothing is
 			// applied, and the reconcile comes back soon.
@@ -518,6 +518,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			stepsLeft = true
 			continue
 		}
+		adoptV06Hash(&currentStatus, hash, v06)
 
 		// A static pod whose manifest the operator did not write stays left
 		// alone until the component's spec changes.
@@ -1300,6 +1301,7 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookMonitoring)
 	}
 	r.setKubeVirtSettings(ctx, config)
+	setUnknownRemediation(config)
 	if cond, ok := metadataServiceCondition(config, rm); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
@@ -1409,10 +1411,59 @@ func (r *ReleaseReconciler) getClusterConfig(ctx context.Context) (*k4allv1alpha
 
 // appliedHash identifies what a component is applied from: its spec, its
 // componentOverrides and, when it has a hook, the rest of the ClusterConfig
-// spec the hook reads, and the held features an OverrideMerger's values
-// follow. Hooks are not run here: some prepare the cluster.
+// spec the hook reads (hookedConfig), and the held features an
+// OverrideMerger's values follow. Hooks are not run here: some prepare the
+// cluster.
 func (r *ReleaseReconciler) appliedHash(
 	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+) string {
+	return r.hashInputs(name, spec, config, held, hookedConfig(config))
+}
+
+// hookedConfig is the ClusterConfig spec in a hooked component's
+// appliedHash: all of it but what no hook reads. The componentOverrides are
+// hashed per component; spec.upgrades says how the drains treat what they
+// find, and spec.nodes.rollout drives the node-settings rollout (paused,
+// approvals): a remediation mode, an approval or a paused rollout applies
+// no component again.
+func hookedConfig(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
+	config.ComponentOverrides = nil
+	config.Upgrades = nil
+	if config.Nodes != nil {
+		nodes := *config.Nodes
+		nodes.Rollout = nil
+		config.Nodes = &nodes
+	}
+	return config
+}
+
+// v06HookedConfig is the spec a hooked component's appliedHash covered up
+// to operator v0.6.x, which hashed spec.nodes.rollout too (and knew no
+// spec.upgrades); false when that is hookedConfig's (no rollout set), so
+// there is no older hash to read.
+func v06HookedConfig(config k4allv1alpha1.ClusterConfigSpec) (k4allv1alpha1.ClusterConfigSpec, bool) {
+	if config.Nodes == nil || config.Nodes.Rollout == nil {
+		return k4allv1alpha1.ClusterConfigSpec{}, false
+	}
+	config.ComponentOverrides = nil
+	config.Upgrades = nil
+	return config, true
+}
+
+// adoptV06Hash records hash for a component operator v0.6.x applied from
+// the same inputs (its appliedHash is v06, which hashed spec.nodes.rollout
+// too): the same apply, under the hash that leaves the rollout out, so the
+// upgrade from v0.6.x applies nothing again.
+func adoptV06Hash(st *k4allv1alpha1.ComponentStatus, hash, v06 string) {
+	if v06 != "" && st.AppliedHash == v06 {
+		st.AppliedHash = hash
+	}
+}
+
+// hashInputs is appliedHash with hookConfig as the hooked config.
+func (r *ReleaseReconciler) hashInputs(
+	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+	hookConfig k4allv1alpha1.ClusterConfigSpec,
 ) string {
 	inputs := struct {
 		Spec     k4allv1alpha1.ComponentSpec      `json:"spec"`
@@ -1430,8 +1481,6 @@ func (r *ReleaseReconciler) appliedHash(
 		inputs.Override = &override
 	}
 	if hook := r.hookReg.Get(name); hook != nil {
-		hookConfig := config
-		hookConfig.ComponentOverrides = nil
 		inputs.Config = &hookConfig
 		if rev, ok := hook.(hooks.ValuesRevisioner); ok {
 			inputs.HookRevision = rev.ValuesRevision()
@@ -1450,22 +1499,34 @@ func (r *ReleaseReconciler) appliedHash(
 
 // appliedHashWithInputs is appliedHash with, for a hook that is a
 // hooks.ClusterInputs, what its values follow in the cluster: a change there
-// applies the component again. An error: the inputs cannot be read now.
+// applies the component again. v06 is the same hash as operator v0.6.x
+// computed it (v06HookedConfig), "" when it is hash: a component v0.6.x
+// applied from the same inputs adopts hash without being applied again. An
+// error: the inputs cannot be read now.
 func (r *ReleaseReconciler) appliedHashWithInputs(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	held hooks.HeldFeatures,
-) (string, error) {
-	hash := r.appliedHash(name, spec, config, held)
+) (hash, v06 string, err error) {
+	hash = r.appliedHash(name, spec, config, held)
+	if older, ok := v06HookedConfig(config); ok && r.hookReg.Get(name) != nil {
+		v06 = r.hashInputs(name, spec, config, held, older)
+	}
 	reader, ok := r.hookReg.Get(name).(hooks.ClusterInputs)
 	if !ok {
-		return hash, nil
+		return hash, v06, nil
 	}
 	inputs, err := reader.ClusterInputs(ctx, spec, config)
 	if err != nil || inputs == "" {
-		return hash, err
+		return hash, v06, err
 	}
-	sum := sha256.Sum256([]byte(hash + "\n" + inputs))
-	return hex.EncodeToString(sum[:]), nil
+	mix := func(h string) string {
+		if h == "" {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(h + "\n" + inputs))
+		return hex.EncodeToString(sum[:])
+	}
+	return mix(hash), mix(v06), nil
 }
 
 // componentValues returns the values the engine layers on top of the

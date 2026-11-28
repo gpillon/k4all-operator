@@ -24,8 +24,10 @@ var smallClusterChecks = map[string]bool{"POOL_NO_REDUNDANCY": true, "TOO_FEW_OS
 // cephGate is the Ceph health of the cluster: CephNotHealthy (Blocks) when a
 // CephCluster's health is not HEALTH_OK, unless it is HEALTH_WARN and every
 // check is on the allowlist; else CephHealthy (Info). No CephCluster, no
-// finding.
-func cephGate(s *Snapshot, allowlist []string) []Finding {
+// finding. A HEALTH_WARN outside the allowlist gets warnOffers (nil: none):
+// an Accept of one, for one node, lets that node go on. HEALTH_ERR, or no
+// health yet, gets none: it is never accepted.
+func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.ObjectRef) []k4allv1alpha1.RemediationOption) []Finding {
 	allowed := map[string]bool{}
 	for _, c := range allowlist {
 		allowed[c] = true
@@ -53,8 +55,12 @@ func cephGate(s *Snapshot, allowlist []string) []Finding {
 			out = append(out, finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
 				"Ceph reports no health yet: no node is drained until it is HEALTH_OK"))
 		case health == cephHealthWarn:
-			out = append(out, finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
-				"Ceph is HEALTH_WARN ("+strings.Join(held, ", ")+"): no node is drained until it is HEALTH_OK"))
+			f := finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
+				"Ceph is HEALTH_WARN ("+strings.Join(held, ", ")+"): no node is drained until it is HEALTH_OK")
+			if warnOffers != nil {
+				f.Remediations = warnOffers(ref)
+			}
+			out = append(out, f)
 		default:
 			msg := "Ceph is " + health
 			if len(checks) > 0 {

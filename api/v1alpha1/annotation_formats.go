@@ -219,7 +219,7 @@ const RemediationRecordFormat = 1
 // since one object may carry records of several nodes or hops. For example:
 //
 //	[{"v":1,"id":"rm-4c1f9a","remediation":"cnpg-maintenance-window","node":"worker-1",
-//	  "hop":"v2.8.0","at":"2026-11-24T01:20:00Z",
+//	  "hop":"v2.8.0","at":"2026-11-24T01:20:00Z","by":"approval",
 //	  "saved":{"spec":{"nodeMaintenanceWindow":{"inProgress":false,"reusePVC":true}}},
 //	  "set":{"spec":{"nodeMaintenanceWindow":{"inProgress":true,"reusePVC":true}}}}]
 //
@@ -237,6 +237,10 @@ type RemediationRecord struct {
 	Hop string `json:"hop"`
 	// When k4all applied it.
 	At metav1.Time `json:"at"`
+	// What made k4all apply it: approval or auto. Optional, added in format
+	// version 1 by operator v0.7.0's remediations: a record without it reads
+	// as approval when an Apply approval for it exists, else as auto.
+	By RemediationTrigger `json:"by,omitempty"`
 	// What the fields of Set were before, as a part of the object
 	// ({"spec": {...}}). A leaf of Set that Saved lacks was absent: the
 	// restore removes it. Numbers are int64 or float64, as in an

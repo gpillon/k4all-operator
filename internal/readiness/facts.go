@@ -324,8 +324,7 @@ func (c *checker) offers(kind string, own []string, f Facts, p *simPod, object k
 		if r.Target != factObject {
 			target = c.objectRef(r.Target, p, f)
 		}
-		out = append(out, k4allv1alpha1.RemediationOption{Remediation: r.ID, Target: target,
-			Mode: c.mode(r), Risk: r.Risk, Summary: r.Summary})
+		out = append(out, c.option(r, target))
 	}
 	for _, id := range own {
 		offer(c.rs.Remediation(id))

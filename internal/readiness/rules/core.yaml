@@ -1,0 +1,50 @@
+# Remediations of the findings the operator computes itself: budgets,
+# workloads, and the answer that changes nothing. Never offered: deleting a
+# budget, forcing an eviction, deleting a pod on a node-bound volume, or
+# editing an object whose owner would undo it.
+apiVersion: drain-rules.k4all.magesgate.com/v1
+remediations:
+  # One replica more, when one fits on another node and nothing else owns
+  # the count: an HPA, GitOps, or an operator above the workload.
+  - id: pdb-scale-up
+    title: One replica more for the hop
+    risk: None
+    defaultMode: ask
+    target: owner
+    action: {type: Scale, replicas: 1}
+    for: [PDBNeverAllows]
+    offerWhen: >-
+      workload.?kind.orValue('') in ['Deployment', 'StatefulSet', 'ReplicaSet'] && !workload.?hpa.orValue(false) &&
+      size(workload.?gitops.orValue({})) == 0 && size(placement.?restartTargets.orValue([])) > 0
+    # Every budget of the pod lets one go now.
+    readyWhen: pdbs.all(b, b.allowed > 0)
+    restoreWhen: node.done
+    summary: spec.replicas + 1 before the drain, the saved count back after the hop
+
+  # maxUnavailable set to the budget's pods on the node, for its hop. Never
+  # on a budget with an owner: its operator would recreate it (Rook's OSD
+  # budgets are Rook's during a drain).
+  - id: pdb-relax-for-node
+    title: Relax the budget for the node's hop
+    risk: Downtime
+    defaultMode: ask
+    target: object
+    action: {type: PDBRelax}
+    for: [PDBNeverAllows, PDBExhausted]
+    offerWhen: pdbs.exists(b, (b.neverAllows || b.exhausted) && size(b.owner) == 0)
+    readyWhen: "!pdbs.exists(b, b.neverAllows || b.exhausted)"
+    restoreWhen: node.done
+    summary: the budget's guarantee is off for the hop (its pods on the node go together); its saved spec back after
+
+  # The answer is the approval: an Accept goes on and the disruption happens
+  # as reported. On a pod that declares no controller, the drain deletes it.
+  # The operator offers it on every other finding that blocks or disrupts
+  # without an option of its own.
+  - id: acknowledge
+    title: Go on
+    risk: Downtime
+    defaultMode: ask
+    target: object
+    action: {type: Acknowledge}
+    for: [BarePod, NodeBoundVolume, PinnedToNode, NoRoomElsewhere]
+    summary: changes nothing; the disruption happens as reported (the drain deletes a pod that declares no controller)

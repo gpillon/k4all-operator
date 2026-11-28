@@ -8,6 +8,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/readiness"
+	"github.com/gpillon/k4all-operator/internal/remediation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -353,11 +354,14 @@ func TestDecide_WritesTheReportAndRulesInvalid(t *testing.T) {
 	in := Input{Spec: target(lastRelease), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}
 	previous := &k4allv1alpha1.ReadinessReport{Release: "v2.6.0"}
 	in.Previous.Readiness = previous
-	in.Previous.Remediations = []k4allv1alpha1.RemediationRecordStatus{{ID: "rm-1"}}
+	// The records come from their targets (remediation.Rebuild), with or
+	// without a check.
+	in.Records = []remediation.Observed{{OnTarget: true, RemediationRecordStatus: k4allv1alpha1.RemediationRecordStatus{
+		ID: "rm-1", Node: "cp-0", Hop: "v2.6.0", Phase: k4allv1alpha1.RemediationApplied}}}
 
 	status, _ := Decide(in)
 	if status.Readiness != previous || len(status.Remediations) != 1 {
-		t.Errorf("readiness %+v, remediations %+v: want the previous ones kept without a check", status.Readiness, status.Remediations)
+		t.Errorf("readiness %+v, remediations %+v: want the previous report and the records kept without a check", status.Readiness, status.Remediations)
 	}
 	if c := condition(status, k4allv1alpha1.ConditionRulesInvalid); c != nil {
 		t.Errorf("RulesInvalid = %+v without a check", c)

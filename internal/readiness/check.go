@@ -123,6 +123,7 @@ func (c *checker) node(name string) NodeResult {
 		found[i].Node = name
 	}
 	res.Findings = foldAlways(dedupe(found), name)
+	c.acknowledge(res.Findings)
 	sortFindings(res.Findings)
 	return res
 }
@@ -572,6 +573,7 @@ func (c *checker) singleNode(name string) NodeResult {
 	for i := range res.Findings {
 		res.Findings[i].Node = name
 	}
+	c.acknowledge(res.Findings)
 	sortFindings(res.Findings)
 	return res
 }
