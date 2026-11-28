@@ -23,6 +23,7 @@ import (
 )
 
 // ClusterConfigSpec defines the desired state of the k4all cluster
+// +kubebuilder:validation:XValidation:rule="!has(self.storage) || !has(self.storage.defaultClass) || size(self.storage.defaultClass) == 0 || self.storage.defaultClass in ['topolvm-provisioner', 'ceph-rbd'] || (has(self.features.nfs) && has(self.features.nfs.classes) && self.features.nfs.classes.exists(c, c.name == self.storage.defaultClass))",message="storage.defaultClass is topolvm-provisioner, ceph-rbd or the name of a features.nfs.classes entry"
 type ClusterConfigSpec struct {
 	// Networking configuration
 	Networking NetworkingConfig `json:"networking"`
@@ -55,6 +56,10 @@ type ClusterConfigSpec struct {
 	// what the readiness check finds. Absent: the catalog defaults.
 	// +optional
 	Upgrades *UpgradesConfig `json:"upgrades,omitempty"`
+	// The cluster's storage settings: its default StorageClass. Absent:
+	// TopoLVM's topolvm-provisioner stays the default.
+	// +optional
+	Storage *StorageConfig `json:"storage,omitempty"` // a pointer: a Go client must not add storage: {}
 }
 
 // NodesConfig is the node settings k4all owns. Every field is optional and
@@ -306,6 +311,10 @@ type FeaturesConfig struct {
 	// OVS bridge creation via nmstate NNCP on every node
 	// +optional
 	OVSBridge OVSBridgeConfig `json:"ovsBridge,omitempty"`
+	// StorageClasses on external NFS servers, with csi-driver-nfs.
+	// Optional: absent or not enabled, k4all installs no NFS driver.
+	// +optional
+	NFS *NFSConfig `json:"nfs,omitempty"` // a pointer, as rook: a Go client must not add nfs: {}
 }
 
 type VirtConfig struct {
@@ -634,6 +643,9 @@ type FeaturesStatus struct {
 	OVSCNIReady bool `json:"ovsCniReady,omitempty"`
 	// +optional
 	OVSBridgeReady bool `json:"ovsBridgeReady,omitempty"`
+	// The NFS classes of spec.features.nfs. Absent without NFS.
+	// +optional
+	NFS *NFSStatus `json:"nfs,omitempty"`
 }
 
 // +kubebuilder:object:root=true
