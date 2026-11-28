@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 
@@ -146,8 +145,14 @@ func ownedByDaemonSet(p corev1.Pod) bool {
 // It returns why evictions were refused: a PodDisruptionBudget refusing one
 // (429) is retried at the next reconcile, until the drain timeout.
 func (d drainer) evict(ctx context.Context, pods []string) ([]string, error) {
+	refused, err := d.evictions(ctx, pods)
+	return drain.Causes(refused), err
+}
+
+// evictions is evict, with each refusal: the pod, the answer, the budget.
+func (d drainer) evictions(ctx context.Context, pods []string) ([]drain.Refusal, error) {
 	log := logf.FromContext(ctx)
-	var refused []string
+	var refused []drain.Refusal
 	for _, key := range pods {
 		namespace, name, _ := strings.Cut(key, "/")
 		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
@@ -156,11 +161,9 @@ func (d drainer) evict(ctx context.Context, pods []string) ([]string, error) {
 		switch {
 		case err == nil, apierrors.IsNotFound(err):
 		case apierrors.IsTooManyRequests(err):
-			why := refusal(namespace, err)
-			log.Info("eviction refused for now", "pod", key, "reason", why)
-			if !slices.Contains(refused, why) {
-				refused = append(refused, why)
-			}
+			r := refusalOf(key, err)
+			log.Info("eviction refused for now", "pod", key, "reason", r.Why)
+			refused = append(refused, r)
 		default:
 			return refused, fmt.Errorf("evict %s: %w", key, err)
 		}
@@ -172,18 +175,27 @@ func (d drainer) evict(ctx context.Context, pods []string) ([]string, error) {
 // e.g. "The disruption budget calico-apiserver needs 1 healthy pods and has 0 currently".
 var disruptionBudgetCause = regexp.MustCompile(`^The disruption budget (\S+) (.+)$`)
 
-// refusal says why an eviction in namespace was refused, naming the
-// PodDisruptionBudget when the API server does.
-func refusal(namespace string, err error) string {
+// refusalOf is the refused eviction of pod (namespace/name): the answer, the
+// budget the API server names, and why in the drain's words, e.g. "PDB
+// db/pg-primary needs 1 healthy pods and has 1 currently".
+func refusalOf(pod string, err error) drain.Refusal {
+	namespace, _, _ := strings.Cut(pod, "/")
+	r := drain.Refusal{Pod: pod, Message: err.Error(), Why: err.Error()}
 	var status apierrors.APIStatus
-	if errors.As(err, &status) && status.Status().Details != nil {
-		for _, c := range status.Status().Details.Causes {
-			if m := disruptionBudgetCause.FindStringSubmatch(c.Message); m != nil {
-				return fmt.Sprintf("PDB %s/%s %s", namespace, m[1], m[2])
+	if errors.As(err, &status) {
+		s := status.Status()
+		r.Code, r.Message = s.Code, s.Message
+		if s.Details != nil {
+			for _, c := range s.Details.Causes {
+				if m := disruptionBudgetCause.FindStringSubmatch(c.Message); m != nil {
+					r.Message, r.PDB = c.Message, namespace+"/"+m[1]
+					r.Why = fmt.Sprintf("PDB %s/%s %s", namespace, m[1], m[2])
+					break
+				}
 			}
 		}
 	}
-	return err.Error()
+	return r
 }
 
 // unhealthyPDBs lists, sorted, the PodDisruptionBudgets with fewer healthy

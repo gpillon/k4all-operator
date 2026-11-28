@@ -10,7 +10,7 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
-	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
+	"github.com/gpillon/k4all-operator/internal/drain"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -207,14 +207,14 @@ func TestFindBlockers(t *testing.T) {
 	primarySelector := &metav1.LabelSelector{MatchLabels: cnpgPrimaryLabels}
 	replicaLabels := map[string]string{"cnpg.io/cluster": "pg", "cnpg.io/instanceRole": "replica"}
 	self := types.NamespacedName{Namespace: "db", Name: "operator"}
-	blocked := map[string][]clusterupgrade.Blocker{"n1": {{PDB: "db/pg-primary", Pod: "db/pg-1"}}}
-	none := map[string][]clusterupgrade.Blocker{}
+	blocked := map[string][]drain.Blocker{"n1": {{PDB: "db/pg-primary", Pod: "db/pg-1"}}}
+	none := map[string][]drain.Blocker{}
 	primary := testPod("pg-1", "n1", cnpgPrimaryLabels)
 
 	for name, tc := range map[string]struct {
 		pdbs []policyv1.PodDisruptionBudget
 		pods []corev1.Pod
-		want map[string][]clusterupgrade.Blocker
+		want map[string][]drain.Blocker
 	}{
 		"single-instance primary": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)}, []corev1.Pod{primary}, blocked},
 		"budget allows one": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector, func(p *policyv1.PodDisruptionBudget) {

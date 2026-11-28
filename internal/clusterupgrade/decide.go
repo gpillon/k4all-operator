@@ -12,6 +12,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	drainpkg "github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
+	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,9 +63,6 @@ type Pod = drainpkg.Pod
 // PDB is a PodDisruptionBudget with fewer healthy pods than it wants.
 type PDB = drainpkg.PDB
 
-// Blocker is a pod a drain cannot move (drain.Blocker).
-type Blocker = drainpkg.Blocker
-
 // Self is the operator's own pod and its node.
 type Self = drainpkg.Self
 
@@ -77,13 +75,11 @@ type Input struct {
 	Pods map[string][]Pod
 	// PodDisruptionBudgets short of healthy pods, sorted.
 	UnhealthyPDBs []PDB
-	// Blockers holds, for each node, the pods on it that its drain could
-	// never evict, sorted.
-	Blockers map[string][]Blocker
-	// BarePods holds, for each node not cordoned by the operator, the pods
-	// on it the drain would move that declare no controller
-	// (namespace/name, sorted): a drain would delete them for good.
-	BarePods map[string][]string
+	// Readiness is this reconcile's readiness check, nil when none ran. It
+	// is status.readiness. Before the next node's cordon (PlanReadiness.Next)
+	// it is that node's live check, with dry-run evictions: what it finds
+	// that blocks holds the node, not cordoned (readiness.Result.Hold).
+	Readiness *readiness.Result
 	// Graph is nil when it could not be read (GraphErr).
 	Graph    *upgradegraph.Graph
 	GraphErr error
@@ -108,6 +104,13 @@ var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
 // one behind the current hop.
 func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 	status, actions, reason := decide(in)
+	// What the operator writes besides: the last report and the
+	// remediation records stay until a new check, or OP-06, changes them.
+	status.Readiness, status.Remediations = in.Previous.Readiness, in.Previous.Remediations
+	if in.Readiness != nil {
+		report := in.Readiness.Report
+		status.Readiness = &report
+	}
 	setConditions(in, &status, reason)
 	return status, actions
 }
@@ -156,31 +159,50 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, string) {
 		status.Message = hop + ": " + wait
 		return status, nil, ""
 	}
-	if wait := blockedNext(in, &status); wait != "" {
+	if wait := holdNext(in, &status); wait != "" {
 		status.Message = hop + ": " + wait
 		return status, nil, ""
 	}
 	return status, cordonNext(in, &status, hop), ""
 }
 
-// blockedNext says why the next node is not cordoned: pods on it that its
-// drain could never evict (k4all#87), or would delete for good because they
-// declare no controller (k4all#99). The upgrade waits, without a cordon,
-// until the admin lets them go; changing a budget or deleting a pod is the
-// admin's call. A single node is not drained, so nothing blocks it.
-func blockedNext(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) string {
+// holdNext says why the next node is not cordoned: what its live check
+// found that holds it (in.Readiness, readiness.Result.Hold). Every finding
+// that blocks holds it: before v0.7.0 only budgets that never allow a
+// disruption (k4all#87) and pods that declare no controller (k4all#99) did,
+// and their words stay. With drain.confirmDisruptions every finding that
+// disrupts holds it too: it waits for an answer. The node waits without a
+// cordon, checked again at each reconcile, until the admin lets them go, or
+// they go by themselves (Ceph heals); nothing is changed for it here. A
+// single node is not drained, so nothing holds it.
+func holdNext(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) string {
 	i := nextPending(*status)
 	if i < 0 || len(in.Nodes) <= 1 {
 		return ""
 	}
 	n := &status.Nodes[i]
-	why := drainpkg.BlockedMessage(in.Blockers[n.Name], in.BarePods[n.Name])
-	if why == "" {
+	h := in.Readiness.Hold(n.Name, in.Spec.Drain.ConfirmDisruptions)
+	if !h.Holds() {
 		return ""
 	}
-	n.Message = why
-	return n.Name + " " + n.Message
+	n.Message, n.Blockers, n.Reason = h.Message, h.Blockers, k4allv1alpha1.NodeReasonDrainBlocked
+	if h.Waiting {
+		n.Reason = k4allv1alpha1.NodeReasonWaitingForApproval
+		return n.Name + " waits for an answer: " + n.Message
+	}
+	// v0.6.1's words for the budgets and the bare pods: "cp-0 cannot be
+	// drained: ...".
+	if strings.HasPrefix(n.Message, budgetsPhrase) || strings.HasPrefix(n.Message, barePodsPhrase) {
+		return n.Name + " " + n.Message
+	}
+	return n.Name + " is held: " + n.Message
 }
+
+// The phrases drain.BlockedMessage starts with.
+const (
+	budgetsPhrase  = "cannot be drained: "
+	barePodsPhrase = "runs pods that declare no controller: "
+)
 
 // waitForPDBs names the PodDisruptionBudget the next node waits for. After a
 // node finishes its hop its pods start again elsewhere; until every budget
@@ -236,6 +258,69 @@ func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, reason 
 	set(k4allv1alpha1.ConditionProgressing, status.Phase == k4allv1alpha1.ClusterUpgradeProgressing, phase, status.Message)
 	set(k4allv1alpha1.ConditionSucceeded, status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded, phase, status.Message)
 	set(k4allv1alpha1.ConditionFailed, status.Phase == k4allv1alpha1.ClusterUpgradeFailed, failed, status.Message)
+	if in.Readiness != nil {
+		reason, message, invalid := in.Readiness.RulesInvalid()
+		if !invalid {
+			reason = rulesValid
+		}
+		set(k4allv1alpha1.ConditionRulesInvalid, invalid, reason, message)
+	}
+	setBlocked(in, status)
+}
+
+// rulesValid is the reason of RulesInvalid False.
+const rulesValid = "Valid"
+
+// setBlocked sets the condition Blocked from the nodes' reasons: True while a
+// node waits on a blocker or an answer, with that reason. Pending nodes:
+// DrainBlocked before the cordon (CephNotHealthy when only Ceph holds it),
+// WaitingForApproval. A node Draining is DrainBlocked while an eviction is
+// refused (NoteRefusedEvictions). The remediations (OP-06) add Remediating
+// (Pending), Restoring (Done) and RestoreFailed: a node whose restore failed
+// is Failed with reason RestoreFailed, the upgrade Failed, so that neither it
+// nor the next node goes on until the retry or restore annotation.
+func setBlocked(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) {
+	on, reason := false, string(status.Phase)
+	for _, n := range status.Nodes {
+		switch n.Reason {
+		case k4allv1alpha1.NodeReasonDrainBlocked, k4allv1alpha1.NodeReasonWaitingForApproval,
+			k4allv1alpha1.NodeReasonRemediating, k4allv1alpha1.NodeReasonRestoring, k4allv1alpha1.NodeReasonRestoreFailed:
+			on, reason = true, string(n.Reason)
+			if n.Reason == k4allv1alpha1.NodeReasonDrainBlocked && onlyCeph(n.Blockers) {
+				reason = k4allv1alpha1.ReasonCephNotHealthy
+			}
+		}
+		if on {
+			break
+		}
+	}
+	if reason == "" { // a Condition reason may not be empty
+		reason = string(k4allv1alpha1.ClusterUpgradeIdle)
+	}
+	message := ""
+	if on {
+		message = status.Message
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: k4allv1alpha1.ConditionBlocked,
+		Status: conditionStatus(on), Reason: reason, Message: message, ObservedGeneration: in.Generation,
+		LastTransitionTime: metav1.NewTime(in.Now)})
+}
+
+// onlyCeph tells whether Ceph's health is all that holds a node.
+func onlyCeph(blockers []k4allv1alpha1.Finding) bool {
+	for _, b := range blockers {
+		if b.Kind != readiness.KindCephNotHealthy {
+			return false
+		}
+	}
+	return len(blockers) > 0
+}
+
+func conditionStatus(on bool) metav1.ConditionStatus {
+	if on {
+		return metav1.ConditionTrue
+	}
+	return metav1.ConditionFalse
 }
 
 // observe fills in what the nodes and the graph say, before any decision.
@@ -580,18 +665,27 @@ func elsewhere(nodes []Node, name string) bool {
 }
 
 // NoteRefusedEvictions adds to the status of a node being drained, and to the
-// upgrade's, why its evictions were refused, e.g. by a PodDisruptionBudget.
-func NoteRefusedEvictions(status *k4allv1alpha1.ClusterUpgradeStatus, node string, refused []string) {
-	if len(refused) == 0 {
-		return
+// upgrade's, why its evictions were refused, e.g. by a PodDisruptionBudget:
+// refused, the drain's words, unchanged since v0.5. blockers are the same
+// refusals as findings (readiness.Result.EvictionRefused): while one is
+// listed the node's reason is DrainBlocked, and the condition Blocked True.
+// The drain goes on meanwhile, up to its timeout.
+func NoteRefusedEvictions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, node string, refused []string, blockers []k4allv1alpha1.Finding) {
+	if len(refused) > 0 {
+		why := strings.Join(refused, "; ")
+		for i := range status.Nodes {
+			if status.Nodes[i].Name == node {
+				status.Nodes[i].Message += "; " + why
+			}
+		}
+		status.Message += "; " + why
 	}
-	why := strings.Join(refused, "; ")
 	for i := range status.Nodes {
-		if status.Nodes[i].Name == node {
-			status.Nodes[i].Message += "; " + why
+		if n := &status.Nodes[i]; n.Name == node && n.Phase == k4allv1alpha1.NodeUpgradeDraining && len(blockers) > 0 {
+			n.Blockers, n.Reason = blockers, k4allv1alpha1.NodeReasonDrainBlocked
 		}
 	}
-	status.Message += "; " + why
+	setBlocked(in, status)
 }
 
 // backMessagePrefix starts the node message that names the pods put back on
