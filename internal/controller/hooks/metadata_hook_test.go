@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -723,13 +724,15 @@ func recordingClient(t *testing.T, patchErr error) (client.Client, *[]applied, *
 	var applies []applied
 	var deletes []string
 	c := interceptor.NewClient(fake.NewClientBuilder().Build(), interceptor.Funcs{
-		Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
-			if p.Type() != "application/apply-patch+yaml" {
-				t.Fatalf("patch type %s, want a server-side apply", p.Type())
-			}
-			po := &client.PatchOptions{}
+		Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, p client.Patch, _ ...client.PatchOption) error {
+			t.Fatalf("patch %s of %s %s, want a server-side apply", p.Type(), obj.GetObjectKind().GroupVersionKind().Kind,
+				obj.GetName())
+			return nil
+		},
+		Apply: func(_ context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			po := &client.ApplyOptions{}
 			po.ApplyOptions(opts)
-			u := obj.(*unstructured.Unstructured)
+			u := &unstructured.Unstructured{Object: obj.(runtime.Unstructured).UnstructuredContent()}
 			image := ""
 			if strings.Contains(fmt.Sprint(u.Object), mdImage) {
 				image = mdImage

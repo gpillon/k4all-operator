@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // ClusterConfigSpec defines the desired state of the k4all cluster
@@ -579,5 +580,8 @@ type ClusterConfigList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&ClusterConfig{}, &ClusterConfigList{})
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(GroupVersion, &ClusterConfig{}, &ClusterConfigList{})
+		return nil
+	})
 }

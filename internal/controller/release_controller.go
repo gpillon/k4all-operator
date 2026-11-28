@@ -354,7 +354,7 @@ func (r *ReleaseReconciler) handleForceResync(
 		return ctrl.Result{}, err
 	}
 
-	return ctrl.Result{Requeue: true}, nil
+	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
 // markUnmanagedComponents records the Unmanaged state for every component

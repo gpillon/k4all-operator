@@ -30,13 +30,15 @@ var (
 // crd.yaml, the version k4all v2.2-v2.6 pins) creates.
 func kubevirtManagerObjects() []client.Object {
 	ns := "kubevirt-manager"
-	objs := []client.Object{
+	roles := []string{"kubevirt-manager", "kubevirt-manager-kccm", "kubevirt-manager-cas-workload", "kubevirt-manager-cas-management"}
+	objs := make([]client.Object, 0, 4+2*len(roles))
+	objs = append(objs,
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "images.kubevirt-manager.io"}},
-	}
-	for _, name := range []string{"kubevirt-manager", "kubevirt-manager-kccm", "kubevirt-manager-cas-workload", "kubevirt-manager-cas-management"} {
+	)
+	for _, name := range roles {
 		objs = append(objs,
 			&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}},
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}})

@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // ClusterUpgradeName is the name of the only ClusterUpgrade. The operator
@@ -313,5 +314,8 @@ type ClusterUpgradeList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&ClusterUpgrade{}, &ClusterUpgradeList{})
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(GroupVersion, &ClusterUpgrade{}, &ClusterUpgradeList{})
+		return nil
+	})
 }

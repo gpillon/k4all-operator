@@ -79,7 +79,8 @@ func newVirtCluster(t *testing.T, c client.Client) *virtCluster {
 }
 
 func virtClusterWith(t *testing.T, cr client.Object, nodes ...*corev1.Node) *virtCluster {
-	objs := []client.Object{cr}
+	objs := make([]client.Object, 0, 1+len(nodes))
+	objs = append(objs, cr)
 	for _, n := range nodes {
 		objs = append(objs, n)
 	}

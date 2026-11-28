@@ -203,7 +203,7 @@ func (h *RookHook) applyCephImage(ctx context.Context, live *unstructured.Unstru
 			"cephVersion": map[string]interface{}{"image": image},
 		},
 	}}
-	if err := h.client.Patch(ctx, apply, client.Apply,
+	if err := h.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(apply),
 		client.FieldOwner(ownedFieldManager), client.ForceOwnership); err != nil {
 		return fmt.Errorf("apply the Ceph image %s to CephCluster %s/%s: %w",
 			image, live.GetNamespace(), live.GetName(), err)
