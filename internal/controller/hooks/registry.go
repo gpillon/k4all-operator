@@ -268,6 +268,9 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	agent := NewHangarNodeAgentHook(c, log.WithName("hook-hangar-node-agent"))
 	agent.restConfig = o.restConfig
 	r.hooks["hangar-node-agent"] = agent
+	bridge := NewHangarGuestBridgeHook(c, log.WithName("hook-hangar-guest-bridge"))
+	bridge.restConfig = o.restConfig
+	r.hooks["hangar-guest-bridge"] = bridge
 	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
 	r.hooks[CephCSIDriversComponent] = NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers"))
 	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))

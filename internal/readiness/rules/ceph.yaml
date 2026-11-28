@@ -1,0 +1,15 @@
+# The Ceph health gate (CephNotHealthy, and the remediation ceph-wait-health):
+# Ceph must be HEALTH_OK, or HEALTH_WARN with only these checks, before any
+# node is drained. HEALTH_ERR always holds. Never on the list: anything about
+# PGs, OSDs down, mons out of quorum, full or nearfull OSDs.
+apiVersion: drain-rules.k4all.magesgate.com/v1
+cephHealthAllowlist:
+  # History: a reboot cannot make it worse. The crash collector posts old
+  # dumps when it starts, and a crash keeps the warning up for two weeks by
+  # default (mgr/crash/warn_recent_interval).
+  - RECENT_CRASH
+  - RECENT_MGR_MODULE_CRASH
+  # Expected below 3 hosts: they pass only on a CephCluster k4all created
+  # with features.rook.smallCluster: Allow (the Rook seed record says so).
+  - POOL_NO_REDUNDANCY
+  - TOO_FEW_OSDS

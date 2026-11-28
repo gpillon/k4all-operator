@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	dashboardNodeIP      = "192.168.6.10"
+	dashboardNodeIP      = "10.11.12.10"
 	dashboardFQDN        = "dashboard.k4all.example.com"
 	middlewareAnnotation = "traefik.ingress.kubernetes.io/router.middlewares"
 	traefikClass         = "traefik"
+	nginxClass           = "nginx"
 )
 
 var middlewareGVK = schema.GroupVersionKind{Group: "traefik.io", Version: "v1alpha1", Kind: "Middleware"}
@@ -57,6 +58,19 @@ func redirectMiddleware() *unstructured.Unstructured {
 	m.SetNamespace("traefik")
 	m.SetName("redirect-https")
 	return m
+}
+
+// traefikIngressClass is the IngressClass the Traefik chart creates, under
+// name.
+func traefikIngressClass(name string) *networkingv1.IngressClass {
+	return ingressClass(name, "traefik.io/ingress-controller")
+}
+
+func ingressClass(name, controller string) *networkingv1.IngressClass {
+	return &networkingv1.IngressClass{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       networkingv1.IngressClassSpec{Controller: controller},
+	}
 }
 
 // dashboard runs the headlamp post-install hook on a one-node cluster with
@@ -121,7 +135,7 @@ func TestHeadlampHook_DashboardOnNginxBeforeTraefik(t *testing.T) {
 		Nginx: &k4allv1alpha1.NginxIngressConfig{IsDefault: true},
 	}}, releaseManifest("ingress-nginx"))
 
-	if class(ing) != "nginx" {
+	if class(ing) != nginxClass {
 		t.Errorf("ingressClassName = %q, want nginx", class(ing))
 	}
 	if want := []string{"dashboard." + dashboardNodeIP + ".nip.io"}; !reflect.DeepEqual(hosts(ing), want) {
@@ -131,11 +145,11 @@ func TestHeadlampHook_DashboardOnNginxBeforeTraefik(t *testing.T) {
 
 func TestHeadlampHook_DashboardOnTraefik(t *testing.T) {
 	for name, tc := range map[string]struct{ dedicatedIP, host string }{
-		"dedicated IP": {"192.168.6.193", "dashboard.192.168.6.193.nip.io"},
+		"dedicated IP": {"10.11.12.13", "dashboard.10.11.12.13.nip.io"},
 		"node ports":   {"", "dashboard." + dashboardNodeIP + ".nip.io"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ing := dashboard(t, traefikOn(tc.dedicatedIP), releaseManifest("traefik", "headlamp"), redirectMiddleware())
+			ing := dashboard(t, traefikOn(tc.dedicatedIP), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"), redirectMiddleware())
 
 			if class(ing) != traefikClass {
 				t.Errorf("ingressClassName = %q, want traefik", class(ing))
@@ -157,10 +171,10 @@ func TestHeadlampHook_DashboardOnTraefik(t *testing.T) {
 // host names the IP that serves it, as update-routes.sh does.
 func TestHeadlampHook_DashboardOnTheNginxDedicatedIP(t *testing.T) {
 	ing := dashboard(t, k4allv1alpha1.ClusterConfigSpec{Ingress: k4allv1alpha1.IngressConfig{
-		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false},
+		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "10.11.12.13", IsDefault: false},
 	}}, releaseManifest("ingress-nginx"))
 
-	if want := []string{"dashboard.192.168.6.193.nip.io"}; !reflect.DeepEqual(hosts(ing), want) {
+	if want := []string{"dashboard.10.11.12.13.nip.io"}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)
 	}
 }
@@ -168,7 +182,7 @@ func TestHeadlampHook_DashboardOnTheNginxDedicatedIP(t *testing.T) {
 // Traefik drops a router whose middleware does not exist: no redirect
 // rather than no dashboard.
 func TestHeadlampHook_NoRedirectWithoutTheMiddleware(t *testing.T) {
-	ing := dashboard(t, traefikOn(""), releaseManifest("traefik", "headlamp"))
+	ing := dashboard(t, traefikOn(""), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"))
 
 	if class(ing) != traefikClass {
 		t.Errorf("ingressClassName = %q, want traefik", class(ing))
@@ -182,7 +196,7 @@ func TestHeadlampHook_NoRedirectWithoutTheMiddleware(t *testing.T) {
 // hook only manages its own nip.io rule, the class and its annotations.
 func TestHeadlampHook_KeepsWhatItDoesNotOwn(t *testing.T) {
 	nip := "dashboard." + dashboardNodeIP + ".nip.io"
-	nginx := "nginx"
+	nginx := nginxClass
 	existing := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "headlamp", Name: "headlamp", Annotations: map[string]string{
 			"nginx.ingress.kubernetes.io/force-ssl-redirect": "true",
@@ -195,7 +209,7 @@ func TestHeadlampHook_KeepsWhatItDoesNotOwn(t *testing.T) {
 		},
 	}
 
-	ing := dashboard(t, traefikOn(""), releaseManifest("traefik", "headlamp"), redirectMiddleware(), existing)
+	ing := dashboard(t, traefikOn(""), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"), redirectMiddleware(), existing)
 
 	if want := []string{nip, dashboardFQDN}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)
@@ -225,13 +239,93 @@ func TestHeadlampHook_MovesItsRuleWhenTheIPChanges(t *testing.T) {
 		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: old}, {Host: dashboardFQDN}}},
 	}
 
-	ing := dashboard(t, traefikOn("192.168.6.193"), releaseManifest("traefik", "headlamp"), redirectMiddleware(), existing)
+	ing := dashboard(t, traefikOn("10.11.12.13"), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"), redirectMiddleware(), existing)
 
-	if want := []string{"dashboard.192.168.6.193.nip.io", dashboardFQDN}; !reflect.DeepEqual(hosts(ing), want) {
+	if want := []string{"dashboard.10.11.12.13.nip.io", dashboardFQDN}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)
 	}
-	if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != "dashboard.192.168.6.193.nip.io" {
+	if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != "dashboard.10.11.12.13.nip.io" {
 		t.Errorf("%s = %q, want the new host", hooks.DashboardHostAnnotation, v)
+	}
+}
+
+// nginxDashboard is the dashboard Ingress as k4all 1.x left it on a
+// restored cluster: class nginx, its nip.io rule.
+func nginxDashboard() *networkingv1.Ingress {
+	nginx := nginxClass
+	host := "dashboard." + dashboardNodeIP + ".nip.io"
+	return &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "headlamp", Name: "headlamp", Annotations: map[string]string{
+			"nginx.ingress.kubernetes.io/backend-protocol": "HTTP",
+		}},
+		Spec: networkingv1.IngressSpec{IngressClassName: &nginx, Rules: []networkingv1.IngressRule{{Host: host}}},
+	}
+}
+
+// A cluster restored from 1.x: the release lists Traefik, but the 1.x
+// controller still serves, and no IngressClass of Traefik's controller
+// exists. Class traefik would be served by nobody, and the dashboard would
+// answer 404 (#65): the Ingress keeps its class.
+func TestHeadlampHook_DashboardKeepsItsClassWithoutTraefiksIngressClass(t *testing.T) {
+	for name, classes := range map[string][]client.Object{
+		"no IngressClass":               {},
+		"only another controller's":     {ingressClass(nginxClass, "k8s.io/ingress-nginx")},
+		"traefik, another controller's": {ingressClass("traefik", "example.com/other")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := append([]client.Object{releaseManifest("traefik", "headlamp"), redirectMiddleware(), nginxDashboard()},
+				classes...)
+			ing := dashboard(t, traefikOn(""), objs...)
+
+			if class(ing) != nginxClass {
+				t.Errorf("ingressClassName = %q, want nginx kept", class(ing))
+			}
+			if v, ok := ing.Annotations[middlewareAnnotation]; ok {
+				t.Errorf("%s = %q on an Ingress Traefik does not serve", middlewareAnnotation, v)
+			}
+			if want := []string{"dashboard." + dashboardNodeIP + ".nip.io"}; !reflect.DeepEqual(hosts(ing), want) {
+				t.Errorf("hosts = %v, want %v", hosts(ing), want)
+			}
+		})
+	}
+}
+
+// With Traefik's IngressClass the dashboard moves to it, as before, also
+// when that class has another name.
+func TestHeadlampHook_DashboardMovesToTraefiksIngressClass(t *testing.T) {
+	for name, tc := range map[string]struct {
+		classes []client.Object
+		want    string
+	}{
+		"traefik":            {[]client.Object{traefikIngressClass("traefik")}, "traefik"},
+		"another name":       {[]client.Object{traefikIngressClass("edge")}, "edge"},
+		"traefik and others": {[]client.Object{traefikIngressClass("edge"), traefikIngressClass("traefik")}, "traefik"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := append([]client.Object{releaseManifest("traefik", "headlamp"), redirectMiddleware(), nginxDashboard()},
+				tc.classes...)
+			ing := dashboard(t, traefikOn(""), objs...)
+
+			if class(ing) != tc.want {
+				t.Errorf("ingressClassName = %q, want %s", class(ing), tc.want)
+			}
+			if got := nginxAnnotations(ing); len(got) > 0 {
+				t.Errorf("nginx annotations %v left on a traefik Ingress", got)
+			}
+			if v := ing.Annotations[middlewareAnnotation]; v != "traefik-redirect-https@kubernetescrd" {
+				t.Errorf("%s = %q, want traefik-redirect-https@kubernetescrd", middlewareAnnotation, v)
+			}
+		})
+	}
+}
+
+// A new dashboard Ingress, with no IngressClass of Traefik's controller, is
+// on nginx: the class of the dashboard before Traefik.
+func TestHeadlampHook_ANewDashboardIsOnNginxWithoutTraefik(t *testing.T) {
+	ing := dashboard(t, traefikOn(""), releaseManifest("traefik", "headlamp"), redirectMiddleware())
+
+	if class(ing) != nginxClass {
+		t.Errorf("ingressClassName = %q, want nginx", class(ing))
 	}
 }
 

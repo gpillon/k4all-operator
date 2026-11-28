@@ -1,0 +1,16 @@
+# KubeVirt (kubevirt.io). The operator computes whether a VM can migrate
+# live (LiveMigratable, Hangar's clipboard hook, a node with a compatible CPU
+# and room) and writes VMNotMigratable and VMShutdown itself. A VM that
+# migrates is only worth knowing: KubeVirt's eviction webhook denies the
+# eviction on purpose and moves the VM, so that denial is no blocker.
+apiVersion: drain-rules.k4all.magesgate.com/v1
+rules:
+  - id: VMLiveMigrates
+    severity: Info
+    when: vmi.?migrates.orValue(false)
+    supersedes: [PDBNeverAllows, PDBExhausted, PDBSequential]
+    expectedDenial: Eviction triggered evacuation
+    object: vm
+    message: >-
+      'the drain migrates the VM live, to ' + vmi.migrationTargets[0] +
+      (size(vmi.migrationTargets) > 1 ? ' (' + string(size(vmi.migrationTargets) - 1) + ' more nodes fit it)' : '')
