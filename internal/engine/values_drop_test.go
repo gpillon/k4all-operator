@@ -230,3 +230,22 @@ func TestFieldManagerOf_IsTheUserAgentUpToItsFirstSlash(t *testing.T) {
 		t.Errorf("fieldManagerOf without a user agent = %q, want client-go's default %q", got, want)
 	}
 }
+
+// A value k4all sets from a ClusterConfig field of its own is named with
+// that field: the admin keeps it by setting the field (k4all-operator#52).
+func TestValuesDropError_NamesTheClusterConfigFieldOfAValue(t *testing.T) {
+	err := &ValuesDropError{
+		Release: "cilium", Revision: 5, WrittenBy: "Helm",
+		Paths:    []string{"k8sClientRateLimit.qps", "l2announcements.enabled"},
+		Settings: map[string]string{"l2announcements.enabled": "networking.cni.cilium.l2announcements"},
+	}
+
+	want := "these of its values: k8sClientRateLimit.qps, " +
+		"l2announcements.enabled (the ClusterConfig's networking.cni.cilium.l2announcements)"
+	if !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("Error() = %q, want it to end with %q", err.Error(), want)
+	}
+	if got := err.SettingsNamed(); got != 1 {
+		t.Errorf("SettingsNamed() = %d, want 1", got)
+	}
+}
