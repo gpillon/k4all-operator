@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -283,3 +284,183 @@ func TestCephCSIDriversHook_CleanupDeletesTheImageSets(t *testing.T) {
 }
 
 func rawJSON(raw string) *apiextensionsv1.JSON { return &apiextensionsv1.JSON{Raw: []byte(raw)} }
+
+// createWithStatus creates obj, then writes its status as given (the API
+// server ignores the status of a create).
+func createWithStatus(t *testing.T, c client.Client, obj client.Object) {
+	t.Helper()
+	ctx := context.Background()
+	want := obj.DeepCopyObject().(client.Object)
+	if err := c.Create(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Delete(context.Background(), obj) })
+	switch o := obj.(type) {
+	case *corev1.Node:
+		o.Status = want.(*corev1.Node).Status
+	case *corev1.Pod:
+		o.Status = want.(*corev1.Pod).Status
+	}
+	if err := c.Status().Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The operator restarts (an upgrade of its own, a new leader): a new hook
+// over the same cluster reads the memory from the image set the Drivers
+// name, so a node proven before the restart stays proven while its plugin
+// is younger than 2 minutes (it rolled), the choice and the inputs stay the
+// same, and the component is not applied again. The 10-minute hold goes on
+// from when it started, not from the restart.
+func TestCephCSIDriversHook_ARestartKeepsTheChoice(t *testing.T) {
+	c := withDriverCRD(t)
+	ctx := context.Background()
+	namespace := envtestNamespace("cephcsi-restart")
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}); err != nil {
+		t.Fatal(err)
+	}
+	spec := cephCSISpec
+	spec.Namespace = namespace
+	config := k4allv1alpha1.ClusterConfigSpec{}
+	old := amd64Node("restart-old-release", "", testNow.Add(-time.Hour), "boot-1")
+	createWithStatus(t, c, old)
+	v3 := amd64Node("restart-v3", "v3", testNow.Add(-time.Hour), "boot-2")
+	createWithStatus(t, c, v3)
+	plugin := func(name string, started time.Time) {
+		t.Helper()
+		pod := cephCSIPlugin(name, old.Name, "quay.io/cephcsi/cephcsi:v3.18.1", started)
+		pod.Namespace = namespace
+		createWithStatus(t, c, pod)
+	}
+	plugin("plugin-before", testNow.Add(-3*time.Minute))
+
+	now := testNow
+	newHook := func() *CephCSIDriversHook {
+		h := NewCephCSIDriversHook(c, logr.Discard())
+		h.now = func() time.Time { return now }
+		return h
+	}
+	apply := func(h *CephCSIDriversHook) string {
+		t.Helper()
+		inputs, err := h.ClusterInputs(ctx, spec, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, err := h.PreInstall(ctx, CephCSIDriversComponent, spec, config, map[string]interface{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyDrivers(t, c, renderDrivers(t, namespace, values))
+		if _, err := h.Sync(ctx, spec, config); err != nil {
+			t.Fatal(err)
+		}
+		return inputs
+	}
+	inputsOf := func(h *CephCSIDriversHook) (string, CephCSIImage) {
+		t.Helper()
+		inputs, err := h.ClusterInputs(ctx, spec, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		image, err := h.Image(ctx, spec, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inputs, image
+	}
+	memoryOn := func(set string) cephCSIMemory {
+		t.Helper()
+		cm := &corev1.ConfigMap{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: set}, cm); err != nil {
+			t.Fatal(err)
+		}
+		m, err := decodeCephCSIMemory(cm.Annotations[cephCSIMemoryAnnotation])
+		if err != nil {
+			t.Fatalf("memory on %s: %v", set, err)
+		}
+		return m
+	}
+
+	first := apply(newHook())
+	if m := memoryOn(testStandardSet); m.Proven[old.Name].Boot != "boot-1" || len(m.Proven) != 1 {
+		t.Fatalf("memory on %s: %+v, want %s proven in boot-1", testStandardSet, m, old.Name)
+	}
+
+	// The roll the switch started: the old node's plugin is seconds old.
+	// No kubelet in envtest: the pod goes at once, not after its grace period.
+	if err := c.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "plugin-before"}},
+		client.GracePeriodSeconds(0)); err != nil {
+		t.Fatal(err)
+	}
+	plugin("plugin-after", testNow.Add(50*time.Second))
+	now = testNow.Add(time.Minute)
+
+	restarted := newHook()
+	if inputs, image := inputsOf(restarted); inputs != first || image.Variant != standardBuild {
+		t.Fatalf("after a restart: inputs %q (%s, %s), want %q: the Drivers would be re-rendered: %s",
+			inputs, image.Variant, image.Reason, first, image.Message)
+	}
+
+	// The older build, then every node v3 again: the hold starts.
+	v3.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] = "v2"
+	if err := c.Update(ctx, v3); err != nil {
+		t.Fatal(err)
+	}
+	apply(restarted)
+	v3.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] = "v3"
+	if err := c.Update(ctx, v3); err != nil {
+		t.Fatal(err)
+	}
+	held := apply(restarted)
+	holdStart := now
+	if m := memoryOn(testOlderCPUsSet); m.StandardSince == nil || !m.StandardSince.Equal(holdStart) ||
+		m.Proven[old.Name].Boot != "boot-1" {
+		t.Fatalf("memory on %s: %+v, want the hold since %s and the proof kept", testOlderCPUsSet, m, holdStart)
+	}
+
+	now = holdStart.Add(6 * time.Minute)
+	again := newHook()
+	if inputs, image := inputsOf(again); inputs != held || image.Reason != reasonPending ||
+		!strings.Contains(image.Message, holdStart.UTC().Format(time.RFC3339)) {
+		t.Fatalf("6 minutes into the hold, after a restart: inputs %q, %s (%s): %s; want the hold kept",
+			inputs, image.Variant, image.Reason, image.Message)
+	}
+	now = holdStart.Add(10 * time.Minute)
+	if _, image := inputsOf(again); image.Variant != standardBuild {
+		t.Fatalf("10 minutes after the hold started: %s (%s), want the standard build", image.Variant, image.Reason)
+	}
+}
+
+// The memory's format: what it encodes it reads back; another version is
+// refused; at most cephCSIMemoryMaxNodes proofs, the newest.
+func TestCephCSIMemory(t *testing.T) {
+	h := NewCephCSIDriversHook(nil, logr.Discard())
+	h.standardSince = testNow
+	h.proven = map[string]cephCSIProof{}
+	for i := range cephCSIMemoryMaxNodes + 10 {
+		h.proven[fmt.Sprintf("node-%03d", i)] = cephCSIProof{Boot: "b", At: testNow.Add(time.Duration(i) * time.Second)}
+	}
+	value, err := h.memory().encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := decodeCephCSIMemory(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Proven) != cephCSIMemoryMaxNodes || !m.StandardSince.Equal(testNow) {
+		t.Errorf("read back %d proofs, hold %v", len(m.Proven), m.StandardSince)
+	}
+	if _, kept := m.Proven["node-000"]; kept {
+		t.Error("the oldest proof kept over a newer one")
+	}
+	if _, kept := m.Proven[fmt.Sprintf("node-%03d", cephCSIMemoryMaxNodes+9)]; !kept {
+		t.Error("the newest proof dropped")
+	}
+	if len(value) > 32*1024 {
+		t.Errorf("memory of %d bytes for %d nodes", len(value), cephCSIMemoryMaxNodes)
+	}
+	if _, err := decodeCephCSIMemory(`{"v":2}`); err == nil {
+		t.Error("format 2 read")
+	}
+}
