@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -328,14 +329,34 @@ func (h *RookHook) UninstallBlocked(ctx context.Context, name string) (string, e
 
 // CephCSIDriversHook keeps the Ceph CSI drivers (ceph-csi-drivers) while a
 // CephCluster exists: without them its volumes cannot be attached, and VMs
-// on ceph-rbd cannot start.
+// on ceph-rbd cannot start. It gives the drivers the cephcsi build the
+// nodes' CPUs run (cephcsi_image.go).
 type CephCSIDriversHook struct {
 	BaseHook
 	client client.Client
+	log    logr.Logger
+	// now is the clock of the image rule's timers; time.Now when nil.
+	now func() time.Time
+	// mu guards the image rule's memory: standardSince, proven, loaded and
+	// driverSet.
+	mu sync.Mutex
+	// standardSince is when the image rule started to find every amd64 node
+	// at x86-64-v3 while the drivers run the build for older CPUs: they move
+	// to the standard build 10 minutes later. Zero when not.
+	standardSince time.Time
+	// proven are the nodes the standard build ran on, by name, with the boot
+	// they ran it in (rememberProven).
+	proven map[string]cephCSIProof
+	// loaded: the memory kept on the image set was read (loadMemory). The
+	// memory is kept there, so an operator restart (an upgrade, a new
+	// leader) neither forgets a proof nor starts the hold again.
+	loaded bool
+	// driverSet is the image set the RBD Driver named at the last read.
+	driverSet string
 }
 
-func NewCephCSIDriversHook(c client.Client) *CephCSIDriversHook {
-	return &CephCSIDriversHook{client: c}
+func NewCephCSIDriversHook(c client.Client, log logr.Logger) *CephCSIDriversHook {
+	return &CephCSIDriversHook{client: c, log: log}
 }
 
 // UninstallBlocked refuses the uninstall of ceph-csi-drivers while a

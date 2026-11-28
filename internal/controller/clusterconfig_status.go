@@ -29,6 +29,7 @@ var releaseConditionTypes = []string{
 	k4allv1alpha1.ConditionPodNetworkOverlap,
 	k4allv1alpha1.ConditionKubeVirtSettings,
 	k4allv1alpha1.ConditionRookReady,
+	k4allv1alpha1.ConditionRookCSIImage,
 	k4allv1alpha1.ConditionMetadataService,
 }
 

@@ -47,6 +47,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -509,7 +510,14 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 	for _, name := range order {
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
-		hash := r.appliedHash(name, spec, config, held)
+		hash, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
+		if inputsErr != nil {
+			// The values cannot be told from the cluster now: nothing is
+			// applied, and the reconcile comes back soon.
+			log.Error(inputsErr, "reading what the component's values follow failed", "name", name)
+			stepsLeft = true
+			continue
+		}
 
 		// A static pod whose manifest the operator did not write stays left
 		// alone until the component's spec changes.
@@ -586,6 +594,20 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			"target", spec.Version)
 
 		extraValues, valuesErr := r.componentValues(ctx, name, toApply, config, held)
+		var valuesWait hooks.Waiting
+		if goerrors.As(valuesErr, &valuesWait) {
+			// The hook waits on the cluster before the component can be
+			// applied (ceph-csi-drivers: a node's CPU level): come back soon.
+			log.Info("the component's values wait", "name", name, "reason", valuesWait.Reason)
+			stepsLeft = true
+			if currentStatus.State != k4allv1alpha1.ComponentStatePending {
+				currentStatus.State = k4allv1alpha1.ComponentStatePending
+				currentStatus.LastTransitionTime = metav1.Now()
+			}
+			currentStatus.Message = valuesErr.Error()
+			rm.Status.Components[name] = currentStatus
+			continue
+		}
 		if valuesErr != nil {
 			log.Error(valuesErr, "preparing component values failed", "name", name)
 			rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
@@ -1260,6 +1282,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookReady)
 	}
+	if cond, ok := r.rookCSIImageCondition(ctx, config, rm); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookCSIImage)
+	}
 	r.setKubeVirtSettings(ctx, config)
 	if cond, ok := metadataServiceCondition(config, rm); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
@@ -1409,6 +1436,26 @@ func (r *ReleaseReconciler) appliedHash(
 	return hex.EncodeToString(sum[:])
 }
 
+// appliedHashWithInputs is appliedHash with, for a hook that is a
+// hooks.ClusterInputs, what its values follow in the cluster: a change there
+// applies the component again. An error: the inputs cannot be read now.
+func (r *ReleaseReconciler) appliedHashWithInputs(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	held hooks.HeldFeatures,
+) (string, error) {
+	hash := r.appliedHash(name, spec, config, held)
+	reader, ok := r.hookReg.Get(name).(hooks.ClusterInputs)
+	if !ok {
+		return hash, nil
+	}
+	inputs, err := reader.ClusterInputs(ctx, spec, config)
+	if err != nil || inputs == "" {
+		return hash, err
+	}
+	sum := sha256.Sum256([]byte(hash + "\n" + inputs))
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // componentValues returns the values the engine layers on top of the
 // ReleaseManifest values of one component: the PreInstall hook's values
 // first, then the ClusterConfig componentOverrides, so the user always wins.
@@ -1458,6 +1505,52 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return requests
 			},
 		), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
+			builder.WithPredicates(cephCSINodeChange)).
 		Named("release").
 		Complete(r)
+}
+
+// allReleaseManifests are the reconcile requests of every ReleaseManifest.
+func (r *ReleaseReconciler) allReleaseManifests(ctx context.Context, _ client.Object) []reconcile.Request {
+	list := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.List(ctx, list); err != nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(list.Items))
+	for _, rm := range list.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&rm)})
+	}
+	return requests
+}
+
+// cephCSINodeChange passes the Node events the cephcsi image rule follows
+// (gpillon/k4all#121): a node added or removed, its x86-64 level, its
+// architecture, its Ready condition turning. Not the status updates in
+// between, which come every few minutes per node.
+var cephCSINodeChange = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return true },
+	DeleteFunc:  func(event.DeleteEvent) bool { return true },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*corev1.Node)
+		after, okAfter := e.ObjectNew.(*corev1.Node)
+		if !okBefore || !okAfter {
+			return false
+		}
+		return before.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] != after.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] ||
+			before.Labels[corev1.LabelArchStable] != after.Labels[corev1.LabelArchStable] ||
+			readyTurn(before) != readyTurn(after)
+	},
+}
+
+// readyTurn is the status of the node's Ready condition and when it last
+// turned.
+func readyTurn(node *corev1.Node) string {
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return string(cond.Status) + " " + cond.LastTransitionTime.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
 }
