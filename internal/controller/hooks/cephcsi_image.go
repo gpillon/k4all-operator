@@ -438,6 +438,9 @@ func (h *CephCSIDriversHook) Image(
 ) (CephCSIImage, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := h.loadMemory(ctx, cephCSINamespace(spec)); err != nil {
+		return CephCSIImage{}, err
+	}
 	in, err := h.cephCSIInputs(ctx, spec, config)
 	if err != nil {
 		return CephCSIImage{}, err
@@ -477,13 +480,13 @@ func (h *CephCSIDriversHook) cephCSIInputs(
 		return in, fmt.Errorf("list the pods of %s: %w", namespace, err)
 	}
 	now := h.clock()
-	h.rememberProven(nodes.Items, provenNodes(pods.Items, now))
+	h.rememberProven(nodes.Items, provenNodes(pods.Items, now), now)
 	for _, node := range nodes.Items {
 		if arch := node.Labels[corev1.LabelArchStable]; arch != "" && arch != "amd64" {
 			continue
 		}
-		boot, proven := h.proven[node.Name]
-		in.nodes = append(in.nodes, classifyCephCSINode(node, proven && boot == node.Status.NodeInfo.BootID, now))
+		proof, proven := h.proven[node.Name]
+		in.nodes = append(in.nodes, classifyCephCSINode(node, proven && proof.Boot == node.Status.NodeInfo.BootID, now))
 	}
 
 	in.current, err = h.currentCephCSIBuild(ctx, namespace)
@@ -498,15 +501,18 @@ func (h *CephCSIDriversHook) cephCSIInputs(
 // plugin needs to prove it again (a flip to the older build, for the roll
 // the standard build itself started). A new boot may have another CPU (a VM
 // moved to another host): the node has to be proven again, and is pending
-// meanwhile. Kept in memory: an operator restart forgets it.
-func (h *CephCSIDriversHook) rememberProven(nodes []corev1.Node, provenNow map[string]bool) {
-	known := make(map[string]string, len(nodes))
+// meanwhile. A proof keeps the time it was first made in that boot. Kept on
+// the image set too (cephcsi_memory.go): an operator restart keeps it.
+func (h *CephCSIDriversHook) rememberProven(nodes []corev1.Node, provenNow map[string]bool, now time.Time) {
+	known := make(map[string]cephCSIProof, len(nodes))
 	for _, node := range nodes {
 		boot := node.Status.NodeInfo.BootID
-		if provenNow[node.Name] {
-			known[node.Name] = boot
-		} else if was, ok := h.proven[node.Name]; ok && was == boot {
+		was, ok := h.proven[node.Name]
+		switch {
+		case ok && was.Boot == boot:
 			known[node.Name] = was
+		case provenNow[node.Name]:
+			known[node.Name] = cephCSIProof{Boot: boot, At: now.UTC().Truncate(time.Second)}
 		}
 	}
 	h.proven = known
@@ -564,6 +570,7 @@ func provenNodes(pods []corev1.Pod, now time.Time) map[string]bool {
 // image set of another, or none: ceph-csi-operator's own default is a
 // standard build). Empty while there is no Driver, or not its API yet.
 func (h *CephCSIDriversHook) currentCephCSIBuild(ctx context.Context, namespace string) (string, error) {
+	h.driverSet = ""
 	driver := &unstructured.Unstructured{}
 	driver.SetAPIVersion(csiDriverAPIVersion)
 	driver.SetKind(csiDriverKind)
@@ -575,6 +582,7 @@ func (h *CephCSIDriversHook) currentCephCSIBuild(ctx context.Context, namespace 
 		return "", fmt.Errorf("get Driver %s/%s: %w", namespace, cephRBDDriver, err)
 	}
 	name, _, _ := unstructured.NestedString(driver.Object, "spec", "imageSet", "name")
+	h.driverSet = name
 	if strings.HasPrefix(name, cephCSIImageSetPrefix) && strings.HasSuffix(name, olderCPUsTagSuffix) {
 		return k4allv1alpha1.RookCSIImageOlderCPUs, nil
 	}
@@ -704,7 +712,7 @@ func (h *CephCSIDriversHook) PreInstall(
 	if image.Variant == "" {
 		return values, nil
 	}
-	if err := h.applyImageSet(ctx, cephCSINamespace(spec), image); err != nil {
+	if err := h.applyImageSet(ctx, cephCSINamespace(spec), image.ImageSet, image.Image); err != nil {
 		return nil, err
 	}
 	for _, driver := range []string{"rbd", "cephfs"} {
@@ -714,36 +722,49 @@ func (h *CephCSIDriversHook) PreInstall(
 	return values, nil
 }
 
-// applyImageSet writes the image-set ConfigMap of image, as k4all-operator.
-func (h *CephCSIDriversHook) applyImageSet(ctx context.Context, namespace string, image CephCSIImage) error {
+// applyImageSet writes the image-set ConfigMap name, for the plugin image,
+// with the image rule's memory, as k4all-operator. Unchanged, it writes
+// nothing.
+func (h *CephCSIDriversHook) applyImageSet(ctx context.Context, namespace, name, image string) error {
+	h.mu.Lock()
+	memory, err := h.memory().encode()
+	h.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	set := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]interface{}{
-			"name":      image.ImageSet,
-			"namespace": namespace,
+			"name":        name,
+			"namespace":   namespace,
+			"annotations": map[string]interface{}{cephCSIMemoryAnnotation: memory},
 			"labels": map[string]interface{}{
 				"app.kubernetes.io/managed-by": "k4all-operator",
 				cephCSIImageSetLabel:           "true",
 			},
 		},
-		"data": map[string]interface{}{cephCSIPluginKey: image.Image},
+		"data": map[string]interface{}{cephCSIPluginKey: image},
 	}}
 	if err := h.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(set),
 		client.FieldOwner(ownedFieldManager), client.ForceOwnership); err != nil {
-		return fmt.Errorf("apply the image set %s/%s: %w", namespace, image.ImageSet, err)
+		return fmt.Errorf("apply the image set %s/%s: %w", namespace, name, err)
 	}
 	return nil
 }
 
-// Sync deletes the image sets of k4all that no Driver names any more, but
-// the one of the build chosen now, and comes back while a timer of the rule
-// runs (a pending node, the 10-minute hold).
+// Sync keeps the image rule's memory on the image set the RBD Driver names
+// (saveMemory), deletes the image sets of k4all that no Driver names any
+// more, but the one of the build chosen now, and comes back while a timer of
+// the rule runs (a pending node, the 10-minute hold).
 func (h *CephCSIDriversHook) Sync(
 	ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 ) (time.Duration, error) {
 	image, err := h.Image(ctx, spec, config)
 	if err != nil {
+		return cephCSIRecheck, err
+	}
+	if err := h.saveMemory(ctx, cephCSINamespace(spec)); err != nil {
 		return cephCSIRecheck, err
 	}
 	return image.RecheckAfter, h.deleteStaleImageSets(ctx, cephCSINamespace(spec), image.ImageSet)

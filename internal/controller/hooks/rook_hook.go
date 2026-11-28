@@ -455,16 +455,22 @@ type CephCSIDriversHook struct {
 	log    logr.Logger
 	// now is the clock of the image rule's timers; time.Now when nil.
 	now func() time.Time
-	// mu guards standardSince and proven.
+	// mu guards the image rule's memory: standardSince, proven, loaded and
+	// driverSet.
 	mu sync.Mutex
 	// standardSince is when the image rule started to find every amd64 node
 	// at x86-64-v3 while the drivers run the build for older CPUs: they move
-	// to the standard build 10 minutes later. Zero when not. Kept in memory:
-	// an operator restart starts the 10 minutes again.
+	// to the standard build 10 minutes later. Zero when not.
 	standardSince time.Time
 	// proven are the nodes the standard build ran on, by name, with the boot
-	// ID they ran it in (rememberProven).
-	proven map[string]string
+	// they ran it in (rememberProven).
+	proven map[string]cephCSIProof
+	// loaded: the memory kept on the image set was read (loadMemory). The
+	// memory is kept there, so an operator restart (an upgrade, a new
+	// leader) neither forgets a proof nor starts the hold again.
+	loaded bool
+	// driverSet is the image set the RBD Driver named at the last read.
+	driverSet string
 }
 
 func NewCephCSIDriversHook(c client.Client, log logr.Logger) *CephCSIDriversHook {
