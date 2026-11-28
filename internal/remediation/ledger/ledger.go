@@ -111,6 +111,8 @@ type record struct {
 	fresh, restoring bool
 	// Its node is done with its hop and it waits for restoreWhen.
 	owed bool
+	// was is the record as this Decide read it.
+	was k4allv1alpha1.RemediationRecordStatus
 }
 
 // applyState is where the record a finding's answer needs stands.
@@ -129,7 +131,7 @@ const (
 func New(in Input) *Ledger {
 	l := &Ledger{in: in, byID: map[string]*record{}}
 	for _, o := range in.Records {
-		r := &record{Observed: o}
+		r := &record{Observed: o, was: o.RemediationRecordStatus}
 		l.list = append(l.list, r)
 		l.byID[o.ID] = r
 	}
@@ -358,11 +360,17 @@ func (l *Ledger) Owed() []Owed {
 // Status is the records as the status lists them, in the order they were
 // applied. ended: the operation is over (Succeeded, stopped, rolled out):
 // the records done go (Restored, Superseded, a failed apply no longer on
-// its target).
+// its target), but only once a status has shown them so: a record that
+// ends in this Decide stays with its final phase until the next one, so
+// that its Event is recorded (the controller announces what changed
+// between two statuses).
 func (l *Ledger) Status(ended bool) []k4allv1alpha1.RemediationRecordStatus {
 	var out []k4allv1alpha1.RemediationRecordStatus
+	over := func(rec k4allv1alpha1.RemediationRecordStatus, onTarget bool) bool {
+		return remediation.Done(rec.Phase) || (remediation.FailedApply(rec) && !onTarget)
+	}
 	for _, r := range l.list {
-		if ended && (remediation.Done(r.Phase) || (remediation.FailedApply(r.RemediationRecordStatus) && !r.OnTarget)) {
+		if ended && over(r.RemediationRecordStatus, r.OnTarget) && over(r.was, r.OnTarget) && r.was.Phase == r.Phase {
 			continue
 		}
 		out = append(out, r.RemediationRecordStatus)

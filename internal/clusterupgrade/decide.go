@@ -194,7 +194,11 @@ func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1al
 		return nil, ""
 	}
 	if in.RolloutBusy != "" {
-		status.Message = hop + ": waiting for the node-settings rollout to put back what it changed (" + in.RolloutBusy + ")"
+		msg := rolloutBusyMessage(in.RolloutBusy)
+		if i := nextPending(*status); i >= 0 {
+			status.Nodes[i].Message = cut(msg)
+		}
+		status.Message = hop + ": " + msg
 		return nil, ""
 	}
 	// A restore that failed stops the upgrade: nothing new is applied, no
@@ -209,6 +213,14 @@ func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1al
 		return nil, ""
 	}
 	return cordonNext(in, status, hop), ""
+}
+
+// rolloutBusyMessage says why the next node waits for the node-settings
+// rollout, whose records still on their targets are busy ("<remediation> on
+// <target> for <node>"), and what to do.
+func rolloutBusyMessage(busy string) string {
+	return "waiting for the node-settings rollout to put back what it changed (" + busy + "): it does once that node " +
+		"has its settings; if its restore failed (NodeSettingsRollout RestoreFailed), fix the cause and it tries again"
 }
 
 // The phrases drain.BlockedMessage starts with.

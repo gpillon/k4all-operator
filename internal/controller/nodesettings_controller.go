@@ -154,7 +154,9 @@ func (r *NodeSettingsReconciler) readinessAndRecords(ctx context.Context, d drai
 	}
 	in.Records = records
 	if busy := othersBusy(upgrade); busy != "" && in.UpgradeBusy == "" {
-		in.UpgradeBusy = "it has changes to put back (" + busy + ")"
+		in.UpgradeBusy = "it has changes to put back (" + busy + "): it does once that node is done with its hop; " +
+			"if its restore failed (ClusterUpgrade RestoreFailed), fix the cause, then annotate the ClusterUpgrade with " +
+			k4allv1alpha1.ClusterUpgradeRetryAnnotation
 	}
 	plan := nodesettings.PlanReadiness(*in)
 	check, err := r.readinessCheck(ctx, d, *in, plan, m.needFacts(in.Records))

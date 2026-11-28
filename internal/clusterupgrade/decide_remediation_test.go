@@ -406,7 +406,8 @@ func TestRemediation_PauseAndStopRestoreANodeNotYetCordoned(t *testing.T) {
 	w.expectKinds(ApplyRemediation)
 
 	// Stopped (targetRelease emptied): put back at once, and dropped once
-	// done, the upgrade being over.
+	// done, the upgrade being over: the status that ends it shows it
+	// Restored (its Event), the next one drops it.
 	w = withApplied(t)
 	w.in.Spec.TargetRelease = ""
 	w.decide()
@@ -415,6 +416,10 @@ func TestRemediation_PauseAndStopRestoreANodeNotYetCordoned(t *testing.T) {
 		t.Errorf("upgrade %s %q, want Progressing while k4all puts things back", w.status.Phase, w.status.Message)
 	}
 	w.restored = true
+	w.decide()
+	if r := w.windowRecord(); r == nil || r.Phase != k4allv1alpha1.RemediationRestored || w.status.Phase != k4allv1alpha1.ClusterUpgradeIdle {
+		t.Errorf("records %+v, phase %s: want it Restored as the upgrade ends", w.status.Remediations, w.status.Phase)
+	}
 	w.decide()
 	if len(w.status.Remediations) != 0 || w.status.Phase != k4allv1alpha1.ClusterUpgradeIdle {
 		t.Errorf("records %+v, phase %s: want none once the upgrade ended", w.status.Remediations, w.status.Phase)
@@ -713,10 +718,38 @@ func TestRemediation_WaitsForTheRolloutsRecords(t *testing.T) {
 	w.in.RolloutBusy = "pdb-scale-up on Deployment shop/api for w-0"
 	w.decide()
 	w.expectKinds()
-	if !strings.Contains(w.status.Message, "waiting for the node-settings rollout to put back what it changed (pdb-scale-up on Deployment shop/api for w-0)") {
-		t.Errorf("message %q", w.status.Message)
+	for _, msg := range []string{w.status.Message, w.cp0().Message} {
+		if !strings.Contains(msg, "waiting for the node-settings rollout to put back what it changed (pdb-scale-up on Deployment shop/api for w-0)") ||
+			!strings.Contains(msg, "if its restore failed (NodeSettingsRollout RestoreFailed), fix the cause and it tries again") {
+			t.Errorf("message %q: the record that holds the node, and what to do", msg)
+		}
 	}
 	w.in.RolloutBusy = ""
 	w.decide()
 	w.expectKinds(Cordon)
+}
+
+// The last record put back as the upgrade ends keeps its final phase in the
+// status that ends it, so that its RemediationRestored Event is recorded;
+// the next Decide drops it.
+func TestRemediation_TheLastRestoreShowsBeforeTheRecordGoes(t *testing.T) {
+	at := metav1.NewTime(now.Add(-time.Hour))
+	rec := k4allv1alpha1.RemediationRecordStatus{ID: remediation.ID(window, pgCluster, opNode, lastRelease), Remediation: window,
+		Target: pgCluster, Node: opNode, Hop: lastRelease, By: k4allv1alpha1.RemediationByApproval,
+		Phase: k4allv1alpha1.RemediationRestoring, AppliedAt: &at}
+	in := Input{Spec: target(lastRelease), Nodes: threeNodes(lastRelease), Graph: graph(t), Now: now, Catalog: catalog(t),
+		Records: []remediation.Observed{{RemediationRecordStatus: rec, Restored: true, RestoreStarted: now.Add(-time.Minute)}}}
+	status, _ := Decide(in)
+	if status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded {
+		t.Fatalf("phase %s (%s)", status.Phase, status.Message)
+	}
+	if len(status.Remediations) != 1 || status.Remediations[0].Phase != k4allv1alpha1.RemediationRestored {
+		t.Fatalf("records %+v: the last one put back shows Restored once", status.Remediations)
+	}
+
+	in.Previous = status
+	in.Records = []remediation.Observed{{RemediationRecordStatus: status.Remediations[0]}}
+	if status, _ = Decide(in); len(status.Remediations) != 0 {
+		t.Errorf("records %+v: a record done goes once the upgrade has ended", status.Remediations)
+	}
 }

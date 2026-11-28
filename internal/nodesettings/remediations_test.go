@@ -490,12 +490,19 @@ func TestRollout_RestoringAfterTheLastNode(t *testing.T) {
 	expectKinds(t, r.Actions, "RestoreRemediation cp-0")
 	expectRollout(t, r, k4allv1alpha1.NodeRolloutRolling, ReasonRestoring)
 
+	// Back: rolled out. The record shows Restored in the status that ends
+	// the rollout, so that its RemediationRestored Event is recorded; the
+	// next Decide drops it.
 	rec.Phase = k4allv1alpha1.RemediationRestoring
 	in.Records = []remediation.Observed{{RemediationRecordStatus: rec, Restored: true}}
 	r = Decide(in)
 	expectKinds(t, r.Actions)
 	expectRollout(t, r, k4allv1alpha1.NodeRolloutIdle, "RolledOut")
-	if len(r.Status.Remediations) != 0 {
+	if len(r.Status.Remediations) != 1 || r.Status.Remediations[0].Phase != k4allv1alpha1.RemediationRestored {
+		t.Fatalf("records %+v: the last one put back shows Restored once", r.Status.Remediations)
+	}
+	in.Records = []remediation.Observed{{RemediationRecordStatus: r.Status.Remediations[0]}}
+	if r = Decide(in); len(r.Status.Remediations) != 0 {
 		t.Errorf("records %+v once rolled out", r.Status.Remediations)
 	}
 }
