@@ -209,7 +209,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
 	}
 	if r.hookReg == nil {
-		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig))
+		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
+			hooks.WithEventRecorder(r.Recorder))
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -608,6 +609,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		st, err := r.engine.ReconcileComponent(ctx, name, toApply, extraValues, opts...)
 		var dropped *engine.ValuesDropError
 		if goerrors.As(err, &dropped) {
+			nameSettings(dropped, r.hookReg.Get(name))
 			// Nothing was applied: the release runs as it was, until a
 			// person carries its values or accepts the drop.
 			log.Info("not taking over a helm release written by another manager", "name", name,
@@ -858,10 +860,35 @@ func refusedTakeover(prev k4allv1alpha1.ComponentStatus, name string, dropped *e
 		st.State = k4allv1alpha1.ComponentStateFailed
 		st.LastTransitionTime = metav1.Now()
 	}
-	st.Message = fmt.Sprintf("%s%s (to keep them, carry them in the ClusterConfig's componentOverrides.%s values; "+
-		"to drop them, annotate the ReleaseManifest with %s: %s=%d)",
-		valuesDropRefusedPrefix, dropped.Error(), name, AllowValuesDropAnnotation, name, dropped.Revision)
+	keep := fmt.Sprintf("carry them in the ClusterConfig's componentOverrides.%s values", name)
+	switch named := dropped.SettingsNamed(); {
+	case named > 0 && named == len(dropped.Paths):
+		keep = "set the ClusterConfig's fields named"
+	case named > 0:
+		keep = fmt.Sprintf("set the ClusterConfig's fields named, and carry the others in its "+
+			"componentOverrides.%s values", name)
+	}
+	st.Message = fmt.Sprintf("%s%s (to keep them, %s; to drop them, annotate the ReleaseManifest with %s: %s=%d)",
+		valuesDropRefusedPrefix, dropped.Error(), keep, AllowValuesDropAnnotation, name, dropped.Revision)
 	return st
+}
+
+// nameSettings fills dropped.Settings from hook, when it is a
+// hooks.ValuesSettings: the ClusterConfig field k4all sets each dropped
+// value from, if any.
+func nameSettings(dropped *engine.ValuesDropError, hook hooks.Hook) {
+	namer, ok := hook.(hooks.ValuesSettings)
+	if !ok {
+		return
+	}
+	for _, path := range dropped.Paths {
+		if field := namer.ValuesSetting(path); field != "" {
+			if dropped.Settings == nil {
+				dropped.Settings = map[string]string{}
+			}
+			dropped.Settings[path] = field
+		}
+	}
 }
 
 // valuesDropAllowed tells whether the AllowValuesDropAnnotation value has the
