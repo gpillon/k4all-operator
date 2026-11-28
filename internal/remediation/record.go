@@ -5,7 +5,8 @@
 // annotation k4all.magesgate.com/remediations, the label
 // k4all.magesgate.com/remediated), so a new leader, a restarted operator or a
 // recreated ClusterUpgrade finishes what an earlier one started.
-// clusterupgrade.Decide decides; this package reads and writes the targets.
+// internal/remediation/ledger decides, for the ClusterUpgrade and the
+// node-settings rollout; this package reads and writes the targets.
 package remediation
 
 import (
@@ -100,9 +101,8 @@ type Observed struct {
 // that says the change is on (Applying, Applied, Failed), else Applying, so
 // that its conditions are looked at again. The rest of the previous status
 // stays, not on its target. A record without by reads as approval when an
-// Apply approval of the upgrade answers it, else as auto.
-func Rebuild(previous []k4allv1alpha1.RemediationRecordStatus, found []Found,
-	approvals []k4allv1alpha1.RemediationApproval, release string) []Observed {
+// Apply approval of the operation answers it, else as auto.
+func Rebuild(previous []k4allv1alpha1.RemediationRecordStatus, found []Found, approvals []Approval) []Observed {
 	prev := map[string]k4allv1alpha1.RemediationRecordStatus{}
 	for _, r := range previous {
 		prev[r.ID] = r
@@ -127,7 +127,7 @@ func Rebuild(previous []k4allv1alpha1.RemediationRecordStatus, found []Found,
 		case rec.By != "":
 			st.By = rec.By
 		case !had || st.By == "":
-			st.By = TriggerOf(st, approvals, release)
+			st.By = TriggerOf(st, approvals)
 		}
 		if st.Message == "" || !had {
 			st.Message = "set " + Describe(rec.Set)
@@ -153,16 +153,67 @@ func Rebuild(previous []k4allv1alpha1.RemediationRecordStatus, found []Found,
 }
 
 // TriggerOf is what applied a record that does not say: approval when an
-// Apply approval of the upgrade (release) answers its remediation, target
-// and node, else auto.
-func TriggerOf(r k4allv1alpha1.RemediationRecordStatus, approvals []k4allv1alpha1.RemediationApproval, release string) k4allv1alpha1.RemediationTrigger {
+// Apply approval of the operation answers its remediation, target and
+// node, else auto.
+func TriggerOf(r k4allv1alpha1.RemediationRecordStatus, approvals []Approval) k4allv1alpha1.RemediationTrigger {
 	for _, a := range approvals {
-		if a.Release == release && release != "" && a.Remediation == r.Remediation && a.Target == r.Target &&
-			(a.Node == "" || a.Node == r.Node) && a.EffectiveDecision() == k4allv1alpha1.ApprovalApply {
+		if a.Remediation == r.Remediation && a.Target == r.Target && (a.Node == "" || a.Node == r.Node) &&
+			a.Decision == k4allv1alpha1.ApprovalApply {
 			return k4allv1alpha1.RemediationByApproval
 		}
 	}
 	return k4allv1alpha1.RemediationByAuto
+}
+
+// Approval is a person's answer to one remediation of one object, for the
+// operation that reads it: a ClusterUpgrade's approval of its
+// targetRelease (UpgradeApprovals), the node-settings rollout's of its
+// settings hash (RolloutApprovals). An approval given for another release
+// or hash is not one: approvals never carry over.
+type Approval struct {
+	Remediation string
+	Target      k4allv1alpha1.ObjectRef
+	// Only for this node's drain; empty: every node of the operation.
+	Node string
+	// Apply or Accept, Apply when the approval leaves it out.
+	Decision k4allv1alpha1.ApprovalDecision
+}
+
+// UpgradeApprovals are the approvals of a ClusterUpgrade whose
+// targetRelease is release: none when it has none.
+func UpgradeApprovals(approvals []k4allv1alpha1.RemediationApproval, release string) []Approval {
+	var out []Approval
+	for _, a := range approvals {
+		if release != "" && a.Release == release {
+			out = append(out, Approval{Remediation: a.Remediation, Target: a.Target, Node: a.Node, Decision: a.EffectiveDecision()})
+		}
+	}
+	return out
+}
+
+// RolloutApprovals are the approvals of the node-settings rollout of the
+// settings hash (status.nodes.settingsHash): none when it is empty.
+func RolloutApprovals(approvals []k4allv1alpha1.NodeRolloutApproval, hash string) []Approval {
+	var out []Approval
+	for _, a := range approvals {
+		if hash != "" && a.SettingsHash == hash {
+			out = append(out, Approval{Remediation: a.Remediation, Target: a.Target, Node: a.Node, Decision: a.EffectiveDecision()})
+		}
+	}
+	return out
+}
+
+// RolloutHop is the hop of the node-settings rollout's records for the
+// settings hash.
+func RolloutHop(hash string) string { return RolloutHopPrefix + hash }
+
+// RolloutHash is the settings hash of a rollout hop; "" for a
+// ClusterUpgrade's.
+func RolloutHash(hop string) string {
+	if UpgradeHop(hop) {
+		return ""
+	}
+	return strings.TrimPrefix(hop, RolloutHopPrefix)
 }
 
 // Describe says what part sets, leaf by leaf: "spec.enablePDB=false,

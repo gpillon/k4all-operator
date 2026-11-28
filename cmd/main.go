@@ -209,6 +209,7 @@ func main() {
 		APIReader: mgr.GetAPIReader(),
 		Self:      self,
 		Lock:      nodeLock,
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NodeSettings")
 		os.Exit(1)

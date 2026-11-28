@@ -111,7 +111,7 @@ func (c *checker) node(name string) NodeResult {
 	found = append(found, c.budgetFindings(budgets, name)...)
 	drained := c.drain(name, moving, plans, &res)
 	found = append(found, drained...)
-	if len(stays) > 0 {
+	if len(stays) > 0 && !c.o.NoReboot {
 		for _, k := range stays {
 			found = append(found, Finding{Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingInfo,
 				Kind: KindStopsAtReboot, Object: podKey(c.st.byKey[k].pod).ref(),

@@ -2,15 +2,12 @@ package controller
 
 import (
 	"context"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -79,37 +76,5 @@ func TestClusterUpgrade_DrainDoesNotEvictABarePod(t *testing.T) {
 	}
 	if msg := got.Status.Nodes[0].Message; !strings.Contains(msg, "not evicted, they declare no controller: default/debug-x") {
 		t.Errorf("cu-cp message = %q, want debug-x named", msg)
-	}
-}
-
-func TestFindBarePods(t *testing.T) {
-	self := types.NamespacedName{Namespace: "db", Name: "operator"}
-	controller := metav1.OwnerReference{Kind: "ReplicaSet", Name: "rs", Controller: ptrTo(true)}
-	pods := []corev1.Pod{
-		testPod("bare-1", "n1", nil),
-		testPod("bare-pending", "n1", nil, func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }),
-		testPod("owner-not-controller", "n1", nil, func(p *corev1.Pod) {
-			p.OwnerReferences = []metav1.OwnerReference{{Kind: "ConfigMap", Name: "cm"}}
-		}),
-		testPod("bare-2", "n2", nil),
-		testPod("managed", "n1", nil, func(p *corev1.Pod) { p.OwnerReferences = []metav1.OwnerReference{controller} }),
-		testPod("daemonset", "n1", nil, func(p *corev1.Pod) {
-			p.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds"}}
-		}),
-		testPod("mirror", "n1", nil, func(p *corev1.Pod) {
-			p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
-		}),
-		testPod("done", "n1", nil, func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }),
-		testPod("failed", "n1", nil, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }),
-		testPod("terminating", "n1", nil, func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: time.Now()} }),
-		testPod("operator", "n1", nil),
-		testPod("unscheduled", "", nil),
-	}
-	want := map[string][]string{
-		"n1": {"db/bare-1", "db/bare-pending", "db/owner-not-controller"},
-		"n2": {"db/bare-2"},
-	}
-	if got := findBarePods(pods, self); !reflect.DeepEqual(got, want) {
-		t.Errorf("findBarePods = %v, want %v", got, want)
 	}
 }

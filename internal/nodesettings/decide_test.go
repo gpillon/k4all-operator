@@ -9,6 +9,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/readiness"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -465,7 +466,7 @@ func TestDecide_SettingsChangedDuringTheDrain(t *testing.T) {
 
 func TestDecide_DoesNotCordonANodeItCouldNeverDrain(t *testing.T) {
 	in := input(hugepagesSpec(4), cluster()...)
-	in.Blockers = map[string][]drain.Blocker{w0: {{PDB: "db/pg-primary", Pod: "db/pg-1"}}}
+	in.Readiness = checked(map[string][]readiness.Finding{w0: {neverAllows("db", "pg-primary", "db/pg-1")}})
 	r := Decide(in)
 	expectKinds(t, r.Actions)
 	expectRollout(t, r, k4allv1alpha1.NodeRolloutBlocked, "DrainBlocked")
@@ -479,7 +480,7 @@ func TestDecide_DoesNotCordonANodeItCouldNeverDrain(t *testing.T) {
 // a kubelet restart needs no drain, so it starts.
 func TestDecide_DoesNotCordonANodeThatRunsABarePod(t *testing.T) {
 	in := input(hugepagesSpec(4), cluster()...)
-	in.BarePods = map[string][]string{w0: {"default/debug-x"}}
+	in.Readiness = checked(map[string][]readiness.Finding{w0: {barePod("default", "debug-x")}})
 	r := Decide(in)
 	expectKinds(t, r.Actions)
 	expectRollout(t, r, k4allv1alpha1.NodeRolloutBlocked, "DrainBlocked")
@@ -488,7 +489,7 @@ func TestDecide_DoesNotCordonANodeThatRunsABarePod(t *testing.T) {
 	}
 
 	in = input(maxPodsSpec(200), cluster()...)
-	in.BarePods = map[string][]string{w0: {"default/debug-x"}}
+	in.Readiness = checked(map[string][]readiness.Finding{w0: {barePod("default", "debug-x")}})
 	expectKinds(t, Decide(in).Actions, "WriteConfig ", "Start w-0", "SetTarget w-0")
 }
 
