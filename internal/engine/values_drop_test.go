@@ -209,9 +209,9 @@ func TestCheckTakeover_AnUnreadableWriterIsAnError(t *testing.T) {
 func TestCreator_IsTheManagerThatOwnsTheType(t *testing.T) {
 	entries := []metav1.ManagedFieldsEntry{
 		{Manager: "manager", Operation: metav1.ManagedFieldsOperationUpdate,
-			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{"f:release":{}},"f:metadata":{"f:labels":{"f:status":{}}}}`)}},
+			FieldsV1: metav1.NewFieldsV1(`{"f:data":{"f:release":{}},"f:metadata":{"f:labels":{"f:status":{}}}}`)},
 		{Manager: helmCLI, Operation: metav1.ManagedFieldsOperationUpdate,
-			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{".":{}},"f:metadata":{"f:labels":{"f:name":{}}},"f:type":{}}`)}},
+			FieldsV1: metav1.NewFieldsV1(`{"f:data":{".":{}},"f:metadata":{"f:labels":{"f:name":{}}},"f:type":{}}`)},
 	}
 	if got := creator(entries); got != helmCLI {
 		t.Errorf("creator = %q, want Helm: it created the Secret, the operator only marked it", got)

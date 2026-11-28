@@ -438,7 +438,7 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(cu.Status.Phase).To(Equal(k4allv1alpha1.ClusterUpgradeIdle))
 			g.Expect(cu.Status.CurrentRelease).To(Equal(startRelease))
-			var available []string
+			available := make([]string, 0, len(cu.Status.AvailableReleases))
 			for _, r := range cu.Status.AvailableReleases {
 				available = append(available, r.Version)
 			}
@@ -466,7 +466,8 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 		agent.mu.Lock()
 		hops := append([]hopRecord(nil), agent.hops...)
 		agent.mu.Unlock()
-		var got, want []string
+		got := make([]string, 0, len(hops))
+		want := make([]string, 0, 2*len(order))
 		for _, h := range hops {
 			got = append(got, h.release+" "+h.node)
 		}
@@ -508,7 +509,7 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 
 		cu, err := clusterUpgrade()
 		Expect(err).NotTo(HaveOccurred())
-		var path []string
+		path := make([]string, 0, len(cu.Status.Path))
 		for _, h := range cu.Status.Path {
 			Expect(h.StartedAt).NotTo(BeNil(), "hop %s has no startedAt", h.Release)
 			Expect(h.CompletedAt).NotTo(BeNil(), "hop %s has no completedAt", h.Release)

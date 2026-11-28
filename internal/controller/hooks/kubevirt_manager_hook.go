@@ -67,11 +67,12 @@ func (h *KubevirtManagerHook) Remove(ctx context.Context, _ k4allv1alpha1.Compon
 	if ns == "" {
 		ns = kubevirtManagerNamespace
 	}
-	own := []client.Object{
+	own := make([]client.Object, 0, 3+2*len(kubevirtManagerRoles))
+	own = append(own,
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
-	}
+	)
 	for _, name := range kubevirtManagerRoles {
 		own = append(own,
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}},

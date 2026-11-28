@@ -55,11 +55,11 @@ func admit(t *testing.T, policy, binding *unstructured.Unstructured, obj runtime
 		return obj, false
 	}
 
-	compiler, err := plugincel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion(), true))
+	compiler, err := plugincel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := plugincel.OptionalVariableDeclarations{StrictCost: true, HasAuthorizer: true}
+	opts := plugincel.OptionalVariableDeclarations{HasAuthorizer: true}
 	vars := make([]plugincel.NamedExpressionAccessor, len(spec.Variables))
 	for i, v := range spec.Variables {
 		vars[i] = &mutating.Variable{Name: v.Name, Expression: v.Expression}
@@ -90,7 +90,7 @@ func admit(t *testing.T, policy, binding *unstructured.Unstructured, obj runtime
 		patchers = append(patchers, patch.NewJSONPatcher(eval))
 	}
 
-	ctx := compiler.CompositionEnv.CreateContext(context.Background())
+	ctx := compiler.CreateContext(context.Background())
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -101,7 +101,8 @@ func admit(t *testing.T, policy, binding *unstructured.Unstructured, obj runtime
 	}
 	attrs := admission.NewAttributesRecord(obj, nil, gvk, ns.Name, accessor.GetName(), gvr, "",
 		admission.Create, &metav1.CreateOptions{}, false, nil)
-	versioned := &admission.VersionedAttributes{Attributes: attrs, VersionedKind: gvk, VersionedObject: obj}
+	versioned := &admission.VersionedAttributes{Attributes: attrs, VersionedKind: gvk,
+		VersionedObject: admission.NewLazyObject(obj)}
 	match := matcher.Match(ctx, versioned, nil, nil)
 	if match.Error != nil {
 		t.Fatalf("policy %s: match conditions: %v", policy.GetName(), match.Error)
@@ -119,9 +120,9 @@ func admit(t *testing.T, policy, binding *unstructured.Unstructured, obj runtime
 		if err != nil {
 			t.Fatalf("policy %s: mutation: %v", policy.GetName(), err)
 		}
-		versioned.VersionedObject = out
+		versioned.UpdateObject(out)
 	}
-	return versioned.VersionedObject, true
+	return versioned.VersionedObject.Object(), true
 }
 
 func fromUnstructured(t *testing.T, in, out any) {

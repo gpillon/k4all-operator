@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -16,7 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,13 +47,19 @@ const (
 	metadataRetry = time.Minute
 	// psaEnforce is PodSecurity's enforced level of a namespace.
 	psaEnforce = "pod-security.kubernetes.io/enforce"
+	// metadataEventAction is the action of the metadata controller's
+	// Events: serving a VM its metadata.
+	metadataEventAction = "ServeMetadata"
+	// eventNoteLimit is the most bytes the API server takes in an Event's
+	// note (events.k8s.io/v1); it refuses a longer one.
+	eventNoteLimit = 1024
 )
 
 // What the metadata controller needs (MetadataReconciler).
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;delete
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch
 
@@ -64,8 +71,9 @@ const (
 // What it needs, cluster-wide: VirtualMachines get/list/watch;
 // Namespaces get/list/watch (PodSecurity labels); Secrets get, create,
 // update, delete and no list or watch: a VM's Secrets are read one by one
-// when it is reconciled, never cached; Events create/patch. It writes only
-// Secrets named k4all-md-<vm> that it made (labels, type), never another.
+// when it is reconciled, never cached; Events (events.k8s.io) create/patch.
+// It writes only Secrets named k4all-md-<vm> that it made (labels, type),
+// never another.
 type MetadataReconciler struct {
 	// Client writes the Secrets.
 	Client client.Client
@@ -73,8 +81,9 @@ type MetadataReconciler struct {
 	Reader client.Reader
 	// APIReader reads Secrets, uncached.
 	APIReader client.Reader
-	Recorder  record.EventRecorder
-	Log       logr.Logger
+	// Recorder writes the VMs' Warning Events (events.k8s.io/v1).
+	Recorder events.EventRecorder
+	Log      logr.Logger
 	// Settings are the metadata settings; nil reads the ClusterConfig.
 	Settings func(ctx context.Context) (hooks.MetadataSettings, error)
 	// APIPollInterval is how often the controller asks whether KubeVirt
@@ -405,6 +414,19 @@ func (r *MetadataReconciler) dropSecret(ctx context.Context, vm *unstructured.Un
 	return nil
 }
 
+// eventNote is message cut to what the API server takes as a note, on a
+// rune boundary, with "..." where it was cut.
+func eventNote(message string) string {
+	if len(message) <= eventNoteLimit {
+		return message
+	}
+	cut := eventNoteLimit - len("...")
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut] + "..."
+}
+
 // warn puts on the VM a Warning Event for each of warnings (reason ->
 // message) it was not told yet, or told otherwise; what is no longer in
 // warnings is forgotten, to be said again if it comes back.
@@ -417,7 +439,7 @@ func (r *MetadataReconciler) warn(vm *unstructured.Unstructured, warnings map[st
 	told := r.said[vm.GetUID()]
 	for reason, message := range warnings {
 		if told[reason] != message && r.Recorder != nil {
-			r.Recorder.Event(vm, corev1.EventTypeWarning, reason, message)
+			r.Recorder.Eventf(vm, nil, corev1.EventTypeWarning, reason, metadataEventAction, "%s", eventNote(message))
 		}
 	}
 	if len(warnings) == 0 {

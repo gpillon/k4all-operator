@@ -194,7 +194,7 @@ func creator(entries []metav1.ManagedFieldsEntry) string {
 			continue
 		}
 		var fields map[string]interface{}
-		if err := json.Unmarshal(e.FieldsV1.Raw, &fields); err != nil {
+		if err := json.Unmarshal(e.FieldsV1.GetRawBytes(), &fields); err != nil {
 			continue
 		}
 		if _, ok := fields["f:type"]; ok {

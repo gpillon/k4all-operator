@@ -240,7 +240,7 @@ func ownedFields(t *testing.T, obj client.Object, manager string) []string {
 			continue
 		}
 		set := map[string]interface{}{}
-		if err := json.Unmarshal(e.FieldsV1.Raw, &set); err != nil {
+		if err := json.Unmarshal(e.FieldsV1.GetRawBytes(), &set); err != nil {
 			t.Fatal(err)
 		}
 		walk("", set)

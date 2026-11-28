@@ -195,7 +195,7 @@ func main() {
 		Client:    mgr.GetClient(),
 		Reader:    mgr.GetCache(),
 		APIReader: mgr.GetAPIReader(),
-		Recorder:  mgr.GetEventRecorderFor("k4all-operator"),
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 		Log:       ctrl.Log.WithName("controllers").WithName("Metadata"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Metadata")

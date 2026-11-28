@@ -58,7 +58,8 @@ func (h *MetadataHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpe
 		return 0, err
 	}
 	for _, obj := range objs {
-		err := h.client.Patch(ctx, obj, client.Apply, client.FieldOwner(metadataFieldManager), client.ForceOwnership)
+		err := h.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj),
+			client.FieldOwner(metadataFieldManager), client.ForceOwnership)
 		if meta.IsNoMatchError(err) {
 			return 0, fmt.Errorf("the API server does not serve %s %s: the metadata service needs Kubernetes 1.36 or later",
 				admissionAPIVersion, obj.GetKind())

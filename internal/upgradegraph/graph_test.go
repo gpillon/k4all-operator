@@ -54,7 +54,7 @@ func plan(t *testing.T, g *Graph, current, target string) []string {
 	if err != nil {
 		t.Fatalf("Plan(%s, %q): %v", current, target, err)
 	}
-	versions := []string{}
+	versions := make([]string, 0, len(path))
 	for _, r := range path {
 		versions = append(versions, r.Version)
 	}
