@@ -1,0 +1,52 @@
+# The ClusterConfig fields of NFS StorageClasses (k4all-operator v0.7.0,
+# gpillon/k4all-operator#63): spec.features.nfs, spec.storage and
+# status.features.nfs, as the ticket's example has them.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: k4all-cluster-config
+spec:
+  networking:
+    cni:
+      type: cilium
+  features:
+    nfs:
+      enabled: true
+      classes:
+        - name: nas
+          server: nas.example.lan
+          share: /mnt/tank/k8s
+          nfsVersion: "4.1"
+          mountOptions: []
+          subDir: "${pvc.metadata.namespace}/${pvc.metadata.name}-${pv.metadata.name}"
+          reclaimPolicy: Delete
+          onDelete: delete
+          mountPermissions: "0"
+          defaultForVMs: true
+          cloneStrategy: csi-clone
+        - name: backup
+          server: 192.0.2.10
+          share: /export/backup
+  cluster: {}
+  storage:
+    defaultClass: nas
+status:
+  features:
+    nfs:
+      classes:
+        - name: nas
+          storageClass: nas
+          inSpec: true
+          persistentVolumes: 12
+          persistentVolumesOtherOptions: 0
+          probe:
+            reachable: true
+            owners: numeric
+            labeledNFS: false
+            at: "2026-11-24T02:20:00Z"
+            message: ""
+        - name: old-nas
+          storageClass: ""
+          inSpec: false
+          persistentVolumes: 3
+          persistentVolumesOtherOptions: 3

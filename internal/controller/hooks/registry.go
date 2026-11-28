@@ -226,6 +226,7 @@ type Option func(*options)
 type options struct {
 	restConfig *rest.Config
 	recorder   events.EventRecorder
+	toolsImage string
 }
 
 // WithRestConfig lets hooks read the API server directly, e.g. to tell
@@ -238,6 +239,12 @@ func WithRestConfig(cfg *rest.Config) Option {
 // objects they look after: Cilium on its cilium-config. None when nil.
 func WithEventRecorder(rec events.EventRecorder) Option {
 	return func(o *options) { o.recorder = rec }
+}
+
+// WithToolsImage is the image of the operator's helper pods (--tools-image),
+// which the NFS probe runs.
+func WithToolsImage(image string) Option {
+	return func(o *options) { o.toolsImage = image }
 }
 
 func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
@@ -274,6 +281,11 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
 	r.hooks[CephCSIDriversComponent] = NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers"))
 	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))
+	nfs := NewNFSHook(c, log.WithName("hook-nfs"))
+	if o.toolsImage != "" {
+		nfs.toolsImage = o.toolsImage
+	}
+	r.hooks[NFSComponent] = nfs
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
 	r.hooks[MetadataComponent] = md

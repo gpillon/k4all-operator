@@ -1,0 +1,78 @@
+# An RWX volume of the NFS class shared by two pods on two nodes: the writer
+# writes, the reader finds it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nfs-e2e
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared
+  namespace: nfs-e2e
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-e2e
+  resources:
+    requests:
+      storage: 10Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: writer
+  namespace: nfs-e2e
+  labels:
+    app: nfs-e2e
+spec:
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: writer
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: ["/bin/sh", "-c", "echo written-on-$NODE > /data/hello && sleep 3600"]
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: shared
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reader
+  namespace: nfs-e2e
+  labels:
+    app: nfs-e2e
+spec:
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app: nfs-e2e
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: reader
+      image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+      command: ["/bin/sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: shared

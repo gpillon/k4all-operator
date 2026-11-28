@@ -128,8 +128,10 @@ KIND_CLUSTER ?= k4all-operator-test-e2e
 # kubelet would resolve an unqualified image to docker.io/library/<name> and fail to find it.
 E2E_IMG ?= localhost/k4all-operator:e2e-test
 E2E_TIMEOUT ?= 75m
-# The e2e suite to run: ./test/e2e/ (components) or ./test/e2e-upgrade/
-# (ClusterUpgrade, on the three-node cluster of test/e2e-upgrade/kind.yaml).
+# The e2e suite to run: ./test/e2e/ (components), ./test/e2e-upgrade/
+# (ClusterUpgrade, on the three-node cluster of test/e2e-upgrade/kind.yaml) or
+# ./test/e2e-nfs/ (NFS StorageClasses, on the two-node cluster of
+# test/e2e-nfs/kind.yaml, with the nfs and nfsd kernel modules loaded).
 E2E_SUITE ?= ./test/e2e/
 
 .PHONY: test-all

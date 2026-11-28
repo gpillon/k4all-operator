@@ -23,6 +23,8 @@ import (
 //   - Deletes the topolvm-provisioner StorageClass when the values change its
 //     volumeBindingMode, for helm to create it again, and keeps the spec of its
 //     CDI StorageProfile across the recreate (Sync, topolvm_storageprofile.go)
+//   - Hands the cluster's default StorageClass to the class
+//     spec.storage.defaultClass names, and back (default_class.go)
 //
 // Mirrors the logic from setup-topolvm.sh.
 type TopolvmHook struct {
@@ -56,7 +58,8 @@ func (h *TopolvmHook) PreInstall(ctx context.Context, name string, spec k4allv1a
 		return values, err
 	}
 
-	return values, nil
+	// isDefaultClass false once another class is the cluster's default.
+	return h.defaultClassValues(ctx, spec, config, values)
 }
 
 func (h *TopolvmHook) ensureNamespace(ctx context.Context, name string) error {

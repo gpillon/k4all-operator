@@ -15,7 +15,7 @@ import (
 
 // SnapshotControllerHook guards and removes the snapshot-controller
 // component: external-snapshotter's CRDs and the CSI snapshot controller,
-// which k4all installs with virt or rook (D13).
+// which k4all installs with virt, rook or nfs (D13, D18).
 type SnapshotControllerHook struct {
 	BaseHook
 	client client.Client
@@ -47,8 +47,8 @@ var snapshotKinds = []snapshotKind{
 // snapshotsNamed is how many snapshots a refusal names; the rest are counted.
 const snapshotsNamed = 5
 
-// UninstallBlocked refuses the uninstall of the snapshot controller (virt
-// and rook both off, or management Removed) while a VolumeSnapshot or a
+// UninstallBlocked refuses the uninstall of the snapshot controller (virt,
+// rook and nfs all off, or management Removed) while a VolumeSnapshot or a
 // VolumeGroupSnapshot exists, in any namespace (R8). Empty once none is
 // left, or the cluster does not serve their APIs.
 func (h *SnapshotControllerHook) UninstallBlocked(ctx context.Context, name string) (string, error) {
@@ -70,7 +70,7 @@ func (h *SnapshotControllerHook) UninstallBlocked(ctx context.Context, name stri
 		named = append(held[:snapshotsNamed:snapshotsNamed], fmt.Sprintf("%d more", len(held)-snapshotsNamed))
 	}
 	return fmt.Sprintf("%s exist, and without %s they can neither be deleted nor restored: "+
-		"delete them first (VM snapshots from Hangar), or turn virt or rook back on",
+		"delete them first (VM snapshots from Hangar), or turn virt, rook or nfs back on",
 		strings.Join(named, ", "), name), nil
 }
 

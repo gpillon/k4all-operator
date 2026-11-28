@@ -119,6 +119,164 @@ spec:
                       enabled:
                         type: boolean
                     type: object
+                  nfs:
+                    description: |-
+                      StorageClasses on external NFS servers, with csi-driver-nfs.
+                      Optional: absent or not enabled, k4all installs no NFS driver.
+                    properties:
+                      classes:
+                        description: |-
+                          One StorageClass per entry, named after it. Removing an entry deletes
+                          its StorageClass; its volumes keep working.
+                        items:
+                          description: |-
+                            NFSClass is one StorageClass on one NFS export. server and share cannot
+                            change: volumes keep the export they were made on, so a new export is a
+                            new entry.
+                          properties:
+                            cloneStrategy:
+                              description: |-
+                                CDI's clone strategy for the class (its cdi.kubevirt.io/clone-strategy
+                                annotation): copy or csi-clone. Absent or empty: CDI's choice.
+                              enum:
+                              - ""
+                              - copy
+                              - csi-clone
+                              type: string
+                            defaultForVMs:
+                              description: |-
+                                The default StorageClass of VM disks (KubeVirt's
+                                storageclass.kubevirt.io/is-default-virt-class). At most one entry.
+                              type: boolean
+                            mountOptions:
+                              description: |-
+                                Extra mount options, one per item (no comma), after nfsvers= and
+                                hard. Not nfsvers= or vers= (nfsVersion sets it), sec=krb5*, or
+                                context=. A change applies to new volumes only.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              type: array
+                              x-kubernetes-list-type: atomic
+                              x-kubernetes-validations:
+                              - message: 'one mount option per item: no comma'
+                                rule: self.all(o, !o.contains(','))
+                              - message: nfsvers= and vers= are set by nfsVersion
+                                rule: self.all(o, !o.startsWith('nfsvers=') && !o.startsWith('vers='))
+                              - message: Kerberos (sec=krb5, krb5i, krb5p) is not
+                                  supported
+                                rule: self.all(o, !(o.startsWith('sec=') && o.contains('krb5')))
+                              - message: context= is not supported
+                                rule: self.all(o, !o.startsWith('context='))
+                            mountPermissions:
+                              description: |-
+                                The mode of a new volume's folder, in octal; "0" leaves it as the
+                                server creates it. Absent: "0". A change recreates the StorageClass,
+                                for new volumes.
+                              pattern: ^[0-7]{1,4}$
+                              type: string
+                            name:
+                              description: |-
+                                The StorageClass name, a DNS-1123 label. Not topolvm-provisioner,
+                                ceph-rbd or ceph-cephfs, k4all's other classes.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                              x-kubernetes-validations:
+                              - message: topolvm-provisioner, ceph-rbd and ceph-cephfs
+                                  are k4all's other classes
+                                rule: '!(self in [''topolvm-provisioner'', ''ceph-rbd'',
+                                  ''ceph-cephfs''])'
+                            nfsVersion:
+                              description: |-
+                                The NFS version of the mounts. Absent: 4.1, whose files are nfs_t and
+                                shared by pods of any SELinux level; 4.2 against a server that exports
+                                SELinux labels breaks volumes shared by several pods (the probe says
+                                so). A change applies to new volumes only.
+                              enum:
+                              - "4.1"
+                              - "4.2"
+                              - "4.0"
+                              type: string
+                            onDelete:
+                              description: |-
+                                What the driver does with a deleted volume's folder: delete it,
+                                retain it, or archive it (renamed archived-<folder>). Absent: delete.
+                                A change recreates the StorageClass, for new volumes.
+                              enum:
+                              - delete
+                              - retain
+                              - archive
+                              type: string
+                            reclaimPolicy:
+                              description: |-
+                                The reclaim policy of the PersistentVolumes. Absent: Delete. A change
+                                recreates the StorageClass, for new volumes.
+                              enum:
+                              - Delete
+                              - Retain
+                              type: string
+                            server:
+                              description: |-
+                                The server: an IP address or a name the nodes resolve. It cannot
+                                change.
+                              maxLength: 253
+                              minLength: 1
+                              pattern: ^[^\s]+$
+                              type: string
+                            share:
+                              description: The export path on the server, from /.
+                                It cannot change.
+                              maxLength: 1024
+                              pattern: ^/
+                              type: string
+                            subDir:
+                              description: |-
+                                The folder of each volume under the share, from
+                                ${pvc.metadata.namespace}, ${pvc.metadata.name} and
+                                ${pv.metadata.name}; it must hold ${pv.metadata.name}, or both pvc
+                                fields. Absent: the driver's, one folder per volume named after its
+                                PersistentVolume. A change recreates the StorageClass, for new volumes.
+                              maxLength: 512
+                              type: string
+                              x-kubernetes-validations:
+                              - message: subDir knows only ${pvc.metadata.namespace},
+                                  ${pvc.metadata.name} and ${pv.metadata.name}
+                                rule: '!self.replace(''${pvc.metadata.namespace}'',
+                                  '''').replace(''${pvc.metadata.name}'', '''').replace(''${pv.metadata.name}'',
+                                  '''').contains(''${'')'
+                              - message: 'subDir must hold ${pv.metadata.name}, or
+                                  both ${pvc.metadata.namespace} and ${pvc.metadata.name}:
+                                  one folder per volume'
+                                rule: self.contains('${pv.metadata.name}') || (self.contains('${pvc.metadata.namespace}')
+                                  && self.contains('${pvc.metadata.name}'))
+                          required:
+                          - name
+                          - server
+                          - share
+                          type: object
+                          x-kubernetes-validations:
+                          - message: 'server and share cannot change: add a new entry'
+                            rule: self.server == oldSelf.server && self.share == oldSelf.share
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      enabled:
+                        description: |-
+                          Install csi-driver-nfs and make a StorageClass for each entry of
+                          classes. Turning it off does not remove the driver while a
+                          PersistentVolume or a VolumeSnapshotContent of nfs.csi.k8s.io exists.
+                        type: boolean
+                    type: object
+                    x-kubernetes-validations:
+                    - message: at most one class can be defaultForVMs
+                      rule: '!has(self.classes) || self.classes.filter(c, has(c.defaultForVMs)
+                        && c.defaultForVMs).size() <= 1'
                   ovsBridge:
                     description: OVS bridge creation via nmstate NNCP on every node
                     properties:
@@ -655,6 +813,23 @@ spec:
                   noProxy:
                     type: string
                 type: object
+              storage:
+                description: |-
+                  The cluster's storage settings: its default StorageClass. Absent:
+                  TopoLVM's topolvm-provisioner stays the default.
+                properties:
+                  defaultClass:
+                    description: |-
+                      The cluster's default StorageClass: topolvm-provisioner, ceph-rbd, or
+                      the name of a spec.features.nfs.classes entry (so that entry cannot be
+                      removed while it is the default). Absent or empty: topolvm-provisioner.
+                      The new default is annotated before the old one loses its annotation:
+                      the cluster is never without a default. A class that does not exist
+                      yet (ceph-rbd before Rook makes it) leaves the default where it is
+                      until it does.
+                    maxLength: 63
+                    type: string
+                type: object
               upgrades:
                 description: |-
                   How the operator's drains (ClusterUpgrade, node-settings rollout) treat
@@ -685,6 +860,13 @@ spec:
             - features
             - networking
             type: object
+            x-kubernetes-validations:
+            - message: storage.defaultClass is topolvm-provisioner, ceph-rbd or the
+                name of a features.nfs.classes entry
+              rule: '!has(self.storage) || !has(self.storage.defaultClass) || size(self.storage.defaultClass)
+                == 0 || self.storage.defaultClass in [''topolvm-provisioner'', ''ceph-rbd'']
+                || (has(self.features.nfs) && has(self.features.nfs.classes) && self.features.nfs.classes.exists(c,
+                c.name == self.storage.defaultClass))'
           status:
             description: ClusterConfigStatus reflects the observed cluster state
             properties:
@@ -753,6 +935,87 @@ spec:
                 properties:
                   argocdReady:
                     type: boolean
+                  nfs:
+                    description: The NFS classes of spec.features.nfs. Absent without
+                      NFS.
+                    properties:
+                      classes:
+                        description: |-
+                          One entry per spec.features.nfs.classes entry, and per removed entry
+                          whose PersistentVolumes still exist.
+                        items:
+                          description: NFSClassStatus is the state of one NFS class.
+                          properties:
+                            inSpec:
+                              description: |-
+                                false: the entry was removed from spec, and its PersistentVolumes
+                                still exist.
+                              type: boolean
+                            name:
+                              description: The entry's name.
+                              type: string
+                            persistentVolumes:
+                              description: |-
+                                The PersistentVolumes of the class (spec.storageClassName), the
+                                probe's own left out.
+                              format: int32
+                              type: integer
+                            persistentVolumesOtherOptions:
+                              description: |-
+                                Of those, the ones provisioned with other mountOptions than the class
+                                has now: an option change applies to new volumes only.
+                              format: int32
+                              type: integer
+                            probe:
+                              description: 'The last probe of the server through the
+                                class. Absent: none ran yet.'
+                              properties:
+                                at:
+                                  description: When the probe ended; while it runs,
+                                    when it started.
+                                  format: date-time
+                                  type: string
+                                labeledNFS:
+                                  description: |-
+                                    The server exports SELinux labels (NFSv4.2 on an export with
+                                    security_label): the file's context is not nfs_t. Volumes shared by
+                                    several pods break there; use NFS 4.1.
+                                  type: boolean
+                                message:
+                                  description: |-
+                                    What went wrong, or what a running probe waits for; empty when owners
+                                    is numeric and nothing failed.
+                                  type: string
+                                owners:
+                                  description: |-
+                                    How the server keeps owners: numeric, names, squashed or broken.
+                                    Empty while the probe runs, and when the server was not reachable.
+                                  enum:
+                                  - numeric
+                                  - names
+                                  - squashed
+                                  - broken
+                                  type: string
+                                reachable:
+                                  description: |-
+                                    The operator reached the server's port 2049. false: no volume was
+                                    made, and owners is empty.
+                                  type: boolean
+                              type: object
+                            storageClass:
+                              description: |-
+                                The StorageClass k4all made for the entry; "" while there is none
+                                (not made yet, deleted with the entry, or skipped: a StorageClass of
+                                that name k4all did not make).
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    type: object
                   ovsBridgeReady:
                     type: boolean
                   ovsCniReady:

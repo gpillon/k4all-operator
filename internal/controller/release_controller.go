@@ -211,7 +211,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if r.hookReg == nil {
 		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
-			hooks.WithEventRecorder(r.Recorder))
+			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage))
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -1253,7 +1253,14 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	config.Status.ActiveCNI = config.Spec.Networking.CNI.Type
 	config.Status.LastReconcileTime = metav1.Now()
 
+	previousNFS := config.Status.Features.NFS
 	config.Status.Features = k4allv1alpha1.FeaturesStatus{}
+	if nfs, err := hooks.ReadNFSStatus(ctx, r.Client, config.Spec, previousNFS); err != nil {
+		r.Log.Error(err, "cannot read the NFS classes: status.features.nfs kept as it was")
+		config.Status.Features.NFS = previousNFS
+	} else {
+		config.Status.Features.NFS = nfs
+	}
 	if config.Spec.Features.Virt.Enabled {
 		config.Status.Features.VirtReady = isComponentInstalled(rm, "kubevirt")
 	}
@@ -1488,10 +1495,24 @@ func (r *ReleaseReconciler) componentValues(
 	return engine.ApplyOverride(values, override)
 }
 
+// nfsProbeAsked passes a ClusterConfig update that sets the nfs-probe
+// annotation, or gives it another value: the NFS hook starts the probes it
+// names at the reconcile.
+var nfsProbeAsked = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		asked, ok := e.ObjectNew.GetAnnotations()[k4allv1alpha1.NFSProbeAnnotation]
+		return ok && asked != e.ObjectOld.GetAnnotations()[k4allv1alpha1.NFSProbeAnnotation]
+	},
+}
+
 // SetupWithManager watches the ReleaseManifests and the ClusterConfig's
-// spec. Not its status: every reconcile writes it (lastReconcileTime), and a
-// reconcile that ran into the next second would start the next one at once,
-// trying a failed component again with no backoff.
+// spec, and its nfs-probe annotation. Not its status: every reconcile writes
+// it (lastReconcileTime), and a reconcile that ran into the next second
+// would start the next one at once, trying a failed component again with no
+// backoff.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&k4allv1alpha1.ReleaseManifest{}).
@@ -1509,7 +1530,7 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return requests
 			},
-		), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		), builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, nfsProbeAsked))).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
 			builder.WithPredicates(cephCSINodeChange)).
 		Named("release").

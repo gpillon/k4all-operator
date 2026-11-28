@@ -1,0 +1,85 @@
+# The NFS components of k4all v2.7.2: the volume snapshot API and its
+# controller (gate snapshots, on with nfs), and csi-driver-nfs (gate nfs),
+# with the release's values. No CNI component: kind's kindnet runs the pods.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ReleaseManifest
+metadata:
+  name: k4all
+spec:
+  osImage:
+    name: k4all-bootc
+    repository: ghcr.io/gpillon/k4all-bootc
+    imageTag: latest
+  components:
+    snapshot-controller:
+      type: manifest
+      version: "v8.7.0"
+      sources:
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/client/config/crd/snapshot.storage.k8s.io_volumesnapshotclasses.yaml"
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/client/config/crd/snapshot.storage.k8s.io_volumesnapshotcontents.yaml"
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml"
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/client/config/crd/groupsnapshot.storage.k8s.io_volumegroupsnapshotclasses.yaml"
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/client/config/crd/groupsnapshot.storage.k8s.io_volumegroupsnapshotcontents.yaml"
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/client/config/crd/groupsnapshot.storage.k8s.io_volumegroupsnapshots.yaml"
+        - "https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/{{ version }}/deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml"
+      inlineManifests:
+        - |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: snapshot-controller
+            namespace: kube-system
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: snapshot-controller
+            minReadySeconds: 35
+            strategy:
+              rollingUpdate:
+                maxSurge: 0
+                maxUnavailable: 1
+              type: RollingUpdate
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: snapshot-controller
+              spec:
+                serviceAccountName: snapshot-controller
+                containers:
+                  - name: snapshot-controller
+                    image: registry.k8s.io/sig-storage/snapshot-controller:v8.7.0
+                    args:
+                      - "--v=2"
+                      - "--leader-election=true"
+                    imagePullPolicy: IfNotPresent
+      featureGate: snapshots
+      dependsOn:
+        - calico
+        - cilium
+      custom: {}
+
+    csi-driver-nfs:
+      type: helm
+      version: "4.13.6"
+      repo: "https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts"
+      chart: csi-driver-nfs
+      namespace: csi-nfs
+      values:
+        controller:
+          replicas: 1
+        externalSnapshotter:
+          enabled: false
+        storageClass:
+          create: false
+        volumeSnapshotClass:
+          create: false
+        feature:
+          enableFSGroupPolicy: true
+        driver:
+          mountPermissions: 0
+      featureGate: nfs
+      dependsOn:
+        - calico
+        - cilium
+      custom: {}
