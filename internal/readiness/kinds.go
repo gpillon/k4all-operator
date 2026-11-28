@@ -1,0 +1,79 @@
+package readiness
+
+// The finding kinds Go computes. A finding's kind is API: never renamed.
+// The embedded rules add CNPGSingleInstance, CNPGSwitchover, VMLiveMigrates,
+// CephDaemonsHere and RookOSDBudget.
+const (
+	// Blocks: a budget allows no disruption although every pod it expects
+	// is healthy, and a pod here is one the eviction API applies it to.
+	KindPDBNeverAllows = "PDBNeverAllows"
+	// Blocks: more pods of a budget here than it allows at once, and enough
+	// of them can only come back on this node that the rest wait for ever.
+	KindPDBExhausted = "PDBExhausted"
+	// Info: more pods of a budget here than it allows at once; they all
+	// come back elsewhere, one by one.
+	KindPDBSequential = "PDBSequential"
+	// Blocks: a VM whose eviction strategy wants a live migration that
+	// cannot happen; KubeVirt refuses its eviction for ever.
+	KindVMNotMigratable = "VMNotMigratable"
+	// Disrupts: the drain shuts the VM down.
+	KindVMShutdown = "VMShutdown"
+	// Disrupts: a volume whose PV admits only this node.
+	KindNodeBoundVolume = "NodeBoundVolume"
+	// Disrupts: the pod's node selector or required affinity admits only
+	// this node.
+	KindPinnedToNode = "PinnedToNode"
+	// Disrupts: every replica here, no budget, no other node fits it.
+	KindNoRoomElsewhere = "NoRoomElsewhere"
+	// Blocks: a pod no controller recreates; deleting it is the admin's call.
+	KindBarePod = "BarePod"
+	// Disrupts when what moves does not fit on the other nodes, Info when
+	// it takes most of their room.
+	KindCapacity = "Capacity"
+	// Info (folded per node): every replica of a workload here, no budget.
+	KindAllReplicasHere = "AllReplicasHere"
+	// Info (folded): emptyDir volumes lost with the eviction.
+	KindEmptyDir = "EmptyDir"
+	// Info (folded): DaemonSet and static pods stay, and stop at the reboot.
+	KindStopsAtReboot = "StopsAtReboot"
+	// Single node: Disrupts for a pod that asks more time to stop than the
+	// reboot gives it, Info when none does.
+	KindSingleNodeShortStop = "SingleNodeShortStop"
+	// Info: the operator's own pod; it drains this node last.
+	KindOperatorHere = "OperatorHere"
+	// Blocks (cluster): Ceph is not healthy, beyond the allowlist.
+	KindCephNotHealthy = "CephNotHealthy"
+	// Info (cluster): HEALTH_OK, or only allowlisted checks.
+	KindCephHealthy = "CephHealthy"
+	// Disrupts (cluster): with one OSD host down a pool has fewer copies
+	// than its min_size: its I/O stops for the reboot.
+	KindCephBelowMinSize = "CephBelowMinSize"
+	// Disrupts (cluster): a pool keeps one copy.
+	KindCephNoRedundancy = "CephNoRedundancy"
+	// Blocks (cluster): a node is not Ready.
+	KindNodeNotReady = "NodeNotReady"
+	// Info (cluster): a budget is short of healthy pods; the next node
+	// waits for it (the settle gate).
+	KindPDBShort = "PDBShort"
+
+	// Written by the drain (OP-05) and the remediations (OP-06), not here.
+	KindEvictionRefused   = "EvictionRefused"
+	KindRemediationFailed = "RemediationFailed"
+)
+
+// builtinKinds are the kinds Go writes: a rule cannot take their id.
+var builtinKinds = map[string]bool{
+	KindPDBNeverAllows: true, KindPDBExhausted: true, KindPDBSequential: true,
+	KindVMNotMigratable: true, KindVMShutdown: true, KindNodeBoundVolume: true,
+	KindPinnedToNode: true, KindNoRoomElsewhere: true, KindBarePod: true,
+	KindCapacity: true, KindAllReplicasHere: true, KindEmptyDir: true,
+	KindStopsAtReboot: true, KindSingleNodeShortStop: true, KindOperatorHere: true,
+	KindCephNotHealthy: true, KindCephHealthy: true, KindCephBelowMinSize: true,
+	KindCephNoRedundancy: true, KindNodeNotReady: true, KindPDBShort: true,
+	KindEvictionRefused: true, KindRemediationFailed: true,
+}
+
+// foldedKinds are Info kinds always folded into one finding per node.
+var foldedKinds = map[string]bool{
+	KindAllReplicasHere: true, KindEmptyDir: true, KindStopsAtReboot: true,
+}
