@@ -63,14 +63,14 @@ type ValuesRevisioner interface {
 	ValuesRevision() string
 }
 
-// ValuesStater is implemented by a hook whose PreInstall values follow the
-// state of the cluster, not only the ClusterConfig (TopoLVM: isDefaultClass
-// false once the class spec.storage.defaultClass names is the default). The
-// reconciler adds the state to the component's appliedHash, so the component
-// is applied again when the state changes. An empty state is left out of the
-// hash: a hook that has none keeps the hash it had.
-type ValuesStater interface {
-	ValuesState(ctx context.Context, config k4allv1alpha1.ClusterConfigSpec) (string, error)
+// ClusterInputs is implemented by a hook whose PreInstall values follow the
+// cluster, not only the ClusterConfig (ceph-csi-drivers: the cephcsi build
+// the nodes' CPUs run). The reconciler calls ClusterInputs at every
+// reconcile of the active component and adds what it returns to the
+// component's appliedHash: the component is applied again when it changes.
+// Empty adds nothing. It reads, and changes nothing in the cluster.
+type ClusterInputs interface {
+	ClusterInputs(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error)
 }
 
 // UninstallGuard is implemented by a hook whose component must not be
@@ -275,8 +275,11 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	agent := NewHangarNodeAgentHook(c, log.WithName("hook-hangar-node-agent"))
 	agent.restConfig = o.restConfig
 	r.hooks["hangar-node-agent"] = agent
+	bridge := NewHangarGuestBridgeHook(c, log.WithName("hook-hangar-guest-bridge"))
+	bridge.restConfig = o.restConfig
+	r.hooks["hangar-guest-bridge"] = bridge
 	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
-	r.hooks["ceph-csi-drivers"] = NewCephCSIDriversHook(c)
+	r.hooks[CephCSIDriversComponent] = NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers"))
 	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))
 	nfs := NewNFSHook(c, log.WithName("hook-nfs"))
 	if o.toolsImage != "" {

@@ -125,7 +125,7 @@ func (ho *handover) defaults(c client.Client) []string {
 	}
 	var out []string
 	for _, sc := range list.Items {
-		if sc.Annotations[defaultClassAnnotation] == "true" {
+		if sc.Annotations[defaultClassAnnotation] == annotationTrue {
 			out = append(out, sc.Name)
 		}
 	}
@@ -153,7 +153,7 @@ func (ho *handover) reconcile(config k4allv1alpha1.ClusterConfigSpec, order ...s
 	for _, component := range order {
 		switch component {
 		case "topolvm":
-			state, err := ho.topo.ValuesState(ctx, config)
+			state, err := ho.topo.ClusterInputs(ctx, topolvmRelease, config)
 			if err != nil {
 				ho.t.Fatal(err)
 			}
@@ -344,9 +344,9 @@ func TestDefaultClassHandover_WaitsForTheClass(t *testing.T) {
 // no apply of TopoLVM at the operator upgrade.
 func TestTopolvmHook_ValuesAsBeforeWithoutADefaultClass(t *testing.T) {
 	ho := newHandover(t)
-	state, err := ho.topo.ValuesState(context.Background(), k4allv1alpha1.ClusterConfigSpec{})
+	state, err := ho.topo.ClusterInputs(context.Background(), topolvmRelease, k4allv1alpha1.ClusterConfigSpec{})
 	if err != nil || state != "" {
-		t.Errorf("ValuesState %q, %v: want empty", state, err)
+		t.Errorf("ClusterInputs %q, %v: want empty", state, err)
 	}
 	values, err := ho.topo.PreInstall(context.Background(), "topolvm", topolvmRelease,
 		k4allv1alpha1.ClusterConfigSpec{}, map[string]interface{}{})

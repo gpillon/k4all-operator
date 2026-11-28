@@ -127,17 +127,19 @@ func (d classDefaults) defaultWaits(target string) string {
 	}
 }
 
-// topolvmDefaultFalse is the TopoLVM hook's ValuesState while
+// topolvmDefaultFalse is the TopoLVM hook's ClusterInputs while
 // topolvm-provisioner is not the default: the chart value isDefaultClass is
 // then false.
 const topolvmDefaultFalse = "isDefaultClass=false"
 
-// ValuesState is the default-class part of TopoLVM's values (the reconciler
-// adds it to the component's appliedHash): empty while topolvm-provisioner is
+// ClusterInputs is the default-class part of TopoLVM's values (the
+// reconciler adds it to the component's appliedHash): empty while topolvm-provisioner is
 // the default, as on every cluster before spec.storage, topolvmDefaultFalse
 // once the class spec.storage.defaultClass names is. So TopoLVM is applied
 // again when the handover reaches it, with no change of the ClusterConfig.
-func (h *TopolvmHook) ValuesState(ctx context.Context, config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+func (h *TopolvmHook) ClusterInputs(
+	ctx context.Context, _ k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+) (string, error) {
 	target := defaultClassTarget(config)
 	if target == topolvmStorageClass {
 		return "", nil
@@ -161,7 +163,7 @@ func (h *TopolvmHook) defaultClassValues(
 	ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	values map[string]interface{},
 ) (map[string]interface{}, error) {
-	state, err := h.ValuesState(ctx, config)
+	state, err := h.ClusterInputs(ctx, spec, config)
 	if err != nil || state == "" {
 		return values, err
 	}
@@ -201,7 +203,7 @@ func (h *TopolvmHook) defaultClassValues(
 // is applied: the annotation on ceph-rbd, and a Waiting while the class
 // spec.storage.defaultClass names is not the default yet. After a write it
 // asks to run again soon: TopoLVM's chart value follows what it wrote
-// (ValuesState). A wait does not: the hook that makes the class (Rook's, the
+// (ClusterInputs). A wait does not: the hook that makes the class (Rook's, the
 // NFS one) brings the next reconcile, the periodic one at the latest.
 func (h *TopolvmHook) syncDefaultClass(ctx context.Context, config k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
 	target := defaultClassTarget(config)

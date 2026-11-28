@@ -46,6 +46,7 @@ func rookEnvtest(t *testing.T) client.Client {
 			Paths: []string{
 				filepath.Join("testdata", "crds", "ceph.rook.io_cephclusters.yaml"),
 				filepath.Join("testdata", "crds", "ceph.rook.io_cephblockpools.yaml"),
+				filepath.Join("testdata", "crds", "ceph.rook.io_cephfilesystems.yaml"),
 			},
 			ErrorIfPathMissing: true,
 		})
@@ -88,6 +89,11 @@ func forgetRook(t *testing.T, c client.Client) {
 			&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: cephStorageClassName}},
 			newObject(snapshotAPIVersion, snapshotClassKind, "", cephSnapshotClassName),
 			newObject(storageProfileAPIVersion, storageProfileKind, "", cephStorageClassName),
+			newObject(cephAPIVersion, cephBlockPoolKind, rookNamespace, cephMgrPoolName),
+			newObject(cephAPIVersion, cephFilesystemKind, rookNamespace, cephFSName),
+			&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: cephFSStorageClassName}},
+			newObject(snapshotAPIVersion, snapshotClassKind, "", cephFSSnapshotClassName),
+			newObject(monitoringAPIVersion, prometheusRuleKind, rookNamespace, cephAlertRulesName),
 			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: rookNamespace, Name: "k4all-rook-seeds"}},
 		} {
 			if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
@@ -345,7 +351,7 @@ func TestRookHook_TheImageApplyCreatesNoCephCluster(t *testing.T) {
 	live := getCephCluster(t, c)
 	deleteObject(t, c, newObject(cephAPIVersion, cephClusterKind, rookNamespace, cephClusterName))
 
-	if err := h.applyCephImage(context.Background(), live, "quay.io/ceph/ceph:v20.2.5"); err == nil || !apierrors.IsConflict(err) {
+	if err := h.applyOwnedFields(context.Background(), live, "quay.io/ceph/ceph:v20.2.5", rookMonitoring{}); err == nil || !apierrors.IsConflict(err) {
 		t.Errorf("the image apply of a deleted CephCluster: %v, want a conflict (its uid)", err)
 	}
 	isGone(t, c, newObject(cephAPIVersion, cephClusterKind, rookNamespace, cephClusterName))

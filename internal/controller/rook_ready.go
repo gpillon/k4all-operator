@@ -21,6 +21,8 @@ const (
 	rookReasonCheckFailed  = "CheckFailed"
 	rookReasonInstalling   = "RookInstalling"
 	rookReasonNotEnough    = "NotEnoughNodes"
+	rookReasonNamedNodes   = "StorageNodesUnusable"
+	rookReasonMissingOSDs  = "NamedDevicesWithoutOSD"
 	rookReasonPending      = "CephClusterPending"
 	rookReasonDeleted      = "CephClusterDeleted"
 	rookReasonDeleting     = "CephClusterDeleting"
@@ -48,14 +50,19 @@ const rookReadyPollInterval = 30 * time.Second
 // reason the cluster moves past on its own: Rook installing, k4all about to
 // create the CephCluster, the CephCluster's state or health, a failed
 // check. Not while it waits on a person or on nodes (NotEnoughNodes,
-// CephClusterDeleted): the resync is enough there, and a single node with
-// smallCluster Refuse would poll forever.
+// StorageNodesUnusable, NamedDevicesWithoutOSD, CephClusterDeleted): the
+// resync is enough there, and a single node with smallCluster Refuse would
+// poll forever.
 func rookComingUp(conditions []metav1.Condition) bool {
 	cond := meta.FindStatusCondition(conditions, k4allv1alpha1.ConditionRookReady)
 	if cond == nil || cond.Status == metav1.ConditionTrue {
 		return false
 	}
-	return cond.Reason != rookReasonNotEnough && cond.Reason != rookReasonDeleted
+	switch cond.Reason {
+	case rookReasonNotEnough, rookReasonNamedNodes, rookReasonMissingOSDs, rookReasonDeleted:
+		return false
+	}
+	return true
 }
 
 // rookReadyCondition is the RookReady condition of the ClusterConfig: the
@@ -63,12 +70,17 @@ func rookComingUp(conditions []metav1.Condition) bool {
 // Rook is off, and the ClusterConfig has no RookReady.
 //
 //   - no CephCluster: False, with why (Rook still installing; below 3 nodes
-//     with smallCluster Refuse; the one k4all created was deleted, and is
-//     not created again; or it comes at the next reconcile);
+//     with smallCluster Refuse; a node storage.nodes names is not in the
+//     cluster or keeps Rook's pods away; the one k4all created was deleted,
+//     and is not created again; or it comes at the next reconcile);
 //   - a CephCluster: its phase as Rook reports it, then Ceph's health once
 //     Ready. HEALTH_OK and HEALTH_WARN are True (the cluster serves
 //     volumes; a single node allowed by smallCluster warns forever about its
-//     single copy), HEALTH_ERR False; the message lists Ceph's checks.
+//     single copy), HEALTH_ERR False; the message lists Ceph's checks. A
+//     Ready CephCluster with a node of its storage.nodes that has fewer OSDs
+//     than devices named is False, NamedDevicesWithoutOSD, whatever the
+//     health: the message names the node and its OSD prepare job, whose log
+//     says why Rook refused the device.
 func (r *ReleaseReconciler) rookReadyCondition(
 	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest,
 ) (metav1.Condition, bool) {
@@ -94,6 +106,8 @@ func (r *ReleaseReconciler) rookReadyCondition(
 			"CephCluster %s, which k4all %s, is gone: k4all does not create it again. "+
 				"To start over, turn Rook off and wipe /var/lib/rook and the OSD disks before turning it on",
 			state.Name, state.Seeded))
+	case state.Refusal != "" && state.NamedNodesRefused:
+		return set(metav1.ConditionFalse, rookReasonNamedNodes, state.Refusal)
 	case state.Refusal != "":
 		return set(metav1.ConditionFalse, rookReasonNotEnough, state.Refusal)
 	case rookCeph.State != k4allv1alpha1.ComponentStateInstalled:
@@ -154,6 +168,14 @@ func cephClusterCondition(cond metav1.Condition, state hooks.RookCluster) (metav
 		cond.Status, cond.Reason = metav1.ConditionFalse, rookReasonHealthError
 	default: // Ready, health not reported yet
 		cond.Status, cond.Reason = metav1.ConditionFalse, rookReasonProgressing
+	}
+	if len(state.MissingOSDs) > 0 {
+		lines := make([]string, 0, len(state.MissingOSDs))
+		for _, m := range state.MissingOSDs {
+			lines = append(lines, m.String())
+		}
+		cond.Status, cond.Reason = metav1.ConditionFalse, rookReasonMissingOSDs
+		cond.Message = strings.Join(lines, "; ") + ". " + cond.Message
 	}
 	return cond, true
 }

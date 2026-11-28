@@ -294,16 +294,72 @@ spec:
                       Rook/Ceph storage, with the Cairn console. Optional: absent or not
                       enabled, k4all installs no Rook.
                     properties:
+                      csi:
+                        description: |-
+                          The Ceph CSI drivers k4all installs. Absent: the defaults (the cephcsi
+                          build chosen as imageVariant Auto does).
+                        properties:
+                          imageVariant:
+                            description: |-
+                              Which cephcsi build the drivers run. Auto: the build for CPUs below
+                              x86-64-v3 when any amd64 node needs it or cannot tell, else the
+                              standard one. Standard / OlderCPUs force one. Absent means Auto.
+                            enum:
+                            - Auto
+                            - Standard
+                            - OlderCPUs
+                            type: string
+                        type: object
                       enabled:
                         description: |-
                           Install Rook and create the Ceph cluster. Turning it off does not remove
                           Rook while a CephCluster exists, and k4all never wipes disks.
                         type: boolean
+                      filesystem:
+                        description: |-
+                          The CephFS filesystem and its RWX StorageClass. Absent: created with a
+                          CephCluster k4all creates.
+                        properties:
+                          enabled:
+                            description: |-
+                              Create the CephFS filesystem rook-ceph/cephfs, its StorageClass
+                              ceph-cephfs and VolumeSnapshotClass ceph-cephfs-snapshot, once, as
+                              the CephCluster: from then on they are their admins'. Absent: they
+                              come with a CephCluster k4all creates (k4all v2.7.2 and later), not on
+                              one created before. true: created now if missing. false: never
+                              created; k4all deletes none either. The CephFS CSI driver runs while
+                              the filesystem is wanted or a volume of it exists.
+                            type: boolean
+                        type: object
+                      monitoring:
+                        description: 'The Ceph metrics for the cluster''s Prometheus.
+                          Absent: off.'
+                        properties:
+                          enabled:
+                            description: |-
+                              Turn the metrics on: Rook's ServiceMonitors (the mgr's prometheus
+                              module, ceph-exporter) and k4all's Ceph alert rules (PrometheusRule
+                              rook-ceph/k4all-ceph-alerts). They need the Prometheus Operator's
+                              ServiceMonitor and PrometheusRule APIs: without them nothing is
+                              created, and the RookMonitoring condition says so. false or absent:
+                              off, and k4all removes what it had created.
+                            type: boolean
+                          labels:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              Labels of the ServiceMonitors and the PrometheusRule: what the
+                              cluster's Prometheus selects them by (e.g. release:
+                              kube-prometheus-stack). Absent: none.
+                            maxProperties: 8
+                            type: object
+                        type: object
                       smallCluster:
                         description: |-
-                          What to do below 3 nodes: Refuse (nothing is created, the status says
-                          why) or Allow (one mon, pool size the node count, no redundancy).
-                          Empty means Refuse.
+                          What to do below 3 nodes, or below 3 named nodes with storage.nodes:
+                          Refuse (nothing is created, the status says why) or Allow (one mon
+                          below 3 nodes, one replica per node, no redundancy). Empty means
+                          Refuse.
                         enum:
                         - Refuse
                         - Allow
@@ -312,14 +368,62 @@ spec:
                         description: |-
                           Which disks become OSDs, read once, when k4all creates the CephCluster.
                           Absent: every blank device of every node (a device with a filesystem
-                          or an LVM signature, as the OS disk and TopoLVM's, is skipped).
+                          or an LVM signature, as the OS disk and TopoLVM's, is skipped). A
+                          logical volume becomes an OSD only when storage.nodes names it.
                         properties:
                           deviceFilter:
                             description: |-
                               Regular expression on device names ("^sdb$", "^nvme[01]n1$"), as
-                              Rook's storage.deviceFilter. Absent: every blank device.
+                              Rook's storage.deviceFilter. Absent: every blank device. Rook never
+                              takes a logical volume this way: name it in nodes instead.
                             type: string
+                          nodes:
+                            description: |-
+                              The nodes that get OSDs and their devices, as Rook's storage.nodes.
+                              Set: only these devices become OSDs (useAllNodes and useAllDevices
+                              false), one OSD per device, and vm-pool counts these nodes for its
+                              size, one replica per host. k4all creates the CephCluster once every
+                              named node is in the cluster with no taint that keeps Rook's pods away.
+                            items:
+                              description: RookStorageNode is a node and its devices
+                                that become OSDs.
+                              properties:
+                                devices:
+                                  description: The node's devices that become OSDs,
+                                    one OSD each.
+                                  items:
+                                    description: |-
+                                      RookDevice is a device that becomes an OSD. A logical volume must be thick
+                                      (not in a thin pool, as TopoLVM's are) and carry no signature: Rook's OSD
+                                      prepare job refuses one that does.
+                                    properties:
+                                      name:
+                                        description: 'A device path: /dev/<vg>/<lv>,
+                                          /dev/disk/by-id/<id> or /dev/<name>.'
+                                        pattern: ^/dev/[A-Za-z0-9._/:+-]+$
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  maxItems: 32
+                                  minItems: 1
+                                  type: array
+                                name:
+                                  description: The Node's name.
+                                  type: string
+                              required:
+                              - devices
+                              - name
+                              type: object
+                            maxItems: 64
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
                         type: object
+                        x-kubernetes-validations:
+                        - message: deviceFilter and nodes are exclusive
+                          rule: '!(has(self.deviceFilter) && has(self.nodes))'
                     type: object
                   virt:
                     description: Virtualization feature (KubeVirt + CDI + the Hangar
@@ -345,6 +449,13 @@ spec:
                           Settings of the Hangar console, which k4all installs with virt.
                           Absent: the release's defaults.
                         properties:
+                          guestBridge:
+                            description: |-
+                              Install Hangar's guest bridge (the aggregated API
+                              subresources.hangar.magesgate.com, one pod per node), needed by
+                              Hangar's Guest and Files tabs. Absent: the release's default, which
+                              installs it with virt. false uninstalls it.
+                            type: boolean
                           nodeAgent:
                             description: |-
                               Install Hangar's privileged node agent (host inventory, device

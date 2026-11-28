@@ -285,6 +285,43 @@ func TestFilterActiveComponents_HangarNodeAgent(t *testing.T) {
 	}
 }
 
+// Hangar's guest bridge, as its node agent: with virt unless the
+// ClusterConfig says guestBridge: false (absent: installed), and each switch
+// leaves the other component alone.
+func TestFilterActiveComponents_HangarGuestBridge(t *testing.T) {
+	components := map[string]k4allv1alpha1.ComponentSpec{
+		"hangar-node-agent":   {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.2.0", FeatureGate: FeatureVirt},
+		"hangar-guest-bridge": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.2.0", FeatureGate: FeatureVirt},
+	}
+	yes, no := true, false
+	for _, tc := range []struct {
+		name              string
+		virt              bool
+		hangar            *k4allv1alpha1.HangarSettings
+		bridge, nodeAgent bool
+	}{
+		{"virt off", false, nil, false, false},
+		{"virt off, guestBridge true", false, &k4allv1alpha1.HangarSettings{GuestBridge: &yes}, false, false},
+		{"virt, no hangar field", true, nil, true, true},
+		{"virt, hangar: {}", true, &k4allv1alpha1.HangarSettings{}, true, true},
+		{"virt, guestBridge true", true, &k4allv1alpha1.HangarSettings{GuestBridge: &yes}, true, true},
+		{"virt, guestBridge false", true, &k4allv1alpha1.HangarSettings{GuestBridge: &no}, false, true},
+		{"virt, nodeAgent false", true, &k4allv1alpha1.HangarSettings{NodeAgent: &no}, true, false},
+		{"virt, both false", true, &k4allv1alpha1.HangarSettings{NodeAgent: &no, GuestBridge: &no}, false, false},
+	} {
+		config := k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{
+			Virt: k4allv1alpha1.VirtConfig{Enabled: tc.virt, Hangar: tc.hangar},
+		}}
+		active := FilterActiveComponents(components, config)
+		if _, got := active["hangar-guest-bridge"]; got != tc.bridge {
+			t.Errorf("%s: hangar-guest-bridge active %v, want %v", tc.name, got, tc.bridge)
+		}
+		if _, got := active["hangar-node-agent"]; got != tc.nodeAgent {
+			t.Errorf("%s: hangar-node-agent active %v, want %v", tc.name, got, tc.nodeAgent)
+		}
+	}
+}
+
 // The gates the ReleaseManifest names follow their ClusterConfig switch.
 func TestFeatureEnabled_FollowsTheClusterConfig(t *testing.T) {
 	for _, gate := range []string{FeatureVirt, "argocd", "ovsCni"} {

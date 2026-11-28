@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -35,22 +36,19 @@ func TestNFSProbeAsked(t *testing.T) {
 	}
 }
 
-// A hook's cluster state goes into its component's appliedHash: TopoLVM is
-// applied again when the default class moves away from it, while an empty
-// state keeps the hash every cluster has (no apply at the upgrade).
-func TestAppliedHash_WithTheValuesState(t *testing.T) {
+// TopoLVM's values follow the default class in the cluster (ClusterInputs),
+// and with spec.storage absent they add nothing: its hash stays the one
+// every cluster has, and nothing is applied at the operator upgrade.
+func TestAppliedHash_TopoLVMFollowsTheDefaultClass(t *testing.T) {
 	r := &ReleaseReconciler{Log: logr.Discard()}
 	r.hookReg = hooks.NewRegistry(nil, logr.Discard())
+	if _, ok := r.hookReg.Get("topolvm").(hooks.ClusterInputs); !ok {
+		t.Fatal("the TopoLVM hook has no ClusterInputs: its chart value would not follow the default class")
+	}
 	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "17.3.1"}
 	var config k4allv1alpha1.ClusterConfigSpec
-	if _, ok := r.hookReg.Get("topolvm").(hooks.ValuesStater); !ok {
-		t.Fatal("the TopoLVM hook has no ValuesState: its chart value would not follow the default class")
-	}
-	plain := r.appliedHash("topolvm", spec, config, nil)
-	if r.appliedHashWithState("topolvm", spec, config, nil, "") != plain {
-		t.Error("an empty state changes the hash")
-	}
-	if r.appliedHashWithState("topolvm", spec, config, nil, "isDefaultClass=false") == plain {
-		t.Error("a state leaves the hash as it was: TopoLVM would keep its chart value")
+	got, err := r.appliedHashWithInputs(context.Background(), "topolvm", spec, config, nil)
+	if err != nil || got != r.appliedHash("topolvm", spec, config, nil) {
+		t.Errorf("hash %s, %v: want the one without spec.storage", got, err)
 	}
 }

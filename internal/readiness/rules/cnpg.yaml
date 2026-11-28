@@ -1,0 +1,43 @@
+# CloudNativePG (postgresql.cnpg.io). CNPG gives a cluster's primary a
+# PodDisruptionBudget (<cluster>-primary) that allows no disruption. Once the
+# node is cordoned CNPG switches over to a ready replica on another node, and
+# the drain goes through; a single instance has none to switch to, and its
+# drain would wait for ever. On a single node nothing is drained: no rule.
+# The remediations (cnpg-disable-pdb, cnpg-maintenance-window,
+# cnpg-add-replica) come with the seed catalog.
+apiVersion: drain-rules.k4all.magesgate.com/v1
+rules:
+  - id: CNPGSingleInstance
+    severity: Blocks
+    when: >-
+      pod.metadata.?labels[?'cnpg.io/instanceRole'].orValue('') == 'primary' &&
+      owner.kind == 'Cluster' && owner.apiVersion.startsWith('postgresql.cnpg.io/') &&
+      pdbs.exists(b, b.neverAllows) &&
+      !namespacePods.exists(p,
+        p.metadata.labels[?'cnpg.io/cluster'].orValue('') == pod.metadata.labels[?'cnpg.io/cluster'].orValue('') &&
+        p.metadata.labels[?'cnpg.io/instanceRole'].orValue('') == 'replica' && p.ready && p.node != node.name)
+    # Its message says when the volume is bound to the node.
+    supersedes: [PDBNeverAllows, NodeBoundVolume]
+    object: owner
+    message: >-
+      'single-instance CloudNativePG primary ' + pod.metadata.name + ': PDB ' +
+      pdbs.filter(b, b.neverAllows)[0].name + ' allows no disruption' +
+      (volumes.exists(v, v.nodeBound) ? '; its volume is bound to this node' : '')
+
+  - id: CNPGSwitchover
+    severity: Info
+    when: >-
+      pod.metadata.?labels[?'cnpg.io/instanceRole'].orValue('') == 'primary' &&
+      owner.kind == 'Cluster' && owner.apiVersion.startsWith('postgresql.cnpg.io/') &&
+      pdbs.exists(b, b.neverAllows) &&
+      namespacePods.exists(p,
+        p.metadata.labels[?'cnpg.io/cluster'].orValue('') == pod.metadata.labels[?'cnpg.io/cluster'].orValue('') &&
+        p.metadata.labels[?'cnpg.io/instanceRole'].orValue('') == 'replica' && p.ready && p.node != node.name)
+    supersedes: [PDBNeverAllows]
+    object: owner
+    message: >-
+      'CloudNativePG switches primary ' + pod.metadata.name + ' over to ' +
+      namespacePods.filter(p,
+        p.metadata.labels[?'cnpg.io/cluster'].orValue('') == pod.metadata.labels[?'cnpg.io/cluster'].orValue('') &&
+        p.metadata.labels[?'cnpg.io/instanceRole'].orValue('') == 'replica' && p.ready && p.node != node.name
+      )[0].metadata.name + ' once the node is cordoned'
