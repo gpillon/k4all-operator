@@ -370,6 +370,12 @@ type HangarSettings struct {
 	// Absent: the release's default, which installs it with virt.
 	// +optional
 	NodeAgent *bool `json:"nodeAgent,omitempty"`
+	// Install Hangar's guest bridge (the aggregated API
+	// subresources.hangar.magesgate.com, one pod per node), needed by
+	// Hangar's Guest and Files tabs. Absent: the release's default, which
+	// installs it with virt. false uninstalls it.
+	// +optional
+	GuestBridge *bool `json:"guestBridge,omitempty"`
 }
 
 // Values of MetadataSettings.Scope.

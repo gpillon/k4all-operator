@@ -81,6 +81,16 @@ rules:
   - update
   - watch
 - apiGroups:
+  - apiregistration.k8s.io
+  resources:
+  - apiservices
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+- apiGroups:
   - apps
   resources:
   - daemonsets
@@ -111,6 +121,14 @@ rules:
   resources:
   - ciliumnodes
   verbs:
+  - get
+  - list
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - delete
   - get
   - list
 - apiGroups:

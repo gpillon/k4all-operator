@@ -43,15 +43,16 @@ func componentObject(name string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: componentObjectName(name), Namespace: "default"}}
 }
 
-// virtGroup is the virt feature as the k4all v2.7.0 release has it: its
+// virtGroup is the virt feature as the k4all v2.7.2 release has it: its
 // components, their featureGate and dependsOn.
 func virtGroup() map[string]k4allv1alpha1.ComponentSpec {
 	return map[string]k4allv1alpha1.ComponentSpec{
-		"kubevirt":          gatedComponent("kubevirt", "virt"),
-		"cdi":               gatedComponent("cdi", "virt", "kubevirt"),
-		"virtctl":           gatedComponent("virtctl", "virt", "kubevirt"),
-		"hangar":            gatedComponent("hangar", "virt", "kubevirt", "cdi"),
-		"hangar-node-agent": gatedComponent("hangar-node-agent", "virt", "kubevirt"),
+		"kubevirt":            gatedComponent("kubevirt", "virt"),
+		"cdi":                 gatedComponent("cdi", "virt", "kubevirt"),
+		"virtctl":             gatedComponent("virtctl", "virt", "kubevirt"),
+		"hangar":              gatedComponent("hangar", "virt", "kubevirt", "cdi"),
+		"hangar-node-agent":   gatedComponent("hangar-node-agent", "virt", "kubevirt"),
+		"hangar-guest-bridge": gatedComponent("hangar-guest-bridge", "virt", "kubevirt"),
 	}
 }
 
@@ -135,9 +136,10 @@ func (s *standInRemover) Remove(ctx context.Context, _ k4allv1alpha1.ComponentSp
 }
 
 // standInHooks gives r the built-in hooks on its client, with
-// snapshot-controller's Remover as standInRemover. hangar-node-agent keeps
-// its own: it deletes the objects of the component's manifests, inline ones
-// included, so the stand-in ConfigMap (builtInRemover).
+// snapshot-controller's Remover as standInRemover. hangar-node-agent and
+// hangar-guest-bridge keep their own: they delete the objects of the
+// component's manifests, inline ones included, so the stand-in ConfigMap
+// (builtInRemover).
 func standInHooks(t *testing.T, r *ReleaseReconciler) {
 	t.Helper()
 	r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig))
@@ -251,27 +253,29 @@ func TestReconcile_AFeatureStaysWholeWhileOneOfItsComponentsRefuses(t *testing.T
 	}
 	refused := "uninstall refused: kubevirt: 1 VirtualMachine (default/vm1) exists: " +
 		"delete it or set kubevirt Unmanaged first"
-	assertKept(t, c, refused, "kubevirt", "cdi", "virtctl", "hangar", "hangar-node-agent")
+	assertKept(t, c, refused, "kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 	if cdiCR.deleting(t, c) || kubeVirtCR.deleting(t, c) {
 		t.Error("the CDI or KubeVirt CR is being deleted")
 	}
 	ready := readyCondition(t, c)
 	if ready.Status != metav1.ConditionFalse || ready.Reason != "UninstallRefused" ||
-		!strings.HasSuffix(ready.Message, ": cdi, hangar, hangar-node-agent, kubevirt, virtctl") {
+		!strings.HasSuffix(ready.Message, ": cdi, hangar, hangar-guest-bridge, hangar-node-agent, kubevirt, virtctl") {
 		t.Errorf("Ready %s (%s: %s), want False, UninstallRefused, naming every component kept", ready.Status, ready.Reason, ready.Message)
 	}
 	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Minute {
 		t.Errorf("RequeueAfter %s with the uninstall refused, want at most a minute", res.RequeueAfter)
 	}
-	// hangar-node-agent's Remover would have deleted its objects (assertKept).
+	// The Removers of hangar-node-agent and hangar-guest-bridge would have
+	// deleted their objects (assertKept).
 	builtInRemover(t, r, "hangar-node-agent")
+	builtInRemover(t, r, "hangar-guest-bridge")
 
 	if err := deleteNow(c, vm); err != nil {
 		t.Fatal(err)
 	}
 	reconcileProbe(t, r)
 
-	assertGone(t, c, "virtctl", "hangar", "hangar-node-agent")
+	assertGone(t, c, "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 	if st := componentStatus(t, c, "cdi"); st.State != k4allv1alpha1.ComponentStateUninstalling {
 		t.Errorf("cdi: %s (%s), want Uninstalling once nothing refuses", st.State, st.Message)
 	}
@@ -294,7 +298,7 @@ func TestReconcile_AFeatureHeldByTwoComponentsNamesBoth(t *testing.T) {
 	assertKept(t, c, "uninstall refused: "+
 		"kubevirt: 1 VirtualMachine (default/vm1) exists: delete it or set kubevirt Unmanaged first; "+
 		"cdi: 1 DataVolume (default/disk) exists: delete it or set cdi Unmanaged first",
-		"kubevirt", "cdi", "virtctl", "hangar", "hangar-node-agent")
+		"kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 }
 
 // Once nothing refuses, a feature's components go in reverse dependency
@@ -309,13 +313,14 @@ func TestReconcile_AFeatureGoesInReverseDependencyOrder(t *testing.T) {
 
 	reconcileProbe(t, r)
 
-	// hangar-node-agent goes through its own Remover, at its place in the
-	// order.
+	// hangar-node-agent and hangar-guest-bridge go through their own
+	// Removers, at their place in the order.
 	builtInRemover(t, r, "hangar-node-agent")
-	if want := []string{"hangar", "hangar-node-agent", "virtctl", "CDI CR"}; !slices.Equal(*deleted, want) {
+	builtInRemover(t, r, "hangar-guest-bridge")
+	if want := []string{"hangar", "hangar-guest-bridge", "hangar-node-agent", "virtctl", "CDI CR"}; !slices.Equal(*deleted, want) {
 		t.Fatalf("deleted %v, want %v", *deleted, want)
 	}
-	assertGone(t, c, "hangar", "hangar-node-agent", "virtctl")
+	assertGone(t, c, "hangar", "hangar-guest-bridge", "hangar-node-agent", "virtctl")
 	if st := componentStatus(t, c, "cdi"); st.State != k4allv1alpha1.ComponentStateUninstalling {
 		t.Fatalf("cdi: %s (%s), want Uninstalling", st.State, st.Message)
 	}
@@ -413,7 +418,7 @@ func TestReconcile_AComponentWithItsOwnGateGoesOnlyWithIt(t *testing.T) {
 		components["snapshot-controller"] = gatedComponent("snapshot-controller", snapshotGate)
 		return components
 	}
-	virt := []string{"kubevirt", "cdi", "virtctl", "hangar", "hangar-node-agent"}
+	virt := []string{"kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent"}
 	rook := []string{"cairn", "ceph-csi-drivers", "rook-ceph"}
 	vmRefusal := "uninstall refused: kubevirt: 1 VirtualMachine (default/vm1) exists: " +
 		"delete it or set kubevirt Unmanaged first"
@@ -557,14 +562,14 @@ func TestReconcile_TheMetadataServiceGoesAfterTheVirtGroup(t *testing.T) {
 		t.Errorf("deleted %v while kubevirt refuses, want nothing", *deleted)
 	}
 	assertKept(t, c, "uninstall refused: kubevirt: 1 VirtualMachine (default/vm1) exists: "+
-		"delete it or set kubevirt Unmanaged first", "kubevirt", "cdi", "virtctl", "hangar", "hangar-node-agent")
+		"delete it or set kubevirt Unmanaged first", "kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 	assertKept(t, c, "uninstall queued: waiting for hangar to be uninstalled first", "k4all-metadata")
 
 	if err := deleteNow(c, vm); err != nil {
 		t.Fatal(err)
 	}
 	reconcileProbe(t, r)
-	assertGone(t, c, "hangar", "hangar-node-agent", "virtctl")
+	assertGone(t, c, "hangar", "hangar-guest-bridge", "hangar-node-agent", "virtctl")
 	assertKept(t, c, "uninstall queued: waiting for cdi to be uninstalled first", "k4all-metadata")
 
 	cdiCR.operatorDone(t, c)
@@ -603,7 +608,7 @@ func TestReconcile_TheMetadataServiceTurnedOffAloneGoesAtOnce(t *testing.T) {
 	reconcileProbe(t, r)
 
 	assertGone(t, c, "k4all-metadata")
-	for _, name := range []string{"kubevirt", "cdi", "virtctl", "hangar", "hangar-node-agent"} {
+	for _, name := range []string{"kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent"} {
 		if st := componentStatus(t, c, name); st.State != k4allv1alpha1.ComponentStateInstalled ||
 			strings.HasPrefix(st.Message, "uninstall ") {
 			t.Errorf("%s: %s (%s), want Installed, its feature on", name, st.State, st.Message)
