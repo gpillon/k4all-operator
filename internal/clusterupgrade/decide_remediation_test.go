@@ -705,3 +705,18 @@ func TestRemediation_ARecordGoneFromItsTarget(t *testing.T) {
 		t.Errorf("record %s %q", r.Phase, r.Message)
 	}
 }
+
+// The node-settings rollout's records still on their targets: no node
+// starts, the two never run together (gpillon/k4all-operator#61).
+func TestRemediation_WaitsForTheRolloutsRecords(t *testing.T) {
+	w := newWorld(t, map[string][]readiness.Finding{})
+	w.in.RolloutBusy = "pdb-scale-up on Deployment shop/api for w-0"
+	w.decide()
+	w.expectKinds()
+	if !strings.Contains(w.status.Message, "waiting for the node-settings rollout to put back what it changed (pdb-scale-up on Deployment shop/api for w-0)") {
+		t.Errorf("message %q", w.status.Message)
+	}
+	w.in.RolloutBusy = ""
+	w.decide()
+	w.expectKinds(Cordon)
+}

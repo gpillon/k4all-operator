@@ -116,6 +116,10 @@ type Input struct {
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
 	Restore string
+	// RolloutBusy names the node-settings rollout's records still on their
+	// targets: no node starts until the rollout has put them back (the two
+	// never run together). "" when there are none.
+	RolloutBusy string
 }
 
 var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
@@ -159,11 +163,9 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, string) {
 
 	status.Phase, status.Message = phase, message
 	rm := newRemediations(in, hop)
-	rm.progress()
-	rm.settle()
 	actions, reason := advance(in, nodes, inFlight, hop, &status, rm, reason)
 	rm.finish(&status)
-	return status, append(rm.actions, actions...), reason
+	return status, append(rm.actions(), actions...), reason
 }
 
 // advance moves the node in flight on, or starts the next one, and returns
@@ -191,10 +193,14 @@ func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1al
 		status.Message = hop + ": " + wait
 		return nil, ""
 	}
+	if in.RolloutBusy != "" {
+		status.Message = hop + ": waiting for the node-settings rollout to put back what it changed (" + in.RolloutBusy + ")"
+		return nil, ""
+	}
 	// A restore that failed stops the upgrade: nothing new is applied, no
 	// node is cordoned, until the retry or restore annotation. A node done
 	// with its hop gets its changes back before the next one starts.
-	if wait := rm.gate(); wait != "" {
+	if wait := rm.Gate(); wait != "" {
 		status.Message = hop + ": " + wait
 		return nil, ""
 	}

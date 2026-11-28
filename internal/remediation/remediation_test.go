@@ -414,7 +414,7 @@ func TestReadAndRebuild(t *testing.T) {
 	if len(found) != 2 {
 		t.Fatalf("found %+v", found)
 	}
-	got := Rebuild(nil, found, nil, "")
+	got := Rebuild(nil, found, nil)
 	if len(got) != 2 || got[0].ID != pg.Record.ID || got[1].ID != vm.Record.ID {
 		t.Fatalf("rebuilt %+v", got)
 	}
@@ -436,7 +436,7 @@ func TestReadAndRebuild(t *testing.T) {
 		{ID: pg.Record.ID, Phase: k4allv1alpha1.RemediationApplied, Message: "ready"},
 		{ID: "rm-gone", Phase: k4allv1alpha1.RemediationRestoring},
 	}
-	got = Rebuild(previous, found, nil, "")
+	got = Rebuild(previous, found, nil)
 	if len(got) != 3 || got[0].Phase != k4allv1alpha1.RemediationApplied || got[0].Message != "ready" {
 		t.Errorf("rebuilt %+v", got)
 	}
@@ -463,10 +463,10 @@ func TestRebuildReadsAV1RecordWithoutBy(t *testing.T) {
 	}
 	target := ref(readiness.CNPGClusterGVK, "app-pg")
 	approval := k4allv1alpha1.RemediationApproval{Remediation: "cnpg-maintenance-window", Target: target, Release: "v2.8.0"}
-	if got := Rebuild(nil, found, []k4allv1alpha1.RemediationApproval{approval}, "v2.8.0"); got[0].By != k4allv1alpha1.RemediationByApproval {
+	if got := Rebuild(nil, found, UpgradeApprovals([]k4allv1alpha1.RemediationApproval{approval}, "v2.8.0")); got[0].By != k4allv1alpha1.RemediationByApproval {
 		t.Errorf("by %s, want approval", got[0].By)
 	}
-	if got := Rebuild(nil, found, []k4allv1alpha1.RemediationApproval{approval}, "v2.9.0"); got[0].By != k4allv1alpha1.RemediationByAuto {
+	if got := Rebuild(nil, found, UpgradeApprovals([]k4allv1alpha1.RemediationApproval{approval}, "v2.9.0")); got[0].By != k4allv1alpha1.RemediationByAuto {
 		t.Errorf("by %s, want auto (the approval is for another release)", got[0].By)
 	}
 

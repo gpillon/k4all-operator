@@ -171,29 +171,34 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if rules, err := readiness.Builtin(); err == nil {
 		in.Catalog = rules
 	}
-	act := r.actuator()
-	if in.Records, err = r.readRecords(ctx, act, cu); err != nil {
+	m := r.remediator(in)
+	var rollout []remediation.Found
+	if in.Records, rollout, err = m.read(ctx, cu.Status.Remediations,
+		remediation.UpgradeApprovals(cu.Spec.Approvals, cu.Spec.TargetRelease), remediation.UpgradeHop); err != nil {
 		return ctrl.Result{}, err
 	}
+	// The node-settings rollout's records are its own; while one is on its
+	// target no node starts: the two never run together.
+	in.RolloutBusy = othersBusy(rollout)
 	restoreAsk, askedRestore := cu.Annotations[k4allv1alpha1.ClusterUpgradeRestoreAnnotation]
 	in.Restore = restoreAsk
 
 	_, wantCheck := cu.Annotations[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation]
 	plan := clusterupgrade.PlanReadiness(in)
-	report, err := r.readinessCheck(ctx, d, in, plan, wantCheck, recordsNeedFacts(in.Records, in.Nodes))
+	report, err := r.readinessCheck(ctx, d, in, plan, wantCheck, m.needFacts(in.Records))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if report != nil {
 		in.Readiness = report.res
 	}
-	if err := r.observeRecords(ctx, act, &in, report); err != nil {
+	if err := m.observe(ctx, in.Records, report); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	status, actions := clusterupgrade.Decide(in)
 	// Actions first: the status must never claim a step the Nodes do not show.
-	more, err := r.runActions(ctx, d, act, in, plan, report, &status, actions)
+	more, err := r.runActions(ctx, d, m, in, plan, report, &status, actions)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -205,8 +210,8 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.Status().Patch(ctx, cu, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch ClusterUpgrade status: %w", err)
 	}
-	r.announce(cu, base.Status, checks)
-	r.announceRemediations(ctx, act, cu, base.Status.Remediations)
+	announceBlockers(r.Recorder, cu, upgradeBlockers(base.Status), upgradeBlockers(cu.Status), checks)
+	announceRemediations(ctx, r.Recorder, m.act, cu, base.Status.Remediations, cu.Status.Remediations)
 	recordUpgradeMetrics(cu.Status)
 	if report != nil {
 		if err := writeDrainReadiness(ctx, r.Client, report.res, nodeList.Items); err != nil {
@@ -227,7 +232,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // runActions runs Decide's actions on the Nodes and notes in status the
 // evictions refused. It returns the checks it ran to read the refusals.
-func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, act remediation.Actuator, in clusterupgrade.Input,
+func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
 	log := logf.FromContext(ctx)
@@ -236,8 +241,6 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, ac
 		log.Info("cluster upgrade step", "action", a.Kind, "node", a.Node, "release", a.Release)
 		switch a.Kind {
 		case clusterupgrade.ApplyRemediation, clusterupgrade.RestoreRemediation:
-			log.Info("remediation", "record", a.Record.ID, "remediation", a.Record.Remediation,
-				"target", a.Record.Target.Kind+" "+objectText(a.Record.Target))
 			live := report
 			if a.Kind == clusterupgrade.ApplyRemediation && (live == nil || live.res.Node(a.Node) == nil) {
 				// An answer given while the node drains: its facts (the
@@ -250,7 +253,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, ac
 				checks = append(checks, live)
 				report = live
 			}
-			r.runRemediation(ctx, act, in, live, status, a)
+			m.run(ctx, live, *a.Record, a.Kind == clusterupgrade.ApplyRemediation, upgradeNotes{in: in, status: status}, in.Records)
 		case clusterupgrade.Evict:
 			refused, err := d.evictions(ctx, a.Pods)
 			if err != nil {
@@ -338,53 +341,43 @@ func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer
 	return d.check(ctx, dryRun, readiness.Options{Release: plan.Release, Hops: plan.Hops, Done: plan.Done, Now: in.Now})
 }
 
-// drainEventAction is the action of the drain blockers' Events.
-const drainEventAction = "Drain"
-
-// announce records an Event for each blocker of status that the previous
-// status did not list for its node: DrainBlocked (Warning), or
-// WaitingForApproval for a finding that only disrupts (drain.
-// confirmDisruptions), on the ClusterUpgrade and on the blocker's object, so
-// that kubectl describe shows it there. Once per blocker, not at every
-// reconcile: the status keeps the blockers, across restarts too.
-func (r *ClusterUpgradeReconciler) announce(cu *k4allv1alpha1.ClusterUpgrade, previous k4allv1alpha1.ClusterUpgradeStatus, checks []*readinessCheck) {
-	if r.Recorder == nil {
-		return
+// upgradeBlockers are the blockers of status, by node.
+func upgradeBlockers(status k4allv1alpha1.ClusterUpgradeStatus) []nodeBlockers {
+	out := make([]nodeBlockers, 0, len(status.Nodes))
+	for _, n := range status.Nodes {
+		out = append(out, nodeBlockers{node: n.Name, blockers: n.Blockers})
 	}
-	type key struct {
-		node, kind string
-		object     k4allv1alpha1.ObjectRef
-	}
-	told := map[key]bool{}
-	for _, n := range previous.Nodes {
-		for _, b := range n.Blockers {
-			told[key{n.Name, b.Kind, b.Object}] = true
-		}
-	}
-	for _, n := range cu.Status.Nodes {
-		for _, b := range n.Blockers {
-			if told[key{n.Name, b.Kind, b.Object}] {
-				continue
-			}
-			told[key{n.Name, b.Kind, b.Object}] = true
-			typ, reason := corev1.EventTypeWarning, string(k4allv1alpha1.NodeReasonDrainBlocked)
-			if b.Severity != k4allv1alpha1.FindingBlocks {
-				typ, reason = corev1.EventTypeNormal, string(k4allv1alpha1.NodeReasonWaitingForApproval)
-			}
-			note := eventNote(fmt.Sprintf("node %s: %s", n.Name, k4allv1alpha1.DrainReadinessLine(b)))
-			r.Recorder.Eventf(cu, nil, typ, reason, drainEventAction, "%s", note)
-			for _, c := range checks {
-				if c == nil {
-					continue
-				}
-				if obj := snapshotObject(c.snap, b.Object); obj != nil {
-					r.Recorder.Eventf(obj, cu, typ, reason, drainEventAction, "%s", note)
-					break
-				}
-			}
-		}
-	}
+	return out
 }
+
+// remediator runs the upgrade's records with this reconciler's clients.
+func (r *ClusterUpgradeReconciler) remediator(in clusterupgrade.Input) remediator {
+	if r.restoreStarted == nil {
+		r.restoreStarted = map[string]metav1.Time{}
+	}
+	return remediator{act: remediation.Actuator{Client: r.Client, Reader: r.nodeReader()}, catalog: in.Catalog, now: in.Now,
+		done: func(node, hop string) bool { return clusterupgrade.NodeDone(in.Nodes, node, hop) }, started: r.restoreStarted}
+}
+
+// upgradeNotes note in a ClusterUpgrade's status what a record's action did.
+type upgradeNotes struct {
+	in     clusterupgrade.Input
+	status *k4allv1alpha1.ClusterUpgradeStatus
+}
+
+func (u upgradeNotes) noteRecord(id string, phase k4allv1alpha1.RemediationPhase, message string) {
+	clusterupgrade.NoteRecord(u.status, id, phase, message)
+}
+
+func (u upgradeNotes) applyFailed(id, why string) {
+	clusterupgrade.NoteRemediationFailed(u.in, u.status, id, why)
+}
+
+func (u upgradeNotes) restoreFailed(id, why string) {
+	clusterupgrade.NoteRestoreFailed(u.in, u.status, id, why)
+}
+
+func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status, id) }
 
 // requeueAfter is how soon to look again. Node changes trigger a reconcile
 // anyway; the drain and the graph need polling.

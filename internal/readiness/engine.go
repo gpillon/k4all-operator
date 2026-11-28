@@ -31,6 +31,10 @@ type Options struct {
 	Now time.Time
 	// The snapshot's DryRuns were sent for this check.
 	DryRun bool
+	// NoReboot: the drain is followed by a restart of kubelet, not a reboot
+	// (a node-settings step that drains and restarts): the pods that stay
+	// on the node keep running (no StopsAtReboot).
+	NoReboot bool
 	// The longest a pod may take to stop at a single node's reboot
 	// (k4all-upgrade's podStopMaxSeconds); 0 is DefaultPodStopMaxSeconds.
 	PodStopMaxSeconds int64

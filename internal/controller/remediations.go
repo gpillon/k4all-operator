@@ -3,69 +3,101 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
-	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
+	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
 )
 
-// The remediations of a ClusterUpgrade, on the controller's side: read the
-// records from their targets, say what their conditions say on the
-// readiness check's facts, run Decide's ApplyRemediation and
-// RestoreRemediation, and record their Events. Decide decides.
+// The remediations of an operation (the ClusterUpgrade, the node-settings
+// rollout), on the controller's side: read the records from their targets,
+// say what their conditions say on the readiness check's facts, run
+// Decide's apply and restore actions, and record their Events. Decide
+// decides (internal/remediation/ledger).
 
 // remediationEventAction is the action of the remediations' Events.
 const remediationEventAction = "Remediate"
 
-// actuator changes the targets with this reconciler's clients.
-func (r *ClusterUpgradeReconciler) actuator() remediation.Actuator {
-	return remediation.Actuator{Client: r.Client, Reader: r.nodeReader()}
+// remediator reads, observes and runs the records of one operation for one
+// reconcile.
+type remediator struct {
+	act     remediation.Actuator
+	catalog *readiness.RuleSet
+	now     time.Time
+	// done tells whether node is done with a record's hop (the operation's
+	// own NodeDone): restoreWhen reads it as node.done.
+	done func(node, hop string) bool
+	// started is the reconciler's, kept across reconciles: when each record
+	// being restored was put back, its restoredWhen awaited from then
+	// (after a restart, from the first reconcile that sees it). Not nil.
+	started map[string]metav1.Time
 }
 
-// readRecords is status.remediations rebuilt from the records on the
-// targets and the previous status, and whether the targets of the records
-// not on them are gone.
-func (r *ClusterUpgradeReconciler) readRecords(ctx context.Context, act remediation.Actuator, cu *k4allv1alpha1.ClusterUpgrade) ([]remediation.Observed, error) {
+// read is the operation's status records (previous) rebuilt from the records
+// on the targets whose hop is the operation's (mine), and whether the
+// targets of the records not on them are gone; others are the records of
+// the other operation found on their targets.
+func (m remediator) read(ctx context.Context, previous []k4allv1alpha1.RemediationRecordStatus, approvals []remediation.Approval,
+	mine func(hop string) bool) ([]remediation.Observed, []remediation.Found, error) {
 	log := logf.FromContext(ctx)
-	found, problems, err := act.Read(ctx)
+	found, problems, err := m.act.Read(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, p := range problems {
 		log.Info("a remediation record cannot be read: it is left alone", "record", p)
 	}
-	// The node-settings rollout's records are its own.
-	mine := found[:0]
+	var own, others []remediation.Found
 	for _, f := range found {
-		if remediation.UpgradeHop(f.Record.Hop) {
-			mine = append(mine, f)
+		if mine(f.Record.Hop) {
+			own = append(own, f)
+		} else {
+			others = append(others, f)
 		}
 	}
-	records := remediation.Rebuild(cu.Status.Remediations, mine, cu.Spec.Approvals, cu.Spec.TargetRelease)
+	records := remediation.Rebuild(previous, own, approvals)
 	for i := range records {
 		o := &records[i]
 		if o.OnTarget || (o.Phase != k4allv1alpha1.RemediationApplying && o.Phase != k4allv1alpha1.RemediationApplied) {
 			continue
 		}
-		exists, err := act.Exists(ctx, o.Target)
+		exists, err := m.act.Exists(ctx, o.Target)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		o.TargetGone = !exists
 	}
-	return records, nil
+	return records, others, nil
 }
 
-// recordsNeedFacts tells whether a record's conditions are to be read at
-// this reconcile, from a readiness check: one waits to be ready, to be put
-// back, or to be back.
-func recordsNeedFacts(records []remediation.Observed, nodes []clusterupgrade.Node) bool {
+// othersBusy names the other operation's records found on their targets,
+// which keep a node of this one from starting: "" when there are none.
+func othersBusy(others []remediation.Found) string {
+	names := make([]string, 0, 4)
+	for i, f := range others {
+		if i == 3 {
+			names = append(names, fmt.Sprintf("and %d more", len(others)-3))
+			break
+		}
+		names = append(names, f.Record.Remediation+" on "+ledger.RefName(f.Target)+" for "+f.Record.Node)
+	}
+	return strings.Join(names, "; ")
+}
+
+// needFacts tells whether a record's conditions are to be read at this
+// reconcile, from a readiness check: one waits to be ready, to be put back,
+// or to be back.
+func (m remediator) needFacts(records []remediation.Observed) bool {
 	for _, o := range records {
 		switch {
 		case o.Phase == k4allv1alpha1.RemediationRestoring:
@@ -73,33 +105,34 @@ func recordsNeedFacts(records []remediation.Observed, nodes []clusterupgrade.Nod
 		case !o.OnTarget:
 		case o.Phase == k4allv1alpha1.RemediationApplying:
 			return true
-		case o.Phase == k4allv1alpha1.RemediationApplied && clusterupgrade.NodeDone(nodes, o.Node, o.Hop):
+		case o.Phase == k4allv1alpha1.RemediationApplied && m.done(o.Node, o.Hop):
 			return true
 		}
 	}
 	return false
 }
 
-// observeRecords says what each record's catalog entry's conditions say
-// now, on the facts of its target at the check (none: they do not hold
-// yet): readyWhen and the primitive's own readiness for a change applied,
+func (m remediator) entry(id string) *readiness.Remediation {
+	if m.catalog == nil {
+		return nil
+	}
+	return m.catalog.Remediation(id)
+}
+
+// observe says what each record's catalog entry's conditions say now, on
+// the facts of its target at the check (none: they do not hold yet):
+// readyWhen and the primitive's own readiness for a change applied,
 // restoreWhen (node.done when the entry has none) for a change on its
 // target, restoredWhen for one put back. A Restoring record's wait starts
 // at its restore, or at the first reconcile after a restart.
-func (r *ClusterUpgradeReconciler) observeRecords(ctx context.Context, act remediation.Actuator, in *clusterupgrade.Input, check *readinessCheck) error {
+func (m remediator) observe(ctx context.Context, records []remediation.Observed, check *readinessCheck) error {
 	log := logf.FromContext(ctx)
-	if r.restoreStarted == nil {
-		r.restoreStarted = map[string]metav1.Time{}
-	}
 	live := map[string]bool{}
-	for i := range in.Records {
-		o := &in.Records[i]
+	for i := range records {
+		o := &records[i]
 		live[o.ID] = true
-		var entry *readiness.Remediation
-		if in.Catalog != nil {
-			entry = in.Catalog.Remediation(o.Remediation)
-		}
-		done := clusterupgrade.NodeDone(in.Nodes, o.Node, o.Hop)
+		entry := m.entry(o.Remediation)
+		done := m.done(o.Node, o.Hop)
 		var facts readiness.Facts
 		haveFacts := false
 		if check != nil {
@@ -127,7 +160,7 @@ func (r *ClusterUpgradeReconciler) observeRecords(ctx context.Context, act remed
 			if !o.OnTarget {
 				continue
 			}
-			ready, failure, err := act.Ready(ctx, o.RemediationRecordStatus, entry)
+			ready, failure, err := m.act.Ready(ctx, o.RemediationRecordStatus, entry)
 			if err != nil {
 				return fmt.Errorf("readiness of remediation %s: %w", o.ID, err)
 			}
@@ -135,90 +168,105 @@ func (r *ClusterUpgradeReconciler) observeRecords(ctx context.Context, act remed
 			o.Ready = ready && eval(func(e *readiness.Remediation) *readiness.Condition { return e.ReadyWhenCond }, true)
 		case k4allv1alpha1.RemediationRestoring:
 			o.Restored = eval(func(e *readiness.Remediation) *readiness.Condition { return e.RestoredWhenCond }, true)
-			started, ok := r.restoreStarted[o.ID]
+			started, ok := m.started[o.ID]
 			if !ok {
-				started = metav1.NewTime(in.Now)
-				r.restoreStarted[o.ID] = started
+				started = metav1.NewTime(m.now)
+				m.started[o.ID] = started
 			}
 			o.RestoreStarted = started.Time
 		}
 	}
-	for id := range r.restoreStarted {
+	for id := range m.started {
 		if !live[id] {
-			delete(r.restoreStarted, id)
+			delete(m.started, id)
 		}
 	}
 	return nil
 }
 
-// runRemediation runs one ApplyRemediation or RestoreRemediation, and
-// notes in status what it did. A refusal (of the primitive, or the API
-// server's: forbidden, invalid) fails the record; another error (a
-// concurrent change) leaves it to the next reconcile.
-func (r *ClusterUpgradeReconciler) runRemediation(ctx context.Context, act remediation.Actuator, in clusterupgrade.Input,
-	check *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus, a clusterupgrade.Action) {
+// recordNotes are what the run of a record's action notes in its
+// operation's status.
+type recordNotes interface {
+	// noteRecord sets the record's phase and message ("" leaves them).
+	noteRecord(id string, phase k4allv1alpha1.RemediationPhase, message string)
+	// applyFailed: the apply was refused (why); the record fails and holds
+	// its node.
+	applyFailed(id, why string)
+	// restoreFailed: the restore was refused (why); the record fails in its
+	// restore, and no node starts.
+	restoreFailed(id, why string)
+	// dropRecord: the apply did not get through for now; it is applied
+	// again next time.
+	dropRecord(id string)
+}
+
+// run runs the apply (apply true) or the restore of rec, and notes in the
+// status what it did. A refusal (of the primitive, or the API server's:
+// forbidden, invalid) fails the record; another error (a concurrent
+// change) leaves it to the next reconcile. records are the records Decide
+// read: a restore that did not go through keeps the phase it had. check
+// gives the facts of an apply (nil: none).
+func (m remediator) run(ctx context.Context, check *readinessCheck, rec k4allv1alpha1.RemediationRecordStatus, apply bool,
+	notes recordNotes, records []remediation.Observed) {
 	log := logf.FromContext(ctx)
-	rec := *a.Record
-	switch a.Kind {
-	case clusterupgrade.ApplyRemediation:
-		req := remediation.Request{Record: rec, Now: in.Now}
-		if in.Catalog != nil {
-			req.Entry = in.Catalog.Remediation(rec.Remediation)
-		}
+	log.Info("remediation", "record", rec.ID, "remediation", rec.Remediation, "target", rec.Target.Kind+" "+objectText(rec.Target),
+		"apply", apply)
+	if apply {
+		req := remediation.Request{Record: rec, Entry: m.entry(rec.Remediation), Now: m.now}
 		if check != nil {
 			req.Facts, _ = check.res.TargetFacts(rec.Target, rec.Node, false)
 		}
-		out, err := act.Apply(ctx, req)
+		out, err := m.act.Apply(ctx, req)
 		switch {
 		case err == nil:
-			clusterupgrade.NoteRecord(status, rec.ID, "", out.Message)
+			notes.noteRecord(rec.ID, "", out.Message)
 		case remediation.IsRefused(err):
 			log.Info("a remediation failed", "record", rec.ID, "remediation", rec.Remediation, "error", err.Error())
-			clusterupgrade.NoteRemediationFailed(in, status, rec.ID, err.Error())
+			notes.applyFailed(rec.ID, err.Error())
 		default:
 			log.Info("a remediation did not go through, tried again next time", "record", rec.ID, "error", err.Error())
-			clusterupgrade.DropRecord(status, rec.ID)
+			notes.dropRecord(rec.ID)
 		}
-	case clusterupgrade.RestoreRemediation:
-		out, err := act.Restore(ctx, rec)
+		return
+	}
+	out, err := m.act.Restore(ctx, rec)
+	switch {
+	case err == nil:
+		m.started[rec.ID] = metav1.NewTime(m.now)
 		switch {
-		case err == nil:
-			r.restoreStarted[rec.ID] = metav1.NewTime(in.Now)
-			switch {
-			case rec.Phase == k4allv1alpha1.RemediationFailed: // the cleanup of a failed apply
-			case out.Superseded:
-				clusterupgrade.NoteRecord(status, rec.ID, k4allv1alpha1.RemediationSuperseded, out.Message)
-			default:
-				clusterupgrade.NoteRecord(status, rec.ID, "", out.Message)
-			}
-		case remediation.IsRefused(err) && rec.Phase != k4allv1alpha1.RemediationFailed:
-			log.Info("a restore failed", "record", rec.ID, "remediation", rec.Remediation, "error", err.Error())
-			clusterupgrade.NoteRestoreFailed(in, status, rec.ID, err.Error())
+		case rec.Phase == k4allv1alpha1.RemediationFailed: // the cleanup of a failed apply
+		case out.Superseded:
+			notes.noteRecord(rec.ID, k4allv1alpha1.RemediationSuperseded, out.Message)
 		default:
-			log.Info("a restore did not go through, tried again next time", "record", rec.ID, "error", err.Error())
-			for _, o := range in.Records {
-				if o.ID == rec.ID {
-					clusterupgrade.NoteRecord(status, rec.ID, o.Phase, o.Message)
-				}
+			notes.noteRecord(rec.ID, "", out.Message)
+		}
+	case remediation.IsRefused(err) && rec.Phase != k4allv1alpha1.RemediationFailed:
+		log.Info("a restore failed", "record", rec.ID, "remediation", rec.Remediation, "error", err.Error())
+		notes.restoreFailed(rec.ID, err.Error())
+	default:
+		log.Info("a restore did not go through, tried again next time", "record", rec.ID, "error", err.Error())
+		for _, o := range records {
+			if o.ID == rec.ID {
+				notes.noteRecord(rec.ID, o.Phase, o.Message)
 			}
 		}
 	}
 }
 
-// announceRemediations records an Event, on the ClusterUpgrade and on the
-// target, for each record that the previous status did not have in its
-// phase: RemediationApplied (a change written), RemediationRestored,
-// RemediationSuperseded, RemediationFailed (Warning).
-func (r *ClusterUpgradeReconciler) announceRemediations(ctx context.Context, act remediation.Actuator, cu *k4allv1alpha1.ClusterUpgrade,
-	previous []k4allv1alpha1.RemediationRecordStatus) {
-	if r.Recorder == nil {
+// announceRemediations records an Event, on the operation's object
+// (regarding) and on the target, for each record of current that previous
+// did not have in its phase: RemediationApplied (a change written),
+// RemediationRestored, RemediationSuperseded, RemediationFailed (Warning).
+func announceRemediations(ctx context.Context, recorder events.EventRecorder, act remediation.Actuator, regarding runtime.Object,
+	previous, current []k4allv1alpha1.RemediationRecordStatus) {
+	if recorder == nil {
 		return
 	}
 	was := map[string]k4allv1alpha1.RemediationPhase{}
 	for _, p := range previous {
 		was[p.ID] = p.Phase
 	}
-	for _, rec := range cu.Status.Remediations {
+	for _, rec := range current {
 		if was[rec.ID] == rec.Phase {
 			continue
 		}
@@ -240,9 +288,64 @@ func (r *ClusterUpgradeReconciler) announceRemediations(ctx context.Context, act
 		}
 		note := eventNote(fmt.Sprintf("node %s, hop %s: %s on %s %s (%s): %s", rec.Node, rec.Hop, rec.Remediation,
 			rec.Target.Kind, objectText(rec.Target), rec.By, rec.Message))
-		r.Recorder.Eventf(cu, nil, typ, reason, remediationEventAction, "%s", note)
+		recorder.Eventf(regarding, nil, typ, reason, remediationEventAction, "%s", note)
 		if obj := act.Object(ctx, rec.Target); obj != nil {
-			r.Recorder.Eventf(obj, cu, typ, reason, remediationEventAction, "%s", note)
+			recorder.Eventf(obj, regarding, typ, reason, remediationEventAction, "%s", note)
+		}
+	}
+}
+
+// nodeBlockers are the blockers a status lists for one node.
+type nodeBlockers struct {
+	node     string
+	blockers []k4allv1alpha1.Finding
+}
+
+// drainEventAction is the action of the drain blockers' Events.
+const drainEventAction = "Drain"
+
+// announceBlockers records an Event for each blocker of current that
+// previous did not list for its node: DrainBlocked (Warning), or
+// WaitingForApproval for a finding that only disrupts, on the operation's
+// object (regarding) and on the blocker's object, found in the snapshots of
+// the checks, so that kubectl describe shows it there. Once per blocker,
+// not at every reconcile: the status keeps the blockers, across restarts
+// too.
+func announceBlockers(recorder events.EventRecorder, regarding runtime.Object, previous, current []nodeBlockers, checks []*readinessCheck) {
+	if recorder == nil {
+		return
+	}
+	type key struct {
+		node, kind string
+		object     k4allv1alpha1.ObjectRef
+	}
+	told := map[key]bool{}
+	for _, n := range previous {
+		for _, b := range n.blockers {
+			told[key{n.node, b.Kind, b.Object}] = true
+		}
+	}
+	for _, n := range current {
+		for _, b := range n.blockers {
+			if told[key{n.node, b.Kind, b.Object}] {
+				continue
+			}
+			told[key{n.node, b.Kind, b.Object}] = true
+			typ, reason := corev1.EventTypeWarning, string(k4allv1alpha1.NodeReasonDrainBlocked)
+			if b.Severity != k4allv1alpha1.FindingBlocks {
+				typ, reason = corev1.EventTypeNormal, string(k4allv1alpha1.NodeReasonWaitingForApproval)
+			}
+			note := eventNote(fmt.Sprintf("node %s: %s", n.node, k4allv1alpha1.DrainReadinessLine(b)))
+			recorder.Eventf(regarding, nil, typ, reason, drainEventAction, "%s", note)
+			for _, c := range checks {
+				if c == nil {
+					continue
+				}
+				if obj := snapshotObject(c.snap, b.Object); obj != nil {
+					recorder.Eventf(obj, regarding, typ, reason, drainEventAction, "%s", note)
+					break
+				}
+			}
 		}
 	}
 }

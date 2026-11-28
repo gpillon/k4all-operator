@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -26,6 +27,8 @@ import (
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
+	"github.com/gpillon/k4all-operator/internal/readiness"
+	"github.com/gpillon/k4all-operator/internal/remediation"
 )
 
 // kube-system/kubelet-config, kubeadm's KubeletConfiguration for every node:
@@ -58,11 +61,19 @@ type NodeSettingsReconciler struct {
 	Self types.NamespacedName
 	// Lock is shared with the ClusterUpgrade.
 	Lock *NodeLock
+	// Recorder writes the Events of the rollout's drain blockers and
+	// remediations (events.k8s.io/v1), on the ClusterConfig and on each
+	// object; none when nil.
+	Recorder events.EventRecorder
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
 
 	// selfEvictTried is the node whose drain evicted the operator's pod once.
 	selfEvictTried string
+	// restoreStarted is when each record being restored was put back: its
+	// restoredWhen is awaited from then (after a restart, from the first
+	// reconcile that sees it).
+	restoreStarted map[string]metav1.Time
 }
 
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs,verbs=get;list;watch
@@ -73,10 +84,15 @@ type NodeSettingsReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile moves the node-settings rollout one step on.
+// Reconcile moves the node-settings rollout one step on. Before the step of
+// a node that drains it checks that node's readiness, with dry-run
+// evictions; a finding that blocks holds the node, not cordoned, unless an
+// answer lets it go or a remediation is applied for it (Decide). The
+// rollout's remediation records are read back from their targets at every
+// reconcile, and put back once the node has its settings.
 func (r *NodeSettingsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
 	config, err := r.clusterConfig(ctx)
 	if err != nil || config == nil || config.Name != req.Name {
 		return ctrl.Result{}, err
@@ -91,35 +107,19 @@ func (r *NodeSettingsReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	result := nodesettings.Decide(in)
 	d := r.drainer()
-	// Actions first: the status must never claim a step the Nodes do not show.
-	for _, a := range result.Actions {
-		log.Info("node settings step", "action", a.Kind, "node", a.Node, "hash", a.Hash)
-		switch a.Kind {
-		case nodesettings.Evict:
-			refused, err := d.evict(ctx, a.Pods)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
-			}
-			noteRefused(result.Status, a.Node, refused)
-		case nodesettings.EvictSelf:
-			r.selfEvictTried = a.Node
-			if evictSelf(ctx, d, a.Pods) {
-				r.Lock.leave()
-			}
-		case nodesettings.WriteConfig:
-			if err := r.writeConfig(ctx, cm, a); err != nil {
-				if apierrors.IsConflict(err) { // kubeadm or someone wrote it meanwhile
-					return ctrl.Result{RequeueAfter: time.Second}, nil
-				}
-				return ctrl.Result{}, fmt.Errorf("write %s/%s: %w", kubeletConfigNamespace, kubeletConfigName, err)
-			}
-		default:
-			if err := r.patchNode(ctx, a.Node, nodePatch(a)); err != nil {
-				return ctrl.Result{}, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
-			}
-		}
+	m := r.remediator(in)
+	plan, check, err := r.readinessAndRecords(ctx, d, m, config, &in)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	result := nodesettings.Decide(in)
+	checks, conflict, err := r.runActions(ctx, d, m, cm, in, plan, check, &result)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict { // kubeadm or someone wrote kubelet-config meanwhile
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	if err := r.writeStatus(ctx, config.Name, result); err != nil {
 		if apierrors.IsConflict(err) {
@@ -127,8 +127,182 @@ func (r *NodeSettingsReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, fmt.Errorf("patch ClusterConfig status: %w", err)
 	}
+	previous := config.Status.Nodes
+	if previous == nil {
+		previous = &k4allv1alpha1.NodesStatus{}
+	}
+	current := result.Status
+	if current == nil {
+		current = &k4allv1alpha1.NodesStatus{}
+	}
+	announceBlockers(r.Recorder, config, rolloutBlockers(previous), rolloutBlockers(current), checks)
+	announceRemediations(ctx, r.Recorder, m.act, config, previous.Remediations, current.Remediations)
 	return ctrl.Result{RequeueAfter: settingsRequeue(result.Status)}, nil
 }
+
+// readinessAndRecords completes in with the rollout's records, read back
+// from their targets, and this reconcile's readiness check (nil when none
+// is due), with what the records' conditions say on it. The ClusterUpgrade's
+// records are its own: while one is on its target no step starts, the two
+// never run together.
+func (r *NodeSettingsReconciler) readinessAndRecords(ctx context.Context, d drainer, m remediator, config *k4allv1alpha1.ClusterConfig,
+	in *nodesettings.Input) (nodesettings.ReadinessPlan, *readinessCheck, error) {
+	approvals := remediation.RolloutApprovals(nodeRolloutApprovals(config), nodesettings.FromSpec(config.Spec.Nodes).Hash())
+	records, upgrade, err := m.read(ctx, previousRecords(config), approvals, func(hop string) bool { return !remediation.UpgradeHop(hop) })
+	if err != nil {
+		return nodesettings.ReadinessPlan{}, nil, err
+	}
+	in.Records = records
+	if busy := othersBusy(upgrade); busy != "" && in.UpgradeBusy == "" {
+		in.UpgradeBusy = "it has changes to put back (" + busy + ")"
+	}
+	plan := nodesettings.PlanReadiness(*in)
+	check, err := r.readinessCheck(ctx, d, *in, plan, m.needFacts(in.Records))
+	if err != nil {
+		return plan, nil, err
+	}
+	if check != nil {
+		in.Readiness = check.res
+	}
+	return plan, check, m.observe(ctx, in.Records, check)
+}
+
+// runActions runs Decide's actions, actions first: the status must never
+// claim a step the Nodes do not show. It notes in result the evictions
+// refused and what the remediations did, and returns the checks it ran, and
+// whether kubelet-config changed since it was read (a conflict: the next
+// reconcile starts over).
+func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m remediator, cm *corev1.ConfigMap, in nodesettings.Input,
+	plan nodesettings.ReadinessPlan, check *readinessCheck, result *nodesettings.Result) ([]*readinessCheck, bool, error) {
+	log := logf.FromContext(ctx)
+	checks := []*readinessCheck{check}
+	// live is a check of node: this reconcile's, or one of it now (no dry
+	// run), for the facts of an answer given while it drains (the budget's
+	// pods there, for PDBRelax) and to read refused evictions (a denial a
+	// rule expects is no blocker).
+	live := func(node string) (*readinessCheck, error) {
+		if check != nil && check.res.Node(node) != nil {
+			return check, nil
+		}
+		c, err := d.check(ctx, nil, readiness.Options{Order: []string{node}, Done: plan.Done, Now: in.Now})
+		if err == nil {
+			checks, check = append(checks, c), c
+		}
+		return c, err
+	}
+	for _, a := range result.Actions {
+		log.Info("node settings step", "action", a.Kind, "node", a.Node, "hash", a.Hash)
+		switch a.Kind {
+		case nodesettings.ApplyRemediation:
+			c, err := live(a.Node)
+			if err != nil {
+				return checks, false, err
+			}
+			m.run(ctx, c, *a.Remediation, true, rolloutNotes{result}, in.Records)
+		case nodesettings.RestoreRemediation:
+			m.run(ctx, check, *a.Remediation, false, rolloutNotes{result}, in.Records)
+		case nodesettings.Evict:
+			refused, err := d.evictions(ctx, a.Pods)
+			if err != nil {
+				return checks, false, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
+			}
+			var blockers []k4allv1alpha1.Finding
+			if len(refused) > 0 {
+				c, err := live(a.Node)
+				if err != nil {
+					return checks, false, err
+				}
+				blockers = c.res.EvictionRefused(a.Node, refused, c.rules)
+			}
+			nodesettings.NoteRefusedEvictions(result, a.Node, drain.Causes(refused), blockers)
+		case nodesettings.EvictSelf:
+			r.selfEvictTried = a.Node
+			if evictSelf(ctx, d, a.Pods) {
+				r.Lock.leave()
+			}
+		case nodesettings.WriteConfig:
+			if err := r.writeConfig(ctx, cm, a); err != nil {
+				if apierrors.IsConflict(err) {
+					return checks, true, nil
+				}
+				return checks, false, fmt.Errorf("write %s/%s: %w", kubeletConfigNamespace, kubeletConfigName, err)
+			}
+		default:
+			if err := r.patchNode(ctx, a.Node, nodePatch(a)); err != nil {
+				return checks, false, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
+			}
+		}
+	}
+	return checks, false, nil
+}
+
+// previousRecords are the rollout's records the ClusterConfig's status has.
+func previousRecords(config *k4allv1alpha1.ClusterConfig) []k4allv1alpha1.RemediationRecordStatus {
+	if config.Status.Nodes == nil {
+		return nil
+	}
+	return config.Status.Nodes.Remediations
+}
+
+// nodeRolloutApprovals are spec.nodes.rollout.approvals.
+func nodeRolloutApprovals(config *k4allv1alpha1.ClusterConfig) []k4allv1alpha1.NodeRolloutApproval {
+	if config.Spec.Nodes == nil || config.Spec.Nodes.Rollout == nil {
+		return nil
+	}
+	return config.Spec.Nodes.Rollout.Approvals
+}
+
+// rolloutBlockers are the blockers of status, by node.
+func rolloutBlockers(status *k4allv1alpha1.NodesStatus) []nodeBlockers {
+	out := make([]nodeBlockers, 0, len(status.PerNode))
+	for _, n := range status.PerNode {
+		out = append(out, nodeBlockers{node: n.Name, blockers: n.Blockers})
+	}
+	return out
+}
+
+// readinessCheck runs the readiness check this reconcile needs, nil when
+// none is due: before the step of the next node that drains (with a
+// dry-run eviction of each of its pods), and while a remediation record's
+// conditions are awaited (facts; no dry run). The rollout keeps no report:
+// it checks no node but these.
+func (r *NodeSettingsReconciler) readinessCheck(ctx context.Context, d drainer, in nodesettings.Input,
+	plan nodesettings.ReadinessPlan, facts bool) (*readinessCheck, error) {
+	switch {
+	case plan.Next != "":
+		return d.check(ctx, []string{plan.Next}, readiness.Options{Order: []string{plan.Next}, Done: plan.Done,
+			Now: in.Now, NoReboot: plan.NoReboot})
+	case facts:
+		return d.check(ctx, nil, readiness.Options{Done: plan.Done, Now: in.Now})
+	}
+	return nil, nil
+}
+
+// remediator runs the rollout's records with this reconciler's clients.
+func (r *NodeSettingsReconciler) remediator(in nodesettings.Input) remediator {
+	if r.restoreStarted == nil {
+		r.restoreStarted = map[string]metav1.Time{}
+	}
+	return remediator{act: remediation.Actuator{Client: r.Client, Reader: r.reader()}, catalog: in.Catalog, now: in.Now,
+		done: func(node, hop string) bool { return nodesettings.NodeDone(in.Nodes, node, hop) }, started: r.restoreStarted}
+}
+
+// rolloutNotes note in the rollout's result what a record's action did.
+type rolloutNotes struct{ result *nodesettings.Result }
+
+func (n rolloutNotes) noteRecord(id string, phase k4allv1alpha1.RemediationPhase, message string) {
+	nodesettings.NoteRecord(n.result, id, phase, message)
+}
+
+func (n rolloutNotes) applyFailed(id, why string) {
+	nodesettings.NoteRemediationFailed(n.result, id, why)
+}
+
+func (n rolloutNotes) restoreFailed(id, why string) {
+	nodesettings.NoteRestoreFailed(n.result, id, why)
+}
+
+func (n rolloutNotes) dropRecord(id string) { nodesettings.DropRecord(n.result, id) }
 
 // clusterConfig is the cluster's ClusterConfig, the first by name as the
 // ReleaseReconciler takes it; nil when there is none.
@@ -144,11 +318,15 @@ func (r *NodeSettingsReconciler) clusterConfig(ctx context.Context) (*k4allv1alp
 	return &list.Items[0], nil
 }
 
-// input reads what Decide needs, and kubelet-config (nil when missing) for
-// the write.
+// input reads what Decide needs, but the records and the readiness check,
+// and kubelet-config (nil when missing) for the write.
 func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (nodesettings.Input, *corev1.ConfigMap, error) {
 	log := logf.FromContext(ctx)
-	in := nodesettings.Input{Spec: config.Spec.Nodes, Now: r.now(), Generation: config.Generation, Pods: map[string][]drain.Pod{}}
+	in := nodesettings.Input{Spec: config.Spec.Nodes, Now: r.now(), Generation: config.Generation, Pods: map[string][]drain.Pod{},
+		Previous: config.Status.Nodes}
+	if rules, err := readiness.Builtin(); err == nil {
+		in.Catalog = rules
+	}
 	nodeList := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodeList); err != nil {
 		return in, nil, fmt.Errorf("list nodes: %w", err)
@@ -210,17 +388,6 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	}
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return in, nil, err
-	}
-	if len(nodeList.Items) > 1 && (config.Spec.Nodes != nil || in.Record != nil) {
-		if in.Blockers, err = d.drainBlockers(ctx); err != nil {
-			return in, nil, err
-		}
-		// Read before the next step only: a node in its step moves first.
-		if inStep == "" {
-			if in.BarePods, err = d.barePods(ctx); err != nil {
-				return in, nil, err
-			}
-		}
 	}
 	in.Self = d.self(ctx)
 	if r.selfEvictTried != inStep {
@@ -340,20 +507,6 @@ func (r *NodeSettingsReconciler) patchNode(ctx context.Context, name string, pat
 	return r.Patch(ctx, node, client.RawPatch(types.MergePatchType, data), client.FieldOwner(k4allFieldManager))
 }
 
-// noteRefused adds why evictions from node were refused to its status.
-func noteRefused(status *k4allv1alpha1.NodesStatus, node string, refused []string) {
-	if status == nil || len(refused) == 0 {
-		return
-	}
-	why := strings.Join(refused, "; ")
-	for i := range status.PerNode {
-		if status.PerNode[i].Name == node {
-			status.PerNode[i].Message += "; " + why
-		}
-	}
-	status.Rollout.Message += "; " + why
-}
-
 // writeStatus sets status.nodes and the NodeSettingsRollout condition on the
 // latest ClusterConfig, nothing else: the ReleaseReconciler owns the rest.
 func (r *NodeSettingsReconciler) writeStatus(ctx context.Context, name string, result nodesettings.Result) error {
@@ -383,6 +536,13 @@ func settingsRequeue(status *k4allv1alpha1.NodesStatus) time.Duration {
 	for _, n := range status.PerNode {
 		if n.Phase == nodesettings.PhaseDraining {
 			return 10 * time.Second
+		}
+	}
+	// A record whose change is awaited, or being put back, is looked at
+	// again as often as a node held (paused, or blocked, too).
+	for _, rec := range status.Remediations {
+		if rec.Phase == k4allv1alpha1.RemediationApplying || rec.Phase == k4allv1alpha1.RemediationRestoring {
+			return 30 * time.Second
 		}
 	}
 	switch status.Rollout.Phase {

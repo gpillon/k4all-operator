@@ -302,6 +302,13 @@ func TestOperatorHereAndStopsAtReboot(t *testing.T) {
 	if f := findingOf(res.Node("boot"), KindBarePod); f != nil {
 		t.Errorf("a static pod is bare: %+v", f)
 	}
+
+	// A drain that restarts kubelet (a node-settings step) reboots nothing:
+	// what stays keeps running.
+	res = evaluate(t, s, Options{Self: testNS + "/k4all-operator-abc", NoReboot: true})
+	if f := findingOf(res.Node("boot"), KindStopsAtReboot); f != nil {
+		t.Errorf("StopsAtReboot without a reboot: %+v", f)
+	}
 }
 
 func TestClusterFindings(t *testing.T) {
