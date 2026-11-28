@@ -1,5 +1,7 @@
 # An upgrade graph served inside the cluster: from v2.5.0 the path to v2.6.1
 # is two hops, since v2.6.1 is a patch of the v2.6 stream (minFrom v2.6.0).
+# The readiness specs go on from v2.6.1 one patch at a time: v2.6.2 with
+# approvals, v2.6.3 with a mode auto.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -16,7 +18,9 @@ data:
       {"version": "v2.5.0", "kind": "minor", "minFrom": "v2.4.0", "kubernetes": "1.35.10", "crio": "1.35", "fedora": 45},
       {"version": "v2.6.0", "kind": "minor", "minFrom": "v2.5.0", "kubernetes": "1.35.10", "crio": "1.35", "fedora": 45,
        "syncManifest": true, "notes": "Traefik replaces ingress-nginx."},
-      {"version": "v2.6.1", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45}
+      {"version": "v2.6.1", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45},
+      {"version": "v2.6.2", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45},
+      {"version": "v2.6.3", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45}
     ]}
 ---
 # A Deployment, so the drain moves it instead of deleting it.

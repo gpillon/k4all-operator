@@ -133,6 +133,10 @@ E2E_TIMEOUT ?= 75m
 # ./test/e2e-nfs/ (NFS StorageClasses, on the two-node cluster of
 # test/e2e-nfs/kind.yaml, with the nfs and nfsd kernel modules loaded).
 E2E_SUITE ?= ./test/e2e/
+# A Ginkgo label filter for the suite: ./test/e2e-upgrade/ runs a plain
+# upgrade (upgrade) and then readiness with its remediations (readiness);
+# either runs alone too.
+E2E_LABEL_FILTER ?=
 
 .PHONY: test-all
 test-all: ## Full e2e: build image, create Kind cluster, deploy, test, cleanup
@@ -177,7 +181,8 @@ endif
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run e2e tests against an existing Kind cluster (no image build).
-	KIND_CLUSTER=$(KIND_CLUSTER) go test $(E2E_SUITE) -v -ginkgo.v -timeout $(E2E_TIMEOUT)
+	KIND_CLUSTER=$(KIND_CLUSTER) go test $(E2E_SUITE) -v -ginkgo.v -timeout $(E2E_TIMEOUT) \
+		$(if $(E2E_LABEL_FILTER),-ginkgo.label-filter='$(E2E_LABEL_FILTER)')
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e

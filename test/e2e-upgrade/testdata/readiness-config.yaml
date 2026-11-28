@@ -1,0 +1,26 @@
+# Run 2 of the readiness specs: the ClusterConfig sets a remediation mode.
+# The ReleaseManifest has no component, so the operator installs nothing;
+# its reconcile is the one that writes the ClusterConfig's conditions,
+# UnknownRemediation among them, and it skips nothing that the drains read.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: k4all-cluster-config
+spec:
+  networking:
+    cni:
+      type: calico
+  features: {}
+  cluster:
+    ha:
+      type: none
+  upgrades:
+    remediations:
+      cnpg-maintenance-window: auto
+---
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ReleaseManifest
+metadata:
+  name: k4all
+spec:
+  components: {}
