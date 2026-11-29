@@ -311,7 +311,14 @@ func TestClusterUpgrade_AChangeNeverReadyHoldsTheNode(t *testing.T) {
 		t.Errorf("events: RemediationFailed %v, DrainBlocked %v", warned, blocked)
 	}
 
-	// A new leader: the record, gone from its target, is the status's.
+	// The disruption controller sees the spec put back. A new leader: the
+	// record, gone from its target, is the status's, and the budget's
+	// finding holds the node with it again.
+	pdb = b.budget("web")
+	pdb.Status.ObservedGeneration = pdb.Generation
+	if err := b.c.Status().Update(context.Background(), pdb); err != nil {
+		t.Fatal(err)
+	}
 	b.r = &ClusterUpgradeReconciler{Client: b.c, Scheme: b.c.Scheme(), APIReader: b.c, Graphs: b.r.Graphs, Self: b.r.Self,
 		Now: func() time.Time { return later.Add(time.Minute) }}
 	cu = b.reconcile()

@@ -479,16 +479,20 @@ func (l *Ledger) failedFor(id string, target k4allv1alpha1.ObjectRef, node strin
 
 // failedUnanswered holds node with the RemediationFailed finding of each
 // record of node in this hop whose apply failed and that no finding
-// answered in this Decide (not in w.seen), while an answer still asks for
-// it: an Apply approval of it, for every node or this one, or the mode
-// auto that applied it. A change on its target can make the finding it
-// answered go: a budget short of a healthy pod, while a replica k4all
-// added never gets ready, is no finding until the change is put back.
-// Its ways out: an Accept of it, the retry annotation (the record goes,
-// and the findings answer again), or withdrawing the approval.
+// answered in this Decide (not in w.seen), while the check may not show
+// what it answered (mayHide) and an answer still asks for it: an Apply
+// approval of it, for every node or this one, or the mode auto that
+// applied it. A change on its target can make the finding it answered go:
+// a budget short of a healthy pod, while a replica k4all added never gets
+// ready, is no finding until the change is put back. Once it is back, the
+// findings answer alone, as after a refused write: the finding back holds
+// the node with the failed fix again, a finding gone (another fix took
+// effect, or the cause went) holds nothing. Its ways out meanwhile: an
+// Accept of it, the retry annotation, or withdrawing the approval.
 func (l *Ledger) failedUnanswered(w *weighing, node string) {
 	for _, r := range l.list {
-		if r.Node != node || r.Hop != l.in.Hop || !remediation.FailedApply(r.RemediationRecordStatus) || w.seen[r.ID] {
+		if r.Node != node || r.Hop != l.in.Hop || !remediation.FailedApply(r.RemediationRecordStatus) || w.seen[r.ID] ||
+			!l.mayHide(r) {
 			continue
 		}
 		o := l.option(r)
@@ -508,6 +512,19 @@ func (l *Ledger) failedUnanswered(w *weighing, node string) {
 		w.seen[r.ID] = true
 		w.fail(failedFinding(r, readiness.Finding{Node: node}, o))
 	}
+}
+
+// PutBackSettle is how long after k4all put back a change whose apply
+// failed a check may still not show what the change answered: the
+// target's controllers follow the change back (a ReplicaSet's pods, a
+// budget's status).
+const PutBackSettle = time.Minute
+
+// mayHide tells whether this Decide's check may not show the finding that
+// r, whose apply failed, answered: its change is on its target (the check
+// ran before it is put back), or was put back less than PutBackSettle ago.
+func (l *Ledger) mayHide(r *record) bool {
+	return r.OnTarget || (!r.RestoreStarted.IsZero() && l.in.Now.Sub(r.RestoreStarted) < PutBackSettle)
 }
 
 // option is r's remediation as a finding's option, from the catalog: its

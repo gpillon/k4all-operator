@@ -219,6 +219,42 @@ func TestAWithdrawnApprovalLetsTheFindingAnswer(t *testing.T) {
 	}
 }
 
+// Put back, the failed fix holds the node without a finding only while the
+// check may not show the finding yet: for PutBackSettle after this
+// operator put it back. Then the findings answer alone, as after a
+// refused write.
+func TestAFailedFixWithoutAFindingHoldsOnlyAsItIsPutBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		putBack time.Duration // ago; 0: not known (another operator put it back)
+		holds   bool
+	}{
+		"just put back":  {30 * time.Second, true},
+		"put back since": {2 * time.Minute, false},
+		"not known":      {0, false},
+	} {
+		rec := failedRecord(t)
+		if tc.putBack > 0 {
+			rec.RestoreStarted = at0.Add(-tc.putBack)
+		}
+		l := newLedger(t, []remediation.Observed{rec}, false, apply(scaleUp, webDep))
+		if nx := l.Next(nil, held1, blocks); (len(nx.Held) > 0) != tc.holds {
+			t.Errorf("%s: next %+v, want held %v", name, nx, tc.holds)
+		}
+	}
+}
+
+// The other fix took effect, and the budget's finding is gone: the failed
+// fix, its approval still standing, holds nothing.
+func TestAnotherFixInEffectLetsTheNodeGo(t *testing.T) {
+	relaxed := remediation.Observed{OnTarget: true, Ready: true, RemediationRecordStatus: k4allv1alpha1.RemediationRecordStatus{
+		ID: remediation.ID(relax, webPDB, held1, theHop), Remediation: relax, Target: webPDB, Node: held1, Hop: theHop,
+		By: k4allv1alpha1.RemediationByApproval, Phase: k4allv1alpha1.RemediationApplied}}
+	l := newLedger(t, []remediation.Observed{failedRecord(t), relaxed}, false, apply(scaleUp, webDep), apply(relax, webPDB))
+	if nx := l.Next(nil, held1, blocks); len(nx.Held) != 0 || len(nx.Remediations) != 0 {
+		t.Errorf("next %+v, want nothing holding the node", nx)
+	}
+}
+
 // A record of another node, or of another hop, holds nothing here.
 func TestOnlyTheNodesRecordsOfThisHop(t *testing.T) {
 	other := failedRecord(t)

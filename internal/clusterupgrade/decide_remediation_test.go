@@ -883,6 +883,12 @@ func TestRemediation_AReadyWhenFailureWaysOut(t *testing.T) {
 	if r := w.scaleUpRecord(); !remediation.FailedApply(r) {
 		t.Errorf("scale-up %+v: still Failed", r)
 	}
+	// The relax in effect, the budget's finding gone: cordoned, the failed
+	// approval still standing.
+	w.ready = true
+	w.in.Readiness = checked(nil)
+	w.decide()
+	w.expectKinds(Cordon)
 }
 
 // An Accept given before the fix fails lets the node go as soon as it

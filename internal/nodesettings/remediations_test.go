@@ -597,6 +597,11 @@ func TestRollout_AReadyWhenFailureHoldsTheNode(t *testing.T) {
 		t.Errorf("applied %+v", a)
 	}
 	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutRolling, ReasonRemediating)
+	// The relax in effect, the budget's finding gone: the step starts.
+	w.ready = true
+	w.in.Readiness = checked(nil)
+	w.decide()
+	expectKinds(t, w.r.Actions, "Start w-0")
 
 	// An Accept of the failed fix: the step starts.
 	w, hash = scaledNeverReady(t)

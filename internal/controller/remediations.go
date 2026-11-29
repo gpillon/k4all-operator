@@ -174,6 +174,12 @@ func (m remediator) observe(ctx context.Context, records []remediation.Observed,
 				m.started[o.ID] = started
 			}
 			o.RestoreStarted = started.Time
+		case k4allv1alpha1.RemediationFailed:
+			// The change of an apply that failed, put back by this
+			// operator: the ledger lets the target's controllers follow.
+			if started, ok := m.started[o.ID]; ok && !o.OnTarget && remediation.FailedApply(o.RemediationRecordStatus) {
+				o.RestoreStarted = started.Time
+			}
 		}
 	}
 	for id := range m.started {

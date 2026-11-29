@@ -90,8 +90,9 @@ type Observed struct {
 	Failure string
 	// restoreWhen holds; restoredWhen holds.
 	RestoreWhen, Restored bool
-	// When the operator put it back, waiting restoredWhen since; zero when
-	// not known (the operator restarted since).
+	// When the operator put it back, waiting restoredWhen since, or put
+	// back the change of an apply that failed; zero when not known (the
+	// operator restarted since).
 	RestoreStarted time.Time
 }
 
