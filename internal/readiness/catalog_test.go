@@ -5,8 +5,10 @@ import (
 	"testing"
 
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -357,5 +359,88 @@ func TestVMStopConditions(t *testing.T) {
 	}
 	if ok, err := entry.RestoredWhenCond.Eval(f); err != nil || ok {
 		t.Errorf("restoredWhen while stopped = %v, %v", ok, err)
+	}
+}
+
+// pdb-scale-up only where one more healthy pod makes the budget allow a
+// disruption: never for maxUnavailable 0 (or 0%), or a minAvailable that
+// rounds up to every pod again (100%, 90% of 2 pods). Approved there, it
+// waited the whole ready timeout and failed.
+func TestScaleUpOnlyWhereOneMoreAllows(t *testing.T) {
+	minAvailable := func(v intstr.IntOrString) func(*policyv1.PodDisruptionBudgetSpec) {
+		return func(s *policyv1.PodDisruptionBudgetSpec) { s.MinAvailable, s.MaxUnavailable = &v, nil }
+	}
+	maxUnavailable := func(v intstr.IntOrString) func(*policyv1.PodDisruptionBudgetSpec) {
+		return func(s *policyv1.PodDisruptionBudgetSpec) { s.MinAvailable, s.MaxUnavailable = nil, &v }
+	}
+	for name, tc := range map[string]struct {
+		spec  func(*policyv1.PodDisruptionBudgetSpec)
+		nodes []string
+		want  string
+	}{
+		"minAvailable 1 of 1":    {spec: minAvailable(intstr.FromInt32(1)), want: "pdb-scale-up,pdb-relax-for-node"},
+		"minAvailable 50% of 1":  {spec: minAvailable(intstr.FromString("50%")), want: "pdb-scale-up,pdb-relax-for-node"},
+		"minAvailable 100%":      {spec: minAvailable(intstr.FromString("100%")), want: "pdb-relax-for-node"},
+		"minAvailable 90% of 2":  {spec: minAvailable(intstr.FromString("90%")), nodes: []string{"boot", "w1"}, want: "pdb-relax-for-node"},
+		"maxUnavailable 0":       {spec: maxUnavailable(intstr.FromInt32(0)), want: "pdb-relax-for-node"},
+		"maxUnavailable 0%":      {spec: maxUnavailable(intstr.FromString("0%")), want: "pdb-relax-for-node"},
+		"minAvailable 2 of 2":    {spec: minAvailable(intstr.FromInt32(2)), nodes: []string{"boot", "w1"}, want: "pdb-scale-up,pdb-relax-for-node"},
+		"maxUnavailable 0 of 2":  {spec: maxUnavailable(intstr.FromInt32(0)), nodes: []string{"boot", "w1"}, want: "pdb-relax-for-node"},
+		"minAvailable 60% of 2":  {spec: minAvailable(intstr.FromString("60%")), nodes: []string{"boot", "w1"}, want: "pdb-scale-up,pdb-relax-for-node"},
+		"minAvailable 100% of 2": {spec: minAvailable(intstr.FromString("100%")), nodes: []string{"boot", "w1"}, want: "pdb-relax-for-node"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes := tc.nodes
+			if nodes == nil {
+				nodes = []string{"boot"}
+			}
+			s := &Snapshot{Nodes: three()}
+			deployment(s, "web", nodes...)
+			n := int32(len(nodes))
+			b := pdb("web", "web", 0, n, n, n)
+			tc.spec(&b.Spec)
+			s.PDBs = append(s.PDBs, b)
+			res := evaluate(t, s, Options{})
+			if len(res.Problems) > 0 {
+				t.Fatalf("problems %v", res.Problems)
+			}
+			f := findingOf(res.Node("boot"), KindPDBNeverAllows)
+			if f == nil || f.Severity != k4allv1alpha1.FindingBlocks || !strings.Contains(f.Message, "allows no disruption of pod") {
+				t.Fatalf("PDBNeverAllows %+v", f)
+			}
+			if got := strings.Join(options(f), ","); got != tc.want {
+				t.Errorf("options %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// allowedWithOneMore follows the disruption controller's arithmetic, with
+// percentages rounded up.
+func TestAllowedWithOneMore(t *testing.T) {
+	for name, tc := range map[string]struct {
+		min, max          *intstr.IntOrString
+		healthy, expected int32
+		want              int64
+	}{
+		"minAvailable 1 of 1":        {min: ptr.To(intstr.FromInt32(1)), healthy: 1, expected: 1, want: 1},
+		"minAvailable 3 of 3":        {min: ptr.To(intstr.FromInt32(3)), healthy: 3, expected: 3, want: 1},
+		"minAvailable 50% of 1":      {min: ptr.To(intstr.FromString("50%")), healthy: 1, expected: 1, want: 1},
+		"minAvailable 90% of 2":      {min: ptr.To(intstr.FromString("90%")), healthy: 2, expected: 2, want: 0},
+		"minAvailable 90% of 9":      {min: ptr.To(intstr.FromString("90%")), healthy: 9, expected: 9, want: 1},
+		"minAvailable 100%":          {min: ptr.To(intstr.FromString("100%")), healthy: 4, expected: 4, want: 0},
+		"maxUnavailable 0":           {max: ptr.To(intstr.FromInt32(0)), healthy: 2, expected: 2, want: 0},
+		"maxUnavailable 0%":          {max: ptr.To(intstr.FromString("0%")), healthy: 2, expected: 2, want: 0},
+		"maxUnavailable 1, one down": {max: ptr.To(intstr.FromInt32(1)), healthy: 2, expected: 3, want: 0},
+		"maxUnavailable 25% of 4":    {max: ptr.To(intstr.FromString("25%")), healthy: 4, expected: 4, want: 2},
+		"neither":                    {healthy: 1, expected: 1, want: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := &policyv1.PodDisruptionBudget{Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: tc.min, MaxUnavailable: tc.max},
+				Status: policyv1.PodDisruptionBudgetStatus{CurrentHealthy: tc.healthy, ExpectedPods: tc.expected}}
+			if got := allowedWithOneMore(b); got != tc.want {
+				t.Errorf("allowedWithOneMore = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

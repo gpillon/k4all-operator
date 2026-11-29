@@ -276,7 +276,8 @@ const (
 // cephFilesystemObject is the CephFS filesystem cephfs: a metadata pool and
 // a data pool data0, replicated as vm-pool, kept when the CephFilesystem is
 // deleted (preserveFilesystemOnDelete); one active MDS and a standby-replay
-// one, whose cache Rook sizes from the 1Gi memory limit.
+// one, whose cache Rook sizes from the 1Gi memory limit, on two nodes when
+// it can (mdsAntiAffinity).
 func cephFilesystemObject(plan rookPlan) *unstructured.Unstructured {
 	pool := func() map[string]interface{} {
 		return map[string]interface{}{
@@ -306,9 +307,30 @@ func cephFilesystemObject(plan rookPlan) *unstructured.Unstructured {
 					"requests": map[string]interface{}{"cpu": "100m", "memory": "512Mi"},
 					"limits":   map[string]interface{}{"memory": "1Gi"},
 				},
+				"placement": map[string]interface{}{"podAntiAffinity": mdsAntiAffinity()},
 			},
 		},
 	}}
+}
+
+// mdsAntiAffinity keeps the MDS of cephfs on different nodes, preferred and
+// never required: Rook adds none, and both on one node go down together; a
+// single node still runs both. The seed is create-only: a filesystem made
+// before keeps its placement, and its MDS do not restart.
+func mdsAntiAffinity() map[string]interface{} {
+	return map[string]interface{}{
+		"preferredDuringSchedulingIgnoredDuringExecution": []interface{}{
+			map[string]interface{}{
+				"weight": int64(100),
+				"podAffinityTerm": map[string]interface{}{
+					"labelSelector": map[string]interface{}{
+						"matchLabels": map[string]interface{}{"app": "rook-ceph-mds", "rook_file_system": cephFSName},
+					},
+					"topologyKey": corev1.LabelHostname,
+				},
+			},
+		},
+	}
 }
 
 // cephFSStorageClass is ceph-cephfs, on cephfs's data pool, with the kernel

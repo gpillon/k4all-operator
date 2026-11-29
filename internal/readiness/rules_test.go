@@ -20,12 +20,12 @@ func TestBuiltinRulesLoadAndCompile(t *testing.T) {
 	for _, r := range rs.Rules {
 		ids = append(ids, r.ID)
 	}
-	want := []string{"CNPGSingleInstance", "CNPGSwitchover", "VMLiveMigrates", "CephDaemonsHere", "RookOSDBudget"}
+	want := []string{"CNPGSingleInstance", "CNPGSwitchover", "VMLiveMigrates", "CephDaemonsHere", "RookOSDBudget", "RookMonBudget"}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Errorf("rules %v, want %v", ids, want)
 	}
 	allow := strings.Join(rs.CephHealthAllowlist, ",")
-	if allow != "RECENT_CRASH,RECENT_MGR_MODULE_CRASH,POOL_NO_REDUNDANCY,TOO_FEW_OSDS" {
+	if allow != "RECENT_CRASH,RECENT_MGR_MODULE_CRASH,BLUESTORE_SLOW_OP_ALERT,POOL_NO_REDUNDANCY,TOO_FEW_OSDS" {
 		t.Errorf("Ceph allowlist %s", allow)
 	}
 }

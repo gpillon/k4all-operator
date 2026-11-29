@@ -4,8 +4,12 @@
 # editing an object whose owner would undo it.
 apiVersion: drain-rules.k4all.magesgate.com/v1
 remediations:
-  # One replica more, when one fits on another node and nothing else owns
-  # the count: an HPA, GitOps, or an operator above the workload.
+  # One replica more, when one fits on another node, nothing else owns the
+  # count (an HPA, GitOps, or an operator above the workload), and one more
+  # healthy pod makes every budget of the pod allow a disruption: minAvailable
+  # as a number, or a percentage that does not round up to every pod again.
+  # Never for maxUnavailable 0 (or 0%) or minAvailable 100%: they allow none
+  # however many replicas run.
   - id: pdb-scale-up
     title: One replica more for the hop
     risk: None
@@ -15,15 +19,18 @@ remediations:
     for: [PDBNeverAllows]
     offerWhen: >-
       workload.?kind.orValue('') in ['Deployment', 'StatefulSet', 'ReplicaSet'] && !workload.?hpa.orValue(false) &&
-      size(workload.?gitops.orValue({})) == 0 && size(placement.?restartTargets.orValue([])) > 0
+      size(workload.?gitops.orValue({})) == 0 && size(placement.?restartTargets.orValue([])) > 0 &&
+      pdbs.all(b, b.allowedWithOneMore > 0)
     # Every budget of the pod lets one go now.
     readyWhen: pdbs.all(b, b.allowed > 0)
     restoreWhen: node.done
     summary: spec.replicas + 1 before the drain, the saved count back after the hop
 
   # maxUnavailable set to the budget's pods on the node, for its hop. Never
-  # on a budget with an owner: its operator would recreate it (Rook's OSD
-  # budgets are Rook's during a drain).
+  # on a budget with an owner: its operator would recreate it. Never on a
+  # budget Rook manages (its owner, labels, or else its namespace: Rook's
+  # mon and mgr budgets have neither): Rook sets the mons' to 0 while one is
+  # out of quorum, and a relax then could let a second mon go.
   - id: pdb-relax-for-node
     title: Relax the budget for the node's hop
     risk: Downtime
@@ -31,7 +38,7 @@ remediations:
     target: object
     action: {type: PDBRelax}
     for: [PDBNeverAllows, PDBExhausted]
-    offerWhen: pdbs.exists(b, (b.neverAllows || b.exhausted) && size(b.owner) == 0)
+    offerWhen: pdbs.exists(b, (b.neverAllows || b.exhausted) && size(b.owner) == 0 && !b.rook)
     readyWhen: "!pdbs.exists(b, b.neverAllows || b.exhausted)"
     restoreWhen: node.done
     summary: the budget's guarantee is off for the hop (its pods on the node go together); its saved spec back after

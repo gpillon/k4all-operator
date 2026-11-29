@@ -132,6 +132,7 @@ func pdbFacts(pl *plan) []any {
 			"name": nb.b.pdb.Name, "allowed": int64(s.DisruptionsAllowed), "healthy": int64(s.CurrentHealthy),
 			"expected": int64(s.ExpectedPods), "desired": int64(s.DesiredHealthy), "here": int64(len(nb.here)),
 			"neverAllows": nb.neverAllows, "exhausted": nb.exhausted, "owner": nb.b.owner,
+			"rook": nb.b.rook, "allowedWithOneMore": allowedWithOneMore(nb.b.pdb),
 		})
 	}
 	return out
@@ -311,7 +312,8 @@ func firstPDB(f Facts) (string, bool) {
 }
 
 // offers are the remediations a finding of kind offers: the rule's own, in
-// order, then the catalog entries for kind whose offerWhen holds.
+// order, then the catalog entries for kind; each only when its offerWhen
+// holds.
 func (c *checker) offers(kind string, own []string, f Facts, p *simPod, object k4allv1alpha1.ObjectRef) []k4allv1alpha1.RemediationOption {
 	var out []k4allv1alpha1.RemediationOption
 	seen := map[string]bool{}
@@ -320,6 +322,9 @@ func (c *checker) offers(kind string, own []string, f Facts, p *simPod, object k
 			return
 		}
 		seen[r.ID] = true
+		if !c.offerable(r, kind, f, object) {
+			return
+		}
 		target := object
 		if r.Target != factObject {
 			target = c.objectRef(r.Target, p, f)
@@ -330,23 +335,26 @@ func (c *checker) offers(kind string, own []string, f Facts, p *simPod, object k
 		offer(c.rs.Remediation(id))
 	}
 	for _, r := range c.rs.Remediations {
-		if !contains(r.For, kind) {
-			continue
+		if contains(r.For, kind) {
+			offer(r)
 		}
-		if r.OfferWhenCond != nil {
-			ok, cost, err := r.OfferWhenCond.expr.evalBool(f)
-			c.spent += cost
-			if err != nil {
-				c.evalProblem(r.ID, r.File, fmt.Sprintf("offerWhen, %s %s: %v", kind, object.Name, err))
-				continue
-			}
-			if !ok {
-				continue
-			}
-		}
-		offer(r)
 	}
 	return out
+}
+
+// offerable tells whether r's offerWhen holds on f (true without one); an
+// evaluation that fails offers nothing and names the entry.
+func (c *checker) offerable(r *Remediation, kind string, f Facts, object k4allv1alpha1.ObjectRef) bool {
+	if r.OfferWhenCond == nil {
+		return true
+	}
+	ok, cost, err := r.OfferWhenCond.expr.evalBool(f)
+	c.spent += cost
+	if err != nil {
+		c.evalProblem(r.ID, r.File, fmt.Sprintf("offerWhen, %s %s: %v", kind, object.Name, err))
+		return false
+	}
+	return ok
 }
 
 // mode is a catalog entry's mode: the ClusterConfig's, unless auto on an

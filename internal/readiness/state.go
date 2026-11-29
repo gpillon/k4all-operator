@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	resourcehelper "k8s.io/component-helpers/resource"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 
@@ -125,6 +126,62 @@ type budget struct {
 	// nil: the budget selects no pod (a null selector).
 	selector labels.Selector
 	owner    map[string]any
+	// Rook manages it (rookManaged).
+	rook bool
+}
+
+// rookManagedBy is the value of app.kubernetes.io/managed-by on the objects
+// Rook makes, and rookClusterLabel Rook's label of a Ceph cluster's
+// objects.
+const (
+	rookManagedBy    = "rook-ceph-operator"
+	rookClusterLabel = "rook_cluster"
+)
+
+// rookManaged tells whether Rook manages the budget pdb: an owner reference
+// to one of Rook's objects (Rook 1.21 makes the CephCluster the controller
+// of its OSD budgets), Rook's labels, or else the namespace of a CephCluster
+// (cephNamespaces): Rook 1.21 gives its mon and mgr budgets neither an owner
+// nor a label. Rook sets those budgets itself (maxUnavailable 0 on the mons'
+// while one is out of quorum), and k4all never relaxes them.
+func rookManaged(pdb *policyv1.PodDisruptionBudget, cephNamespaces map[string]bool) bool {
+	for _, o := range pdb.OwnerReferences {
+		if gv, err := schema.ParseGroupVersion(o.APIVersion); err == nil && gv.Group == CephClusterGVK.Group {
+			return true
+		}
+	}
+	if pdb.Labels["app.kubernetes.io/managed-by"] == rookManagedBy || pdb.Labels[rookClusterLabel] != "" {
+		return true
+	}
+	return cephNamespaces[pdb.Namespace]
+}
+
+// allowedWithOneMore is the disruptions the budget would allow with one more
+// healthy pod of those it expects (what pdb-scale-up does), by the
+// disruption controller's arithmetic on the status it wrote, percentages
+// rounded up: minAvailable as a number gains one, as a percentage one unless
+// it rounds up to every pod again (100%, or 90% of 2 pods); maxUnavailable as
+// a number gains none, and as a percentage only when it rounds up to one pod
+// more.
+func allowedWithOneMore(pdb *policyv1.PodDisruptionBudget) int64 {
+	s := pdb.Status
+	expected, healthy := int(s.ExpectedPods)+1, int64(s.CurrentHealthy)+1
+	desired := 0
+	switch {
+	case pdb.Spec.MaxUnavailable != nil:
+		unavailable, err := intstr.GetScaledValueFromIntOrPercent(pdb.Spec.MaxUnavailable, expected, true)
+		if err != nil {
+			return int64(s.DisruptionsAllowed)
+		}
+		desired = max(expected-unavailable, 0)
+	case pdb.Spec.MinAvailable != nil:
+		available, err := intstr.GetScaledValueFromIntOrPercent(pdb.Spec.MinAvailable, expected, true)
+		if err != nil {
+			return int64(s.DisruptionsAllowed)
+		}
+		desired = available
+	}
+	return max(healthy-int64(desired), 0)
 }
 
 func (b *budget) key() objKey {
@@ -208,8 +265,13 @@ func newState(s *Snapshot, self string) *state {
 		ref := h.Spec.ScaleTargetRef
 		st.hpaTargets[keyOf(ref.APIVersion, ref.Kind, h.Namespace, ref.Name)] = true
 	}
+	cephNamespaces := map[string]bool{}
+	for i := range s.CephClusters {
+		cephNamespaces[s.CephClusters[i].GetNamespace()] = true
+	}
 	for i := range s.PDBs {
 		b := &budget{pdb: &s.PDBs[i]}
+		b.rook = rookManaged(b.pdb, cephNamespaces)
 		if b.pdb.Spec.Selector != nil {
 			if sel, err := metav1.LabelSelectorAsSelector(b.pdb.Spec.Selector); err == nil {
 				b.selector = sel

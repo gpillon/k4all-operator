@@ -232,7 +232,13 @@ func probeOutcome(first probeOutput, second *probeOutput) (owners string, labele
 		notes = append(notes, fmt.Sprintf("the probe could not remove its file on %s: %s", last.Node, last.Remove))
 	}
 	result := func(owners, message string) (string, bool, string) {
-		return owners, labeled, strings.Join(append([]string{message}, notes...), "; ")
+		parts := make([]string, 0, 1+len(notes))
+		for _, part := range append([]string{message}, notes...) {
+			if part != "" {
+				parts = append(parts, part)
+			}
+		}
+		return owners, labeled, strings.Join(parts, "; ")
 	}
 	for _, r := range reports {
 		if r.Fault != "" {

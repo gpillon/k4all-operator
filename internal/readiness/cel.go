@@ -20,7 +20,10 @@ import (
 //	owner           its top controller (CNPG Cluster, Deployment, VirtualMachine...)
 //	workload        {kind, name, replicas, readyReplicas, byNode, hpa, gitops}
 //	pdbs            [{name, allowed, healthy, expected, desired, here,
-//	                  neverAllows, exhausted, owner: {kind, name}}]
+//	                  neverAllows, exhausted, owner: {kind, name}, rook,
+//	                  allowedWithOneMore}]: rook, Rook manages the budget
+//	                  (its owner, labels or namespace); allowedWithOneMore,
+//	                  the disruptions it would allow with one more healthy pod
 //	volumes         [{claim, storageClass, driver, accessModes, nodeBound, shared}]
 //	vmi             {} for a pod that runs no VM, else {name, evictionStrategy,
 //	                 liveMigratable, liveMigratableReason, clipboardHook,
