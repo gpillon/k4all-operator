@@ -105,11 +105,14 @@ func (h *HelmInstaller) Reconcile(
 	return h.installOrUpgrade(ctx, cfg, name, spec, ch, values, wait)
 }
 
-// installOrUpgrade installs the release, or upgrades it when it exists.
+// installOrUpgrade installs the release, or upgrades it when it exists, with
+// values in the types Helm's schema check takes (NormalizeHelmValues): the
+// one path that hands values to Helm.
 func (h *HelmInstaller) installOrUpgrade(
 	ctx context.Context, cfg *action.Configuration, name string, spec k4allv1alpha1.ComponentSpec,
 	ch *chart.Chart, values map[string]interface{}, wait bool,
 ) error {
+	values = NormalizeHelmValues(values)
 	installed, currentVersion, err := h.getRelease(cfg, name)
 	if err != nil {
 		return err
