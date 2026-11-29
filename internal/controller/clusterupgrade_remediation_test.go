@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -27,6 +28,9 @@ import (
 // write, or a ClusterUpgrade deleted meanwhile, loses nothing.
 
 var webPDB = k4allv1alpha1.ObjectRef{Group: "policy", Kind: "PodDisruptionBudget", Namespace: "default", Name: "web"}
+
+// relaxForNode is the remediation heldByABudget approves.
+const relaxForNode = "pdb-relax-for-node"
 
 // heldByABudget is a testbed whose cu-cp runs web-0, under a budget that
 // never allows a disruption, with pdb-relax-for-node approved for it.
@@ -265,6 +269,92 @@ func TestClusterUpgrade_AForbiddenTargetFailsTheRemediation(t *testing.T) {
 	cu = b.reconcile()
 	if rec := findRecord(cu, id); rec == nil || !remediation.FailedApply(*rec) {
 		t.Errorf("record %+v at the next reconcile: want it still failed, not applied again", rec)
+	}
+}
+
+// gpillon/k4all-operator#96: a change that is not ready in time is put
+// back and holds its node, not cordoned, with RemediationFailed and its
+// Events; a restarted operator rebuilds the hold from the status (the
+// record is no longer on its target), and an Accept lets the node go.
+func TestClusterUpgrade_AChangeNeverReadyHoldsTheNode(t *testing.T) {
+	b := heldByABudget(t)
+	events := &eventLog{}
+	b.r.Recorder = events
+	b.reconcile()
+	id := remediation.ID(relaxForNode, webPDB, "cu-cp", nextRelease)
+	if len(recordsOnBudget(t, b.budget("web"))) != 1 {
+		t.Fatal("the relax is not applied")
+	}
+
+	// The disruption controller never lets the pod go: not ready after the
+	// entry's 10 minutes.
+	pdb := b.budget("web")
+	pdb.Status.ObservedGeneration = pdb.Generation
+	if err := b.c.Status().Update(context.Background(), pdb); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(11 * time.Minute)
+	b.r.Now = func() time.Time { return later }
+	events.take()
+	cu := b.reconcile()
+	b.expectFailedRelax(cu, id)
+	pdb = b.budget("web")
+	if pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 || pdb.Spec.MaxUnavailable != nil {
+		t.Errorf("budget %+v: want its spec back", pdb.Spec)
+	}
+	warned, blocked := false, false
+	for _, e := range events.take() {
+		warned = warned || (e.reason == "RemediationFailed" && e.eventType == corev1.EventTypeWarning && e.regarding == "ClusterUpgrade k4all")
+		blocked = blocked || (e.reason == string(k4allv1alpha1.NodeReasonDrainBlocked) && strings.Contains(e.note, "RemediationFailed"))
+	}
+	if !warned || !blocked {
+		t.Errorf("events: RemediationFailed %v, DrainBlocked %v", warned, blocked)
+	}
+
+	// The disruption controller sees the spec put back. A new leader: the
+	// record, gone from its target, is the status's, and the budget's
+	// finding holds the node with it again.
+	pdb = b.budget("web")
+	pdb.Status.ObservedGeneration = pdb.Generation
+	if err := b.c.Status().Update(context.Background(), pdb); err != nil {
+		t.Fatal(err)
+	}
+	b.r = &ClusterUpgradeReconciler{Client: b.c, Scheme: b.c.Scheme(), APIReader: b.c, Graphs: b.r.Graphs, Self: b.r.Self,
+		Now: func() time.Time { return later.Add(time.Minute) }}
+	cu = b.reconcile()
+	b.expectFailedRelax(cu, id)
+
+	// Accept: the node is cordoned and drained without it.
+	cu.Spec.Approvals = append(cu.Spec.Approvals, k4allv1alpha1.RemediationApproval{Remediation: relaxForNode, Target: webPDB,
+		Node: "cu-cp", Decision: k4allv1alpha1.ApprovalAccept, Release: nextRelease})
+	if err := b.c.Update(context.Background(), &cu); err != nil {
+		t.Fatal(err)
+	}
+	b.reconcile()
+	if n := b.node("cu-cp"); !n.Spec.Unschedulable {
+		t.Error("cu-cp not cordoned after the Accept")
+	}
+}
+
+// expectFailedRelax: the relax record id is Failed in its apply, not on
+// the budget, and cu-cp is held, not cordoned, by its RemediationFailed
+// finding.
+func (b *upgradeTestbed) expectFailedRelax(cu k4allv1alpha1.ClusterUpgrade, id string) {
+	b.t.Helper()
+	if rec := findRecord(cu, id); rec == nil || !remediation.FailedApply(*rec) || !strings.Contains(rec.Message, "not ready after 10 minutes") {
+		b.t.Errorf("record %+v", rec)
+	}
+	if recs := recordsOnBudget(b.t, b.budget("web")); len(recs) != 0 {
+		b.t.Errorf("records on the budget %+v: want the change put back, not applied again", recs)
+	}
+	cp := cu.Status.Nodes[0]
+	if cp.Phase != k4allv1alpha1.NodeUpgradePending || cp.Reason != k4allv1alpha1.NodeReasonDrainBlocked || len(cp.Blockers) == 0 ||
+		cp.Blockers[0].Kind != readiness.KindRemediationFailed || cp.Blockers[0].Object != webPDB ||
+		len(cp.Blockers[0].Remediations) != 1 || cp.Blockers[0].Remediations[0].Remediation != relaxForNode {
+		b.t.Errorf("cu-cp %s/%s %+v", cp.Phase, cp.Reason, cp.Blockers)
+	}
+	if n := b.node("cu-cp"); n.Spec.Unschedulable {
+		b.t.Error("cu-cp cordoned with its remediation failed")
 	}
 }
 

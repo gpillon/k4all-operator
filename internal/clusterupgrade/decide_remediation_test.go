@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -751,5 +752,203 @@ func TestRemediation_TheLastRestoreShowsBeforeTheRecordGoes(t *testing.T) {
 	in.Records = []remediation.Observed{{RemediationRecordStatus: status.Remediations[0]}}
 	if status, _ = Decide(in); len(status.Remediations) != 0 {
 		t.Errorf("records %+v: a record done goes once the upgrade has ended", status.Remediations)
+	}
+}
+
+// gpillon/k4all-operator#96: a budget that never lets its one pod go, and
+// its two fixes, one replica more first.
+var (
+	shopWeb    = ref("apps", "Deployment", "shop", "web")
+	shopWebPDB = ref("policy", "PodDisruptionBudget", "shop", "web")
+)
+
+const (
+	scaleUp = "pdb-scale-up"
+	relax   = "pdb-relax-for-node"
+)
+
+func webBudget() readiness.Finding {
+	f := found(k4allv1alpha1.FindingBlocks, readiness.KindPDBNeverAllows, shopWebPDB,
+		"allows no disruption of pod shop/web-0 (1 of 1 pods healthy, 1 needed): its drain would wait for ever", "shop/web-0")
+	f.Remediations = []k4allv1alpha1.RemediationOption{opt(scaleUp, shopWeb, k4allv1alpha1.RemediationModeAsk),
+		opt(relax, shopWebPDB, k4allv1alpha1.RemediationModeAsk)}
+	return f
+}
+
+// scaledNeverReady is the world once the approved scale-up has been
+// applied for cp-0 and its readyWhen not met for 11 minutes: the check made
+// meanwhile finds nothing about the budget (its second pod never gets
+// ready: short of a healthy pod, the budget is no finding).
+func scaledNeverReady(t *testing.T, approvals ...k4allv1alpha1.RemediationApproval) *world {
+	t.Helper()
+	w := newWorld(t, map[string][]readiness.Finding{"cp-0": {webBudget()}},
+		append([]k4allv1alpha1.RemediationApproval{approve(scaleUp, shopWeb, k4allv1alpha1.ApprovalApply, "")}, approvals...)...)
+	w.decide()
+	w.expectKinds(ApplyRemediation)
+	w.in.Readiness = checked(nil)
+	w.in.Now = now.Add(5 * time.Minute)
+	w.decide()
+	w.expectKinds()
+	w.expectNode(k4allv1alpha1.NodeUpgradePending, k4allv1alpha1.NodeReasonRemediating)
+	w.in.Now = now.Add(11 * time.Minute)
+	return w
+}
+
+func (w *world) scaleUpRecord() k4allv1alpha1.RemediationRecordStatus {
+	for _, r := range w.status.Remediations {
+		if r.Remediation == scaleUp {
+			return r
+		}
+	}
+	w.t.Fatalf("no %s record in %+v", scaleUp, w.status.Remediations)
+	return k4allv1alpha1.RemediationRecordStatus{}
+}
+
+// expectFailedHold: cp-0 held before its cordon by the RemediationFailed
+// finding of the scale-up, as a refused write holds it.
+func (w *world) expectFailedHold() {
+	w.t.Helper()
+	w.expectNode(k4allv1alpha1.NodeUpgradePending, k4allv1alpha1.NodeReasonDrainBlocked)
+	b := w.cp0().Blockers
+	if len(b) == 0 || b[0].Kind != readiness.KindRemediationFailed || b[0].Object != shopWeb ||
+		len(b[0].Remediations) != 1 || b[0].Remediations[0].Remediation != scaleUp ||
+		!strings.HasPrefix(b[0].Message, scaleUp+" failed: not ready after 10 minutes") {
+		w.t.Errorf("blockers %+v", b)
+	}
+	if !strings.Contains(w.status.Message, "cp-0 is held: RemediationFailed shop/web: "+scaleUp+" failed: not ready after 10 minutes") {
+		w.t.Errorf("message %q", w.status.Message)
+	}
+	if c := meta.FindStatusCondition(w.status.Conditions, k4allv1alpha1.ConditionBlocked); c == nil ||
+		c.Status != metav1.ConditionTrue || c.Reason != string(k4allv1alpha1.NodeReasonDrainBlocked) {
+		w.t.Errorf("Blocked %+v", c)
+	}
+}
+
+// A fix that fails its readyWhen is put back and holds the node before its
+// cordon, in the same Decide, with RemediationFailed: it is never cordoned
+// with it. Put back, the budget's finding is there again, and the failed
+// fix is not chosen again.
+func TestRemediation_ReadyWhenFailureHoldsBeforeTheCordon(t *testing.T) {
+	w := scaledNeverReady(t).decide()
+	w.expectKinds(RestoreRemediation)
+	if r := w.scaleUpRecord(); !remediation.FailedApply(r) || !strings.Contains(r.Message, "not ready after 10 minutes") {
+		t.Fatalf("record %s %q", r.Phase, r.Message)
+	}
+	w.expectFailedHold()
+
+	w.in.Readiness = checked(map[string][]readiness.Finding{"cp-0": {webBudget()}})
+	w.in.Now = now.Add(12 * time.Minute)
+	w.decide()
+	w.expectKinds()
+	w.expectFailedHold()
+	w.in.Now = now.Add(time.Hour)
+	w.decide()
+	w.expectKinds()
+	w.expectFailedHold()
+}
+
+// The ways out: the retry annotation applies the fix again, an Accept
+// drains the node without it, an Apply approval of the other option applies
+// that one, with the failed approval still standing.
+func TestRemediation_AReadyWhenFailureWaysOut(t *testing.T) {
+	back := func(w *world) *world {
+		w.decide()
+		w.in.Readiness = checked(map[string][]readiness.Finding{"cp-0": {webBudget()}})
+		w.in.Now = now.Add(12 * time.Minute)
+		return w
+	}
+
+	w := back(scaledNeverReady(t))
+	w.in.Retry = true
+	w.decide()
+	w.expectKinds(ApplyRemediation)
+	if a := w.actions[0].Record; a.Remediation != scaleUp || a.Phase != k4allv1alpha1.RemediationApplying {
+		t.Errorf("retry applied %+v", a)
+	}
+	w.expectNode(k4allv1alpha1.NodeUpgradePending, k4allv1alpha1.NodeReasonRemediating)
+
+	w = back(scaledNeverReady(t))
+	w.in.Spec.Approvals = append(w.in.Spec.Approvals, approve(scaleUp, shopWeb, k4allv1alpha1.ApprovalAccept, "cp-0"))
+	w.decide()
+	w.expectKinds(Cordon)
+
+	w = back(scaledNeverReady(t))
+	w.in.Spec.Approvals = append(w.in.Spec.Approvals, approve(relax, shopWebPDB, k4allv1alpha1.ApprovalApply, ""))
+	w.decide()
+	w.expectKinds(ApplyRemediation)
+	if a := w.actions[0].Record; a.Remediation != relax || a.Target != shopWebPDB {
+		t.Errorf("applied %+v, want the relax", a)
+	}
+	w.expectNode(k4allv1alpha1.NodeUpgradePending, k4allv1alpha1.NodeReasonRemediating)
+	if r := w.scaleUpRecord(); !remediation.FailedApply(r) {
+		t.Errorf("scale-up %+v: still Failed", r)
+	}
+	// The relax in effect, the budget's finding gone: cordoned, the failed
+	// approval still standing.
+	w.ready = true
+	w.in.Readiness = checked(nil)
+	w.decide()
+	w.expectKinds(Cordon)
+}
+
+// An Accept given before the fix fails lets the node go as soon as it
+// fails; an approval withdrawn lets the findings answer alone.
+func TestRemediation_AReadyWhenFailureAcceptedOrWithdrawn(t *testing.T) {
+	w := scaledNeverReady(t, approve(scaleUp, shopWeb, k4allv1alpha1.ApprovalAccept, "cp-0")).decide()
+	w.expectKinds(RestoreRemediation, Cordon)
+
+	w = scaledNeverReady(t)
+	w.in.Spec.Approvals = nil
+	w.decide()
+	w.expectKinds(RestoreRemediation, Cordon)
+}
+
+// A fix approved while the node drains that fails its readyWhen: put back,
+// listed first among the node's blockers (DrainBlocked) while the drain
+// goes on, up to its timeout; the refusals listed after it. An approval of
+// the other option is applied at once.
+func TestRemediation_AFixThatFailsWhileDraining(t *testing.T) {
+	in := draining(t, now.Add(-15*time.Minute), 1)
+	in.Catalog = catalog(t)
+	in.Spec.TargetRelease = lastRelease
+	in.Spec.Approvals = []k4allv1alpha1.RemediationApproval{approve(scaleUp, shopWeb, k4allv1alpha1.ApprovalApply, "")}
+	refused := k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks, Kind: readiness.KindEvictionRefused, Object: shopWebPDB,
+		Message: "Cannot evict pod as it would violate the pod's disruption budget.", Remediations: webBudget().Remediations}
+	in.Previous.Nodes[0].Blockers = []k4allv1alpha1.Finding{refused}
+	applied := metav1.NewTime(now.Add(-11 * time.Minute))
+	in.Records = []remediation.Observed{{OnTarget: true, RemediationRecordStatus: k4allv1alpha1.RemediationRecordStatus{
+		ID: remediation.ID(scaleUp, shopWeb, "cp-0", firstHop), Remediation: scaleUp, Target: shopWeb, Node: "cp-0", Hop: firstHop,
+		By: k4allv1alpha1.RemediationByApproval, Phase: k4allv1alpha1.RemediationApplying, AppliedAt: &applied}}}
+
+	status, actions := Decide(in)
+	if len(actions) != 2 || actions[0].Kind != RestoreRemediation || actions[1].Kind != Evict {
+		t.Fatalf("actions %+v", actions)
+	}
+	n := status.Nodes[0]
+	if n.Phase != k4allv1alpha1.NodeUpgradeDraining || n.Reason != k4allv1alpha1.NodeReasonDrainBlocked || len(n.Blockers) != 1 ||
+		n.Blockers[0].Kind != readiness.KindRemediationFailed || !strings.Contains(n.Message, scaleUp+" failed: not ready") {
+		t.Fatalf("cp-0 %s/%s %q %+v", n.Phase, n.Reason, n.Message, n.Blockers)
+	}
+	NoteRefusedEvictions(in, &status, "cp-0", []string{"PDB shop/web allows no disruption"}, []k4allv1alpha1.Finding{refused})
+	if b := status.Nodes[0].Blockers; len(b) != 2 || b[0].Kind != readiness.KindRemediationFailed || b[1].Kind != readiness.KindEvictionRefused {
+		t.Fatalf("blockers %+v, want the failed fix first", b)
+	}
+
+	// The next Decide, the fix put back: still listed, nothing applied.
+	in.Previous = status
+	in.Records = []remediation.Observed{{RemediationRecordStatus: status.Remediations[0]}}
+	status, actions = Decide(in)
+	if len(actions) != 1 || actions[0].Kind != Evict || len(status.Nodes[0].Blockers) != 1 {
+		t.Fatalf("actions %+v, blockers %+v", actions, status.Nodes[0].Blockers)
+	}
+
+	// The other option approved: applied at once.
+	in.Spec.Approvals = append(in.Spec.Approvals, approve(relax, shopWebPDB, k4allv1alpha1.ApprovalApply, ""))
+	status, actions = Decide(in)
+	if len(actions) != 2 || actions[0].Kind != ApplyRemediation || actions[0].Record.Remediation != relax || actions[1].Kind != Evict {
+		t.Fatalf("actions %+v", actions)
+	}
+	if n := status.Nodes[0]; len(n.Blockers) != 0 {
+		t.Errorf("blockers %+v", n.Blockers)
 	}
 }

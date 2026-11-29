@@ -439,13 +439,19 @@ func (d *decision) moveStep(i int, step Step) {
 	single := len(d.nodes) == 1
 	// An answer given while the node drains applies at once, and the pods
 	// that declare no controller an Accept lets go are evicted.
-	d.rm.AnswerWhileDraining(d.previousBlockers(n.Name), n.Name)
+	failed := d.rm.AnswerWhileDraining(d.previousBlockers(n.Name), n.Name)
 	p := drain.Drain(d.rm.AcceptedBarePods(d.in.Pods[n.Name], n.Name), step.Started, d.in.Now, d.in.Drain, single)
+	if p.Outcome != drain.Drained {
+		ps.Blockers = failed
+	}
 	switch p.Outcome {
 	case drain.Evicting:
 		d.actions = append(d.actions, Action{Kind: Evict, Node: n.Name, Pods: p.Evict})
 		ps.Phase, ps.Message = PhaseDraining, p.Message
-		d.rolling(n.Name + ": draining, " + p.Message)
+		if len(failed) > 0 {
+			ps.Message = ledger.Cut(p.Message + "; " + failed[0].Message + " (" + failedWaysOut + ")")
+		}
+		d.rolling(n.Name + ": draining, " + ps.Message)
 		return
 	case drain.TimedOut:
 		var evict []string
