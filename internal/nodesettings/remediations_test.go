@@ -537,3 +537,111 @@ func TestRollout_ARestoreNotBackInTimeShowsThenIsTriedAgain(t *testing.T) {
 	expectKinds(t, r.Actions, "RestoreRemediation cp-0")
 	expectRollout(t, r, k4allv1alpha1.NodeRolloutRolling, ReasonRestoring)
 }
+
+// relax approves pdb-relax-for-node of shop/api's budget for the settings
+// hash.
+func relax(hash string) k4allv1alpha1.NodeRolloutApproval {
+	return k4allv1alpha1.NodeRolloutApproval{Remediation: "pdb-relax-for-node", Target: shopBudget, Decision: k4allv1alpha1.ApprovalApply,
+		SettingsHash: hash}
+}
+
+// scaledNeverReady is the world once the approved scale-up has been
+// applied for w-0 and not met its readyWhen for 11 minutes, the check made
+// meanwhile finding nothing about the budget (short of a healthy pod).
+func scaledNeverReady(t *testing.T) (*world, string) {
+	t.Helper()
+	spec := hugepagesSpec(4)
+	hash := FromSpec(spec).Hash()
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
+		approve(scaleUp(hash)).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0")
+	w.in.Readiness = checked(nil)
+	w.decide()
+	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutRolling, ReasonRemediating)
+	w.in.Now = w.in.Now.Add(11 * time.Minute)
+	return w, hash
+}
+
+func (w *world) expectFailedHold() {
+	w.t.Helper()
+	expectRollout(w.t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonDrainBlocked)
+	ps := w.w0()
+	if ps.Phase != PhasePending || len(ps.Blockers) == 0 || ps.Blockers[0].Kind != readiness.KindRemediationFailed ||
+		ps.Blockers[0].Object != shopAPI || !strings.HasPrefix(ps.Blockers[0].Message, "pdb-scale-up failed: not ready after 10 minutes") {
+		w.t.Errorf("w-0 %s %+v", ps.Phase, ps.Blockers)
+	}
+	if b := w.node(w0); b.Unschedulable {
+		w.t.Error("w-0 cordoned with a failed fix")
+	}
+}
+
+// gpillon/k4all-operator#96 in the rollout: a fix that fails its readyWhen
+// is put back and holds the node before its step with RemediationFailed;
+// the failed fix is not chosen again. The rollout has no retry
+// annotation: an Accept, or an approval of another option, lets it go.
+func TestRollout_AReadyWhenFailureHoldsTheNode(t *testing.T) {
+	w, hash := scaledNeverReady(t)
+	w.decide()
+	expectKinds(t, w.r.Actions, "RestoreRemediation w-0")
+	w.expectFailedHold()
+
+	w.in.Readiness = checked(map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}})
+	w.decide()
+	expectKinds(t, w.r.Actions)
+	w.expectFailedHold()
+
+	// Another option, the failed approval still standing: applied.
+	w.approve(scaleUp(hash), relax(hash)).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0")
+	if a := w.r.Actions[0].Remediation; a.Remediation != "pdb-relax-for-node" {
+		t.Errorf("applied %+v", a)
+	}
+	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutRolling, ReasonRemediating)
+
+	// An Accept of the failed fix: the step starts.
+	w, hash = scaledNeverReady(t)
+	w.decide()
+	w.in.Readiness = checked(map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}})
+	w.approve(scaleUp(hash), k4allv1alpha1.NodeRolloutApproval{Remediation: "pdb-scale-up", Target: shopAPI, Node: w0,
+		Decision: k4allv1alpha1.ApprovalAccept, SettingsHash: hash}).decide()
+	expectKinds(t, w.r.Actions, "Start w-0")
+}
+
+// A fix approved while the node drains that then fails: listed first among
+// its blockers while the drain goes on, the refusals after it.
+func TestRollout_AFixThatFailsWhileDraining(t *testing.T) {
+	spec := hugepagesSpec(4)
+	hash := FromSpec(spec).Hash()
+	w := newWorld(t, spec, nil).decide()
+	expectKinds(t, w.r.Actions, "Start w-0")
+	refused := k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks, Kind: readiness.KindEvictionRefused, Object: shopBudget,
+		Message: "the eviction of pod shop/api-5d9c8-0 is refused", Remediations: apiBudget(k4allv1alpha1.RemediationModeAsk).Remediations}
+	w.in.Readiness = nil
+	w.in.Pods = map[string][]drain.Pod{w0: {{Namespace: "shop", Name: "api-5d9c8-0", Created: now.Add(-time.Hour)}}}
+	w.decide()
+	NoteRefusedEvictions(&w.r, w0, []string{"PDB shop/api allows no disruption"}, []k4allv1alpha1.Finding{refused})
+	w.in.Previous = w.r.Status
+	w.approve(scaleUp(hash)).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0", "Evict w-0")
+	NoteRefusedEvictions(&w.r, w0, []string{"PDB shop/api allows no disruption"}, []k4allv1alpha1.Finding{refused})
+	w.in.Previous = w.r.Status
+
+	w.in.Now = w.in.Now.Add(11 * time.Minute)
+	w.decide()
+	expectKinds(t, w.r.Actions, "RestoreRemediation w-0", "Evict w-0")
+	ps := w.w0()
+	if ps.Phase != PhaseDraining || len(ps.Blockers) != 1 || ps.Blockers[0].Kind != readiness.KindRemediationFailed ||
+		!strings.Contains(ps.Message, "pdb-scale-up failed: not ready") {
+		t.Fatalf("w-0 %s %q %+v", ps.Phase, ps.Message, ps.Blockers)
+	}
+	NoteRefusedEvictions(&w.r, w0, []string{"PDB shop/api allows no disruption"}, []k4allv1alpha1.Finding{refused})
+	if b := w.w0().Blockers; len(b) != 2 || b[0].Kind != readiness.KindRemediationFailed || b[1].Kind != readiness.KindEvictionRefused {
+		t.Fatalf("blockers %+v", b)
+	}
+	w.in.Previous = w.r.Status
+	w.approve(scaleUp(hash), relax(hash)).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0", "Evict w-0")
+	if a := w.r.Actions[0].Remediation; a.Remediation != "pdb-relax-for-node" {
+		t.Errorf("applied %+v", a)
+	}
+}

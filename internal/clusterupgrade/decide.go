@@ -14,6 +14,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
+	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -658,11 +659,12 @@ func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, 
 		n.DrainStartedAt = &started
 	}
 	single := len(in.Nodes) <= 1
-	answerWhileDraining(in, n, rm)
+	failed := answerWhileDraining(in, n, rm)
 	p := drainpkg.Drain(acceptedBarePods(in.Pods[n.Name], n.Name, rm), n.DrainStartedAt.Time, in.Now, DrainSettings(in.Spec), single)
 	switch p.Outcome {
 	case drainpkg.Evicting:
 		n.Phase, n.Message = k4allv1alpha1.NodeUpgradeDraining, p.Message
+		heldWhileDraining(n, failed)
 		return []Action{{Kind: Evict, Node: n.Name, Pods: p.Evict}}
 	case drainpkg.TimedOut:
 		n.Phase, n.Message = k4allv1alpha1.NodeUpgradeFailed, p.Message
@@ -710,7 +712,9 @@ func NoteRefusedEvictions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, 
 	}
 	for i := range status.Nodes {
 		if n := &status.Nodes[i]; n.Name == node && n.Phase == k4allv1alpha1.NodeUpgradeDraining && len(blockers) > 0 {
-			n.Blockers, n.Reason = blockers, k4allv1alpha1.NodeReasonDrainBlocked
+			// A remediation that failed stays first: its answers let the node go.
+			n.Blockers = append(ledger.RemediationFailedOnly(n.Blockers), blockers...)
+			n.Reason = k4allv1alpha1.NodeReasonDrainBlocked
 		}
 	}
 	setBlocked(in, status)

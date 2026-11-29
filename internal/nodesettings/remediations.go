@@ -292,10 +292,15 @@ func NoteRefusedEvictions(r *Result, node string, refused []string, blockers []k
 	}
 	for i := range r.Status.PerNode {
 		if ps := &r.Status.PerNode[i]; ps.Name == node && ps.Phase == PhaseDraining && len(blockers) > 0 {
-			ps.Blockers = blockers
+			// A remediation that failed stays first: its answers let the node go.
+			ps.Blockers = append(ledger.RemediationFailedOnly(ps.Blockers), blockers...)
 		}
 	}
 }
+
+// failedWaysOut is what lets a node go on whose remediation failed: the
+// rollout has no retry annotation.
+const failedWaysOut = "an Accept goes on without it, an approval of another fix applies that one"
 
 // NoteRemediationFailed marks the record id, which an ApplyRemediation of
 // this reconcile could not write (why: a refusal of its primitive, or the

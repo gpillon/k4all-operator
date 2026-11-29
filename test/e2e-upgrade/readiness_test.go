@@ -48,8 +48,9 @@ import (
 // CloudNativePG cluster on a volume bound to it; the second runs one
 // replica under a budget that never lets it go, and a pod no controller
 // owns. Run 1 answers with approvals (v2.6.2), run 2 with a mode auto in
-// the ClusterConfig (v2.6.3). The specs read only API objects, Events and
-// metrics.
+// the ClusterConfig (v2.6.3); in run 2 the replica pdb-scale-up adds never
+// gets ready, and another fix is approved instead (k4all-operator#96). The
+// specs read only API objects, Events and metrics.
 
 const (
 	readinessNamespace = "k4all-e2e-readiness"
@@ -67,7 +68,13 @@ const (
 
 	cnpgMaintenanceWindow = "cnpg-maintenance-window"
 	pdbScaleUp            = "pdb-scale-up"
+	pdbRelax              = "pdb-relax-for-node"
 	acknowledge           = "acknowledge"
+
+	// readyGate is the readiness gate of web's pods in run 2: a pod is
+	// Ready once the suite sets its condition, so that the replica
+	// pdb-scale-up adds never is.
+	readyGate = "e2e.k4all.magesgate.com/ready"
 )
 
 // The objects the findings and remediations are about.
@@ -109,6 +116,10 @@ func readinessSpecs(agent **fakeAgent, order *[]string) {
 	It("ignores the approvals of the previous release, and refuses auto where the catalog does not allow it",
 		s.ignoresOldApprovals)
 	It("goes on once the approvals name the new release", s.approvesAgain)
+	It("holds the second worker with RemediationFailed, not cordoned, when the replica it adds is never ready",
+		s.heldByAFailedFix)
+	It("applies the other fix once approved, the failed approval still standing, then drains the node",
+		s.appliesTheOtherFix)
 	It("succeeds again with every change put back", s.succeeds(autoRelease))
 }
 
@@ -485,11 +496,8 @@ func (s *readiness) succeeds(release string) func() {
 // ── Run 2: a mode auto ──────────────────────────────────────────────────
 
 func (s *readiness) appliesAuto() {
-	By("putting the replica and a new bare pod back on " + s.second)
-	s.onlyOn(s.second, func() {
-		kubectlMustSucceed("rollout", "restart", "-n", readinessNamespace, "deployment/web")
-		kubectlMustSucceed("rollout", "status", "-n", readinessNamespace, "deployment/web", "--timeout=3m")
-	})
+	By("putting the replica, gated, and a new bare pod back on " + s.second)
+	s.gatedWebOn(s.second)
 	s.barePod()
 
 	By("setting " + cnpgMaintenanceWindow + " to auto in the ClusterConfig")
@@ -579,7 +587,111 @@ func (s *readiness) approvesAgain() {
 		Decision: k4allv1alpha1.ApprovalApply, Release: autoRelease},
 		k4allv1alpha1.RemediationApproval{Remediation: acknowledge, Target: bareRef, Node: s.second,
 			Decision: k4allv1alpha1.ApprovalAccept, Release: autoRelease})
-	s.expectScaledThenBack(autoRelease, k4allv1alpha1.RemediationByApproval)
+	s.expectRecord(pdbScaleUp, webRef, s.second, autoRelease, k4allv1alpha1.RemediationByApproval)
+	Eventually(func() string { return jsonField(webRef, "{.spec.replicas}") }, time.Minute, pollInterval).
+		Should(Equal("2"))
+	s.expectEvent("RemediationApplied", webRef, pdbScaleUp+" on Deployment "+refName(webRef)+" (approval)")
+}
+
+// heldByAFailedFix: the replica pdb-scale-up adds never gets ready (its
+// readiness gate is never set). After the entry's ready timeout k4all puts
+// the count back and holds the node, not cordoned, with a RemediationFailed
+// finding, as when the write is refused; the fix is not applied again.
+func (s *readiness) heldByAFailedFix() {
+	By("waiting out the ready timeout of " + pdbScaleUp)
+	rec := s.recordFor(pdbScaleUp, s.second, autoRelease)
+	Eventually(func(g Gomega) {
+		got := recordStatus(s.running(g), rec.ID)
+		g.Expect(got.Phase).To(Equal(k4allv1alpha1.RemediationFailed))
+		g.Expect(got.Message).To(HavePrefix("apply failed: not ready after 10 minutes"))
+	}, 15*time.Minute, pollInterval).Should(Succeed())
+
+	By("holding " + s.second + " with RemediationFailed, the count put back")
+	Eventually(func(g Gomega) {
+		held := nodeStatus(s.running(g), s.second)
+		g.Expect(held.Phase).To(Equal(k4allv1alpha1.NodeUpgradePending))
+		g.Expect(held.Reason).To(Equal(k4allv1alpha1.NodeReasonDrainBlocked))
+		f := findingOf(held.Blockers, "RemediationFailed")
+		g.Expect(f).NotTo(BeNil(), "blockers %+v", held.Blockers)
+		g.Expect(f.Object).To(Equal(webRef))
+		g.Expect(f.Message).To(HavePrefix(pdbScaleUp + " failed: not ready after 10 minutes"))
+		g.Expect(options(f)).To(ConsistOf(HavePrefix(pdbScaleUp + " ")))
+	}, 2*time.Minute, pollInterval).Should(Succeed())
+	Eventually(func() string { return jsonField(webRef, "{.spec.replicas}") }, 2*time.Minute, pollInterval).
+		Should(Equal("1"))
+	s.expectClean(webRef)
+	s.expectEvent("RemediationFailed", webRef, pdbScaleUp+" on Deployment "+refName(webRef))
+	Consistently(func(g Gomega) {
+		held := nodeStatus(s.running(g), s.second)
+		g.Expect(held.Phase).To(Equal(k4allv1alpha1.NodeUpgradePending))
+		g.Expect(findingOf(held.Blockers, "RemediationFailed")).NotTo(BeNil())
+		g.Expect(jsonField(webRef, "{.spec.replicas}")).To(Equal("1"), "the failed fix applied again")
+	}, 40*time.Second, pollInterval).Should(Succeed())
+	Expect(cordoned(s.second)).To(BeFalse())
+	Expect(s.track.violations()).To(BeEmpty())
+}
+
+// appliesTheOtherFix: an Apply approval of the budget's other fix, with the
+// failed one's still there, applies it; the node drains, and the budget is
+// put back after the hop.
+func (s *readiness) appliesTheOtherFix() {
+	By("approving " + pdbRelax + ", the approval of " + pdbScaleUp + " still standing")
+	s.approve(k4allv1alpha1.RemediationApproval{Remediation: pdbRelax, Target: webPDBRef,
+		Decision: k4allv1alpha1.ApprovalApply, Release: autoRelease})
+	rec := s.expectRecord(pdbRelax, webPDBRef, s.second, autoRelease, k4allv1alpha1.RemediationByApproval)
+	hop := s.hopOf(autoRelease, s.second)
+	Expect(hop.cordoned).To(BeTrue())
+	Expect(hop.podsLeft).To(BeEmpty(), "pods left on %s at its hop", s.second)
+	Expect(exists("pod", bareRef.Name)).To(BeFalse(), "the drain deleted the bare pod")
+
+	By("putting the budget back after the hop")
+	Eventually(func(g Gomega) {
+		g.Expect(recordStatus(s.running(g), rec.ID).Phase).To(Equal(k4allv1alpha1.RemediationRestored))
+	}, 10*time.Minute, pollInterval).Should(Succeed())
+	s.expectClean(webPDBRef)
+	Expect(jsonField(webPDBRef, "{.spec.minAvailable}")).To(Equal("1"))
+	Expect(s.track.path(s.second)).To(containInOrder("Pending/Remediating", "Pending/DrainBlocked", "Pending/Remediating",
+		"Draining/"))
+}
+
+// gatedWebOn rolls web out again on node with the readiness gate, and sets
+// the gate of its new pod: that one is Ready, a replica added later is not.
+func (s *readiness) gatedWebOn(node string) {
+	s.onlyOn(node, func() {
+		kubectlMustSucceed("patch", "deployment", "web", "-n", readinessNamespace, "--type=strategic", "-p",
+			`{"spec":{"template":{"spec":{"readinessGates":[{"conditionType":"`+readyGate+`"}]}}}}`)
+		var pod string
+		Eventually(func(g Gomega) {
+			pods := &corev1.PodList{}
+			g.Expect(getJSON(pods, "get", "pods", "-n", readinessNamespace, "-l", "app=web")).To(Succeed())
+			pod = ""
+			for _, p := range pods.Items {
+				if p.DeletionTimestamp == nil && len(p.Spec.ReadinessGates) > 0 && p.Status.Phase == corev1.PodRunning {
+					pod = p.Name
+				}
+			}
+			g.Expect(pod).NotTo(BeEmpty(), "no gated pod of web running")
+		}, 3*time.Minute, pollInterval).Should(Succeed())
+		kubectlMustSucceed("patch", "pod", pod, "-n", readinessNamespace, "--subresource=status", "--type=strategic", "-p",
+			`{"status":{"conditions":[{"type":"`+readyGate+`","status":"True"}]}}`)
+		kubectlMustSucceed("rollout", "status", "-n", readinessNamespace, "deployment/web", "--timeout=3m")
+	})
+	Expect(podNodeOf("app=web")).To(Equal(node))
+}
+
+// podNodeOf is the node of the one pod of the readiness namespace with
+// selector that is not being deleted.
+func podNodeOf(selector string) string {
+	pods := &corev1.PodList{}
+	ExpectWithOffset(1, getJSON(pods, "get", "pods", "-n", readinessNamespace, "-l", selector)).To(Succeed())
+	var nodes []string
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp == nil {
+			nodes = append(nodes, p.Spec.NodeName)
+		}
+	}
+	ExpectWithOffset(1, nodes).To(HaveLen(1), "pods of %s", selector)
+	return nodes[0]
 }
 
 // ── Checks ──────────────────────────────────────────────────────────────

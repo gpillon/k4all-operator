@@ -391,18 +391,34 @@ func (l *Ledger) Status(ended bool) []k4allv1alpha1.RemediationRecordStatus {
 // answer is how the approvals and modes answer a finding of a node.
 type answer struct {
 	// The option to apply: the first, in offer order, that an Apply
-	// approval names, else the first in mode auto that allows it.
+	// approval names, else the first in mode auto that allows it; an
+	// option whose apply failed for the node in this hop is skipped.
 	chosen *k4allv1alpha1.RemediationOption
 	by     k4allv1alpha1.RemediationTrigger
 	// An Accept of any of its options (any answer of acknowledge): the
 	// drain goes on without a change.
 	accepted bool
+	// failed are the options an Apply approval or a mode auto asks for
+	// whose record failed its apply for the node in this hop, skipped. With
+	// no option chosen and no Accept, the first holds the node with its
+	// RemediationFailed finding.
+	failed []failedOption
+}
+
+// failedOption is an option the answer skipped, and its record, Failed in
+// its apply.
+type failedOption struct {
+	r *record
+	o *k4allv1alpha1.RemediationOption
 }
 
 // answer is the answer to finding f of node: the approvals that name one
 // of its options, for every node or this one, then the options in mode
 // auto. An approval of an option in mode off applies nothing. Ceph's
-// health gate is accepted only for one node (node set).
+// health gate is accepted only for one node (node set). An option whose
+// apply failed for node in this hop is not chosen again (failed): the
+// retry annotation drops its record, so that the next answer chooses it
+// again, and an Apply approval of another option chooses that one.
 func (l *Ledger) answer(f readiness.Finding, node string) answer {
 	var a answer
 	for i := range f.Remediations {
@@ -417,7 +433,7 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 				a.accepted = true
 			case ap.Decision == k4allv1alpha1.ApprovalAccept:
 				a.accepted = true
-			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff:
+			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff && !a.skipFailed(l, o, node):
 				a.chosen, a.by = o, k4allv1alpha1.RemediationByApproval
 			}
 		}
@@ -427,12 +443,91 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 	}
 	for i := range f.Remediations {
 		o := &f.Remediations[i]
-		if e := l.entry(o.Remediation); e.Changes() && e.AutoAllowed && o.Mode == k4allv1alpha1.RemediationModeAuto {
+		if e := l.entry(o.Remediation); e.Changes() && e.AutoAllowed && o.Mode == k4allv1alpha1.RemediationModeAuto &&
+			!a.skipFailed(l, o, node) {
 			a.chosen, a.by = o, k4allv1alpha1.RemediationByAuto
 			break
 		}
 	}
 	return a
+}
+
+// skipFailed tells whether option o has a record for node in this hop
+// whose apply failed, and notes it in a.failed (once).
+func (a *answer) skipFailed(l *Ledger, o *k4allv1alpha1.RemediationOption, node string) bool {
+	r := l.failedFor(o.Remediation, o.Target, node)
+	if r == nil {
+		return false
+	}
+	for _, x := range a.failed {
+		if x.r == r {
+			return true
+		}
+	}
+	a.failed = append(a.failed, failedOption{r: r, o: o})
+	return true
+}
+
+// failedFor is the record of remediation on target for node in this hop
+// when its apply failed; nil otherwise.
+func (l *Ledger) failedFor(id string, target k4allv1alpha1.ObjectRef, node string) *record {
+	if r := l.byID[remediation.ID(id, target, node, l.in.Hop)]; r != nil && remediation.FailedApply(r.RemediationRecordStatus) {
+		return r
+	}
+	return nil
+}
+
+// failedUnanswered holds node with the RemediationFailed finding of each
+// record of node in this hop whose apply failed and that no finding
+// answered in this Decide (not in w.seen), while an answer still asks for
+// it: an Apply approval of it, for every node or this one, or the mode
+// auto that applied it. A change on its target can make the finding it
+// answered go: a budget short of a healthy pod, while a replica k4all
+// added never gets ready, is no finding until the change is put back.
+// Its ways out: an Accept of it, the retry annotation (the record goes,
+// and the findings answer again), or withdrawing the approval.
+func (l *Ledger) failedUnanswered(w *weighing, node string) {
+	for _, r := range l.list {
+		if r.Node != node || r.Hop != l.in.Hop || !remediation.FailedApply(r.RemediationRecordStatus) || w.seen[r.ID] {
+			continue
+		}
+		o := l.option(r)
+		asked, accepted := r.By == k4allv1alpha1.RemediationByAuto, false
+		for _, ap := range l.in.Approvals {
+			switch {
+			case !answers(ap, o, node, ""):
+			case ap.Decision == k4allv1alpha1.ApprovalAccept:
+				accepted = true
+			default:
+				asked = true
+			}
+		}
+		if !asked || accepted {
+			continue
+		}
+		w.seen[r.ID] = true
+		w.fail(failedFinding(r, readiness.Finding{Node: node}, o))
+	}
+}
+
+// option is r's remediation as a finding's option, from the catalog: its
+// default mode (auto when auto applied it), risk and summary.
+func (l *Ledger) option(r *record) k4allv1alpha1.RemediationOption {
+	o := k4allv1alpha1.RemediationOption{Remediation: r.Remediation, Target: r.Target,
+		Mode: k4allv1alpha1.RemediationModeAsk, Risk: k4allv1alpha1.RemediationRiskNone}
+	if e := l.entry(r.Remediation); e != nil {
+		if e.DefaultMode != "" {
+			o.Mode = e.DefaultMode
+		}
+		if e.Risk != "" {
+			o.Risk = e.Risk
+		}
+		o.Summary = e.Summary
+	}
+	if r.By == k4allv1alpha1.RemediationByAuto {
+		o.Mode = k4allv1alpha1.RemediationModeAuto
+	}
+	return o
 }
 
 // answers tells whether approval ap answers option o of a finding of kind
@@ -526,17 +621,26 @@ type Next struct {
 // Next answers each finding that may hold node before its cordon (found:
 // readiness.Result.Holding with every Disrupts finding); holds says
 // whether one holds it unanswered. A finding that holds it does unless an
-// Accept answers it or a remediation is applied for it. While something
-// holds the node nothing new is applied for it; else the remediations its
-// answers choose are applied (Apply actions) and their readyWhen awaited.
+// Accept answers it or a remediation is applied for it. A remediation
+// whose apply failed for the node in this hop (a refused write, a primitive
+// that failed, readyWhen not met in time) holds it with its
+// RemediationFailed finding while an answer asks for it, whatever the
+// check finds now, until an Accept, the retry annotation, or an Apply
+// approval of another option of the finding. While something holds the
+// node nothing new is applied for it; else the remediations its answers
+// choose are applied (Apply actions) and their readyWhen awaited.
 func (l *Ledger) Next(found []readiness.Finding, node string, holds func(readiness.Finding) bool) Next {
 	w := &weighing{waits: true, seen: map[string]bool{}}
 	for _, f := range found {
 		a := l.answer(f, node)
+		w.note(a)
 		switch {
 		case a.chosen != nil:
 			w.remedy(l, f, a, node)
-		case a.accepted, !holds(f):
+		case a.accepted:
+		case len(a.failed) > 0:
+			w.failOn(a, f)
+		case !holds(f):
 		case f.Severity == k4allv1alpha1.FindingDisrupts && allOff(f):
 		default:
 			w.held = append(w.held, f)
@@ -545,6 +649,7 @@ func (l *Ledger) Next(found []readiness.Finding, node string, holds func(readine
 			}
 		}
 	}
+	l.failedUnanswered(w, node)
 	// A change applied for the node that its findings no longer name (it
 	// took effect) is still awaited.
 	for _, r := range l.list {
@@ -584,18 +689,51 @@ type weighing struct {
 	want, pending []*record
 	remedied      []k4allv1alpha1.Finding
 	seen          map[string]bool
+	// The records whose RemediationFailed finding holds the node.
+	failed map[string]bool
+}
+
+// note counts the options answer a skipped as failed: their records are
+// answered by this finding (it holds the node with them, an Accept lets it
+// go, or another option is chosen), not by failedUnanswered.
+func (w *weighing) note(a answer) {
+	for _, x := range a.failed {
+		w.seen[x.r.ID] = true
+	}
+}
+
+// fail holds the node with f, a RemediationFailed finding: it waits for
+// no approval, but for an answer to a change that failed.
+func (w *weighing) fail(f readiness.Finding) {
+	w.held, w.waits = append(w.held, f), false
+}
+
+// failOn holds the node with the RemediationFailed finding of the first
+// option answer a skipped as failed, for finding f: once per record (a
+// budget has a finding for each of its pods on the node).
+func (w *weighing) failOn(a answer, f readiness.Finding) {
+	x := a.failed[0]
+	if w.failed[x.r.ID] {
+		return
+	}
+	if w.failed == nil {
+		w.failed = map[string]bool{}
+	}
+	w.failed[x.r.ID] = true
+	w.fail(failedFinding(x.r, f, *x.o))
 }
 
 // remedy counts finding f, whose answer a chooses a remediation: applied
 // already, to apply, awaited, or failed (then it holds the node, unless an
-// Accept answers it too).
+// Accept answers it too; the answer skips a failed apply, so only a
+// failed restore, which stops every node first, gets here).
 func (w *weighing) remedy(l *Ledger, f readiness.Finding, a answer, node string) {
 	r, state := l.forApply(*a.chosen, a.by, node)
 	switch {
 	case state == applied, state == applyFailed && a.accepted:
 		return
 	case state == applyFailed:
-		w.held, w.waits = append(w.held, failedFinding(r, f, *a.chosen)), false
+		w.fail(failedFinding(r, f, *a.chosen))
 		return
 	case w.seen[r.ID]:
 	case state == toApply:
@@ -610,16 +748,49 @@ func (w *weighing) remedy(l *Ledger, f readiness.Finding, a answer, node string)
 // AnswerWhileDraining applies at once the remediations the answers choose
 // for blockers, those of node while it drains (refused evictions, with the
 // options of the node's findings): an approval given then, or a mode auto.
-func (l *Ledger) AnswerWhileDraining(blockers []k4allv1alpha1.Finding, node string) {
+// It returns the RemediationFailed findings of the remediations whose
+// apply failed for node in this hop, as Next holds a node with them: the
+// node lists them first among its blockers while its drain goes on, up to
+// its timeout (the drain's clock cannot stop without a status field of its
+// own). Their ways out are Next's: an Accept, the retry annotation (which
+// restarts the drain too), or an Apply approval of another option, applied
+// at once.
+func (l *Ledger) AnswerWhileDraining(blockers []k4allv1alpha1.Finding, node string) []k4allv1alpha1.Finding {
+	w := &weighing{seen: map[string]bool{}}
 	for _, b := range blockers {
-		a := l.answer(readiness.Finding{Finding: b, Node: node}, node)
-		if a.chosen == nil {
-			continue
+		if b.Kind == readiness.KindRemediationFailed {
+			continue // its record says again, below
 		}
-		if r, state := l.forApply(*a.chosen, a.by, node); state == toApply {
-			l.apply(r)
+		f := readiness.Finding{Finding: b, Node: node}
+		a := l.answer(f, node)
+		w.note(a)
+		switch {
+		case a.chosen != nil:
+			if r, state := l.forApply(*a.chosen, a.by, node); state == toApply {
+				l.apply(r)
+			}
+		case a.accepted:
+		case len(a.failed) > 0:
+			w.failOn(a, f)
 		}
 	}
+	l.failedUnanswered(w, node)
+	out := make([]k4allv1alpha1.Finding, 0, len(w.held))
+	for _, f := range w.held {
+		out = append(out, f.Finding)
+	}
+	return out
+}
+
+// RemediationFailedOnly are the RemediationFailed findings of blockers.
+func RemediationFailedOnly(blockers []k4allv1alpha1.Finding) []k4allv1alpha1.Finding {
+	var out []k4allv1alpha1.Finding
+	for _, b := range blockers {
+		if b.Kind == readiness.KindRemediationFailed {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // recordText names a record in messages: "<remediation> on <target>".

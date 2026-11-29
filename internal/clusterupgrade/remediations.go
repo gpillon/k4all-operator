@@ -184,9 +184,28 @@ func holdNext(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, rm *remediat
 // answerWhileDraining applies at once the remediations the answers choose
 // for the blockers of node n while it drains (refused evictions, with the
 // options of the node's findings): an approval given then, or a mode auto.
-func answerWhileDraining(in Input, n *k4allv1alpha1.NodeUpgradeStatus, rm *remediations) {
-	rm.AnswerWhileDraining(previous(in, n.Name).Blockers, n.Name)
+// It returns the RemediationFailed findings of the changes whose apply
+// failed for n in this hop and that an answer still asks for: n lists them
+// first among its blockers, DrainBlocked, while its drain goes on.
+func answerWhileDraining(in Input, n *k4allv1alpha1.NodeUpgradeStatus, rm *remediations) []k4allv1alpha1.Finding {
+	return rm.AnswerWhileDraining(previous(in, n.Name).Blockers, n.Name)
 }
+
+// heldWhileDraining lists failed, the RemediationFailed findings of node n
+// while it drains, as its blockers (DrainBlocked), and says the first in
+// its message: the drain goes on, up to its timeout, until an Accept, the
+// retry annotation (applied again, the drain restarted) or an Apply
+// approval of another option (applied at once).
+func heldWhileDraining(n *k4allv1alpha1.NodeUpgradeStatus, failed []k4allv1alpha1.Finding) {
+	if len(failed) == 0 {
+		return
+	}
+	n.Blockers, n.Reason = failed, k4allv1alpha1.NodeReasonDrainBlocked
+	n.Message = cut(n.Message + "; " + failed[0].Message + " (" + failedWaysOut + ")")
+}
+
+// failedWaysOut is what lets a node go on whose remediation failed.
+const failedWaysOut = "the retry annotation applies it again, an Accept goes on without it, an approval of another fix applies that one"
 
 // acceptedBarePods are pods with the ones that declare no controller and
 // that an answer of acknowledge lets go (Accept: the drain deletes them),
@@ -214,9 +233,12 @@ func NoteRemediationFailed(in Input, status *k4allv1alpha1.ClusterUpgradeStatus,
 			continue
 		}
 		n.Blockers = append([]k4allv1alpha1.Finding{f}, n.Blockers...)
-		if n.Phase == k4allv1alpha1.NodeUpgradePending {
+		switch n.Phase {
+		case k4allv1alpha1.NodeUpgradePending:
 			n.Reason, n.Message = k4allv1alpha1.NodeReasonDrainBlocked, f.Message
 			status.Message = n.Name + " is held: " + k4allv1alpha1.DrainReadinessLine(f)
+		case k4allv1alpha1.NodeUpgradeDraining:
+			n.Reason = k4allv1alpha1.NodeReasonDrainBlocked
 		}
 	}
 	setBlocked(in, status)
