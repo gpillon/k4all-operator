@@ -47,7 +47,7 @@ const RulesAPIVersion = "drain-rules.k4all.magesgate.com/v1"
 //	    restoredWhen: owner.status.readyInstances == owner.spec.instances
 //	    summary: the database is down until the node is back
 //	    for: [PDBNeverAllows]           # built-in kinds it is offered for, after a rule's own list
-//	    offerWhen: "..."                # CEL, bool: offered for those kinds only when true
+//	    offerWhen: "..."                # CEL, bool: offered (for those kinds, or by a rule) only when true
 //	cephHealthAllowlist: [RECENT_CRASH] # Ceph checks a HEALTH_WARN may have and still pass
 //
 // Every id is unique across the files. A file that does not follow the
@@ -405,9 +405,6 @@ func validateRemediation(r RemediationSpec, kinds map[string]bool, file string) 
 		if !kinds[k] {
 			bad("is for %s, a kind nothing produces", k)
 		}
-	}
-	if r.OfferWhen != "" && len(r.For) == 0 {
-		bad("offerWhen without for")
 	}
 	return errs
 }

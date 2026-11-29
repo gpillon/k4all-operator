@@ -2,7 +2,7 @@ package readiness
 
 // The finding kinds Go computes. A finding's kind is API: never renamed.
 // The embedded rules add CNPGSingleInstance, CNPGSwitchover, VMLiveMigrates,
-// CephDaemonsHere and RookOSDBudget.
+// CephDaemonsHere, RookOSDBudget and RookMonBudget.
 const (
 	// Blocks: a budget allows no disruption although every pod it expects
 	// is healthy, and a pod here is one the eviction API applies it to.

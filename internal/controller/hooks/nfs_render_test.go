@@ -331,6 +331,17 @@ func TestProbeOutcome(t *testing.T) {
 		if !strings.Contains(message, tc.message) {
 			t.Errorf("%s: message %q, want it to say %q", tc.name, message, tc.message)
 		}
+		// Only the parts that say something are joined (the v2.7.2 VM round:
+		// a labeled export's message began with "; ").
+		if strings.HasPrefix(message, "; ") || strings.HasSuffix(message, "; ") || strings.Contains(message, "; ; ") {
+			t.Errorf("%s: message %q joins an empty part", tc.name, message)
+		}
+	}
+	labeled := "system_u:object_r:container_file_t:s0:c1,c2"
+	_, _, message := probeOutcome(ok("a", "4242:4243", labeled), read("b", "4242:4243", labeled))
+	if want := "the server exports SELinux labels (" + labeled + " on a): volumes shared by several pods break there; " +
+		"use NFS 4.1"; message != want {
+		t.Errorf("labeled NFS: message %q, want %q", message, want)
 	}
 }
 

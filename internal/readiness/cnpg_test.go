@@ -109,3 +109,48 @@ func TestEngineReadsOnlyTheSnapshot(t *testing.T) {
 		t.Error("the simulation changed the snapshot")
 	}
 }
+
+// cnpg-add-replica is not offered when the Cluster's affinity pins its
+// instances to the node (CloudNativePG gives each instance's pod the
+// Cluster's node selector and node affinity): the replica would land on the
+// same node and never be ready. A selector that admits another node still
+// offers it.
+func TestCNPGAddReplicaNotWhenPinnedToTheNode(t *testing.T) {
+	hostnameAffinity := func(p *corev1.Pod) {
+		p.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn,
+					Values: []string{"boot"}}}}}}}}
+	}
+	for name, tc := range map[string]struct {
+		nodes []corev1.Node
+		pin   func(*corev1.Pod)
+		want  string
+	}{
+		"not pinned":                {nodes: three(), pin: func(*corev1.Pod) {}, want: "cnpg-disable-pdb,cnpg-maintenance-window,cnpg-add-replica"},
+		"node selector on the host": {nodes: three(), pin: nodeSelector(corev1.LabelHostname, "boot"), want: "cnpg-disable-pdb,cnpg-maintenance-window"},
+		"required node affinity on the host": {nodes: three(), pin: hostnameAffinity,
+			want: "cnpg-disable-pdb,cnpg-maintenance-window"},
+		"a label only the node has": {nodes: []corev1.Node{node("boot", "bootstrap", withLabel("disk", "nvme")), node("w1", "worker"),
+			node("w2", "worker")}, pin: nodeSelector("disk", "nvme"), want: "cnpg-disable-pdb,cnpg-maintenance-window"},
+		"a selector other nodes match": {nodes: three(withLabel("disk", "nvme")), pin: nodeSelector("disk", "nvme"),
+			want: "cnpg-disable-pdb,cnpg-maintenance-window,cnpg-add-replica"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &Snapshot{Nodes: tc.nodes}
+			cnpgSingleInstance(s, "boot")
+			tc.pin(&s.Pods[len(s.Pods)-1])
+			res := evaluate(t, s, Options{})
+			if len(res.Problems) > 0 {
+				t.Fatalf("problems %v", res.Problems)
+			}
+			f := findingOf(res.Node("boot"), "CNPGSingleInstance")
+			if f == nil || f.Severity != k4allv1alpha1.FindingBlocks {
+				t.Fatalf("CNPGSingleInstance %+v", f)
+			}
+			if got := strings.Join(options(f), ","); got != tc.want {
+				t.Errorf("options %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

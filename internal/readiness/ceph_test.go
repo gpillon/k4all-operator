@@ -40,15 +40,19 @@ func TestCephGate(t *testing.T) {
 		small   *bool
 		holds   bool
 	}{
-		"HEALTH_OK":                     {cluster: cephCluster("HEALTH_OK")},
-		"RECENT_CRASH alone passes":     {cluster: cephCluster("HEALTH_WARN", "RECENT_CRASH")},
-		"both crash checks pass":        {cluster: cephCluster("HEALTH_WARN", "RECENT_CRASH", "RECENT_MGR_MODULE_CRASH")},
-		"OSD_DOWN holds":                {cluster: cephCluster("HEALTH_WARN", "OSD_DOWN"), holds: true},
-		"RECENT_CRASH and OSD_DOWN":     {cluster: cephCluster("HEALTH_WARN", "RECENT_CRASH", "OSD_DOWN"), holds: true},
-		"PG_DEGRADED holds":             {cluster: cephCluster("HEALTH_WARN", "PG_DEGRADED"), holds: true},
-		"HEALTH_ERR holds":              {cluster: cephCluster("HEALTH_ERR", "RECENT_CRASH"), holds: true},
-		"no health yet holds":           {cluster: cephCluster(""), holds: true},
-		"POOL_NO_REDUNDANCY, no record": {cluster: cephCluster("HEALTH_WARN", "POOL_NO_REDUNDANCY"), holds: true},
+		"HEALTH_OK":                      {cluster: cephCluster("HEALTH_OK")},
+		"RECENT_CRASH alone passes":      {cluster: cephCluster("HEALTH_WARN", "RECENT_CRASH")},
+		"both crash checks pass":         {cluster: cephCluster("HEALTH_WARN", "RECENT_CRASH", "RECENT_MGR_MODULE_CRASH")},
+		"OSD_DOWN holds":                 {cluster: cephCluster("HEALTH_WARN", "OSD_DOWN"), holds: true},
+		"RECENT_CRASH and OSD_DOWN":      {cluster: cephCluster("HEALTH_WARN", "RECENT_CRASH", "OSD_DOWN"), holds: true},
+		"PG_DEGRADED holds":              {cluster: cephCluster("HEALTH_WARN", "PG_DEGRADED"), holds: true},
+		"HEALTH_ERR holds":               {cluster: cephCluster("HEALTH_ERR", "RECENT_CRASH"), holds: true},
+		"no health yet holds":            {cluster: cephCluster(""), holds: true},
+		"POOL_NO_REDUNDANCY, no record":  {cluster: cephCluster("HEALTH_WARN", "POOL_NO_REDUNDANCY"), holds: true},
+		"BLUESTORE_SLOW_OP_ALERT passes": {cluster: cephCluster("HEALTH_WARN", "BLUESTORE_SLOW_OP_ALERT")},
+		"SLOW_OPS holds":                 {cluster: cephCluster("HEALTH_WARN", "SLOW_OPS"), holds: true},
+		"BLUESTORE_SLOW_OP_ALERT and SLOW_OPS": {cluster: cephCluster("HEALTH_WARN", "BLUESTORE_SLOW_OP_ALERT", "SLOW_OPS"),
+			holds: true},
 		"POOL_NO_REDUNDANCY on a small cluster k4all created": {cluster: cephCluster("HEALTH_WARN", "POOL_NO_REDUNDANCY", "TOO_FEW_OSDS"),
 			small: ptrTo(true)},
 		"POOL_NO_REDUNDANCY on a small cluster k4all found": {cluster: cephCluster("HEALTH_WARN", "POOL_NO_REDUNDANCY"),
@@ -134,3 +138,29 @@ func TestRookOSDBudgetsNeverBlock(t *testing.T) {
 }
 
 func ptrTo[T any](v T) *T { return &v }
+
+// Ceph keeps BLUESTORE_SLOW_OP_ALERT for a day after slow operations on a
+// disk (bluestore_slow_ops_warn_lifetime): Info, like the other allowlisted
+// warnings. SLOW_OPS, operations slow right now, still holds, with the wait
+// for health to accept per node.
+func TestBlueStoreSlowOpAlertIsInfo(t *testing.T) {
+	gate := func(checks ...string) *Finding {
+		t.Helper()
+		res := evaluate(t, &Snapshot{Nodes: three(), CephClusters: []unstructured.Unstructured{cephCluster("HEALTH_WARN", checks...)}},
+			Options{})
+		if len(res.Cluster) != 1 {
+			t.Fatalf("cluster findings %v", res.Cluster)
+		}
+		return &res.Cluster[0]
+	}
+	f := gate("BLUESTORE_SLOW_OP_ALERT")
+	if f.Severity != k4allv1alpha1.FindingInfo || f.Kind != KindCephHealthy || len(f.Remediations) > 0 ||
+		f.Message != "Ceph is HEALTH_WARN with allowlisted checks only: BLUESTORE_SLOW_OP_ALERT" {
+		t.Errorf("%s %s %q %v", f.Severity, f.Kind, f.Message, options(f))
+	}
+	f = gate("BLUESTORE_SLOW_OP_ALERT", "SLOW_OPS")
+	if f.Severity != k4allv1alpha1.FindingBlocks || f.Kind != KindCephNotHealthy || strings.Join(options(f), ",") != CephWaitHealthID ||
+		f.Message != "Ceph is HEALTH_WARN (SLOW_OPS): no node is drained until it is HEALTH_OK" {
+		t.Errorf("%s %s %q %v", f.Severity, f.Kind, f.Message, options(f))
+	}
+}

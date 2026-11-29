@@ -86,7 +86,10 @@ remediations:
 
   # At the cordon CloudNativePG switches over to the replica. Back to one
   # instance after the hop: CloudNativePG removes the newest, and the
-  # primary may stay where it went.
+  # primary may stay where it went. Not when the Cluster's affinity pins its
+  # instances to the node (a node selector or a required node affinity that
+  # admits it alone, as the primary's pod has them): the replica would land
+  # there too, and never be ready.
   - id: cnpg-add-replica
     title: A second instance for the hop
     risk: None
@@ -95,6 +98,7 @@ remediations:
     action:
       type: MergePatch
       set: {spec: {instances: 2}}
+    offerWhen: "!placement.?pinned.orValue(false)"
     readyWhen: >-
       namespacePods.exists(p,
         p.metadata.labels[?'cnpg.io/cluster'].orValue('') == owner.metadata.name &&

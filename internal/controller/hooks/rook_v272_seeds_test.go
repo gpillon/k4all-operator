@@ -126,6 +126,11 @@ func TestRookHook_TheSeedRecordKeys(t *testing.T) {
 			t.Errorf("CephFilesystem %s = %#v, want %#v", path, got, want)
 		}
 	}
+	// The MDS on two nodes when they can, as Rook's CRD keeps it.
+	if got, _, _ := unstructured.NestedMap(fs.Object, "spec", "metadataServer", "placement", "podAntiAffinity"); !reflect.DeepEqual(got,
+		mdsAntiAffinity()) {
+		t.Errorf("CephFilesystem MDS podAntiAffinity %v\nwant %v", got, mdsAntiAffinity())
+	}
 	class := &storagev1.StorageClass{}
 	if err := c.Get(context.Background(), types.NamespacedName{Name: cephFSStorageClassName}, class); err != nil {
 		t.Fatal(err)
@@ -516,5 +521,55 @@ func TestCephCSIDriversHook_TheCephFSDriver(t *testing.T) {
 	h, _ = cephCSIHook(t, &now)
 	if reason, err := h.UninstallBlocked(context.Background(), CephCSIDriversComponent); err != nil || reason != "" {
 		t.Errorf("UninstallBlocked = %q, %v with no volume and no CephCluster", reason, err)
+	}
+}
+
+// The MDS anti-affinity is preferred, never required: a single node still
+// runs the active MDS and its standby-replay. On hostname, for cephfs's MDS.
+func TestCephFilesystemMDSAntiAffinityIsPreferred(t *testing.T) {
+	anti := mdsAntiAffinity()
+	if _, required := anti["requiredDuringSchedulingIgnoredDuringExecution"]; required || len(anti) != 1 {
+		t.Fatalf("podAntiAffinity %v, want preferred only", anti)
+	}
+	terms, _ := anti["preferredDuringSchedulingIgnoredDuringExecution"].([]interface{})
+	if len(terms) != 1 {
+		t.Fatalf("terms %v", terms)
+	}
+	term := terms[0].(map[string]interface{})
+	affinity := term["podAffinityTerm"].(map[string]interface{})
+	selector := affinity["labelSelector"].(map[string]interface{})["matchLabels"]
+	if term["weight"] != int64(100) || affinity["topologyKey"] != corev1.LabelHostname ||
+		!reflect.DeepEqual(selector, map[string]interface{}{"app": "rook-ceph-mds", "rook_file_system": cephFSName}) {
+		t.Errorf("term %v", term)
+	}
+	placement, _, _ := unstructured.NestedMap(cephFilesystemObject(rookPlan{PoolSize: 1}).Object, "spec", "metadataServer", "placement")
+	if !reflect.DeepEqual(placement, map[string]interface{}{"podAntiAffinity": anti}) {
+		t.Errorf("placement %v", placement)
+	}
+}
+
+// The seed is create-only: a CephFilesystem cephfs that was there before
+// (as the v0.7.0 release candidates made it, without the placement) is found
+// and left as it is, so its MDS do not restart.
+func TestRookHook_LeavesTheMDSPlacementOfAFilesystemThereBefore(t *testing.T) {
+	c := rookEnvtest(t)
+	rookNodes(t, c, 1)
+	forgetRook(t, c)
+	existingCephCluster(t, c)
+	before := cephFilesystemObject(rookPlan{PoolSize: 1})
+	unstructured.RemoveNestedField(before.Object, "spec", "metadataServer", "placement")
+	if err := c.Create(context.Background(), before, client.FieldOwner(seedFieldManager)); err != nil {
+		t.Fatal(err)
+	}
+	generation := before.GetGeneration()
+
+	syncRookWith(t, c, rookConfig(ptr.To(true), nil))
+
+	fs := getObject(t, c, cephAPIVersion, cephFilesystemKind, rookNamespace, cephFSName)
+	if _, found, _ := unstructured.NestedMap(fs.Object, "spec", "metadataServer", "placement"); found || fs.GetGeneration() != generation {
+		t.Errorf("the filesystem there before changed: placement found %v, generation %d -> %d", found, generation, fs.GetGeneration())
+	}
+	if how := seedRecordData(t, c)["cephfilesystem.cephfs"]; how != seedFound {
+		t.Errorf("cephfs recorded %q, want found", how)
 	}
 }
