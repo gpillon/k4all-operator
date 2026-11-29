@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
 var (
@@ -92,6 +93,18 @@ var (
 	hubbleOn  = map[string]string{"enable-hubble": "true"}
 )
 
+// restartCilium is the advice, as the component's message, its Event and
+// k4all's docs/upgrades.md give it: cilium-operator first, once it runs,
+// then the agents (k4all-operator#97).
+const restartCilium = "kubectl -n kube-system rollout restart deploy/cilium-operator && " +
+	"kubectl -n kube-system rollout status deploy/cilium-operator && " +
+	"kubectl -n kube-system rollout restart ds/cilium"
+
+// staleTwoOfTwo is the message while both agents of a cluster run the
+// configuration from before configChange.
+const staleTwoOfTwo = "2 of 2 Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new " +
+	"one at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartCilium + "`)"
+
 // An apply that changes cilium-config's data (networking.cni.cilium.hubble
 // turned on) is recorded on it: the data's hash and when, and one Event
 // that says the agents take it at their next restart. Applying the same
@@ -115,9 +128,7 @@ func TestCiliumHook_AChangeOfCiliumConfigIsRecordedOnce(t *testing.T) {
 	if !reflect.DeepEqual(cm.Annotations, want) {
 		t.Errorf("annotations = %v, want %v", cm.Annotations, want)
 	}
-	wantEvents := []string{"Normal CiliumConfigChanged kube-system/cilium-config changed: 2 of 2 Cilium agents run " +
-		"the configuration from before 2026-11-28T10:30:00Z; they take the new one at their next restart " +
-		"(`kubectl -n kube-system rollout restart ds/cilium`)"}
+	wantEvents := []string{"Normal CiliumConfigChanged kube-system/cilium-config changed: " + staleTwoOfTwo}
 	if got := drain(rec); !reflect.DeepEqual(got, wantEvents) {
 		t.Errorf("Events %q, want %q", got, wantEvents)
 	}
@@ -194,12 +205,12 @@ func TestCiliumHook_TheAgentsOnTheOldConfigurationAreNamedUntilTheyRestart(t *te
 		t.Fatalf("Sync = %v, want Waiting", err)
 	}
 	want := "2 of 4 Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new one " +
-		"at their next restart (`kubectl -n kube-system rollout restart ds/cilium`)"
+		"at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartCilium + "`)"
 	if waiting.Reason != want {
 		t.Errorf("reason %q, want %q", waiting.Reason, want)
 	}
 
-	// kubectl -n kube-system rollout restart ds/cilium
+	// The operator, then the agents.
 	for _, name := range []string{"cilium-a", "cilium-b", "cilium-c", "cilium-d"} {
 		if err := c.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: name}}); err != nil {
 			t.Fatal(err)
@@ -243,5 +254,53 @@ func TestCiliumHook_NamesTheClusterConfigFieldOfAValue(t *testing.T) {
 	}
 	if !strings.HasPrefix(ciliumSettings["devices"], "networking.cni.cilium.") {
 		t.Error("the settings are ClusterConfig fields under networking.cni.cilium")
+	}
+}
+
+// The advice names the component's namespace in each command.
+func TestCiliumRestartCommand(t *testing.T) {
+	if got := CiliumRestartCommand("kube-system"); got != restartCilium {
+		t.Errorf("command %q, want %q", got, restartCilium)
+	}
+	if got := CiliumRestartCommand("cilium"); strings.Count(got, "kubectl -n cilium ") != 3 || strings.Contains(got, "kube-system") {
+		t.Errorf("command %q", got)
+	}
+}
+
+// The release reconciler looks again when an agent is created, deleted, or
+// its agent container starts again: the message goes as soon as the
+// agents run the new configuration, not at the next resync. Other pods,
+// and the agents' other status updates, are not its business.
+func TestCiliumAgentChange(t *testing.T) {
+	agent := ciliumAgent("cilium-a", agentsStart)
+	other := ciliumAgent("web-0", agentsStart)
+	other.Labels = map[string]string{"app": "web"}
+	restarted := ciliumAgent("cilium-a", configChange.Add(time.Minute))
+	ready := agent.DeepCopy()
+	ready.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	crashed := ciliumAgent("cilium-a", time.Time{})
+	deleting := agent.DeepCopy()
+	now := metav1.NewTime(configChange)
+	deleting.DeletionTimestamp = &now
+	otherRestarted := ciliumAgent("web-0", configChange)
+	otherRestarted.Labels = other.Labels
+
+	for name, tc := range map[string]struct {
+		got, want bool
+	}{
+		"an agent created":           {CiliumAgentChange.Create(event.CreateEvent{Object: agent}), true},
+		"another pod created":        {CiliumAgentChange.Create(event.CreateEvent{Object: other}), false},
+		"an agent deleted":           {CiliumAgentChange.Delete(event.DeleteEvent{Object: agent}), true},
+		"another pod deleted":        {CiliumAgentChange.Delete(event.DeleteEvent{Object: other}), false},
+		"the agent started again":    {CiliumAgentChange.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: restarted}), true},
+		"the agent stopped":          {CiliumAgentChange.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: crashed}), true},
+		"the agent is being deleted": {CiliumAgentChange.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: deleting}), true},
+		"another status update":      {CiliumAgentChange.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: ready}), false},
+		"another pod started again":  {CiliumAgentChange.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: otherRestarted}), false},
+		"a generic event":            {CiliumAgentChange.Generic(event.GenericEvent{Object: agent}), false},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %v, want %v", name, tc.got, tc.want)
+		}
 	}
 }

@@ -13,6 +13,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 // A Cilium value k4all changes (the ClusterConfig, componentOverrides.cilium)
@@ -22,7 +24,12 @@ import (
 // later, and a wrong value stays hidden until then (k4all-operator#52). The
 // hook says so: after an apply that changed the ConfigMap's data it records
 // when, and while an agent started before that runs, the component's message
-// says how many.
+// says how many. cilium-operator reads the same ConfigMap at its start, and
+// registers the CRDs a setting needs (gatewayAPI: the Envoy configs): an
+// agent restarted before it waits for them, and gives up (k4all-operator
+// #97). The advice restarts the operator first. The release reconciler
+// watches the agents' pods (CiliumAgentChange), so the message goes once
+// they run the new configuration.
 const (
 	// ciliumConfigHashAnnotation on cilium-config is the hash of its data the
 	// operator last saw after an apply.
@@ -177,19 +184,60 @@ func (h *CiliumHook) staleAgents(ctx context.Context, spec k4allv1alpha1.Compone
 			continue
 		}
 		total++
-		for _, c := range pod.Status.ContainerStatuses {
-			if c.Name == ciliumAgentContainer && c.State.Running != nil && c.State.Running.StartedAt.Time.Before(changedAt) {
-				stale++
-			}
+		if started := agentStarted(&pod); !started.IsZero() && started.Before(changedAt) {
+			stale++
 		}
 	}
 	return stale, total, nil
 }
 
 // staleAgentsMessage says that stale of total agents run the configuration
-// from before changedAt, and how to restart them.
+// from before changedAt, and how to restart them: cilium-operator first,
+// which registers the CRDs the new configuration may need, then the agents.
 func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string) string {
 	return fmt.Sprintf("%d of %d Cilium agents run the configuration from before %s; they take the new one "+
-		"at their next restart (`kubectl -n %s rollout restart ds/cilium`)",
-		stale, total, changedAt.UTC().Format(time.RFC3339), namespace)
+		"at their next restart, after cilium-operator's: it registers the CRDs the new one may need "+
+		"(`%s`)", stale, total, changedAt.UTC().Format(time.RFC3339), CiliumRestartCommand(namespace))
+}
+
+// CiliumRestartCommand restarts Cilium in namespace on its configuration:
+// cilium-operator, once it runs, then the agents.
+func CiliumRestartCommand(namespace string) string {
+	return fmt.Sprintf("kubectl -n %[1]s rollout restart deploy/cilium-operator && "+
+		"kubectl -n %[1]s rollout status deploy/cilium-operator && "+
+		"kubectl -n %[1]s rollout restart ds/cilium", namespace)
+}
+
+// CiliumAgentChange passes the Pod events of the Cilium agents that can end
+// the stale-agents wait: an agent created or deleted, its agent container
+// started again. Not the other status updates of the agents, nor any event
+// of another pod.
+var CiliumAgentChange = predicate.Funcs{
+	CreateFunc:  func(e event.CreateEvent) bool { return isCiliumAgent(e.Object) },
+	DeleteFunc:  func(e event.DeleteEvent) bool { return isCiliumAgent(e.Object) },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*corev1.Pod)
+		after, okAfter := e.ObjectNew.(*corev1.Pod)
+		if !okBefore || !okAfter || !isCiliumAgent(after) {
+			return false
+		}
+		return !agentStarted(before).Equal(agentStarted(after)) ||
+			(before.DeletionTimestamp == nil) != (after.DeletionTimestamp == nil)
+	},
+}
+
+func isCiliumAgent(obj client.Object) bool {
+	return obj != nil && obj.GetLabels()[ciliumAgentLabel] == "cilium"
+}
+
+// agentStarted is when the pod's agent container started running; zero
+// when it does not run.
+func agentStarted(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == ciliumAgentContainer && c.State.Running != nil {
+			return c.State.Running.StartedAt.Time
+		}
+	}
+	return time.Time{}
 }
