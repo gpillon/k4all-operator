@@ -325,7 +325,7 @@ var calicoAPIServer = PDB{Namespace: "calico-system", Name: "calico-apiserver", 
 
 // After a node's hop its pods come back elsewhere; until every
 // PodDisruptionBudget has its healthy pods again, the next drain would be
-// refused (calico-apiserver, topolvm-controller on VMs 954-956).
+// refused (calico-apiserver, topolvm-controller on a lab cluster).
 func TestDecide_WaitsForThePDBsBeforeTheNextNode(t *testing.T) {
 	t.Run("waits", func(t *testing.T) {
 		status, actions := Decide(settled(t, time.Minute, calicoAPIServer))

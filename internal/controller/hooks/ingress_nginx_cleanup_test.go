@@ -69,7 +69,7 @@ func TestMain(m *testing.M) {
 }
 
 // leftNamespace is what helm uninstall of ingress-nginx leaves in its
-// namespace (VM 951), plus what Kubernetes puts in every namespace and the
+// namespace (a lab VM), plus what Kubernetes puts in every namespace and the
 // controller's pods that the garbage collector removes after the uninstall.
 func leftNamespace(t *testing.T, c client.Client, ns string) {
 	t.Helper()

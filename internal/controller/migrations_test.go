@@ -42,7 +42,7 @@ func TestReconcile_MigratesTheClusterConfigForTheRelease(t *testing.T) {
 			Spec: k4allv1alpha1.ClusterConfigSpec{
 				Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
 				Ingress: k4allv1alpha1.IngressConfig{
-					Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false},
+					Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
 				},
 			},
 		}
@@ -63,7 +63,7 @@ func TestReconcile_MigratesTheClusterConfigForTheRelease(t *testing.T) {
 
 	t.Run("migrated", func(t *testing.T) {
 		got := reconcile(t, node("cp1", nil))
-		want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false}
+		want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false}
 		if got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want || got.Spec.Ingress.Nginx != nil {
 			t.Errorf("ingress = nginx %+v, traefik %+v; want only traefik %+v",
 				got.Spec.Ingress.Nginx, got.Spec.Ingress.Traefik, want)
@@ -89,7 +89,7 @@ func TestMigrations_RemoveTheNginxKey(t *testing.T) {
 		Spec: k4allv1alpha1.ClusterConfigSpec{
 			Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
 			Ingress: k4allv1alpha1.IngressConfig{
-				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false},
+				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
 			},
 		},
 	}
@@ -114,8 +114,8 @@ func TestMigrations_RemoveTheNginxKey(t *testing.T) {
 	if _, ok := ingress["nginx"]; ok {
 		t.Errorf("spec.ingress = %v, want no nginx key", ingress)
 	}
-	if traefik, _ := ingress["traefik"].(map[string]interface{}); traefik["dedicatedIP"] != "192.168.6.193" || traefik["isDefault"] != false {
-		t.Errorf("spec.ingress.traefik = %v, want dedicatedIP 192.168.6.193 and isDefault false", ingress["traefik"])
+	if traefik, _ := ingress["traefik"].(map[string]interface{}); traefik["dedicatedIP"] != "198.51.100.193" || traefik["isDefault"] != false {
+		t.Errorf("spec.ingress.traefik = %v, want dedicatedIP 198.51.100.193 and isDefault false", ingress["traefik"])
 	}
 }
 
@@ -131,7 +131,7 @@ func TestMigrations_WaitForTraefikInTheReleaseManifest(t *testing.T) {
 		Spec: k4allv1alpha1.ClusterConfigSpec{
 			Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
 			Ingress: k4allv1alpha1.IngressConfig{
-				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false},
+				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
 			},
 		},
 	}
@@ -185,7 +185,7 @@ func TestMigrations_WaitForTraefikInTheReleaseManifest(t *testing.T) {
 		t.Fatalf("v2.4.0 manifest: changed %t, err %v; want a change", changed, err)
 	}
 	got = stored()
-	want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false}
+	want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false}
 	if got.Spec.Ingress.Nginx != nil || got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want {
 		t.Errorf("v2.4.0 manifest: ingress = nginx %+v, traefik %+v; want only traefik %+v",
 			got.Spec.Ingress.Nginx, got.Spec.Ingress.Traefik, want)

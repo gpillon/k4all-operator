@@ -24,7 +24,7 @@ spec:
     args: ["manager"]
     env:
     - name: address
-      value: 192.168.6.192
+      value: 198.51.100.192
 `
 
 // runNodeScript runs a static-pod Job script against dir as the node's
@@ -45,8 +45,8 @@ func kubeVIPSpec() k4allv1alpha1.ComponentSpec {
 	return k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeStaticPod, Image: "ghcr.io/kube-vip/kube-vip:v1.3.1"}
 }
 
-// The operator writes and removes only the manifests it wrote: on VMs
-// 954-956 it replaced the host's kube-vip manifest with a bare Pod, and the
+// The operator writes and removes only the manifests it wrote: on a lab
+// cluster it replaced the host's kube-vip manifest with a bare Pod, and the
 // VIP went away.
 func TestStaticPod_LeavesAManifestItDidNotWrite(t *testing.T) {
 	s := &StaticPodManager{}

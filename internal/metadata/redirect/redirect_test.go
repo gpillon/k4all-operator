@@ -86,7 +86,7 @@ func has[T expr.Any](r *nftables.Rule) bool {
 	return false
 }
 
-// The table of the prototype (VM 970), in the pod's network namespace:
+// The table of the prototype (a lab VM), in the pod's network namespace:
 //
 //	table ip k4all_metadata {
 //	  chain prerouting { type nat hook prerouting priority dstnat - 10; policy accept;
