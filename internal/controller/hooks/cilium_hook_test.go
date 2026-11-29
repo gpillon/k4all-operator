@@ -125,7 +125,8 @@ func TestBuildCiliumValues_NoDevicesWithoutBridgeOrAdditionalDevices(t *testing.
 }
 
 // gpillon/k4all#114: on a cluster without kube-proxy the Cilium agents reach
-// the API server only through k8sServiceHost/k8sServicePort.
+// the API server only through k8sServiceHost/k8sServicePort; with kube-proxy
+// replacement too (gpillon/k4all-operator#91).
 
 func kubeProxyDaemonSet() *appsv1.DaemonSet {
 	return &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-proxy"}}
@@ -163,27 +164,139 @@ func ciliumPreInstall(t *testing.T, config k4allv1alpha1.ClusterConfigSpec, obje
 	return NewCiliumHook(c, logr.Discard()).PreInstall(context.Background(), "cilium", ciliumComponent, config, map[string]interface{}{})
 }
 
-// Every cluster k4all 2.x installs runs kube-proxy next to Cilium's
-// kubeProxyReplacement: its Cilium values are what they were before the
-// fix, so the operator upgrade changes neither cilium-config nor the agents.
-func TestCiliumHook_WithKubeProxyTheValuesStayAsTheyWere(t *testing.T) {
-	config := ciliumConfig(true, false)
-	config.Features.OVSBridge.Enabled = true
+// kprOff is componentOverrides.cilium turning kube-proxy replacement off.
+func kprOff(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
+	config.ComponentOverrides = map[string]k4allv1alpha1.ComponentOverride{"cilium": {
+		Values: &apiextensionsv1.JSON{Raw: []byte(`{"kubeProxyReplacement":false}`)}}}
+	return config
+}
 
-	got, err := ciliumPreInstall(t, config, kubeProxyDaemonSet(), kubeadmConfig("192.0.2.10:6443"),
-		apiServerPod("node1", "192.0.2.11:6443"))
+// gpillon/k4all-operator#91: the agents get the API server's endpoint
+// whenever kube-proxy replacement is on, kube-proxy running or not, and on a
+// cluster without kube-proxy. Only with kube-proxy and kube-proxy
+// replacement off do the values stay as they were.
+func TestCiliumHook_TheAPIServerEndpointFollowsKubeProxyReplacement(t *testing.T) {
+	endpoint := []client.Object{kubeadmConfig(""), apiServerPod("node1", "192.0.2.11:6443")}
+	for _, tc := range []struct {
+		name      string
+		kpr       bool
+		kubeProxy bool
+		set       bool
+	}{
+		{"kube-proxy replacement next to kube-proxy", true, true, true},
+		{"kube-proxy replacement without kube-proxy", true, false, true},
+		{"kube-proxy without kube-proxy replacement", false, true, false},
+		{"neither", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := ciliumConfig(true, false)
+			config.Features.OVSBridge.Enabled = true
+			if !tc.kpr {
+				config = kprOff(config)
+			}
+			objects := append([]client.Object{}, endpoint...)
+			if tc.kubeProxy {
+				objects = append(objects, kubeProxyDaemonSet())
+			}
+
+			got, err := ciliumPreInstall(t, config, objects...)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := BuildCiliumValues(config)
+			ipam, err := newClusterPool(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want["ipam"] = ipam.helmValues()
+			if tc.set {
+				want["k8sServiceHost"] = "192.0.2.11"
+				want["k8sServicePort"] = 6443
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("values = %v, want exactly %v", got, want)
+			}
+			// The values the chart gets, componentOverrides on top, pass its
+			// schema.
+			values, err := engine.ApplyOverride(got, config.ComponentOverrides["cilium"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectSchemasTake(t, "cilium", values)
+		})
+	}
+}
+
+// Next to kube-proxy too, the endpoint is kubeadm's controlPlaneEndpoint
+// first (the API VIP), as without kube-proxy.
+func TestCiliumHook_KubeProxyReplacementNextToKubeProxyNamesTheControlPlaneEndpoint(t *testing.T) {
+	got, err := ciliumPreInstall(t, ciliumConfig(false, false), kubeProxyDaemonSet(),
+		kubeadmConfig("192.0.2.10:6443"), apiServerPod("node1", "192.0.2.11:6443"), apiServerPod("node2", "192.0.2.12:6443"))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	want := BuildCiliumValues(config)
-	ipam, err := newClusterPool(config)
-	if err != nil {
-		t.Fatal(err)
+	if got["k8sServiceHost"] != "192.0.2.10" || got["k8sServicePort"] != 6443 {
+		t.Errorf("k8sServiceHost %v, k8sServicePort %v; want 192.0.2.10, 6443", got["k8sServiceHost"], got["k8sServicePort"])
 	}
-	want["ipam"] = ipam.helmValues()
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("values = %v, want exactly %v (no k8sServiceHost/k8sServicePort with kube-proxy)", got, want)
+}
+
+// kube-proxy replacement is off only when componentOverrides.cilium says so,
+// in its values or its helmArgs, as a boolean or the chart's string.
+func TestCiliumHook_KubeProxyReplacementIsReadFromTheOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override k4allv1alpha1.ComponentOverride
+		on       bool
+	}{
+		{"no override", k4allv1alpha1.ComponentOverride{}, true},
+		{"another value", k4allv1alpha1.ComponentOverride{
+			Values: &apiextensionsv1.JSON{Raw: []byte(`{"operator":{"replicas":1}}`)}}, true},
+		{"values false", k4allv1alpha1.ComponentOverride{
+			Values: &apiextensionsv1.JSON{Raw: []byte(`{"kubeProxyReplacement":false}`)}}, false},
+		{`values "false"`, k4allv1alpha1.ComponentOverride{
+			Values: &apiextensionsv1.JSON{Raw: []byte(`{"kubeProxyReplacement":"false"}`)}}, false},
+		{`values "true"`, k4allv1alpha1.ComponentOverride{
+			Values: &apiextensionsv1.JSON{Raw: []byte(`{"kubeProxyReplacement":"true"}`)}}, true},
+		{"helmArgs false", k4allv1alpha1.ComponentOverride{
+			HelmArgs: []string{"--set kubeProxyReplacement=false"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := ciliumConfig(false, false)
+			config.ComponentOverrides = map[string]k4allv1alpha1.ComponentOverride{"cilium": tc.override}
+			got, err := ciliumPreInstall(t, config, kubeProxyDaemonSet(), kubeadmConfig("192.0.2.10:6443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, set := got["k8sServiceHost"]; set != tc.on {
+				t.Errorf("k8sServiceHost set: %t, want %t (values %v)", set, tc.on, got)
+			}
+		})
+	}
+}
+
+// With kube-proxy the agents reach the API server through the kubernetes
+// Service as before when its endpoint cannot be read: Cilium is applied,
+// without k8sServiceHost (without kube-proxy it is not:
+// TestCiliumHook_WithoutKubeProxyAndNoEndpointIsNotApplied).
+func TestCiliumHook_KubeProxyReplacementNextToKubeProxyWithoutEndpointIsApplied(t *testing.T) {
+	for name, objects := range map[string][]client.Object{
+		"no kubeadm endpoint, no API server pod": {kubeadmConfig("")},
+		"no kubeadm-config":                      nil,
+		"several API servers, no endpoint": {kubeadmConfig(""),
+			apiServerPod("node1", "192.0.2.11:6443"), apiServerPod("node2", "192.0.2.12:6443")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ciliumPreInstall(t, ciliumConfig(false, false), append(objects, kubeProxyDaemonSet())...)
+			if err != nil {
+				t.Fatalf("Cilium is not applied: %v", err)
+			}
+			for _, k := range []string{"k8sServiceHost", "k8sServicePort"} {
+				if v, set := got[k]; set {
+					t.Errorf("%s = %v, want none", k, v)
+				}
+			}
+		})
 	}
 }
 

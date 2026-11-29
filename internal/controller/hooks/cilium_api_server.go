@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,13 +23,26 @@ import (
 
 // The Cilium agents and operator reach the API server at the address the
 // kubelet gives every pod, the "kubernetes" ClusterIP, unless the chart's
-// k8sServiceHost and k8sServicePort name another. On a cluster without
-// kube-proxy only Cilium serves that ClusterIP: an agent that starts cannot
-// reach the API server through it, and the node's CNI stays down
-// (gpillon/k4all#114). Clusters restored from k4all 1.x run so: Cilium with
-// kubeProxyReplacement, no kube-proxy, and k8sServiceHost in their release.
-// With kube-proxy (every cluster k4all 2.x installs) the values stay as
-// they were.
+// k8sServiceHost and k8sServicePort name another.
+//   - On a cluster without kube-proxy only Cilium serves that ClusterIP: an
+//     agent that starts cannot reach the API server through it, and the
+//     node's CNI stays down (gpillon/k4all#114). Clusters restored from k4all
+//     1.x run so: Cilium with kubeProxyReplacement, no kube-proxy, and
+//     k8sServiceHost in their release.
+//   - With kubeProxyReplacement, kube-proxy running next to it does not help
+//     (every cluster k4all 2.x installs runs both): Cilium serves the
+//     ClusterIP before kube-proxy's rules are hit. While the only API server
+//     is down (its node reboots during an upgrade), the agents on the other
+//     nodes drop its backend and never learn it again: "Kubernetes service
+//     is not ready ... no route to host", and an agent that restarts stays
+//     in its config init container (gpillon/k4all-operator#91).
+//
+// So the agents get the API server's endpoint whenever kubeProxyReplacement
+// is on, and on a cluster without kube-proxy. With kube-proxy and
+// kubeProxyReplacement off the values stay as they were. The chart puts the
+// endpoint in the pod templates of the agents, cilium-envoy and the Cilium
+// operator (KUBERNETES_SERVICE_HOST, _PORT), not in cilium-config: a new
+// endpoint rolls them, as a new chart version does.
 
 // kubeSystem is where kubeadm puts kube-proxy's DaemonSet (kubeProxyName),
 // its configuration and the control plane's static pods.
@@ -48,14 +62,17 @@ const (
 	kubeadmAPIServerPort = 6443
 )
 
-// The chart values that name the API server.
+// The chart values that name the API server, and kube-proxy replacement
+// with what the chart reads as on (toString).
 const (
 	ciliumServiceHostValue = "k8sServiceHost"
 	ciliumServicePortValue = "k8sServicePort"
+	ciliumKPRValue         = "kubeProxyReplacement"
+	ciliumKPROn            = "true"
 )
 
-// errNoAPIServerEndpoint says that the cluster runs no kube-proxy and that
-// where the API server is cannot be read from the cluster.
+// errNoAPIServerEndpoint says that where the API server is cannot be read
+// from the cluster.
 var errNoAPIServerEndpoint = goerrors.New("no API server endpoint found")
 
 // apiServerEndpoint is the host and port the API server is reached at.
@@ -64,23 +81,28 @@ type apiServerEndpoint struct {
 	Port int
 }
 
-// ciliumAPIServer returns the endpoint the Cilium agents and operator must
-// be given (k8sServiceHost, k8sServicePort) on a cluster without
-// kube-proxy, nil with kube-proxy. The endpoint is kubeadm's: the
-// controlPlaneEndpoint of kube-system/kubeadm-config (the API VIP with
-// kube-vip or keepalived, a custom endpoint), else, with a single control
-// plane, the address its kube-apiserver advertises. These come with a
-// cluster restored from k4all 1.x, whose etcd and static pods are its own.
-// Without them errNoAPIServerEndpoint: the endpoint is never guessed. Any
-// other read error is returned.
-func ciliumAPIServer(ctx context.Context, c client.Reader) (*apiServerEndpoint, error) {
+// runsKubeProxy tells whether the cluster runs kube-proxy: kubeadm's
+// DaemonSet is there. Any other read error is returned.
+func runsKubeProxy(ctx context.Context, c client.Reader) (bool, error) {
 	err := c.Get(ctx, types.NamespacedName{Namespace: kubeSystem, Name: kubeProxyName}, &appsv1.DaemonSet{})
 	switch {
 	case err == nil:
-		return nil, nil
-	case !apierrors.IsNotFound(err):
-		return nil, fmt.Errorf("tell whether the cluster runs kube-proxy: %w", err)
+		return true, nil
+	case apierrors.IsNotFound(err):
+		return false, nil
 	}
+	return false, fmt.Errorf("tell whether the cluster runs kube-proxy: %w", err)
+}
+
+// ciliumAPIServer returns the endpoint the Cilium agents and operator are
+// given (k8sServiceHost, k8sServicePort). The endpoint is kubeadm's: the
+// controlPlaneEndpoint of kube-system/kubeadm-config (the API VIP with
+// kube-vip or keepalived, a custom endpoint), else, with a single control
+// plane, the address its kube-apiserver advertises. A cluster restored from
+// k4all 1.x has them too, its etcd and static pods are its own. Without
+// them errNoAPIServerEndpoint: the endpoint is never guessed. Any other read
+// error is returned.
+func ciliumAPIServer(ctx context.Context, c client.Reader) (*apiServerEndpoint, error) {
 	ep, err := controlPlaneEndpoint(ctx, c)
 	if ep != nil || err != nil {
 		return ep, err
@@ -170,16 +192,37 @@ func parseEndpoint(endpoint string) (*apiServerEndpoint, error) {
 }
 
 // ciliumAPIServerValues sets k8sServiceHost and k8sServicePort in values
-// on a cluster without kube-proxy (ciliumAPIServer). When the endpoint
-// cannot be found, Cilium is not applied (an error), unless the
-// component's componentOverride sets k8sServiceHost itself.
+// (ciliumAPIServer) when kubeProxyReplacement is on, or the cluster runs no
+// kube-proxy. values hold the hook's kubeProxyReplacement;
+// componentOverrides.<name> may set another (kubeProxyReplacementOn).
+// When the endpoint cannot be found:
+//   - without kube-proxy, Cilium is not applied (an error), unless the
+//     component's componentOverride sets k8sServiceHost itself;
+//   - with kube-proxy, the values stay as they were (the agents use the
+//     ClusterIP, as before), and log says why.
 func ciliumAPIServerValues(
-	ctx context.Context, c client.Reader, name string, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{},
+	ctx context.Context, c client.Reader, log logr.Logger, name string, config k4allv1alpha1.ClusterConfigSpec,
+	values map[string]interface{},
 ) error {
+	kubeProxy, err := runsKubeProxy(ctx, c)
+	if err != nil {
+		return err
+	}
+	kpr := kubeProxyReplacementOn(config, name, values)
+	if kubeProxy && !kpr {
+		return nil
+	}
 	ep, err := ciliumAPIServer(ctx, c)
 	switch {
 	case goerrors.Is(err, errNoAPIServerEndpoint):
 		if overrideSets(config, name, ciliumServiceHostValue) {
+			return nil
+		}
+		if kubeProxy {
+			log.Info("kube-proxy replacement is on, but the API server's endpoint cannot be read from the cluster: "+
+				"the Cilium agents keep reaching it through the kubernetes Service (set "+
+				ciliumServiceHostValue+" and "+ciliumServicePortValue+" in componentOverrides."+name+")",
+				"reason", err.Error())
 			return nil
 		}
 		return fmt.Errorf("the cluster runs no kube-proxy, so the Cilium agents need the API server's address "+
@@ -187,11 +230,24 @@ func ciliumAPIServerValues(
 			"componentOverrides.%s values)", ciliumServiceHostValue, ciliumServicePortValue, err, name)
 	case err != nil:
 		return err
-	case ep != nil:
-		values[ciliumServiceHostValue] = ep.Host
-		values[ciliumServicePortValue] = ep.Port
 	}
+	values[ciliumServiceHostValue] = ep.Host
+	values[ciliumServicePortValue] = ep.Port
 	return nil
+}
+
+// kubeProxyReplacementOn tells whether Cilium runs with kube-proxy
+// replacement: the kubeProxyReplacement of values (the hook's), or the one
+// componentOverrides.<name> sets on top, read as the chart reads it (its
+// toString is "true"; the chart refuses anything but true and false).
+func kubeProxyReplacementOn(config k4allv1alpha1.ClusterConfigSpec, name string, values map[string]interface{}) bool {
+	kpr := values[ciliumKPRValue]
+	if override, ok := config.ComponentOverrides[name]; ok {
+		if layered, err := engine.ApplyOverride(map[string]interface{}{ciliumKPRValue: kpr}, override); err == nil {
+			kpr = layered[ciliumKPRValue]
+		}
+	}
+	return kpr != nil && fmt.Sprint(kpr) == ciliumKPROn
 }
 
 // overrideSets tells whether the ClusterConfig's componentOverride of the
