@@ -91,11 +91,11 @@ func kubeVIPConfig(ingress k4allv1alpha1.IngressConfig) k4allv1alpha1.ClusterCon
 // must not have it, or it would hand it to another Service.
 func TestMetalLBHook_LeavesTheKubeVIPAddressOut(t *testing.T) {
 	got, _ := poolAfterPostInstall(t, kubeVIPConfig(k4allv1alpha1.IngressConfig{
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.201", IsDefault: true},
-		Cilium:  k4allv1alpha1.CiliumIngressConfig{DedicatedIP: "192.168.6.202"},
+		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.201", IsDefault: true},
+		Cilium:  k4allv1alpha1.CiliumIngressConfig{DedicatedIP: "198.51.100.202"},
 	}))
 
-	if want := []interface{}{"192.168.6.202/32"}; !reflect.DeepEqual(got, want) {
+	if want := []interface{}{"198.51.100.202/32"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("k4all-ingress-pool addresses = %v, want %v", got, want)
 	}
 }
@@ -103,11 +103,11 @@ func TestMetalLBHook_LeavesTheKubeVIPAddressOut(t *testing.T) {
 // Nothing left for MetalLB: no pool, and the one written before goes.
 func TestMetalLBHook_NoPoolWhenKubeVIPAnnouncesTheOnlyAddress(t *testing.T) {
 	config := kubeVIPConfig(k4allv1alpha1.IngressConfig{
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.201", IsDefault: true},
+		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.201", IsDefault: true},
 	})
 	for name, existing := range map[string][]client.Object{
 		"new cluster":      nil,
-		"pool from before": {ingressPool([]interface{}{"192.168.6.201/32"})},
+		"pool from before": {ingressPool([]interface{}{"198.51.100.201/32"})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got, ok := poolAfterPostInstall(t, config, existing...); ok {
@@ -121,10 +121,10 @@ func TestMetalLBHook_NoPoolWhenKubeVIPAnnouncesTheOnlyAddress(t *testing.T) {
 // ingress-nginx's Service has no class.
 func TestMetalLBHook_KeepsTheNginxAddressOnKubeVIP(t *testing.T) {
 	got, _ := poolAfterPostInstall(t, kubeVIPConfig(k4allv1alpha1.IngressConfig{
-		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.201", IsDefault: true},
+		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.201", IsDefault: true},
 	}))
 
-	if want := []interface{}{"192.168.6.201/32"}; !reflect.DeepEqual(got, want) {
+	if want := []interface{}{"198.51.100.201/32"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("k4all-ingress-pool addresses = %v, want %v", got, want)
 	}
 }
@@ -132,10 +132,10 @@ func TestMetalLBHook_KeepsTheNginxAddressOnKubeVIP(t *testing.T) {
 // The installer writes ingress.traefik from k4all v2.6.0 on, with no nginx key.
 func TestMetalLBHook_AnnouncesTraefikDedicatedIP(t *testing.T) {
 	got := ingressPoolAddresses(t, k4allv1alpha1.IngressConfig{
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
+		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
 	})
 
-	if want := []interface{}{"192.168.6.193/32"}; !reflect.DeepEqual(got, want) {
+	if want := []interface{}{"198.51.100.193/32"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("k4all-ingress-pool addresses = %v, want %v", got, want)
 	}
 }
@@ -144,12 +144,12 @@ func TestMetalLBHook_AnnouncesTraefikDedicatedIP(t *testing.T) {
 // nginx settings are copied over. MetalLB refuses a pool whose CIDRs overlap.
 func TestMetalLBHook_AnnouncesASharedIPOnce(t *testing.T) {
 	got := ingressPoolAddresses(t, k4allv1alpha1.IngressConfig{
-		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
-		Cilium:  k4allv1alpha1.CiliumIngressConfig{DedicatedIP: "192.168.6.194"},
+		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
+		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
+		Cilium:  k4allv1alpha1.CiliumIngressConfig{DedicatedIP: "198.51.100.194"},
 	})
 
-	if want := []interface{}{"192.168.6.193/32", "192.168.6.194/32"}; !reflect.DeepEqual(got, want) {
+	if want := []interface{}{"198.51.100.193/32", "198.51.100.194/32"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("k4all-ingress-pool addresses = %v, want %v", got, want)
 	}
 }

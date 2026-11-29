@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// The Rook objects k4all creates, as the kubone.lab runs them
+// The Rook objects k4all creates, as the multi-node lab runs them
 // (fcos-k8s ai/hangar/lab/06-rook).
 const (
 	rookNamespace      = "rook-ceph"

@@ -107,11 +107,11 @@ func kubeVIPCluster(ingress k4allv1alpha1.IngressConfig) k4allv1alpha1.ClusterCo
 // ingress IP, not MetalLB: the service asks for it through its class.
 func TestComponentValues_TraefikDedicatedIPOnKubeVIP(t *testing.T) {
 	got := traefikValues(t, kubeVIPCluster(k4allv1alpha1.IngressConfig{
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.201", IsDefault: true},
+		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.201", IsDefault: true},
 	}))
 
 	expectValue(t, got, "LoadBalancer", "service", "spec", "type")
-	expectValue(t, got, "192.168.6.201", "service", "spec", "loadBalancerIP")
+	expectValue(t, got, "198.51.100.201", "service", "spec", "loadBalancerIP")
 	expectValue(t, got, "kube-vip.io/kube-vip-class", "service", "spec", "loadBalancerClass")
 	if v, ok := valueAt(got, "ports"); ok {
 		t.Errorf("ports = %v, want no host ports", v)
