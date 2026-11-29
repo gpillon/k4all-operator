@@ -1594,6 +1594,10 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		), builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, nfsProbeAsked))).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
 			builder.WithPredicates(cephCSINodeChange)).
+		// The Cilium agents: the stale-agents wait ends as they restart
+		// (gpillon/k4all-operator#97), not at the next resync.
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
+			builder.WithPredicates(hooks.CiliumAgentChange)).
 		Named("release").
 		Complete(r)
 }
