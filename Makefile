@@ -48,6 +48,11 @@ endif
 
 # Set the Operator SDK version to use. By default, what is installed on the system is used.
 # This is useful for CI or a project to utilize a specific version of the operator-sdk toolkit.
+#
+# Deliberately ahead of what this SDK scaffolds (Go 1.24, controller-runtime v0.21, the
+# Kubernetes v0.33 libraries, controller-gen v0.18): Go 1.26, controller-runtime v0.25, the
+# Kubernetes v0.37 libraries, Helm v3.22 and controller-gen v0.23 (go.mod, Tool Versions below),
+# since the operator talks to Kubernetes 1.37 API servers. The rest of the scaffold is v1.42.3's.
 OPERATOR_SDK_VERSION ?= v1.42.3
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
@@ -123,9 +128,15 @@ KIND_CLUSTER ?= k4all-operator-test-e2e
 # kubelet would resolve an unqualified image to docker.io/library/<name> and fail to find it.
 E2E_IMG ?= localhost/k4all-operator:e2e-test
 E2E_TIMEOUT ?= 75m
-# The e2e suite to run: ./test/e2e/ (components) or ./test/e2e-upgrade/
-# (ClusterUpgrade, on the three-node cluster of test/e2e-upgrade/kind.yaml).
+# The e2e suite to run: ./test/e2e/ (components), ./test/e2e-upgrade/
+# (ClusterUpgrade, on the three-node cluster of test/e2e-upgrade/kind.yaml) or
+# ./test/e2e-nfs/ (NFS StorageClasses, on the two-node cluster of
+# test/e2e-nfs/kind.yaml, with the nfs and nfsd kernel modules loaded).
 E2E_SUITE ?= ./test/e2e/
+# A Ginkgo label filter for the suite: ./test/e2e-upgrade/ runs a plain
+# upgrade (upgrade) and then readiness with its remediations (readiness);
+# either runs alone too.
+E2E_LABEL_FILTER ?=
 
 .PHONY: test-all
 test-all: ## Full e2e: build image, create Kind cluster, deploy, test, cleanup
@@ -170,7 +181,8 @@ endif
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run e2e tests against an existing Kind cluster (no image build).
-	KIND_CLUSTER=$(KIND_CLUSTER) go test $(E2E_SUITE) -v -ginkgo.v -timeout $(E2E_TIMEOUT)
+	KIND_CLUSTER=$(KIND_CLUSTER) go test $(E2E_SUITE) -v -ginkgo.v -timeout $(E2E_TIMEOUT) \
+		$(if $(E2E_LABEL_FILTER),-ginkgo.label-filter='$(E2E_LABEL_FILTER)')
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e
@@ -280,13 +292,13 @@ ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.6.0
-CONTROLLER_TOOLS_VERSION ?= v0.18.0
+KUSTOMIZE_VERSION ?= v5.8.2
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
 #ENVTEST_VERSION is the version of controller-runtime release branch to fetch the envtest setup script (i.e. release-0.20)
 ENVTEST_VERSION ?= $(shell go list -m -f "{{ .Version }}" sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
 #ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
 ENVTEST_K8S_VERSION ?= $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
-GOLANGCI_LINT_VERSION ?= v2.1.0
+GOLANGCI_LINT_VERSION ?= v2.15.0
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.

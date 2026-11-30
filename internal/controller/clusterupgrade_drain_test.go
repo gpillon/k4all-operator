@@ -7,15 +7,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
-	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/kustomize/api/krusty"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
@@ -172,98 +169,6 @@ func TestClusterUpgrade_DoesNotCordonANodeItCouldNeverDrain(t *testing.T) {
 	b.reconcile()
 	if n := b.node("cu-cp"); !n.Spec.Unschedulable {
 		t.Errorf("cu-cp not cordoned once its budget is gone")
-	}
-}
-
-func testPod(name, node string, labels map[string]string, mutate ...func(*corev1.Pod)) corev1.Pod {
-	p := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: name, Labels: labels},
-		Spec:       corev1.PodSpec{NodeName: node},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{
-			{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-		}},
-	}
-	for _, m := range mutate {
-		m(&p)
-	}
-	return p
-}
-
-// testPDB is the primary budget of the CloudNativePG cluster db/pg.
-func testPDB(selector *metav1.LabelSelector, mutate ...func(*policyv1.PodDisruptionBudget)) policyv1.PodDisruptionBudget {
-	p := policyv1.PodDisruptionBudget{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "pg-primary", Generation: 1},
-		Spec:       policyv1.PodDisruptionBudgetSpec{Selector: selector},
-		Status: policyv1.PodDisruptionBudgetStatus{
-			ObservedGeneration: 1, DisruptionsAllowed: 0, CurrentHealthy: 1, DesiredHealthy: 1, ExpectedPods: 1},
-	}
-	for _, m := range mutate {
-		m(&p)
-	}
-	return p
-}
-
-func TestFindBlockers(t *testing.T) {
-	primarySelector := &metav1.LabelSelector{MatchLabels: cnpgPrimaryLabels}
-	replicaLabels := map[string]string{"cnpg.io/cluster": "pg", "cnpg.io/instanceRole": "replica"}
-	self := types.NamespacedName{Namespace: "db", Name: "operator"}
-	blocked := map[string][]clusterupgrade.Blocker{"n1": {{PDB: "db/pg-primary", Pod: "db/pg-1"}}}
-	none := map[string][]clusterupgrade.Blocker{}
-	primary := testPod("pg-1", "n1", cnpgPrimaryLabels)
-
-	for name, tc := range map[string]struct {
-		pdbs []policyv1.PodDisruptionBudget
-		pods []corev1.Pod
-		want map[string][]clusterupgrade.Blocker
-	}{
-		"single-instance primary": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)}, []corev1.Pod{primary}, blocked},
-		"budget allows one": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector, func(p *policyv1.PodDisruptionBudget) {
-			p.Status.DisruptionsAllowed, p.Status.CurrentHealthy, p.Status.ExpectedPods = 1, 2, 2
-		})}, []corev1.Pod{primary}, none},
-		"pods still starting": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector, func(p *policyv1.PodDisruptionBudget) {
-			p.Status.CurrentHealthy = 0
-		})}, []corev1.Pod{primary}, none},
-		"not observed yet": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector, func(p *policyv1.PodDisruptionBudget) {
-			p.Generation = 2
-		})}, []corev1.Pod{primary}, none},
-		"selector misses": {[]policyv1.PodDisruptionBudget{testPDB(&metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}})},
-			[]corev1.Pod{primary}, none},
-		"null selector selects nothing": {[]policyv1.PodDisruptionBudget{testPDB(nil)}, []corev1.Pod{primary}, none},
-		"empty selector selects every pod": {[]policyv1.PodDisruptionBudget{testPDB(&metav1.LabelSelector{})},
-			[]corev1.Pod{primary}, blocked},
-		"other namespace": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{testPod("pg-1", "n1", cnpgPrimaryLabels, func(p *corev1.Pod) { p.Namespace = "other" })}, none},
-		"daemonset pod": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{testPod("pg-1", "n1", cnpgPrimaryLabels, func(p *corev1.Pod) {
-				p.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "ds"}}
-			})}, none},
-		"terminating pod": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{testPod("pg-1", "n1", cnpgPrimaryLabels, func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: time.Now()} })}, none},
-		"pending pod": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{testPod("pg-1", "n1", cnpgPrimaryLabels, func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending })}, none},
-		"mirror pod": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{testPod("pg-1", "n1", cnpgPrimaryLabels, func(p *corev1.Pod) {
-				p.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
-			})}, none},
-		"the operator itself": {[]policyv1.PodDisruptionBudget{testPDB(&metav1.LabelSelector{})},
-			[]corev1.Pod{testPod("operator", "n1", nil)}, none},
-		// CNPG switches the primary over when its node is cordoned.
-		"cnpg primary with a ready replica elsewhere": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{primary, testPod("pg-2", "n2", replicaLabels)}, none},
-		"cnpg replica on the same node": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{primary, testPod("pg-2", "n1", replicaLabels)}, blocked},
-		"cnpg replica not ready": {[]policyv1.PodDisruptionBudget{testPDB(primarySelector)},
-			[]corev1.Pod{primary, testPod("pg-2", "n2", replicaLabels, func(p *corev1.Pod) { p.Status.Conditions = nil })}, blocked},
-	} {
-		t.Run(name, func(t *testing.T) {
-			got := findBlockers(tc.pdbs, tc.pods, self)
-			if len(got) == 0 && len(tc.want) == 0 {
-				return
-			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("findBlockers = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 

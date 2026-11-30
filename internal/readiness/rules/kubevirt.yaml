@@ -1,0 +1,56 @@
+# KubeVirt (kubevirt.io). The operator computes whether a VM can migrate
+# live (LiveMigratable, Hangar's clipboard hook, a node with a compatible CPU
+# and room) and writes VMNotMigratable and VMShutdown itself. A VM that
+# migrates is only worth knowing: KubeVirt's eviction webhook denies the
+# eviction on purpose and moves the VM, so that denial is no blocker.
+apiVersion: drain-rules.k4all.magesgate.com/v1
+rules:
+  - id: VMLiveMigrates
+    severity: Info
+    when: vmi.?migrates.orValue(false)
+    supersedes: [PDBNeverAllows, PDBExhausted, PDBSequential]
+    expectedDenial: Eviction triggered evacuation
+    object: vm
+    message: >-
+      'the drain migrates the VM live, to ' + vmi.migrationTargets[0] +
+      (size(vmi.migrationTargets) > 1 ? ' (' + string(size(vmi.migrationTargets) - 1) + ' more nodes fit it)' : '')
+
+remediations:
+  # A VM whose eviction strategy shuts it down, but that could migrate:
+  # KubeVirt says it is LiveMigratable, it has no clipboard hook, and a node
+  # with a compatible CPU has room for it. It stays where it went.
+  - id: vm-migrate-first
+    title: Move the VM live first
+    risk: None
+    defaultMode: ask
+    autoAllowed: true
+    target: vm
+    action: {type: VMMigrate}
+    for: [VMShutdown]
+    offerWhen: >-
+      !vmi.?migrates.orValue(false) && vmi.?liveMigratable.orValue(false) &&
+      !vmi.?clipboardHook.orValue(false) && size(vmi.?migrationTargets.orValue([])) > 0
+    restoreWhen: node.done
+    summary: migrates the VM live to another node before the drain; nothing to put back, it stays where it went
+
+  # A clean stop (runStrategy Halted: an ACPI shutdown with the VMI's grace
+  # period) before the drain, the saved runStrategy back after the hop: the
+  # VM starts on its own node, with its disks and devices there. Only for a
+  # VM that KubeVirt keeps running (Always, RerunOnFailure, or the older
+  # running: true); a Manual VM would not start again by itself.
+  - id: vm-stop-start
+    title: Stop the VM cleanly, start it after
+    risk: Downtime
+    defaultMode: ask
+    autoAllowed: true
+    target: vm
+    action: {type: VMStop}
+    for: [VMShutdown, VMNotMigratable, SingleNodeShortStop]
+    offerWhen: >-
+      vm.?spec.?runStrategy.orValue('') in ['Always', 'RerunOnFailure'] ||
+      (vm.?spec.?runStrategy.orValue('') == '' && vm.?spec.?running.orValue(false) == true)
+    # The VMI is gone.
+    readyWhen: "!vm.?status.?created.orValue(false)"
+    restoreWhen: node.done
+    restoredWhen: vm.?status.?ready.orValue(false)
+    summary: a clean stop before the drain and a start after the hop, on its own node with its disks and devices

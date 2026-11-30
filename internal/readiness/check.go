@@ -1,0 +1,687 @@
+package readiness
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// checker runs one check.
+type checker struct {
+	st       *state
+	rs       *RuleSet
+	o        Options
+	done     map[string]bool
+	single   bool
+	osdHosts int
+	modes    map[string]k4allv1alpha1.RemediationMode
+	// Evaluation problems, by rule id.
+	problems map[string]*Problem
+	facts    map[string]Facts
+
+	// Per node: the cost spent, whether the budget is, the namespaces'
+	// pods and the facts of the pods the drain moves.
+	spent  uint64
+	broke  bool
+	nsPods map[string][]any
+	cur    map[string]Facts
+}
+
+// plan is what a pod's drain would do, before anything moves.
+type plan struct {
+	p *simPod
+	// Where it could run now, best first.
+	targets []string
+	// What each other node fails.
+	misfits map[string]misfit
+	// Its node selector and required affinity admit this node only.
+	pinned bool
+	// Its volumes whose PV admits this node only.
+	bound []podVolume
+	// For a VM: where it could live-migrate and where it would start
+	// again, whether it would migrate, and why not.
+	migrationTargets, restartTargets []string
+	restartMisfits                   map[string]misfit
+	canMigrate, migrates             bool
+	// The budgets that select it, with this node's arithmetic.
+	budgets []*nodeBudget
+}
+
+// nodeBudget is a budget's arithmetic for one node's drain.
+type nodeBudget struct {
+	b *budget
+	// The pods here the eviction API checks the budget for.
+	here []*simPod
+	// The budget allows no disruption although every pod it expects is
+	// healthy.
+	neverAllows bool
+	// More pods here than it allows at once, and enough of them come back
+	// only here that the rest wait for ever.
+	exhausted bool
+	// More pods here than it allows at once, all coming back elsewhere.
+	sequential bool
+	// Pods here that come back only on this node.
+	stuck int
+}
+
+// node checks the drain and reboot of node name, then moves its pods where
+// the drain would send them.
+func (c *checker) node(name string) NodeResult {
+	c.spent, c.broke, c.nsPods, c.cur = 0, false, map[string][]any{}, map[string]Facts{}
+	if c.single {
+		return c.singleNode(name)
+	}
+	res := NodeResult{Name: name}
+	var moving []*simPod
+	var stays []string
+	for _, p := range c.st.onNode(name) {
+		switch {
+		case p.finished:
+		case p.stays:
+			stays = append(stays, p.key)
+		case p.moves():
+			moving = append(moving, p)
+		}
+	}
+	plans := map[*simPod]*plan{}
+	for _, p := range moving {
+		plans[p] = c.plan(p, name)
+	}
+	budgets := c.budgets(moving, plans)
+	var found []Finding
+	superseded := map[string]map[string]bool{}
+	for _, p := range moving {
+		pl := plans[p]
+		f := c.podFacts(p, pl, name)
+		c.cur[p.key] = f
+		if _, ok := c.facts[p.key]; !ok {
+			c.facts[p.key] = f
+		}
+		found = append(found, c.podFindings(p, pl, name, f)...)
+		ruleFindings, sup := c.applyRules(p, f, name)
+		found = append(found, ruleFindings...)
+		if len(sup) > 0 {
+			superseded[p.key] = sup
+		}
+	}
+	found = append(found, c.budgetFindings(budgets, name)...)
+	drained := c.drain(name, moving, plans, &res)
+	found = append(found, drained...)
+	if len(stays) > 0 && !c.o.NoReboot {
+		for _, k := range stays {
+			found = append(found, Finding{Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingInfo,
+				Kind: KindStopsAtReboot, Object: podKey(c.st.byKey[k].pod).ref(),
+				Message: "stays on the node and stops at its reboot"}, Node: name, Pods: []string{k}})
+		}
+	}
+	found = supersede(found, superseded)
+	for i := range found {
+		found[i].Node = name
+	}
+	res.Findings = foldAlways(dedupe(found), name)
+	c.acknowledge(res.Findings)
+	sortFindings(res.Findings)
+	return res
+}
+
+// plan works out where p could go, as things are before the drain.
+func (c *checker) plan(p *simPod, node string) *plan {
+	st := c.st
+	pl := &plan{p: p, misfits: map[string]misfit{}}
+	for _, other := range st.nodeNames {
+		if other != node {
+			pl.misfits[other] = st.fits(p, st.nodes[other])
+		}
+	}
+	pl.targets = st.targets(p, node)
+	hasAffinity := len(p.pod.Spec.NodeSelector) > 0 || (p.pod.Spec.Affinity != nil && p.pod.Spec.Affinity.NodeAffinity != nil)
+	pl.pinned = hasAffinity && st.admitsOnly(p.affinity.matches, node)
+	for _, v := range p.volumes {
+		if v.affinity != nil && st.admitsOnly(v.affinity.Match, node) {
+			pl.bound = append(pl.bound, v)
+		}
+	}
+	if v := p.vm; v != nil {
+		pl.migrationTargets = st.migrationTargets(p)
+		pl.restartTargets = st.restartTargets(p)
+		pl.restartMisfits = map[string]misfit{}
+		fresh := withNodeSelector(p, func(sel map[string]string) {
+			for k := range sel {
+				if strings.HasPrefix(k, migrationCPUModelLabel) {
+					delete(sel, k)
+				}
+			}
+		})
+		for _, other := range st.nodeNames {
+			if other != node {
+				pl.restartMisfits[other] = st.fits(fresh, st.nodes[other])
+			}
+		}
+		pl.canMigrate = v.liveMigratable && !v.clipboard && len(pl.migrationTargets) > 0
+		pl.migrates = v.strategy != strategyNone && pl.canMigrate
+	}
+	return pl
+}
+
+// comesBackElsewhere tells whether a pod evicted from its node could run on
+// another one.
+func (pl *plan) comesBackElsewhere() bool {
+	if pl.p.vm != nil {
+		return pl.migrates || (pl.p.vm.restarts() && len(pl.restartTargets) > 0)
+	}
+	return len(pl.targets) > 0 && len(pl.bound) == 0
+}
+
+// budgets works out each budget's arithmetic for the drain of the node
+// the pods are moving off.
+func (c *checker) budgets(moving []*simPod, plans map[*simPod]*plan) []*nodeBudget {
+	var out []*nodeBudget
+	for _, b := range c.st.budgets {
+		if !b.observed() || b.selector == nil {
+			continue
+		}
+		nb := &nodeBudget{b: b}
+		for _, p := range moving {
+			if b.selects(p) && b.gated(p) && !p.self {
+				nb.here = append(nb.here, p)
+				if !plans[p].comesBackElsewhere() {
+					nb.stuck++
+				}
+			}
+		}
+		for _, p := range moving {
+			if b.selects(p) {
+				plans[p].budgets = append(plans[p].budgets, nb)
+			}
+		}
+		if len(nb.here) == 0 {
+			continue
+		}
+		s := b.pdb.Status
+		k := int32(len(nb.here))
+		switch {
+		case s.DisruptionsAllowed == 0 && s.CurrentHealthy >= s.ExpectedPods:
+			nb.neverAllows = true
+		case s.DisruptionsAllowed > 0 && k > s.DisruptionsAllowed && int32(nb.stuck) >= s.DisruptionsAllowed:
+			nb.exhausted = true
+		case s.DisruptionsAllowed > 0 && k > s.DisruptionsAllowed:
+			nb.sequential = true
+		}
+		out = append(out, nb)
+	}
+	return out
+}
+
+func (c *checker) budgetFindings(budgets []*nodeBudget, node string) []Finding {
+	var out []Finding
+	for _, nb := range budgets {
+		s := nb.b.pdb.Status
+		ref := nb.b.key().ref()
+		keys := make([]string, 0, len(nb.here))
+		for _, p := range nb.here {
+			keys = append(keys, p.key)
+		}
+		switch {
+		case nb.neverAllows:
+			for _, p := range nb.here {
+				f := finding(k4allv1alpha1.FindingBlocks, KindPDBNeverAllows, ref, fmt.Sprintf(
+					"allows no disruption of pod %s (%d of %d pods healthy, %d needed): its drain would wait for ever",
+					p.key, s.CurrentHealthy, s.ExpectedPods, s.DesiredHealthy))
+				f.Pods = []string{p.key}
+				f.Remediations = c.offers(KindPDBNeverAllows, nil, c.cur[p.key], p, ref)
+				out = append(out, f)
+			}
+		case nb.exhausted:
+			f := finding(k4allv1alpha1.FindingBlocks, KindPDBExhausted, ref, fmt.Sprintf(
+				"%d of its pods are on %s and it allows %d at a time; %d of them can only come back on this node, "+
+					"so after the first evictions the rest would wait for ever",
+				len(nb.here), node, s.DisruptionsAllowed, nb.stuck))
+			f.Pods = keys
+			f.Remediations = c.offers(KindPDBExhausted, nil, c.cur[keys[0]], nb.here[0], ref)
+			out = append(out, f)
+		case nb.sequential:
+			f := finding(k4allv1alpha1.FindingInfo, KindPDBSequential, ref, fmt.Sprintf(
+				"%d of its pods are on %s and it allows %d at a time: the drain moves them one by one",
+				len(nb.here), node, s.DisruptionsAllowed))
+			f.Pods = keys
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// podFindings are the built-in findings of a pod the drain moves, but for
+// those that need to know where the drain sends it (drain).
+func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Finding {
+	st := c.st
+	one := func(sev k4allv1alpha1.FindingSeverity, kind string, ref k4allv1alpha1.ObjectRef, msg string) Finding {
+		out := finding(sev, kind, ref, msg)
+		out.Pods = []string{p.key}
+		out.Remediations = c.offers(kind, nil, f, p, ref)
+		return out
+	}
+	switch {
+	case p.self:
+		return []Finding{one(k4allv1alpha1.FindingInfo, KindOperatorHere, podKey(p.pod).ref(),
+			"the operator's own pod: it drains this node last and moves itself last")}
+	case p.bare:
+		return []Finding{one(k4allv1alpha1.FindingBlocks, KindBarePod, podKey(p.pod).ref(),
+			"declares no controller: a drain would delete it for good, and nothing recreates it; "+
+				"delete it, or recreate it under a controller")}
+	case p.vm != nil:
+		v := p.vm
+		if (v.strategy == strategyLiveMigrate || v.strategy == strategyExternal) && !pl.canMigrate {
+			return []Finding{one(k4allv1alpha1.FindingBlocks, KindVMNotMigratable, v.key.ref(),
+				fmt.Sprintf("eviction strategy %s, but it cannot migrate live: %s; KubeVirt refuses its eviction for ever",
+					v.strategy, c.whyNoMigration(pl)))}
+		}
+		return nil
+	}
+	var out []Finding
+	ownerRef := podKey(p.pod).ref()
+	if p.owner != (objKey{}) {
+		ownerRef = p.owner.ref()
+	}
+	for _, v := range pl.bound {
+		ref := k4allv1alpha1.ObjectRef{Kind: "PersistentVolumeClaim", Namespace: p.pod.Namespace, Name: v.claim}
+		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindNodeBoundVolume, ref, fmt.Sprintf(
+			"pod %s waits for its volume until %s is back: the volume (%s) admits only this node",
+			p.key, node, volumeWhat(v))))
+	}
+	allHere := c.allReplicasHere(p, node) && len(st.budgetsOf(p)) == 0
+	switch {
+	case len(pl.bound) > 0:
+	case pl.pinned:
+		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindPinnedToNode, ownerRef, fmt.Sprintf(
+			"pod %s is pinned to %s (node selector or required affinity): it is down until the node is back", p.key, node)))
+	case len(pl.targets) == 0 && allHere:
+		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindNoRoomElsewhere, ownerRef, fmt.Sprintf(
+			"every replica is on %s and no other node fits pod %s (%s): it is down until the node is back",
+			node, p.key, misfitText(pl.misfits))))
+	case allHere:
+		out = append(out, one(k4allv1alpha1.FindingInfo, KindAllReplicasHere, ownerRef,
+			"every replica is here and no budget covers it: down while it restarts elsewhere"))
+	}
+	for _, v := range p.volumes {
+		if v.emptyDir {
+			out = append(out, one(k4allv1alpha1.FindingInfo, KindEmptyDir, podKey(p.pod).ref(),
+				"its emptyDir volumes are lost with the eviction"))
+			break
+		}
+	}
+	return out
+}
+
+// allReplicasHere tells whether every pod of p's owner is on node.
+func (c *checker) allReplicasHere(p *simPod, node string) bool {
+	if p.owner == (objKey{}) {
+		return false
+	}
+	for _, q := range c.st.sameOwner(p.owner) {
+		if q.node != node {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *checker) whyNoMigration(pl *plan) string {
+	v := pl.p.vm
+	switch {
+	case !v.liveMigratable && v.reason != "":
+		return "LiveMigratable is False (" + v.reason + ")"
+	case !v.liveMigratable:
+		return "KubeVirt does not report it LiveMigratable"
+	case v.clipboard:
+		return "it has Hangar's clipboard hook, which QEMU cannot migrate (it goes at the VM's next power cycle)"
+	}
+	return "no other node has a compatible CPU and room for it (" + misfitText(pl.misfits) + ")"
+}
+
+// drain moves the pods of node where its drain sends them, in priority
+// order, and gives the findings that depend on it: VM shutdowns and
+// capacity. Pods with nowhere to go stay: they run again once the node is
+// back.
+func (c *checker) drain(node string, moving []*simPod, plans map[*simPod]*plan, res *NodeResult) []Finding {
+	st := c.st
+	free := c.freeElsewhere(node)
+	order := append([]*simPod(nil), moving...)
+	sort.SliceStable(order, func(i, j int) bool {
+		pi, pj := priority(order[i].pod), priority(order[j].pod)
+		if pi != pj {
+			return pi > pj
+		}
+		return order[i].key < order[j].key
+	})
+	var out []Finding
+	var short []*simPod
+	asked := corev1.ResourceList{}
+	for _, p := range order {
+		pl := plans[p]
+		switch {
+		case p.bare:
+			continue
+		case p.vm != nil:
+			out = append(out, c.drainVM(p, pl, node, res)...)
+			continue
+		}
+		if len(pl.bound) > 0 || len(pl.targets) == 0 {
+			continue
+		}
+		add(asked, p.requests)
+		if t := st.targets(p, node); len(t) > 0 {
+			st.move(p, t[0])
+		} else {
+			short = append(short, p)
+		}
+	}
+	if f, ok := c.capacity(node, short, asked, free); ok {
+		out = append(out, f)
+	}
+	return out
+}
+
+// drainVM moves, shuts down or leaves the VM of launcher pod p.
+func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []Finding {
+	st, v := c.st, p.vm
+	if pl.migrates {
+		if t := st.migrationTargets(p); len(t) > 0 {
+			st.move(p, t[0])
+		}
+		return nil
+	}
+	if (v.strategy == strategyLiveMigrate || v.strategy == strategyExternal) && !pl.canMigrate {
+		return nil // VMNotMigratable: the drain cannot move it
+	}
+	p.shutdowns++
+	msg := "the drain shuts the VM down"
+	if p.shutdowns > 1 {
+		msg += fmt.Sprintf(" for the %s time in this hop", ordinal(p.shutdowns))
+	}
+	if v.strategy == strategyIfPossible {
+		msg += " (it cannot migrate live: " + c.whyNoMigration(pl) + ")"
+	}
+	res.VMShutdowns = append(res.VMShutdowns, v.key.String())
+	switch {
+	case v.vm == nil:
+		msg += "; it stays off: no VirtualMachine starts it again"
+		st.leave(p)
+		p.gone = true
+	case !v.restarts():
+		msg += "; it stays off (runStrategy " + v.runStrategy + ")"
+		st.leave(p)
+		p.gone = true
+	default:
+		if t := st.restartTargets(p); len(t) > 0 {
+			msg += "; it starts again at once on " + t[0]
+			if from, to := cpuVendor(st.nodes[node]), cpuVendor(st.nodes[t[0]]); from != "" && to != "" && from != to {
+				msg += fmt.Sprintf(", on an %s CPU (it ran on %s)", to, from)
+			}
+			st.move(p, t[0])
+		} else {
+			msg += "; it starts again only when " + node + " is back: " + c.whyNoRestart(pl)
+			res.VMsDownUntilNodeBack = append(res.VMsDownUntilNodeBack, v.key.String())
+		}
+	}
+	f := finding(k4allv1alpha1.FindingDisrupts, KindVMShutdown, v.key.ref(), msg)
+	f.Pods = []string{p.key}
+	f.Remediations = c.offers(KindVMShutdown, nil, c.cur[p.key], p, v.key.ref())
+	return []Finding{f}
+}
+
+func (c *checker) whyNoRestart(pl *plan) string {
+	all := func(m misfit) bool {
+		if len(pl.restartMisfits) == 0 {
+			return false
+		}
+		for _, got := range pl.restartMisfits {
+			if got&m == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	switch {
+	case len(pl.bound) > 0:
+		return "its disk (" + volumeWhat(pl.bound[0]) + ") admits only this node"
+	case all(misfitResources) && len(pl.p.vm.hostDevices) > 0:
+		return "no other node has a free " + strings.Join(pl.p.vm.hostDevices, ", ") + " or the room"
+	case all(misfitResources):
+		return "no other node has the room"
+	case pl.pinned:
+		return "its node selector admits only this node"
+	}
+	return "no other node fits it (" + misfitText(pl.restartMisfits) + ")"
+}
+
+// freeElsewhere is what the nodes other than node, that take pods, have
+// not given to requests.
+func (c *checker) freeElsewhere(node string) corev1.ResourceList {
+	st := c.st
+	out := corev1.ResourceList{}
+	for _, name := range st.nodeNames {
+		n := st.nodes[name]
+		if name == node || !nodeReady(n) || st.cordoned(n) {
+			continue
+		}
+		for r, q := range n.Status.Allocatable {
+			left := q.DeepCopy()
+			if u, ok := st.used[name][r]; ok {
+				left.Sub(u)
+			}
+			cur := out[r]
+			cur.Add(left)
+			out[r] = cur
+		}
+	}
+	return out
+}
+
+// capacity is the Capacity finding of a drain: Disrupts when pods that fit
+// elsewhere one by one find no room once the others have moved, Info when
+// what moves takes more than 80% of the cpu or memory the other nodes have
+// free.
+func (c *checker) capacity(node string, short []*simPod, asked, free corev1.ResourceList) (Finding, bool) {
+	ref := nodeRef(node)
+	if len(short) > 0 {
+		need := corev1.ResourceList{}
+		keys := make([]string, 0, len(short))
+		for _, p := range short {
+			add(need, p.requests)
+			keys = append(keys, p.key)
+		}
+		f := finding(k4allv1alpha1.FindingDisrupts, KindCapacity, ref, fmt.Sprintf(
+			"%s no room on the other nodes once the rest has moved (asking %s), and %s for %s to be back: %s",
+			plural(int32(len(short)), "pod finds", "pods find"), resourcesText(need), verb(len(short), "waits", "wait"),
+			node, nameSome(keys)))
+		f.Pods = keys
+		return f, true
+	}
+	for _, r := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+		want, have := asked[r], free[r]
+		if have.Sign() > 0 && want.AsApproximateFloat64() > 0.8*have.AsApproximateFloat64() {
+			return finding(k4allv1alpha1.FindingInfo, KindCapacity, ref, fmt.Sprintf(
+				"what moves asks %s of the %s the other nodes have free", quantityText(r, want), quantityText(r, have))), true
+		}
+	}
+	return Finding{}, false
+}
+
+// singleNode is the check of a cluster's only node: it is not drained,
+// nothing blocks, every pod stops at the reboot with its own grace period up
+// to PodStopMaxSeconds, and every VM shuts down.
+func (c *checker) singleNode(name string) NodeResult {
+	res := NodeResult{Name: name, Single: true}
+	limit := c.o.PodStopMaxSeconds
+	var vms, pods []Finding
+	for _, p := range c.st.onNode(name) {
+		if p.finished {
+			continue
+		}
+		facts := c.podFacts(p, c.plan(p, name), name)
+		if _, ok := c.facts[p.key]; !ok {
+			c.facts[p.key] = facts
+		}
+		g := grace(p.pod)
+		if v := p.vm; v != nil {
+			res.VMShutdowns = append(res.VMShutdowns, v.key.String())
+			msg := "the reboot shuts the VM down; it starts again when the node is back"
+			if !v.restarts() {
+				msg = "the reboot shuts the VM down, and it stays off"
+				if v.runStrategy != "" {
+					msg += " (runStrategy " + v.runStrategy + ")"
+				}
+			} else {
+				res.VMsDownUntilNodeBack = append(res.VMsDownUntilNodeBack, v.key.String())
+			}
+			f := finding(k4allv1alpha1.FindingDisrupts, KindVMShutdown, v.key.ref(), msg)
+			f.Pods = []string{p.key}
+			f.Remediations = c.offers(KindVMShutdown, nil, facts, p, v.key.ref())
+			vms = append(vms, f)
+			if g > limit {
+				f := finding(k4allv1alpha1.FindingDisrupts, KindSingleNodeShortStop, v.key.ref(), fmt.Sprintf(
+					"the VM asks %d s to shut down (its grace period and KubeVirt's margin); at the reboot it gets %d s", g, limit))
+				f.Pods = []string{p.key}
+				f.Remediations = c.offers(KindSingleNodeShortStop, nil, facts, p, v.key.ref())
+				vms = append(vms, f)
+			}
+			continue
+		}
+		if g > limit {
+			f := finding(k4allv1alpha1.FindingDisrupts, KindSingleNodeShortStop, podKey(p.pod).ref(), fmt.Sprintf(
+				"the pod asks %d s to stop; at the reboot it gets %d s", g, limit))
+			f.Pods = []string{p.key}
+			f.Remediations = c.offers(KindSingleNodeShortStop, nil, facts, p, podKey(p.pod).ref())
+			pods = append(pods, f)
+		}
+	}
+	res.Findings = append(vms, pods...)
+	short := false
+	for _, f := range res.Findings {
+		if f.Kind == KindSingleNodeShortStop {
+			short = true
+		}
+	}
+	if !short {
+		res.Findings = append(res.Findings, finding(k4allv1alpha1.FindingInfo, KindSingleNodeShortStop, nodeRef(name), fmt.Sprintf(
+			"a single node is not drained: at its reboot every pod stops with the time it asks, %d s at most", limit)))
+	}
+	for i := range res.Findings {
+		res.Findings[i].Node = name
+	}
+	c.acknowledge(res.Findings)
+	sortFindings(res.Findings)
+	return res
+}
+
+func priority(p *corev1.Pod) int32 {
+	if p.Spec.Priority != nil {
+		return *p.Spec.Priority
+	}
+	return 0
+}
+
+func add(to, more corev1.ResourceList) {
+	for r, q := range more {
+		cur := to[r]
+		cur.Add(q)
+		to[r] = cur
+	}
+}
+
+func resourcesText(l corev1.ResourceList) string {
+	names := make([]string, 0, len(l))
+	for r, q := range l {
+		if !q.IsZero() && r != corev1.ResourcePods {
+			names = append(names, string(r))
+		}
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, r := range names {
+		parts = append(parts, quantityText(corev1.ResourceName(r), l[corev1.ResourceName(r)]))
+	}
+	if len(parts) == 0 {
+		return "nothing"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func volumeWhat(v podVolume) string {
+	parts := []string{"claim " + v.claim}
+	if v.storageClass != "" {
+		parts = append(parts, "class "+v.storageClass)
+	}
+	if v.driver != "" {
+		parts = append(parts, "driver "+v.driver)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// misfitText says what the other nodes fail, most common first.
+func misfitText(m map[string]misfit) string {
+	names := []struct {
+		m    misfit
+		text string
+	}{
+		{misfitNotReady, "not Ready"}, {misfitCordoned, "cordoned"}, {misfitNodeAffinity, "node selector or affinity"},
+		{misfitTaint, "taints"}, {misfitVolume, "volume topology"}, {misfitResources, "room"},
+		{misfitHostPort, "host ports"}, {misfitPodAffinity, "pod affinity"}, {misfitPodAntiAffinity, "pod anti-affinity"},
+		{misfitTopologySpread, "topology spread"},
+	}
+	type count struct {
+		text string
+		n    int
+	}
+	var counts []count
+	for _, n := range names {
+		k := 0
+		for _, got := range m {
+			if got&n.m != 0 {
+				k++
+			}
+		}
+		if k > 0 {
+			counts = append(counts, count{n.text, k})
+		}
+	}
+	if len(counts) == 0 {
+		return "no other node"
+	}
+	sort.SliceStable(counts, func(i, j int) bool { return counts[i].n > counts[j].n })
+	parts := make([]string, 0, len(counts))
+	for _, x := range counts {
+		parts = append(parts, fmt.Sprintf("%s on %d", x.text, x.n))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// verb is one for 1, else many.
+func verb(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+func ordinal(n int) string {
+	switch n {
+	case 2:
+		return "second"
+	case 3:
+		return "third"
+	}
+	return fmt.Sprintf("%dth", n)
+}
+
+// nameSome names up to three of names and counts the rest.
+func nameSome(names []string) string {
+	if len(names) <= 3 {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:3], ", "), len(names)-3)
+}

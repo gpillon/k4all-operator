@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.18.0
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: clusterconfigs.k4all.magesgate.com
 spec:
   group: k4all.magesgate.com
@@ -119,6 +119,164 @@ spec:
                       enabled:
                         type: boolean
                     type: object
+                  nfs:
+                    description: |-
+                      StorageClasses on external NFS servers, with csi-driver-nfs.
+                      Optional: absent or not enabled, k4all installs no NFS driver.
+                    properties:
+                      classes:
+                        description: |-
+                          One StorageClass per entry, named after it. Removing an entry deletes
+                          its StorageClass; its volumes keep working.
+                        items:
+                          description: |-
+                            NFSClass is one StorageClass on one NFS export. server and share cannot
+                            change: volumes keep the export they were made on, so a new export is a
+                            new entry.
+                          properties:
+                            cloneStrategy:
+                              description: |-
+                                CDI's clone strategy for the class (its cdi.kubevirt.io/clone-strategy
+                                annotation): copy or csi-clone. Absent or empty: CDI's choice.
+                              enum:
+                              - ""
+                              - copy
+                              - csi-clone
+                              type: string
+                            defaultForVMs:
+                              description: |-
+                                The default StorageClass of VM disks (KubeVirt's
+                                storageclass.kubevirt.io/is-default-virt-class). At most one entry.
+                              type: boolean
+                            mountOptions:
+                              description: |-
+                                Extra mount options, one per item (no comma), after nfsvers= and
+                                hard. Not nfsvers= or vers= (nfsVersion sets it), sec=krb5*, or
+                                context=. A change applies to new volumes only.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              type: array
+                              x-kubernetes-list-type: atomic
+                              x-kubernetes-validations:
+                              - message: 'one mount option per item: no comma'
+                                rule: self.all(o, !o.contains(','))
+                              - message: nfsvers= and vers= are set by nfsVersion
+                                rule: self.all(o, !o.startsWith('nfsvers=') && !o.startsWith('vers='))
+                              - message: Kerberos (sec=krb5, krb5i, krb5p) is not
+                                  supported
+                                rule: self.all(o, !(o.startsWith('sec=') && o.contains('krb5')))
+                              - message: context= is not supported
+                                rule: self.all(o, !o.startsWith('context='))
+                            mountPermissions:
+                              description: |-
+                                The mode of a new volume's folder, in octal; "0" leaves it as the
+                                server creates it. Absent: "0". A change recreates the StorageClass,
+                                for new volumes.
+                              pattern: ^[0-7]{1,4}$
+                              type: string
+                            name:
+                              description: |-
+                                The StorageClass name, a DNS-1123 label. Not topolvm-provisioner,
+                                ceph-rbd or ceph-cephfs, k4all's other classes.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                              x-kubernetes-validations:
+                              - message: topolvm-provisioner, ceph-rbd and ceph-cephfs
+                                  are k4all's other classes
+                                rule: '!(self in [''topolvm-provisioner'', ''ceph-rbd'',
+                                  ''ceph-cephfs''])'
+                            nfsVersion:
+                              description: |-
+                                The NFS version of the mounts. Absent: 4.1, whose files are nfs_t and
+                                shared by pods of any SELinux level; 4.2 against a server that exports
+                                SELinux labels breaks volumes shared by several pods (the probe says
+                                so). A change applies to new volumes only.
+                              enum:
+                              - "4.1"
+                              - "4.2"
+                              - "4.0"
+                              type: string
+                            onDelete:
+                              description: |-
+                                What the driver does with a deleted volume's folder: delete it,
+                                retain it, or archive it (renamed archived-<folder>). Absent: delete.
+                                A change recreates the StorageClass, for new volumes.
+                              enum:
+                              - delete
+                              - retain
+                              - archive
+                              type: string
+                            reclaimPolicy:
+                              description: |-
+                                The reclaim policy of the PersistentVolumes. Absent: Delete. A change
+                                recreates the StorageClass, for new volumes.
+                              enum:
+                              - Delete
+                              - Retain
+                              type: string
+                            server:
+                              description: |-
+                                The server: an IP address or a name the nodes resolve. It cannot
+                                change.
+                              maxLength: 253
+                              minLength: 1
+                              pattern: ^[^\s]+$
+                              type: string
+                            share:
+                              description: The export path on the server, from /.
+                                It cannot change.
+                              maxLength: 1024
+                              pattern: ^/
+                              type: string
+                            subDir:
+                              description: |-
+                                The folder of each volume under the share, from
+                                ${pvc.metadata.namespace}, ${pvc.metadata.name} and
+                                ${pv.metadata.name}; it must hold ${pv.metadata.name}, or both pvc
+                                fields. Absent: the driver's, one folder per volume named after its
+                                PersistentVolume. A change recreates the StorageClass, for new volumes.
+                              maxLength: 512
+                              type: string
+                              x-kubernetes-validations:
+                              - message: subDir knows only ${pvc.metadata.namespace},
+                                  ${pvc.metadata.name} and ${pv.metadata.name}
+                                rule: '!self.replace(''${pvc.metadata.namespace}'',
+                                  '''').replace(''${pvc.metadata.name}'', '''').replace(''${pv.metadata.name}'',
+                                  '''').contains(''${'')'
+                              - message: 'subDir must hold ${pv.metadata.name}, or
+                                  both ${pvc.metadata.namespace} and ${pvc.metadata.name}:
+                                  one folder per volume'
+                                rule: self.contains('${pv.metadata.name}') || (self.contains('${pvc.metadata.namespace}')
+                                  && self.contains('${pvc.metadata.name}'))
+                          required:
+                          - name
+                          - server
+                          - share
+                          type: object
+                          x-kubernetes-validations:
+                          - message: 'server and share cannot change: add a new entry'
+                            rule: self.server == oldSelf.server && self.share == oldSelf.share
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      enabled:
+                        description: |-
+                          Install csi-driver-nfs and make a StorageClass for each entry of
+                          classes. Turning it off does not remove the driver while a
+                          PersistentVolume or a VolumeSnapshotContent of nfs.csi.k8s.io exists.
+                        type: boolean
+                    type: object
+                    x-kubernetes-validations:
+                    - message: at most one class can be defaultForVMs
+                      rule: '!has(self.classes) || self.classes.filter(c, has(c.defaultForVMs)
+                        && c.defaultForVMs).size() <= 1'
                   ovsBridge:
                     description: OVS bridge creation via nmstate NNCP on every node
                     properties:
@@ -136,16 +294,72 @@ spec:
                       Rook/Ceph storage, with the Cairn console. Optional: absent or not
                       enabled, k4all installs no Rook.
                     properties:
+                      csi:
+                        description: |-
+                          The Ceph CSI drivers k4all installs. Absent: the defaults (the cephcsi
+                          build chosen as imageVariant Auto does).
+                        properties:
+                          imageVariant:
+                            description: |-
+                              Which cephcsi build the drivers run. Auto: the build for CPUs below
+                              x86-64-v3 when any amd64 node needs it or cannot tell, else the
+                              standard one. Standard / OlderCPUs force one. Absent means Auto.
+                            enum:
+                            - Auto
+                            - Standard
+                            - OlderCPUs
+                            type: string
+                        type: object
                       enabled:
                         description: |-
                           Install Rook and create the Ceph cluster. Turning it off does not remove
                           Rook while a CephCluster exists, and k4all never wipes disks.
                         type: boolean
+                      filesystem:
+                        description: |-
+                          The CephFS filesystem and its RWX StorageClass. Absent: created with a
+                          CephCluster k4all creates.
+                        properties:
+                          enabled:
+                            description: |-
+                              Create the CephFS filesystem rook-ceph/cephfs, its StorageClass
+                              ceph-cephfs and VolumeSnapshotClass ceph-cephfs-snapshot, once, as
+                              the CephCluster: from then on they are their admins'. Absent: they
+                              come with a CephCluster k4all creates (k4all v2.7.2 and later), not on
+                              one created before. true: created now if missing. false: never
+                              created; k4all deletes none either. The CephFS CSI driver runs while
+                              the filesystem is wanted or a volume of it exists.
+                            type: boolean
+                        type: object
+                      monitoring:
+                        description: 'The Ceph metrics for the cluster''s Prometheus.
+                          Absent: off.'
+                        properties:
+                          enabled:
+                            description: |-
+                              Turn the metrics on: Rook's ServiceMonitors (the mgr's prometheus
+                              module, ceph-exporter) and k4all's Ceph alert rules (PrometheusRule
+                              rook-ceph/k4all-ceph-alerts). They need the Prometheus Operator's
+                              ServiceMonitor and PrometheusRule APIs: without them nothing is
+                              created, and the RookMonitoring condition says so. false or absent:
+                              off, and k4all removes what it had created.
+                            type: boolean
+                          labels:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              Labels of the ServiceMonitors and the PrometheusRule: what the
+                              cluster's Prometheus selects them by (e.g. release:
+                              kube-prometheus-stack). Absent: none.
+                            maxProperties: 8
+                            type: object
+                        type: object
                       smallCluster:
                         description: |-
-                          What to do below 3 nodes: Refuse (nothing is created, the status says
-                          why) or Allow (one mon, pool size the node count, no redundancy).
-                          Empty means Refuse.
+                          What to do below 3 nodes, or below 3 named nodes with storage.nodes:
+                          Refuse (nothing is created, the status says why) or Allow (one mon
+                          below 3 nodes, one replica per node, no redundancy). Empty means
+                          Refuse.
                         enum:
                         - Refuse
                         - Allow
@@ -154,14 +368,62 @@ spec:
                         description: |-
                           Which disks become OSDs, read once, when k4all creates the CephCluster.
                           Absent: every blank device of every node (a device with a filesystem
-                          or an LVM signature, as the OS disk and TopoLVM's, is skipped).
+                          or an LVM signature, as the OS disk and TopoLVM's, is skipped). A
+                          logical volume becomes an OSD only when storage.nodes names it.
                         properties:
                           deviceFilter:
                             description: |-
                               Regular expression on device names ("^sdb$", "^nvme[01]n1$"), as
-                              Rook's storage.deviceFilter. Absent: every blank device.
+                              Rook's storage.deviceFilter. Absent: every blank device. Rook never
+                              takes a logical volume this way: name it in nodes instead.
                             type: string
+                          nodes:
+                            description: |-
+                              The nodes that get OSDs and their devices, as Rook's storage.nodes.
+                              Set: only these devices become OSDs (useAllNodes and useAllDevices
+                              false), one OSD per device, and vm-pool counts these nodes for its
+                              size, one replica per host. k4all creates the CephCluster once every
+                              named node is in the cluster with no taint that keeps Rook's pods away.
+                            items:
+                              description: RookStorageNode is a node and its devices
+                                that become OSDs.
+                              properties:
+                                devices:
+                                  description: The node's devices that become OSDs,
+                                    one OSD each.
+                                  items:
+                                    description: |-
+                                      RookDevice is a device that becomes an OSD. A logical volume must be thick
+                                      (not in a thin pool, as TopoLVM's are) and carry no signature: Rook's OSD
+                                      prepare job refuses one that does.
+                                    properties:
+                                      name:
+                                        description: 'A device path: /dev/<vg>/<lv>,
+                                          /dev/disk/by-id/<id> or /dev/<name>.'
+                                        pattern: ^/dev/[A-Za-z0-9._/:+-]+$
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  maxItems: 32
+                                  minItems: 1
+                                  type: array
+                                name:
+                                  description: The Node's name.
+                                  type: string
+                              required:
+                              - devices
+                              - name
+                              type: object
+                            maxItems: 64
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
                         type: object
+                        x-kubernetes-validations:
+                        - message: deviceFilter and nodes are exclusive
+                          rule: '!(has(self.deviceFilter) && has(self.nodes))'
                     type: object
                   virt:
                     description: Virtualization feature (KubeVirt + CDI + the Hangar
@@ -187,6 +449,13 @@ spec:
                           Settings of the Hangar console, which k4all installs with virt.
                           Absent: the release's defaults.
                         properties:
+                          guestBridge:
+                            description: |-
+                              Install Hangar's guest bridge (the aggregated API
+                              subresources.hangar.magesgate.com, one pod per node), needed by
+                              Hangar's Guest and Files tabs. Absent: the release's default, which
+                              installs it with virt. false uninstalls it.
+                            type: boolean
                           nodeAgent:
                             description: |-
                               Install Hangar's privileged node agent (host inventory, device
@@ -465,6 +734,65 @@ spec:
                     description: How the operator rolls a change of these settings
                       out.
                     properties:
+                      approvals:
+                        description: |-
+                          Answers to the remediations the rollout's drains wait for. An approval
+                          for another settingsHash than status.nodes.settingsHash is ignored.
+                        items:
+                          description: |-
+                            NodeRolloutApproval is a person's answer to one remediation of one object,
+                            for one change of the node settings: apply it, or accept going on without
+                            it. As a ClusterUpgrade's approval, bound to a settings hash, not a release.
+                          properties:
+                            decision:
+                              description: |-
+                                Apply runs the remediation. Accept goes on without it: the disruption
+                                happens; for a finding that blocks, the node is cordoned and drained
+                                anyway. Left out: Apply.
+                              enum:
+                              - Apply
+                              - Accept
+                              type: string
+                            node:
+                              description: 'Only for this node''s drain. Empty: every
+                                node of the rollout.'
+                              type: string
+                            remediation:
+                              description: The remediation's id in the catalog, e.g.
+                                pdb-scale-up.
+                              type: string
+                            settingsHash:
+                              description: |-
+                                The status.nodes.settingsHash it was given for. An approval for another
+                                hash is ignored: approvals never carry over to the next change of
+                                spec.nodes.
+                              pattern: ^[0-9a-f]{16}$
+                              type: string
+                            target:
+                              description: The object the remediation changes.
+                              properties:
+                                group:
+                                  description: API group; empty for the core group.
+                                  type: string
+                                kind:
+                                  type: string
+                                name:
+                                  type: string
+                                namespace:
+                                  description: Empty for a cluster-scoped object.
+                                  type: string
+                              required:
+                              - kind
+                              - name
+                              type: object
+                          required:
+                          - remediation
+                          - settingsHash
+                          - target
+                          type: object
+                        maxItems: 256
+                        type: array
+                        x-kubernetes-list-type: atomic
                       paused:
                         description: |-
                           Stop the rollout before the next node; the node in progress finishes.
@@ -485,11 +813,60 @@ spec:
                   noProxy:
                     type: string
                 type: object
+              storage:
+                description: |-
+                  The cluster's storage settings: its default StorageClass. Absent:
+                  TopoLVM's topolvm-provisioner stays the default.
+                properties:
+                  defaultClass:
+                    description: |-
+                      The cluster's default StorageClass: topolvm-provisioner, ceph-rbd, or
+                      the name of a spec.features.nfs.classes entry (so that entry cannot be
+                      removed while it is the default). Absent or empty: topolvm-provisioner.
+                      The new default is annotated before the old one loses its annotation:
+                      the cluster is never without a default. A class that does not exist
+                      yet (ceph-rbd before Rook makes it) leaves the default where it is
+                      until it does.
+                    maxLength: 63
+                    type: string
+                type: object
+              upgrades:
+                description: |-
+                  How the operator's drains (ClusterUpgrade, node-settings rollout) treat
+                  what the readiness check finds. Absent: the catalog defaults.
+                properties:
+                  remediations:
+                    additionalProperties:
+                      description: |-
+                        RemediationMode is how the drains use one remediation of the catalog.
+                        auto: apply without asking (only remediations the catalog marks
+                        autoAllowed); ask: apply once a person approves it for the object; off:
+                        report only.
+                      enum:
+                      - auto
+                      - ask
+                      - "off"
+                      type: string
+                    description: |-
+                      Mode of each remediation of the catalog, by id. Left out: the catalog
+                      default. An id the catalog does not know, or auto on a remediation the
+                      catalog does not allow in auto, is ignored (read as the default) and
+                      named in the UnknownRemediation condition. In YAML, quote "off":
+                      unquoted, it reads as false.
+                    type: object
+                type: object
             required:
             - cluster
             - features
             - networking
             type: object
+            x-kubernetes-validations:
+            - message: storage.defaultClass is topolvm-provisioner, ceph-rbd or the
+                name of a features.nfs.classes entry
+              rule: '!has(self.storage) || !has(self.storage.defaultClass) || size(self.storage.defaultClass)
+                == 0 || self.storage.defaultClass in [''topolvm-provisioner'', ''ceph-rbd'']
+                || (has(self.features.nfs) && has(self.features.nfs.classes) && self.features.nfs.classes.exists(c,
+                c.name == self.storage.defaultClass))'
           status:
             description: ClusterConfigStatus reflects the observed cluster state
             properties:
@@ -558,6 +935,87 @@ spec:
                 properties:
                   argocdReady:
                     type: boolean
+                  nfs:
+                    description: The NFS classes of spec.features.nfs. Absent without
+                      NFS.
+                    properties:
+                      classes:
+                        description: |-
+                          One entry per spec.features.nfs.classes entry, and per removed entry
+                          whose PersistentVolumes still exist.
+                        items:
+                          description: NFSClassStatus is the state of one NFS class.
+                          properties:
+                            inSpec:
+                              description: |-
+                                false: the entry was removed from spec, and its PersistentVolumes
+                                still exist.
+                              type: boolean
+                            name:
+                              description: The entry's name.
+                              type: string
+                            persistentVolumes:
+                              description: |-
+                                The PersistentVolumes of the class (spec.storageClassName), the
+                                probe's own left out.
+                              format: int32
+                              type: integer
+                            persistentVolumesOtherOptions:
+                              description: |-
+                                Of those, the ones provisioned with other mountOptions than the class
+                                has now: an option change applies to new volumes only.
+                              format: int32
+                              type: integer
+                            probe:
+                              description: 'The last probe of the server through the
+                                class. Absent: none ran yet.'
+                              properties:
+                                at:
+                                  description: When the probe ended; while it runs,
+                                    when it started.
+                                  format: date-time
+                                  type: string
+                                labeledNFS:
+                                  description: |-
+                                    The server exports SELinux labels (NFSv4.2 on an export with
+                                    security_label): the file's context is not nfs_t. Volumes shared by
+                                    several pods break there; use NFS 4.1.
+                                  type: boolean
+                                message:
+                                  description: |-
+                                    What went wrong, or what a running probe waits for; empty when owners
+                                    is numeric and nothing failed.
+                                  type: string
+                                owners:
+                                  description: |-
+                                    How the server keeps owners: numeric, names, squashed or broken.
+                                    Empty while the probe runs, and when the server was not reachable.
+                                  enum:
+                                  - numeric
+                                  - names
+                                  - squashed
+                                  - broken
+                                  type: string
+                                reachable:
+                                  description: |-
+                                    The operator reached the server's port 2049. false: no volume was
+                                    made, and owners is empty.
+                                  type: boolean
+                              type: object
+                            storageClass:
+                              description: |-
+                                The StorageClass k4all made for the entry; "" while there is none
+                                (not made yet, deleted with the entry, or skipped: a StorageClass of
+                                that name k4all did not make).
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    type: object
                   ovsBridgeReady:
                     type: boolean
                   ovsCniReady:
@@ -585,6 +1043,113 @@ spec:
                             Settings hash the node last reported applied (its
                             k4all.magesgate.com/node-settings-applied annotation).
                           type: string
+                        blockers:
+                          description: |-
+                            What holds this node's drain now: findings that block, or that wait
+                            for an answer.
+                          items:
+                            description: Finding is one thing the readiness check
+                              found.
+                            properties:
+                              count:
+                                description: Objects folded into an aggregated finding
+                                  (Info).
+                                format: int32
+                                type: integer
+                              kind:
+                                description: |-
+                                  What was found: PDBNeverAllows, CNPGSingleInstance, VMShutdown, ...
+                                  Kinds come with rules, so this is no enum: a reader shows a kind it
+                                  does not know with its message.
+                                type: string
+                              message:
+                                type: string
+                              object:
+                                description: The object the finding is about.
+                                properties:
+                                  group:
+                                    description: API group; empty for the core group.
+                                    type: string
+                                  kind:
+                                    type: string
+                                  name:
+                                    type: string
+                                  namespace:
+                                    description: Empty for a cluster-scoped object.
+                                    type: string
+                                required:
+                                - kind
+                                - name
+                                type: object
+                              remediations:
+                                description: The remediations that remove or soften
+                                  the finding.
+                                items:
+                                  description: RemediationOption is a remediation
+                                    a finding offers, for one object.
+                                  properties:
+                                    mode:
+                                      description: |-
+                                        The mode in effect: ClusterConfig spec.upgrades.remediations, else the
+                                        catalog default.
+                                      enum:
+                                      - auto
+                                      - ask
+                                      - "off"
+                                      type: string
+                                    remediation:
+                                      description: The remediation's id in the catalog.
+                                      type: string
+                                    risk:
+                                      description: RemediationRisk is what a remediation
+                                        costs the workload.
+                                      enum:
+                                      - None
+                                      - Downtime
+                                      type: string
+                                    summary:
+                                      description: What it does, in words.
+                                      type: string
+                                    target:
+                                      description: The object the remediation changes.
+                                      properties:
+                                        group:
+                                          description: API group; empty for the core
+                                            group.
+                                          type: string
+                                        kind:
+                                          type: string
+                                        name:
+                                          type: string
+                                        namespace:
+                                          description: Empty for a cluster-scoped
+                                            object.
+                                          type: string
+                                      required:
+                                      - kind
+                                      - name
+                                      type: object
+                                  required:
+                                  - mode
+                                  - remediation
+                                  - risk
+                                  - target
+                                  type: object
+                                type: array
+                              severity:
+                                description: FindingSeverity is how much a finding
+                                  matters to a drain.
+                                enum:
+                                - Blocks
+                                - Disrupts
+                                - Info
+                                type: string
+                            required:
+                            - kind
+                            - object
+                            - severity
+                            type: object
+                          type: array
                         message:
                           description: What the node does or waits for, or why it
                             refuses the settings.
@@ -602,6 +1167,84 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                  remediations:
+                    description: |-
+                      What the rollout changed on other objects for a drain and must put
+                      back. A view: the durable copy is on each target (annotation
+                      k4all.magesgate.com/remediations).
+                    items:
+                      description: |-
+                        RemediationRecordStatus is what k4all changed on an object for a drain and
+                        must put back. A view: the durable copy is on the target (annotation
+                        k4all.magesgate.com/remediations).
+                      properties:
+                        appliedAt:
+                          format: date-time
+                          type: string
+                        by:
+                          description: RemediationTrigger is what made the operator
+                            apply a remediation.
+                          enum:
+                          - approval
+                          - auto
+                          type: string
+                        hop:
+                          description: |-
+                            The hop it was applied for (its release), or the node-settings
+                            rollout's change.
+                          type: string
+                        id:
+                          description: |-
+                            rm- and a short hash of remediation, target, node and hop: the same
+                            for every operator that computes it.
+                          type: string
+                        message:
+                          description: What k4all changed, or why it failed.
+                          type: string
+                        node:
+                          description: The node whose drain it was applied for.
+                          type: string
+                        phase:
+                          description: RemediationPhase is where a remediation record
+                            stands.
+                          enum:
+                          - Applying
+                          - Applied
+                          - Restoring
+                          - Restored
+                          - Superseded
+                          - Failed
+                          type: string
+                        remediation:
+                          description: The remediation's id in the catalog.
+                          type: string
+                        target:
+                          description: The object k4all changed.
+                          properties:
+                            group:
+                              description: API group; empty for the core group.
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              description: Empty for a cluster-scoped object.
+                              type: string
+                          required:
+                          - kind
+                          - name
+                          type: object
+                      required:
+                      - by
+                      - hop
+                      - id
+                      - node
+                      - phase
+                      - remediation
+                      - target
+                      type: object
+                    type: array
                   rollout:
                     description: The rollout across the nodes.
                     properties:

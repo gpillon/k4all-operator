@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -57,21 +58,20 @@ var kubevirtManagerRoles = []string{
 }
 
 // Remove deletes kubevirt-manager's console (Deployment, Service,
-// ServiceAccount) and its cluster-wide roles; an error there leaves the
-// component Failed, and the operator tries again. Then, best effort and only
-// logged, what may hold the user's things: the image catalog CRD when it is
-// empty, each of its PriorityClasses that nothing names, and its namespace
-// when nothing else is left in it.
+// ServiceAccount), its cluster-wide roles, and the Ingress k4all 1.x wrote
+// for it (removeLegacyIngress); an error there leaves the component Failed,
+// and the operator tries again. Then, best effort and only logged, what may
+// hold the user's things: the image catalog CRD when it is empty, each of
+// its PriorityClasses that nothing names, and its namespace when nothing
+// else is left in it.
 func (h *KubevirtManagerHook) Remove(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
-	ns := h.namespace
-	if ns == "" {
-		ns = kubevirtManagerNamespace
-	}
-	own := []client.Object{
+	ns := h.ns()
+	own := make([]client.Object, 0, 3+2*len(kubevirtManagerRoles))
+	own = append(own,
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "kubevirt-manager"}},
-	}
+	)
 	for _, name := range kubevirtManagerRoles {
 		own = append(own,
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}},
@@ -86,28 +86,148 @@ func (h *KubevirtManagerHook) Remove(ctx context.Context, _ k4allv1alpha1.Compon
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
+	if err := h.removeLegacyIngress(ctx, ns); err != nil {
+		return err
+	}
 	h.removeImageCatalog(ctx)
 	h.removePriorityClasses(ctx)
 	deleteNamespaceIfEmpty(ctx, h.client, h.restConfig, h.log, ns, h.settle, h.poll)
 	return nil
 }
 
-// SweepRemoved implements RemovedSweeper: the image catalog CRD goes now if
-// it is still empty. Operators up to v0.6.0 could not delete it (their
-// manager's scheme lacked apiextensions/v1, #45), and kubevirt-manager was
-// Removed already: its Remove does not run again.
-func (h *KubevirtManagerHook) SweepRemoved(ctx context.Context) {
-	h.removeImageCatalog(ctx)
+// ns is the namespace of kubevirt-manager.
+func (h *KubevirtManagerHook) ns() string {
+	if h.namespace != "" {
+		return h.namespace
+	}
+	return kubevirtManagerNamespace
+}
+
+// sweepSettle is how long the sweep's namespace check waits for what it is
+// still deleting: only the Ingress it deleted, if any. Short, since the
+// sweep runs in a reconcile and a namespace that holds the user's objects
+// stays anyway.
+const sweepSettle = 5 * time.Second
+
+// SweepRemoved implements RemovedSweeper, for kubevirt-manager Removed
+// already: its Remove does not run again. What earlier operators left goes
+// now, with the checks of Remove:
+//   - the image catalog CRD, if it is still empty. Operators up to v0.6.0
+//     could not delete it (their manager's scheme lacked apiextensions/v1,
+//     #45);
+//   - on a cluster restored from k4all 1.x, the Ingress 1.x wrote, and then
+//     the namespace if nothing else is left in it. Operators up to v0.6.1
+//     did not delete that Ingress, and it kept the namespace (#53).
+func (h *KubevirtManagerHook) SweepRemoved(ctx context.Context) []SweptCRD {
+	h.sweepNamespace(ctx)
+	if !h.removeImageCatalog(ctx) {
+		return nil
+	}
+	return []SweptCRD{{Name: imageCatalogCRD, Reason: imageCatalogEmpty}}
+}
+
+// sweepNamespace deletes the 1.x Ingress and the namespace a Removed
+// kubevirt-manager left, best effort and only logged. Nothing when the
+// namespace is gone, as on most clusters: Remove deleted it.
+func (h *KubevirtManagerHook) sweepNamespace(ctx context.Context) {
+	ns := h.ns()
+	err := h.client.Get(ctx, client.ObjectKey{Name: ns}, &corev1.Namespace{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return
+	case err != nil:
+		h.log.Info("namespace kept: cannot read it", "namespace", ns, "error", err.Error())
+		return
+	}
+	if err := h.removeLegacyIngress(ctx, ns); err != nil {
+		h.log.Info("namespace kept: cannot delete the 1.x Ingress", "namespace", ns, "error", err.Error())
+		return
+	}
+	settle := h.settle
+	if settle == 0 {
+		settle = sweepSettle
+	}
+	deleteNamespaceIfEmpty(ctx, h.client, h.restConfig, h.log, ns, settle, h.poll)
+}
+
+// kubevirtManagerService is the Service of kubevirt-manager's console, and
+// the name of the Ingress k4all 1.x wrote for it.
+const kubevirtManagerService = "kubevirt-manager"
+
+// removeLegacyIngress deletes the Ingress kubevirt-manager in ns that k4all
+// 1.x wrote (virt-ingress-routes.yaml; migration 1 later moved it to class
+// traefik): once the console's Service is gone it routes nowhere, and it
+// keeps the namespace. Only when every backend it names is the console's
+// Service: an Ingress with another backend, or another name, is the user's
+// and stays.
+func (h *KubevirtManagerHook) removeLegacyIngress(ctx context.Context, ns string) error {
+	ing := &networkingv1.Ingress{}
+	err := h.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: kubevirtManagerService}, ing)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("get Ingress %s/%s: %w", ns, kubevirtManagerService, err)
+	}
+	if other := otherIngressBackend(ing, kubevirtManagerService); other != "" {
+		h.log.Info("Ingress kept: it routes to more than kubevirt-manager", "ingress", ns+"/"+ing.Name, "backend", other)
+		return nil
+	}
+	err = h.client.Delete(ctx, ing, client.Preconditions{UID: &ing.UID})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete Ingress %s/%s: %w", ns, ing.Name, err)
+	}
+	if err == nil {
+		h.log.Info("Ingress deleted: k4all 1.x wrote it for kubevirt-manager", "ingress", ns+"/"+ing.Name)
+	}
+	return nil
+}
+
+// otherIngressBackend is a backend of ing that is not the Service service,
+// described; "" when there is none. An Ingress with no backend at all
+// names no other one, but is not known to be the console's either: it is
+// reported as having none of service's.
+func otherIngressBackend(ing *networkingv1.Ingress, service string) string {
+	var backends []networkingv1.IngressBackend
+	if ing.Spec.DefaultBackend != nil {
+		backends = append(backends, *ing.Spec.DefaultBackend)
+	}
+	for _, rule := range ing.Spec.Rules {
+		if rule.HTTP == nil {
+			continue
+		}
+		for _, path := range rule.HTTP.Paths {
+			backends = append(backends, path.Backend)
+		}
+	}
+	if len(backends) == 0 {
+		return "none"
+	}
+	for _, b := range backends {
+		switch {
+		case b.Resource != nil:
+			return fmt.Sprintf("%s %s", b.Resource.Kind, b.Resource.Name)
+		case b.Service == nil:
+			return "none"
+		case b.Service.Name != service:
+			return "Service " + b.Service.Name
+		}
+	}
+	return ""
 }
 
 // imageCatalogCRD is kubevirt-manager's image catalog; its Images are the user's.
 const imageCatalogCRD = "images.kubevirt-manager.io"
 
+// imageCatalogEmpty is why the image catalog CRD may go.
+const imageCatalogEmpty = "no Image left"
+
 var imageListGVK = schema.GroupVersionKind{Group: "kubevirt-manager.io", Version: "v1", Kind: "ImageList"}
 
 // removeImageCatalog deletes the CRD of kubevirt-manager's image catalog,
-// unless an Image is in it: deleting the CRD would delete them.
-func (h *KubevirtManagerHook) removeImageCatalog(ctx context.Context) {
+// unless an Image is in it: deleting the CRD would delete them. It tells
+// whether it deleted the CRD now: false when it kept it, or found it gone.
+func (h *KubevirtManagerHook) removeImageCatalog(ctx context.Context) bool {
 	images := &unstructured.UnstructuredList{}
 	images.SetGroupVersionKind(imageListGVK)
 	err := h.client.List(ctx, images, client.Limit(1))
@@ -115,15 +235,21 @@ func (h *KubevirtManagerHook) removeImageCatalog(ctx context.Context) {
 	case err == nil && len(images.Items) > 0:
 		h.log.Info("CRD kept: the image catalog holds images", "crd", imageCatalogCRD,
 			"image", images.Items[0].GetNamespace()+"/"+images.Items[0].GetName())
-		return
+		return false
 	case err != nil && !notServed(err):
 		h.log.Info("CRD kept: cannot tell whether the image catalog is empty", "crd", imageCatalogCRD, "error", err.Error())
-		return
+		return false
 	}
 	crd := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: imageCatalogCRD}}
-	if err := h.client.Delete(ctx, crd); err != nil && !apierrors.IsNotFound(err) {
+	switch err := h.client.Delete(ctx, crd); {
+	case apierrors.IsNotFound(err):
+		return false
+	case err != nil:
 		h.log.Info("cannot delete the image catalog CRD", "crd", imageCatalogCRD, "error", err.Error())
+		return false
 	}
+	h.log.Info("CRD deleted", "crd", imageCatalogCRD, "reason", imageCatalogEmpty)
+	return true
 }
 
 // kubevirtManagerPriorityClasses are the PriorityClasses kubevirt-manager

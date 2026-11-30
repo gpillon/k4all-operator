@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// The Rook objects k4all creates, as the kubone.lab runs them
+// The Rook objects k4all creates, as the multi-node lab runs them
 // (fcos-k8s ai/hangar/lab/06-rook).
 const (
 	rookNamespace      = "rook-ceph"
@@ -17,7 +17,10 @@ const (
 	cephAPIVersion     = "ceph.rook.io/v1"
 	cephClusterKind    = "CephCluster"
 	cephBlockPoolKind  = "CephBlockPool"
+	cephFilesystemKind = "CephFilesystem"
 	cephDataDirOnHosts = "/var/lib/rook"
+	// crashDaysToRetain is how long the crash collector keeps a dump.
+	crashDaysToRetain = 30
 )
 
 // cephClusterObject is the CephCluster k4all creates: the counts of the
@@ -26,13 +29,6 @@ const (
 // and no mgr module list: Rook 1.21 disables the "rook" module on Ceph 20
 // whatever the list says.
 func cephClusterObject(plan rookPlan, settings RookSettings, image string) *unstructured.Unstructured {
-	storage := map[string]interface{}{
-		"useAllNodes":   true,
-		"useAllDevices": settings.DeviceFilter == "",
-	}
-	if settings.DeviceFilter != "" {
-		storage["deviceFilter"] = settings.DeviceFilter
-	}
 	resources := func(cpu, memory, limit string) map[string]interface{} {
 		return map[string]interface{}{
 			"requests": map[string]interface{}{"cpu": cpu, "memory": memory},
@@ -55,9 +51,9 @@ func cephClusterObject(plan rookPlan, settings RookSettings, image string) *unst
 				"cephx": map[string]interface{}{"allowedCiphers": []interface{}{"aes256k"}},
 			},
 			"dashboard":      map[string]interface{}{"enabled": true, "ssl": false},
-			"crashCollector": map[string]interface{}{"disable": true},
+			"crashCollector": map[string]interface{}{"disable": false, "daysToRetain": int64(crashDaysToRetain)},
 			"monitoring":     map[string]interface{}{"enabled": false},
-			"storage":        storage,
+			"storage":        cephStorage(settings),
 			"resources": map[string]interface{}{
 				"mon": resources("100m", "512Mi", "1Gi"),
 				"mgr": resources("100m", "512Mi", "1Gi"),
@@ -71,6 +67,37 @@ func cephClusterObject(plan rookPlan, settings RookSettings, image string) *unst
 			"disruptionManagement": map[string]interface{}{"managePodBudgets": true},
 		},
 	}}
+}
+
+// cephStorage is the CephCluster's spec.storage: every blank device of
+// every node, the devices matching DeviceFilter, or only the devices of the
+// named nodes, one OSD each (Rook's limit for logical volumes; k4all sets no
+// encryption, which they cannot have either).
+func cephStorage(settings RookSettings) map[string]interface{} {
+	if len(settings.Nodes) > 0 {
+		nodes := make([]interface{}, 0, len(settings.Nodes))
+		for _, node := range settings.Nodes {
+			devices := make([]interface{}, 0, len(node.Devices))
+			for _, device := range node.Devices {
+				devices = append(devices, map[string]interface{}{"name": device})
+			}
+			nodes = append(nodes, map[string]interface{}{"name": node.Name, "devices": devices})
+		}
+		return map[string]interface{}{
+			"useAllNodes":   false,
+			"useAllDevices": false,
+			"config":        map[string]interface{}{"osdsPerDevice": "1"},
+			"nodes":         nodes,
+		}
+	}
+	storage := map[string]interface{}{
+		"useAllNodes":   true,
+		"useAllDevices": settings.DeviceFilter == "",
+	}
+	if settings.DeviceFilter != "" {
+		storage["deviceFilter"] = settings.DeviceFilter
+	}
+	return storage
 }
 
 // The pool and classes VMs use on Ceph.
@@ -197,5 +224,169 @@ func cephStorageProfile() *unstructured.Unstructured {
 				},
 			},
 		},
+	}}
+}
+
+// The .mgr pool, which Ceph creates with 3 replicas (min_size 2) on the
+// default host rule: on one or two hosts its placement group stays
+// undersized+peered, the mgr modules cannot write to it, and
+// PG_AVAILABILITY and PG_DEGRADED show for ever. Rook manages it as the
+// CephBlockPool builtin-mgr.
+const (
+	cephMgrPoolName = "builtin-mgr"
+	cephMgrPool     = ".mgr"
+)
+
+// mgrPoolNeeded tells whether the plan needs builtin-mgr: below 3
+// replicas, the hosts cannot hold Ceph's 3 copies of .mgr.
+func mgrPoolNeeded(plan rookPlan) bool { return plan.PoolSize < cephMinNodes }
+
+// cephMgrPoolObject is builtin-mgr: .mgr with the plan's replicas, one per
+// host, allowed below Rook's safe size.
+func cephMgrPoolObject(plan rookPlan) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": cephAPIVersion,
+		"kind":       cephBlockPoolKind,
+		"metadata":   map[string]interface{}{"name": cephMgrPoolName, "namespace": rookNamespace},
+		"spec": map[string]interface{}{
+			"name":          cephMgrPool,
+			"failureDomain": "host",
+			"replicated": map[string]interface{}{
+				"size":                   int64(plan.PoolSize),
+				"requireSafeReplicaSize": false,
+			},
+		},
+	}}
+}
+
+// The CephFS filesystem and its classes: shared files (RWX Filesystem) next
+// to ceph-rbd's shared blocks.
+const (
+	cephFSName              = "cephfs"
+	cephFSDataPool          = "data0"
+	cephFSStorageClassName  = "ceph-cephfs"
+	cephFSSnapshotClassName = "ceph-cephfs-snapshot"
+	cephFSDriver            = "rook-ceph.cephfs.csi.ceph.com"
+
+	// The CSI secrets Rook creates in its namespace for the CephFS driver.
+	cephFSProvisionerSecret = "rook-csi-cephfs-provisioner"
+	cephFSNodeSecret        = "rook-csi-cephfs-node"
+)
+
+// cephFilesystemObject is the CephFS filesystem cephfs: a metadata pool and
+// a data pool data0, replicated as vm-pool, kept when the CephFilesystem is
+// deleted (preserveFilesystemOnDelete); one active MDS and a standby-replay
+// one, whose cache Rook sizes from the 1Gi memory limit, on two nodes when
+// it can (mdsAntiAffinity).
+func cephFilesystemObject(plan rookPlan) *unstructured.Unstructured {
+	pool := func() map[string]interface{} {
+		return map[string]interface{}{
+			"failureDomain": "host",
+			"replicated": map[string]interface{}{
+				"size":                   int64(plan.PoolSize),
+				"requireSafeReplicaSize": plan.PoolSize > 1,
+			},
+			"parameters": map[string]interface{}{"compression_mode": "none"},
+		}
+	}
+	data := pool()
+	data["name"] = cephFSDataPool
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": cephAPIVersion,
+		"kind":       cephFilesystemKind,
+		"metadata":   map[string]interface{}{"name": cephFSName, "namespace": rookNamespace},
+		"spec": map[string]interface{}{
+			"metadataPool":               pool(),
+			"dataPools":                  []interface{}{data},
+			"preserveFilesystemOnDelete": true,
+			"metadataServer": map[string]interface{}{
+				"activeCount":       int64(1),
+				"activeStandby":     true,
+				"priorityClassName": "system-cluster-critical",
+				"resources": map[string]interface{}{
+					"requests": map[string]interface{}{"cpu": "100m", "memory": "512Mi"},
+					"limits":   map[string]interface{}{"memory": "1Gi"},
+				},
+				"placement": map[string]interface{}{"podAntiAffinity": mdsAntiAffinity()},
+			},
+		},
+	}}
+}
+
+// mdsAntiAffinity keeps the MDS of cephfs on different nodes, preferred and
+// never required: Rook adds none, and both on one node go down together; a
+// single node still runs both. The seed is create-only: a filesystem made
+// before keeps its placement, and its MDS do not restart.
+func mdsAntiAffinity() map[string]interface{} {
+	return map[string]interface{}{
+		"preferredDuringSchedulingIgnoredDuringExecution": []interface{}{
+			map[string]interface{}{
+				"weight": int64(100),
+				"podAffinityTerm": map[string]interface{}{
+					"labelSelector": map[string]interface{}{
+						"matchLabels": map[string]interface{}{"app": "rook-ceph-mds", "rook_file_system": cephFSName},
+					},
+					"topologyKey": corev1.LabelHostname,
+				},
+			},
+		},
+	}
+}
+
+// cephFSStorageClass is ceph-cephfs, on cephfs's data pool, with the kernel
+// client: its mounts outlive a restart of the CSI node plugin (ceph-fuse's
+// do not). Every pod gets its own SELinux categories, and CephFS keeps the
+// labels a pod writes: pods that share a volume need the same
+// seLinuxOptions.level, which its description says, where the consoles
+// show it, with the plan's warning.
+func cephFSStorageClass(plan rookPlan) *storagev1.StorageClass {
+	description := "CephFS, shared files (RWX); pods that share a volume need the same SELinux level"
+	if plan.Warning != "" {
+		description += ". Warning: " + plan.Warning
+	}
+	expand := true
+	reclaim := corev1.PersistentVolumeReclaimDelete
+	binding := storagev1.VolumeBindingImmediate
+	params := map[string]string{
+		"clusterID": rookNamespace,
+		"fsName":    cephFSName,
+		"pool":      cephFSName + "-" + cephFSDataPool,
+		"mounter":   "kernel",
+	}
+	for use, secret := range map[string]string{
+		"provisioner":        cephFSProvisionerSecret,
+		"controller-expand":  cephFSProvisionerSecret,
+		"controller-publish": cephFSProvisionerSecret,
+		"node-stage":         cephFSNodeSecret,
+	} {
+		params["csi.storage.k8s.io/"+use+"-secret-name"] = secret
+		params["csi.storage.k8s.io/"+use+"-secret-namespace"] = rookNamespace
+	}
+	return &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        cephFSStorageClassName,
+			Annotations: map[string]string{"description": description},
+		},
+		Provisioner:          cephFSDriver,
+		Parameters:           params,
+		AllowVolumeExpansion: &expand,
+		ReclaimPolicy:        &reclaim,
+		VolumeBindingMode:    &binding,
+	}
+}
+
+// cephFSSnapshotClass is the VolumeSnapshotClass of ceph-cephfs.
+func cephFSSnapshotClass() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": snapshotAPIVersion,
+		"kind":       snapshotClassKind,
+		"metadata":   map[string]interface{}{"name": cephFSSnapshotClassName},
+		"driver":     cephFSDriver,
+		"parameters": map[string]interface{}{
+			"clusterID": rookNamespace,
+			"csi.storage.k8s.io/snapshotter-secret-name":      cephFSProvisionerSecret,
+			"csi.storage.k8s.io/snapshotter-secret-namespace": rookNamespace,
+		},
+		"deletionPolicy": "Delete",
 	}}
 }

@@ -162,6 +162,7 @@ func main() {
 		ToolsImage: toolsImage,
 		Log:        ctrl.Log.WithName("controllers").WithName("Release"),
 		APIReader:  mgr.GetAPIReader(),
+		Recorder:   mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Release")
 		os.Exit(1)
@@ -187,6 +188,7 @@ func main() {
 		Graphs:    &upgradegraph.Fetcher{},
 		Self:      self,
 		Lock:      nodeLock,
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterUpgrade")
 		os.Exit(1)
@@ -195,7 +197,7 @@ func main() {
 		Client:    mgr.GetClient(),
 		Reader:    mgr.GetCache(),
 		APIReader: mgr.GetAPIReader(),
-		Recorder:  mgr.GetEventRecorderFor("k4all-operator"),
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 		Log:       ctrl.Log.WithName("controllers").WithName("Metadata"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Metadata")
@@ -207,6 +209,7 @@ func main() {
 		APIReader: mgr.GetAPIReader(),
 		Self:      self,
 		Lock:      nodeLock,
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NodeSettings")
 		os.Exit(1)

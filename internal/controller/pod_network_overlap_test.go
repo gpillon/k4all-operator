@@ -156,17 +156,17 @@ func lanNode(name, internalIP string) *corev1.Node {
 }
 
 // The nodes hold CIDRs of an older pool, cilium-config now has 10.0.0.0/8
-// and the LAN is 10.0.1.0/24: nothing overlaps yet, but the second node to
-// join gets 10.0.1.0/24. The pool itself is checked, against the /24 of
+// and the LAN is 10.0.3.0/24: nothing overlaps yet, but the fourth node to
+// join gets 10.0.3.0/24. The pool itself is checked, against the /24 of
 // each node address (the real prefix is only known on the host).
 func TestPodNetworkOverlap_PoolCanHandOutANodeSubnet(t *testing.T) {
 	cl := newCiliumCluster(t, k4allv1alpha1.ClusterConfigSpec{},
 		ciliumConfigMap("10.0.0.0/8", "24"),
-		lanNode("k1", "10.0.1.11"), lanNode("k2", "10.0.1.12"),
+		lanNode("k1", "10.0.3.11"), lanNode("k2", "10.0.3.12"),
 		ciliumNode("k1", "10.100.0.0/24"), ciliumNode("k2", "10.100.1.0/24"))
 
 	expectOverlap(t, cl.overlapCondition(),
-		"Cilium pool 10.0.0.0/8 overlaps the subnet 10.0.1.0/24 of nodes k1, k2",
+		"Cilium pool 10.0.0.0/8 overlaps the subnet 10.0.3.0/24 of nodes k1, k2",
 		"the /24 of each node's InternalIP")
 }
 
@@ -228,10 +228,10 @@ func TestPodNetworkOverlap_DefaultsOverlapNothing(t *testing.T) {
 func TestPodNetworkOverlap_BeforeTheInstallTheFixIsThePodNetwork(t *testing.T) {
 	var config k4allv1alpha1.ClusterConfigSpec
 	config.Cluster.PodNetwork = "10.0.0.0/16"
-	cl := newCiliumCluster(t, config, lanNode("k1", "10.0.1.11"))
+	cl := newCiliumCluster(t, config, lanNode("k1", "10.0.3.11"))
 
 	expectOverlap(t, cl.overlapCondition(),
-		"Cilium pool 10.0.0.0/16 overlaps the subnet 10.0.1.0/24 of node k1",
+		"Cilium pool 10.0.0.0/16 overlaps the subnet 10.0.3.0/24 of node k1",
 		"spec.cluster.podNetwork clear of these before Cilium is installed")
 }
 
@@ -243,7 +243,7 @@ func TestPodNetworkOverlap_BeforeTheInstallTheFixIsThePodNetwork(t *testing.T) {
 func TestPodNetworkOverlap_RunningPoolStays(t *testing.T) {
 	cl := newCiliumCluster(t, k4allv1alpha1.ClusterConfigSpec{},
 		ciliumConfigMap("10.0.0.0/8", "24"),
-		lanNode("k1", "10.0.1.11"), ciliumNode("k1", "10.100.0.0/24"))
+		lanNode("k1", "10.0.3.11"), ciliumNode("k1", "10.100.0.0/24"))
 
 	cond := cl.overlapCondition()
 

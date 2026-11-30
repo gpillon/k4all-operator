@@ -1,0 +1,33 @@
+# The Ceph health gate (CephNotHealthy, and the remediation ceph-wait-health):
+# Ceph must be HEALTH_OK, or HEALTH_WARN with only these checks, before any
+# node is drained. HEALTH_ERR always holds. Never on the list: anything about
+# PGs, OSDs down, mons out of quorum, full or nearfull OSDs.
+apiVersion: drain-rules.k4all.magesgate.com/v1
+cephHealthAllowlist:
+  # History: a reboot cannot make it worse. The crash collector posts old
+  # dumps when it starts, and a crash keeps the warning up for two weeks by
+  # default (mgr/crash/warn_recent_interval).
+  - RECENT_CRASH
+  - RECENT_MGR_MODULE_CRASH
+  # History too: BlueStore keeps it for bluestore_slow_ops_warn_lifetime
+  # (a day by default) after slow operations on an OSD's disk. SLOW_OPS,
+  # operations slow right now, still holds.
+  - BLUESTORE_SLOW_OP_ALERT
+  # Expected below 3 hosts: they pass only on a CephCluster k4all created
+  # with features.rook.smallCluster: Allow (the Rook seed record says so).
+  - POOL_NO_REDUNDANCY
+  - TOO_FEW_OSDS
+
+remediations:
+  # The health gate as a catalog entry: it changes nothing and is never
+  # forced. Offered on a HEALTH_WARN outside the allowlist only: an Accept
+  # of it for one node (node set) lets that node go on. HEALTH_ERR is never
+  # accepted.
+  - id: ceph-wait-health
+    title: Wait for Ceph to be healthy
+    risk: None
+    defaultMode: ask
+    target: object
+    action: {type: WaitFor}
+    for: [CephNotHealthy]
+    summary: no node is drained until Ceph is HEALTH_OK (warnings a reboot cannot make worse aside)

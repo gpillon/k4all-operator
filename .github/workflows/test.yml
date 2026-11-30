@@ -17,8 +17,12 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
+      # The whole history and its tags: the CRD check (internal/crdcompat)
+      # compares config/crd/bases with the previous release tag's.
       - name: Clone the code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # setup-go's built-in cache uses one key for every job, so lint/test/e2e
       # race to save it; a per-job key keeps each job's build cache relevant.

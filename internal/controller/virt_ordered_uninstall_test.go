@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -536,11 +536,11 @@ func TestReconcile_KubeVirtAndCDIAreAppliedOnceAfterTheOperatorUpgrade(t *testin
 			applies := 0
 			upgraded := &ReleaseReconciler{Scheme: previous.Scheme, RestConfig: previous.RestConfig, Log: logr.Discard(),
 				Client: interceptor.NewClient(watching, interceptor.Funcs{
-					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-						if patch.Type() == types.ApplyPatchType && obj.GetObjectKind().GroupVersionKind().Kind == tc.cr.gvk.Kind {
+					Apply: func(ctx context.Context, cl client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+						if u, ok := obj.(runtime.Unstructured); ok && u.GetObjectKind().GroupVersionKind().Kind == tc.cr.gvk.Kind {
 							applies++
 						}
-						return cl.Patch(ctx, obj, patch, opts...)
+						return cl.Apply(ctx, obj, opts...)
 					},
 				})}
 

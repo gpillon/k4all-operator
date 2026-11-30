@@ -42,10 +42,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -62,6 +64,9 @@ type ReleaseReconciler struct {
 	// APIReader reads the ClusterConfig past the cache before its status is
 	// written; the Client when nil.
 	APIReader client.Reader
+	// Recorder writes the ReleaseManifest's Events (events.k8s.io/v1); none
+	// when nil.
+	Recorder events.EventRecorder
 
 	engine  *engine.Engine
 	hookReg *hooks.Registry
@@ -87,6 +92,7 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations;validatingwebhookconfigurations,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses;ingressclasses;networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses;csidrivers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 const ForceResyncAnnotation = "k4all.magesgate.com/force-resync"
 
@@ -204,7 +210,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
 	}
 	if r.hookReg == nil {
-		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig))
+		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
+			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage))
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -354,7 +361,7 @@ func (r *ReleaseReconciler) handleForceResync(
 		return ctrl.Result{}, err
 	}
 
-	return ctrl.Result{Requeue: true}, nil
+	return ctrl.Result{RequeueAfter: time.Second}, nil
 }
 
 // markUnmanagedComponents records the Unmanaged state for every component
@@ -503,7 +510,15 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 	for _, name := range order {
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
-		hash := r.appliedHash(name, spec, config, held)
+		hash, v06, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
+		if inputsErr != nil {
+			// The values cannot be told from the cluster now: nothing is
+			// applied, and the reconcile comes back soon.
+			log.Error(inputsErr, "reading what the component's values follow failed", "name", name)
+			stepsLeft = true
+			continue
+		}
+		adoptV06Hash(&currentStatus, hash, v06)
 
 		// A static pod whose manifest the operator did not write stays left
 		// alone until the component's spec changes.
@@ -580,6 +595,20 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			"target", spec.Version)
 
 		extraValues, valuesErr := r.componentValues(ctx, name, toApply, config, held)
+		var valuesWait hooks.Waiting
+		if goerrors.As(valuesErr, &valuesWait) {
+			// The hook waits on the cluster before the component can be
+			// applied (ceph-csi-drivers: a node's CPU level): come back soon.
+			log.Info("the component's values wait", "name", name, "reason", valuesWait.Reason)
+			stepsLeft = true
+			if currentStatus.State != k4allv1alpha1.ComponentStatePending {
+				currentStatus.State = k4allv1alpha1.ComponentStatePending
+				currentStatus.LastTransitionTime = metav1.Now()
+			}
+			currentStatus.Message = valuesErr.Error()
+			rm.Status.Components[name] = currentStatus
+			continue
+		}
 		if valuesErr != nil {
 			log.Error(valuesErr, "preparing component values failed", "name", name)
 			rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
@@ -603,6 +632,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		st, err := r.engine.ReconcileComponent(ctx, name, toApply, extraValues, opts...)
 		var dropped *engine.ValuesDropError
 		if goerrors.As(err, &dropped) {
+			nameSettings(dropped, r.hookReg.Get(name))
 			// Nothing was applied: the release runs as it was, until a
 			// person carries its values or accepts the drop.
 			log.Info("not taking over a helm release written by another manager", "name", name,
@@ -853,10 +883,35 @@ func refusedTakeover(prev k4allv1alpha1.ComponentStatus, name string, dropped *e
 		st.State = k4allv1alpha1.ComponentStateFailed
 		st.LastTransitionTime = metav1.Now()
 	}
-	st.Message = fmt.Sprintf("%s%s (to keep them, carry them in the ClusterConfig's componentOverrides.%s values; "+
-		"to drop them, annotate the ReleaseManifest with %s: %s=%d)",
-		valuesDropRefusedPrefix, dropped.Error(), name, AllowValuesDropAnnotation, name, dropped.Revision)
+	keep := fmt.Sprintf("carry them in the ClusterConfig's componentOverrides.%s values", name)
+	switch named := dropped.SettingsNamed(); {
+	case named > 0 && named == len(dropped.Paths):
+		keep = "set the ClusterConfig's fields named"
+	case named > 0:
+		keep = fmt.Sprintf("set the ClusterConfig's fields named, and carry the others in its "+
+			"componentOverrides.%s values", name)
+	}
+	st.Message = fmt.Sprintf("%s%s (to keep them, %s; to drop them, annotate the ReleaseManifest with %s: %s=%d)",
+		valuesDropRefusedPrefix, dropped.Error(), keep, AllowValuesDropAnnotation, name, dropped.Revision)
 	return st
+}
+
+// nameSettings fills dropped.Settings from hook, when it is a
+// hooks.ValuesSettings: the ClusterConfig field k4all sets each dropped
+// value from, if any.
+func nameSettings(dropped *engine.ValuesDropError, hook hooks.Hook) {
+	namer, ok := hook.(hooks.ValuesSettings)
+	if !ok {
+		return
+	}
+	for _, path := range dropped.Paths {
+		if field := namer.ValuesSetting(path); field != "" {
+			if dropped.Settings == nil {
+				dropped.Settings = map[string]string{}
+			}
+			dropped.Settings[path] = field
+		}
+	}
 }
 
 // valuesDropAllowed tells whether the AllowValuesDropAnnotation value has the
@@ -957,7 +1012,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			}
 			r.markSwept(name) // Remove did what a sweep would do
 		} else if hasPrev && prevStatus.State == k4allv1alpha1.ComponentStateRemoved {
-			r.sweepRemoved(ctx, name)
+			r.sweepRemoved(ctx, rm, name)
 		}
 		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStateRemoved,
@@ -971,13 +1026,35 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 // sweepRemoved runs the SweepRemoved of the hook of name, a component
 // already Removed, if it is a RemovedSweeper, once per operator start: what
 // an earlier operator's removal left (#45) goes after the operator upgrade.
-func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, name string) {
+// Each CRD it deletes gets an Event on rm (removedCRDDeletedReason).
+func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string) {
 	sweeper, ok := r.hookReg.Get(name).(hooks.RemovedSweeper)
 	if !ok || r.swept[name] {
 		return
 	}
 	r.markSwept(name)
-	sweeper.SweepRemoved(ctx)
+	for _, crd := range sweeper.SweepRemoved(ctx) {
+		r.event(rm, corev1.EventTypeNormal, removedCRDDeletedReason, removeComponentAction,
+			fmt.Sprintf("%s is Removed: its CRD %s is deleted, %s", name, crd.Name, crd.Reason))
+	}
+}
+
+const (
+	// removedCRDDeletedReason is the reason of the Event of a CRD a Removed
+	// component left, deleted by its sweep.
+	removedCRDDeletedReason = "RemovedCRDDeleted"
+	// removeComponentAction is the action of the Events about a component's
+	// removal.
+	removeComponentAction = "RemoveComponent"
+)
+
+// event records an Event on rm, its note cut to what the API server takes;
+// nothing without a Recorder.
+func (r *ReleaseReconciler) event(rm *k4allv1alpha1.ReleaseManifest, eventType, reason, action, note string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(rm, nil, eventType, reason, action, "%s", eventNote(note))
 }
 
 func (r *ReleaseReconciler) markSwept(name string) {
@@ -1177,7 +1254,14 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	config.Status.ActiveCNI = config.Spec.Networking.CNI.Type
 	config.Status.LastReconcileTime = metav1.Now()
 
+	previousNFS := config.Status.Features.NFS
 	config.Status.Features = k4allv1alpha1.FeaturesStatus{}
+	if nfs, err := hooks.ReadNFSStatus(ctx, r.Client, config.Spec, previousNFS); err != nil {
+		r.Log.Error(err, "cannot read the NFS classes: status.features.nfs kept as it was")
+		config.Status.Features.NFS = previousNFS
+	} else {
+		config.Status.Features.NFS = nfs
+	}
 	if config.Spec.Features.Virt.Enabled {
 		config.Status.Features.VirtReady = isComponentInstalled(rm, "kubevirt")
 	}
@@ -1206,7 +1290,18 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookReady)
 	}
+	if cond, ok := r.rookCSIImageCondition(ctx, config, rm); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookCSIImage)
+	}
+	if cond, ok := r.rookMonitoringCondition(ctx, config); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionRookMonitoring)
+	}
 	r.setKubeVirtSettings(ctx, config)
+	setUnknownRemediation(config)
 	if cond, ok := metadataServiceCondition(config, rm); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
@@ -1316,10 +1411,59 @@ func (r *ReleaseReconciler) getClusterConfig(ctx context.Context) (*k4allv1alpha
 
 // appliedHash identifies what a component is applied from: its spec, its
 // componentOverrides and, when it has a hook, the rest of the ClusterConfig
-// spec the hook reads, and the held features an OverrideMerger's values
-// follow. Hooks are not run here: some prepare the cluster.
+// spec the hook reads (hookedConfig), and the held features an
+// OverrideMerger's values follow. Hooks are not run here: some prepare the
+// cluster.
 func (r *ReleaseReconciler) appliedHash(
 	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+) string {
+	return r.hashInputs(name, spec, config, held, hookedConfig(config))
+}
+
+// hookedConfig is the ClusterConfig spec in a hooked component's
+// appliedHash: all of it but what no hook reads. The componentOverrides are
+// hashed per component; spec.upgrades says how the drains treat what they
+// find, and spec.nodes.rollout drives the node-settings rollout (paused,
+// approvals): a remediation mode, an approval or a paused rollout applies
+// no component again.
+func hookedConfig(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
+	config.ComponentOverrides = nil
+	config.Upgrades = nil
+	if config.Nodes != nil {
+		nodes := *config.Nodes
+		nodes.Rollout = nil
+		config.Nodes = &nodes
+	}
+	return config
+}
+
+// v06HookedConfig is the spec a hooked component's appliedHash covered up
+// to operator v0.6.x, which hashed spec.nodes.rollout too (and knew no
+// spec.upgrades); false when that is hookedConfig's (no rollout set), so
+// there is no older hash to read.
+func v06HookedConfig(config k4allv1alpha1.ClusterConfigSpec) (k4allv1alpha1.ClusterConfigSpec, bool) {
+	if config.Nodes == nil || config.Nodes.Rollout == nil {
+		return k4allv1alpha1.ClusterConfigSpec{}, false
+	}
+	config.ComponentOverrides = nil
+	config.Upgrades = nil
+	return config, true
+}
+
+// adoptV06Hash records hash for a component operator v0.6.x applied from
+// the same inputs (its appliedHash is v06, which hashed spec.nodes.rollout
+// too): the same apply, under the hash that leaves the rollout out, so the
+// upgrade from v0.6.x applies nothing again.
+func adoptV06Hash(st *k4allv1alpha1.ComponentStatus, hash, v06 string) {
+	if v06 != "" && st.AppliedHash == v06 {
+		st.AppliedHash = hash
+	}
+}
+
+// hashInputs is appliedHash with hookConfig as the hooked config.
+func (r *ReleaseReconciler) hashInputs(
+	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+	hookConfig k4allv1alpha1.ClusterConfigSpec,
 ) string {
 	inputs := struct {
 		Spec     k4allv1alpha1.ComponentSpec      `json:"spec"`
@@ -1337,8 +1481,6 @@ func (r *ReleaseReconciler) appliedHash(
 		inputs.Override = &override
 	}
 	if hook := r.hookReg.Get(name); hook != nil {
-		hookConfig := config
-		hookConfig.ComponentOverrides = nil
 		inputs.Config = &hookConfig
 		if rev, ok := hook.(hooks.ValuesRevisioner); ok {
 			inputs.HookRevision = rev.ValuesRevision()
@@ -1353,6 +1495,38 @@ func (r *ReleaseReconciler) appliedHash(
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// appliedHashWithInputs is appliedHash with, for a hook that is a
+// hooks.ClusterInputs, what its values follow in the cluster: a change there
+// applies the component again. v06 is the same hash as operator v0.6.x
+// computed it (v06HookedConfig), "" when it is hash: a component v0.6.x
+// applied from the same inputs adopts hash without being applied again. An
+// error: the inputs cannot be read now.
+func (r *ReleaseReconciler) appliedHashWithInputs(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	held hooks.HeldFeatures,
+) (hash, v06 string, err error) {
+	hash = r.appliedHash(name, spec, config, held)
+	if older, ok := v06HookedConfig(config); ok && r.hookReg.Get(name) != nil {
+		v06 = r.hashInputs(name, spec, config, held, older)
+	}
+	reader, ok := r.hookReg.Get(name).(hooks.ClusterInputs)
+	if !ok {
+		return hash, v06, nil
+	}
+	inputs, err := reader.ClusterInputs(ctx, spec, config)
+	if err != nil || inputs == "" {
+		return hash, v06, err
+	}
+	mix := func(h string) string {
+		if h == "" {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(h + "\n" + inputs))
+		return hex.EncodeToString(sum[:])
+	}
+	return mix(hash), mix(v06), nil
 }
 
 // componentValues returns the values the engine layers on top of the
@@ -1382,10 +1556,24 @@ func (r *ReleaseReconciler) componentValues(
 	return engine.ApplyOverride(values, override)
 }
 
+// nfsProbeAsked passes a ClusterConfig update that sets the nfs-probe
+// annotation, or gives it another value: the NFS hook starts the probes it
+// names at the reconcile.
+var nfsProbeAsked = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		asked, ok := e.ObjectNew.GetAnnotations()[k4allv1alpha1.NFSProbeAnnotation]
+		return ok && asked != e.ObjectOld.GetAnnotations()[k4allv1alpha1.NFSProbeAnnotation]
+	},
+}
+
 // SetupWithManager watches the ReleaseManifests and the ClusterConfig's
-// spec. Not its status: every reconcile writes it (lastReconcileTime), and a
-// reconcile that ran into the next second would start the next one at once,
-// trying a failed component again with no backoff.
+// spec, and its nfs-probe annotation. Not its status: every reconcile writes
+// it (lastReconcileTime), and a reconcile that ran into the next second
+// would start the next one at once, trying a failed component again with no
+// backoff.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&k4allv1alpha1.ReleaseManifest{}).
@@ -1403,7 +1591,57 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return requests
 			},
-		), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		), builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, nfsProbeAsked))).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
+			builder.WithPredicates(cephCSINodeChange)).
+		// The Cilium agents: the stale-agents wait ends as they restart
+		// (gpillon/k4all-operator#97), not at the next resync.
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
+			builder.WithPredicates(hooks.CiliumAgentChange)).
 		Named("release").
 		Complete(r)
+}
+
+// allReleaseManifests are the reconcile requests of every ReleaseManifest.
+func (r *ReleaseReconciler) allReleaseManifests(ctx context.Context, _ client.Object) []reconcile.Request {
+	list := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.List(ctx, list); err != nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(list.Items))
+	for _, rm := range list.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&rm)})
+	}
+	return requests
+}
+
+// cephCSINodeChange passes the Node events the cephcsi image rule follows
+// (gpillon/k4all#121): a node added or removed, its x86-64 level, its
+// architecture, its Ready condition turning. Not the status updates in
+// between, which come every few minutes per node.
+var cephCSINodeChange = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return true },
+	DeleteFunc:  func(event.DeleteEvent) bool { return true },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*corev1.Node)
+		after, okAfter := e.ObjectNew.(*corev1.Node)
+		if !okBefore || !okAfter {
+			return false
+		}
+		return before.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] != after.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] ||
+			before.Labels[corev1.LabelArchStable] != after.Labels[corev1.LabelArchStable] ||
+			readyTurn(before) != readyTurn(after)
+	},
+}
+
+// readyTurn is the status of the node's Ready condition and when it last
+// turned.
+func readyTurn(node *corev1.Node) string {
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return string(cond.Status) + " " + cond.LastTransitionTime.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
 }

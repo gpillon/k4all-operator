@@ -1,0 +1,9 @@
+# Cluster of the NFS e2e: two nodes, so a volume of an NFS class is shared
+# by pods on two nodes, and the probe runs its second pod on the other one.
+# The NFS server runs in the cluster (testdata/nfs-server.yaml) on the
+# runner's kernel nfsd: the runner loads the nfs and nfsd modules first.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker

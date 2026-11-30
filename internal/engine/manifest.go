@@ -299,7 +299,7 @@ const FieldManager = "k4all-operator"
 // apply server-side applies obj as the k4all-operator, taking over the fields
 // it sets from any other manager.
 func (m *ManifestApplier) apply(ctx context.Context, obj *unstructured.Unstructured) error {
-	return m.client.Patch(ctx, obj, client.Apply,
+	return m.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj),
 		client.FieldOwner(FieldManager),
 		client.ForceOwnership,
 	)

@@ -41,6 +41,18 @@ jobs:
             node-image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
             kind-config: test/e2e-upgrade/kind.yaml
             e2e-suite: ./test/e2e-upgrade/
+            label-filter: upgrade
+          # The same suite's readiness specs, on a cluster of their own: what
+          # holds each drain (a single-instance CloudNativePG cluster, a
+          # budget that never lets its pod go, a bare pod), approvals, a mode
+          # auto, the remediations applied and put back. On Kubernetes 1.36,
+          # the one of k4all v2.7.2, the first release with readiness.
+          - kubernetes: "1.36"
+            suite: upgrade-readiness
+            node-image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+            kind-config: test/e2e-upgrade/kind.yaml
+            e2e-suite: ./test/e2e-upgrade/
+            label-filter: readiness
           - kubernetes: "1.35"
             node-image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
             cluster-config: test/e2e/testdata/clusterconfig.yaml
@@ -59,6 +71,14 @@ jobs:
             node-image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
             cluster-config: test/e2e/testdata/clusterconfig-v2.6.yaml
             release-manifest: test/e2e/testdata/releasemanifest-v2.6.yaml
+          # NFS StorageClasses on two nodes, against an NFS server in the
+          # cluster (test/e2e-nfs): csi-driver-nfs and the snapshot
+          # controller of k4all v2.7.2, which runs Kubernetes 1.36.
+          - kubernetes: "1.36"
+            suite: nfs
+            node-image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+            kind-config: test/e2e-nfs/kind.yaml
+            e2e-suite: ./test/e2e-nfs/
           - kubernetes: "1.37"
             node-image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
             cluster-config: test/e2e/testdata/clusterconfig-v2.6-dedicated-ip.yaml
@@ -70,6 +90,7 @@ jobs:
       E2E_UPGRADE_TO: ${{ matrix.upgrade-to }}
       KIND_CONFIG: ${{ matrix.kind-config }}
       E2E_SUITE: ${{ matrix.e2e-suite || './test/e2e/' }}
+      E2E_LABEL_FILTER: ${{ matrix.label-filter }}
     steps:
       - name: Clone the code
         uses: actions/checkout@v4
@@ -143,6 +164,19 @@ jobs:
           sudo mv ./kind /usr/local/bin/kind
           kind version
 
+      # The NFS server of the nfs suite is the kernel's nfsd, in a pod: the
+      # runner's kernel needs its modules (and the client's).
+      - name: Load the NFS kernel modules
+        if: matrix.suite == 'nfs'
+        run: |
+          if ! sudo modprobe nfsd; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe nfsd
+          fi
+          sudo modprobe nfs
+          lsmod | grep -E '^nfs'
+
       # 'make setup-test-e2e' (called by test-e2e) skips creation when the
       # cluster already exists, so the pinned node image is used.
       - name: Create kind cluster
@@ -155,7 +189,7 @@ jobs:
         run: make build-installer IMG="${E2E_IMG}"
 
       - name: Running Test e2e
-        run: make test-e2e KIND_CLUSTER="${KIND_CLUSTER}" E2E_SUITE="${E2E_SUITE}"
+        run: make test-e2e KIND_CLUSTER="${KIND_CLUSTER}" E2E_SUITE="${E2E_SUITE}" E2E_LABEL_FILTER="${E2E_LABEL_FILTER}"
 
       # ── Diagnostics on failure ────────────────────────────────────────
       - name: Export kind logs

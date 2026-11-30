@@ -123,9 +123,15 @@ func FilterRemovedComponents(
 const (
 	FeatureVirt = "virt"
 	FeatureRook = "rook"
-	// FeatureSnapshots is on with virt or rook: the CSI snapshot controller
-	// serves both (KubeVirt and Hangar snapshot VM disks, ceph-rbd has a
-	// VolumeSnapshotClass). It has no ClusterConfig switch of its own.
+	// FeatureNFS is csi-driver-nfs and the NFS StorageClasses:
+	// features.nfs.enabled. An operator before v0.7.0 does not know it and
+	// installs nothing.
+	FeatureNFS = "nfs"
+	// FeatureSnapshots is on with virt, rook or nfs: the CSI snapshot
+	// controller serves them all (KubeVirt and Hangar snapshot VM disks,
+	// ceph-rbd and nfs have a VolumeSnapshotClass, and csi-driver-nfs's
+	// csi-snapshotter needs the API). It has no ClusterConfig switch of its
+	// own.
 	FeatureSnapshots = "snapshots"
 	// FeatureVirtMetadata is the metadata service of VMs: virt, plus
 	// features.virt.metadata.enabled. An operator before v0.6.0 does not
@@ -145,8 +151,10 @@ func FeatureEnabled(gate string, config k4allv1alpha1.ClusterConfigSpec) bool {
 		return config.Features.OVSCNI.Enabled
 	case FeatureRook:
 		return rookEnabled(config)
+	case FeatureNFS:
+		return nfsEnabled(config)
 	case FeatureSnapshots:
-		return config.Features.Virt.Enabled || rookEnabled(config)
+		return config.Features.Virt.Enabled || rookEnabled(config) || nfsEnabled(config)
 	case FeatureVirtMetadata:
 		md := config.Features.Virt.Metadata
 		return config.Features.Virt.Enabled && md != nil && md.Enabled
@@ -172,8 +180,18 @@ func rookEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 	return config.Features.Rook != nil && config.Features.Rook.Enabled
 }
 
-// hangarNodeAgent is the component of Hangar's privileged node agent.
-const hangarNodeAgent = "hangar-node-agent"
+// nfsEnabled says whether k4all runs csi-driver-nfs: features.nfs.enabled.
+// A cluster without the field (every cluster before k4all v2.7.2) runs none.
+func nfsEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
+	return config.Features.NFS != nil && config.Features.NFS.Enabled
+}
+
+// The components of Hangar's two bundles in hangar-system: its privileged
+// node agent and its guest bridge.
+const (
+	hangarNodeAgent   = "hangar-node-agent"
+	hangarGuestBridge = "hangar-guest-bridge"
+)
 
 // hangarNodeAgentWanted says whether the ClusterConfig keeps Hangar's node
 // agent: yes unless features.virt.hangar.nodeAgent is false. Absent is the
@@ -181,6 +199,14 @@ const hangarNodeAgent = "hangar-node-agent"
 func hangarNodeAgentWanted(config k4allv1alpha1.ClusterConfigSpec) bool {
 	hangar := config.Features.Virt.Hangar
 	return hangar == nil || hangar.NodeAgent == nil || *hangar.NodeAgent
+}
+
+// hangarGuestBridgeWanted says whether the ClusterConfig keeps Hangar's
+// guest bridge, as hangarNodeAgentWanted: yes unless
+// features.virt.hangar.guestBridge is false.
+func hangarGuestBridgeWanted(config k4allv1alpha1.ClusterConfigSpec) bool {
+	hangar := config.Features.Virt.Hangar
+	return hangar == nil || hangar.GuestBridge == nil || *hangar.GuestBridge
 }
 
 // CNI types accepted by ClusterConfig.spec.networking.cni.type.
@@ -212,8 +238,12 @@ func shouldInstall(name string, spec k4allv1alpha1.ComponentSpec, config k4allv1
 		}
 	}
 
-	// Hangar's node agent: with its feature gate (virt), unless left out.
+	// Hangar's node agent and guest bridge: with their feature gate (virt),
+	// unless left out.
 	if name == hangarNodeAgent && !hangarNodeAgentWanted(config) {
+		return false
+	}
+	if name == hangarGuestBridge && !hangarGuestBridgeWanted(config) {
 		return false
 	}
 

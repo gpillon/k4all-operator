@@ -16,7 +16,7 @@ func TestFilterActiveComponents_MetalLBForTraefikDedicatedIP(t *testing.T) {
 	config := k4allv1alpha1.ClusterConfigSpec{
 		Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "cilium"}},
 		Ingress: k4allv1alpha1.IngressConfig{
-			Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
+			Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
 		},
 	}
 

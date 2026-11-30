@@ -209,9 +209,9 @@ func TestCheckTakeover_AnUnreadableWriterIsAnError(t *testing.T) {
 func TestCreator_IsTheManagerThatOwnsTheType(t *testing.T) {
 	entries := []metav1.ManagedFieldsEntry{
 		{Manager: "manager", Operation: metav1.ManagedFieldsOperationUpdate,
-			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{"f:release":{}},"f:metadata":{"f:labels":{"f:status":{}}}}`)}},
+			FieldsV1: metav1.NewFieldsV1(`{"f:data":{"f:release":{}},"f:metadata":{"f:labels":{"f:status":{}}}}`)},
 		{Manager: helmCLI, Operation: metav1.ManagedFieldsOperationUpdate,
-			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{".":{}},"f:metadata":{"f:labels":{"f:name":{}}},"f:type":{}}`)}},
+			FieldsV1: metav1.NewFieldsV1(`{"f:data":{".":{}},"f:metadata":{"f:labels":{"f:name":{}}},"f:type":{}}`)},
 	}
 	if got := creator(entries); got != helmCLI {
 		t.Errorf("creator = %q, want Helm: it created the Secret, the operator only marked it", got)
@@ -228,5 +228,24 @@ func TestFieldManagerOf_IsTheUserAgentUpToItsFirstSlash(t *testing.T) {
 	want, _, _ := strings.Cut(rest.DefaultKubernetesUserAgent(), "/")
 	if got := fieldManagerOf(&rest.Config{}); got != want {
 		t.Errorf("fieldManagerOf without a user agent = %q, want client-go's default %q", got, want)
+	}
+}
+
+// A value k4all sets from a ClusterConfig field of its own is named with
+// that field: the admin keeps it by setting the field (k4all-operator#52).
+func TestValuesDropError_NamesTheClusterConfigFieldOfAValue(t *testing.T) {
+	err := &ValuesDropError{
+		Release: "cilium", Revision: 5, WrittenBy: "Helm",
+		Paths:    []string{"k8sClientRateLimit.qps", "l2announcements.enabled"},
+		Settings: map[string]string{"l2announcements.enabled": "networking.cni.cilium.l2announcements"},
+	}
+
+	want := "these of its values: k8sClientRateLimit.qps, " +
+		"l2announcements.enabled (the ClusterConfig's networking.cni.cilium.l2announcements)"
+	if !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("Error() = %q, want it to end with %q", err.Error(), want)
+	}
+	if got := err.SettingsNamed(); got != 1 {
+		t.Errorf("SettingsNamed() = %d, want 1", got)
 	}
 }

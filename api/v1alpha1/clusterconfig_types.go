@@ -19,9 +19,11 @@ package v1alpha1
 import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // ClusterConfigSpec defines the desired state of the k4all cluster
+// +kubebuilder:validation:XValidation:rule="!has(self.storage) || !has(self.storage.defaultClass) || size(self.storage.defaultClass) == 0 || self.storage.defaultClass in ['topolvm-provisioner', 'ceph-rbd'] || (has(self.features.nfs) && has(self.features.nfs.classes) && self.features.nfs.classes.exists(c, c.name == self.storage.defaultClass))",message="storage.defaultClass is topolvm-provisioner, ceph-rbd or the name of a features.nfs.classes entry"
 type ClusterConfigSpec struct {
 	// Networking configuration
 	Networking NetworkingConfig `json:"networking"`
@@ -50,6 +52,14 @@ type ClusterConfigSpec struct {
 	// goes, if it had none), and the kernel arguments k4all added are removed.
 	// +optional
 	Nodes *NodesConfig `json:"nodes,omitempty"`
+	// How the operator's drains (ClusterUpgrade, node-settings rollout) treat
+	// what the readiness check finds. Absent: the catalog defaults.
+	// +optional
+	Upgrades *UpgradesConfig `json:"upgrades,omitempty"`
+	// The cluster's storage settings: its default StorageClass. Absent:
+	// TopoLVM's topolvm-provisioner stays the default.
+	// +optional
+	Storage *StorageConfig `json:"storage,omitempty"` // a pointer: a Go client must not add storage: {}
 }
 
 // NodesConfig is the node settings k4all owns. Every field is optional and
@@ -121,7 +131,66 @@ type NodeRollout struct {
 	// false or absent: the rollout goes on, one node at a time.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
+	// Answers to the remediations the rollout's drains wait for. An approval
+	// for another settingsHash than status.nodes.settingsHash is ignored.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=256
+	Approvals []NodeRolloutApproval `json:"approvals,omitempty"`
 }
+
+// NodeRolloutApproval is a person's answer to one remediation of one object,
+// for one change of the node settings: apply it, or accept going on without
+// it. As a ClusterUpgrade's approval, bound to a settings hash, not a release.
+type NodeRolloutApproval struct {
+	// The remediation's id in the catalog, e.g. pdb-scale-up.
+	Remediation string `json:"remediation"`
+	// The object the remediation changes.
+	Target ObjectRef `json:"target"`
+	// Only for this node's drain. Empty: every node of the rollout.
+	// +optional
+	Node string `json:"node,omitempty"`
+	// Apply runs the remediation. Accept goes on without it: the disruption
+	// happens; for a finding that blocks, the node is cordoned and drained
+	// anyway. Left out: Apply.
+	// +optional
+	Decision ApprovalDecision `json:"decision,omitempty"`
+	// The status.nodes.settingsHash it was given for. An approval for another
+	// hash is ignored: approvals never carry over to the next change of
+	// spec.nodes.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{16}$`
+	SettingsHash string `json:"settingsHash"`
+}
+
+// EffectiveDecision is the approval's decision, Apply when it is left out.
+func (a NodeRolloutApproval) EffectiveDecision() ApprovalDecision {
+	return a.Decision.OrDefault()
+}
+
+// UpgradesConfig is how the operator's drains (upgrades, node settings) treat
+// what they find.
+type UpgradesConfig struct {
+	// Mode of each remediation of the catalog, by id. Left out: the catalog
+	// default. An id the catalog does not know, or auto on a remediation the
+	// catalog does not allow in auto, is ignored (read as the default) and
+	// named in the UnknownRemediation condition. In YAML, quote "off":
+	// unquoted, it reads as false.
+	// +optional
+	Remediations map[string]RemediationMode `json:"remediations,omitempty"`
+}
+
+// RemediationMode is how the drains use one remediation of the catalog.
+// auto: apply without asking (only remediations the catalog marks
+// autoAllowed); ask: apply once a person approves it for the object; off:
+// report only.
+// +kubebuilder:validation:Enum=auto;ask;off
+type RemediationMode string
+
+const (
+	RemediationModeAuto RemediationMode = "auto"
+	RemediationModeAsk  RemediationMode = "ask"
+	RemediationModeOff  RemediationMode = "off"
+)
 
 // IngressConfig defines the desired ingress controller settings.
 type IngressConfig struct {
@@ -242,6 +311,10 @@ type FeaturesConfig struct {
 	// OVS bridge creation via nmstate NNCP on every node
 	// +optional
 	OVSBridge OVSBridgeConfig `json:"ovsBridge,omitempty"`
+	// StorageClasses on external NFS servers, with csi-driver-nfs.
+	// Optional: absent or not enabled, k4all installs no NFS driver.
+	// +optional
+	NFS *NFSConfig `json:"nfs,omitempty"` // a pointer, as rook: a Go client must not add nfs: {}
 }
 
 type VirtConfig struct {
@@ -306,6 +379,12 @@ type HangarSettings struct {
 	// Absent: the release's default, which installs it with virt.
 	// +optional
 	NodeAgent *bool `json:"nodeAgent,omitempty"`
+	// Install Hangar's guest bridge (the aggregated API
+	// subresources.hangar.magesgate.com, one pod per node), needed by
+	// Hangar's Guest and Files tabs. Absent: the release's default, which
+	// installs it with virt. false uninstalls it.
+	// +optional
+	GuestBridge *bool `json:"guestBridge,omitempty"`
 }
 
 // Values of MetadataSettings.Scope.
@@ -366,6 +445,70 @@ const (
 	RookSmallClusterAllow = "Allow"
 )
 
+// RookCSI configures the Ceph CSI drivers k4all installs.
+type RookCSI struct {
+	// Which cephcsi build the drivers run. Auto: the build for CPUs below
+	// x86-64-v3 when any amd64 node needs it or cannot tell, else the
+	// standard one. Standard / OlderCPUs force one. Absent means Auto.
+	// +optional
+	// +kubebuilder:validation:Enum=Auto;Standard;OlderCPUs
+	ImageVariant string `json:"imageVariant,omitempty"`
+}
+
+// Values of RookCSI.ImageVariant.
+const (
+	// RookCSIImageAuto picks the build from the nodes' CPUs (the
+	// RookCSIImage condition says which and why). An empty imageVariant
+	// means this.
+	RookCSIImageAuto = "Auto"
+	// RookCSIImageStandard is upstream's standard cephcsi build, which needs
+	// x86-64-v3 on amd64.
+	RookCSIImageStandard = "Standard"
+	// RookCSIImageOlderCPUs is the build for CPUs below x86-64-v3 (upstream's
+	// -rocky9 tags), the same ceph-csi version.
+	RookCSIImageOlderCPUs = "OlderCPUs"
+)
+
+// NodeX86LevelAnnotation is the x86-64 microarchitecture level a node's
+// CPU supports ("v1" to "v4"), which k4all's host tool publishes on its
+// Node: on x86_64 nodes only, and removed when the host cannot tell. Nodes on
+// k4all releases before v2.7.2 never write it. A protocol constant shared
+// with the host (k4all ADR-0006).
+const NodeX86LevelAnnotation = "k4all.magesgate.com/x86-64-level"
+
+// RookMonitoring turns on the Ceph metrics for a Prometheus Operator the
+// cluster runs (k4all ships none).
+type RookMonitoring struct {
+	// Turn the metrics on: Rook's ServiceMonitors (the mgr's prometheus
+	// module, ceph-exporter) and k4all's Ceph alert rules (PrometheusRule
+	// rook-ceph/k4all-ceph-alerts). They need the Prometheus Operator's
+	// ServiceMonitor and PrometheusRule APIs: without them nothing is
+	// created, and the RookMonitoring condition says so. false or absent:
+	// off, and k4all removes what it had created.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// Labels of the ServiceMonitors and the PrometheusRule: what the
+	// cluster's Prometheus selects them by (e.g. release:
+	// kube-prometheus-stack). Absent: none.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=8
+	Labels map[string]string `json:"labels,omitempty"`
+}
+
+// RookFilesystem configures the CephFS filesystem k4all creates, a shared
+// (RWX) Filesystem StorageClass next to ceph-rbd.
+type RookFilesystem struct {
+	// Create the CephFS filesystem rook-ceph/cephfs, its StorageClass
+	// ceph-cephfs and VolumeSnapshotClass ceph-cephfs-snapshot, once, as
+	// the CephCluster: from then on they are their admins'. Absent: they
+	// come with a CephCluster k4all creates (k4all v2.7.2 and later), not on
+	// one created before. true: created now if missing. false: never
+	// created; k4all deletes none either. The CephFS CSI driver runs while
+	// the filesystem is wanted or a volume of it exists.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
 // RookConfig configures the optional Rook/Ceph storage. k4all creates the
 // CephCluster, its pool and StorageClass once; from then on they belong to
 // the Cairn console, and a change to storage here does not reach them.
@@ -374,25 +517,70 @@ type RookConfig struct {
 	// Rook while a CephCluster exists, and k4all never wipes disks.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+	// The Ceph metrics for the cluster's Prometheus. Absent: off.
+	// +optional
+	Monitoring *RookMonitoring `json:"monitoring,omitempty"`
+	// The CephFS filesystem and its RWX StorageClass. Absent: created with a
+	// CephCluster k4all creates.
+	// +optional
+	Filesystem *RookFilesystem `json:"filesystem,omitempty"`
 	// Which disks become OSDs, read once, when k4all creates the CephCluster.
 	// Absent: every blank device of every node (a device with a filesystem
-	// or an LVM signature, as the OS disk and TopoLVM's, is skipped).
+	// or an LVM signature, as the OS disk and TopoLVM's, is skipped). A
+	// logical volume becomes an OSD only when storage.nodes names it.
 	// +optional
 	Storage *RookStorage `json:"storage,omitempty"`
-	// What to do below 3 nodes: Refuse (nothing is created, the status says
-	// why) or Allow (one mon, pool size the node count, no redundancy).
-	// Empty means Refuse.
+	// What to do below 3 nodes, or below 3 named nodes with storage.nodes:
+	// Refuse (nothing is created, the status says why) or Allow (one mon
+	// below 3 nodes, one replica per node, no redundancy). Empty means
+	// Refuse.
 	// +optional
 	// +kubebuilder:validation:Enum=Refuse;Allow
 	SmallCluster string `json:"smallCluster,omitempty"`
+	// The Ceph CSI drivers k4all installs. Absent: the defaults (the cephcsi
+	// build chosen as imageVariant Auto does).
+	// +optional
+	CSI *RookCSI `json:"csi,omitempty"`
 }
 
-// RookStorage selects the disks of the CephCluster k4all creates.
+// RookStorage selects the disks of the CephCluster k4all creates: a device
+// filter on every node, or the devices of named nodes, not both.
+// +kubebuilder:validation:XValidation:rule="!(has(self.deviceFilter) && has(self.nodes))",message="deviceFilter and nodes are exclusive"
 type RookStorage struct {
 	// Regular expression on device names ("^sdb$", "^nvme[01]n1$"), as
-	// Rook's storage.deviceFilter. Absent: every blank device.
+	// Rook's storage.deviceFilter. Absent: every blank device. Rook never
+	// takes a logical volume this way: name it in nodes instead.
 	// +optional
 	DeviceFilter string `json:"deviceFilter,omitempty"`
+	// The nodes that get OSDs and their devices, as Rook's storage.nodes.
+	// Set: only these devices become OSDs (useAllNodes and useAllDevices
+	// false), one OSD per device, and vm-pool counts these nodes for its
+	// size, one replica per host. k4all creates the CephCluster once every
+	// named node is in the cluster with no taint that keeps Rook's pods away.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	Nodes []RookStorageNode `json:"nodes,omitempty"`
+}
+
+// RookStorageNode is a node and its devices that become OSDs.
+type RookStorageNode struct {
+	// The Node's name.
+	Name string `json:"name"`
+	// The node's devices that become OSDs, one OSD each.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	Devices []RookDevice `json:"devices"`
+}
+
+// RookDevice is a device that becomes an OSD. A logical volume must be thick
+// (not in a thin pool, as TopoLVM's are) and carry no signature: Rook's OSD
+// prepare job refuses one that does.
+type RookDevice struct {
+	// A device path: /dev/<vg>/<lv>, /dev/disk/by-id/<id> or /dev/<name>.
+	// +kubebuilder:validation:Pattern=`^/dev/[A-Za-z0-9._/:+-]+$`
+	Name string `json:"name"`
 }
 
 type ArgoCDConfig struct {
@@ -479,6 +667,58 @@ const (
 	// ConditionMetadataService reports the metadata service of
 	// spec.features.virt.metadata.
 	ConditionMetadataService = "MetadataService"
+	// ConditionRookCSIImage reports the cephcsi build the Ceph CSI drivers
+	// run (spec.features.rook.csi.imageVariant), and why: True, or False
+	// when it does not fit a node (a forced Standard build on a node below
+	// x86-64-v3).
+	ConditionRookCSIImage = "RookCSIImage"
+	// ConditionRookMonitoring reports spec.features.rook.monitoring: True
+	// (Enabled) while k4all runs the metrics, False when off (Disabled) or
+	// without a Prometheus Operator (PrometheusOperatorMissing).
+	ConditionRookMonitoring = "RookMonitoring"
+	// ConditionUnknownRemediation is True while an entry of
+	// spec.upgrades.remediations is ignored, with reason UnknownId or
+	// AutoNotAllowed; the message names the ignored entries.
+	ConditionUnknownRemediation = "UnknownRemediation"
+)
+
+// Reasons of the RookCSIImage condition.
+const (
+	// The standard build: every amd64 node runs x86-64-v3 or later (it says
+	// so, or the standard build ran on it), or there is no amd64 node.
+	ReasonCephCSIStandardImage = "StandardImage"
+	// The build for older CPUs: an amd64 node reports a level below
+	// x86-64-v3.
+	ReasonCephCSIOlderCPUNode = "OlderCPUNode"
+	// The build for older CPUs: an amd64 node reports no level (a release
+	// before v2.7.2, or a node k4all did not install), and the standard
+	// build has not run on it.
+	ReasonCephCSINodeLevelUnknown = "NodeLevelUnknown"
+	// The build the drivers run now is kept: a node turned Ready less than 5
+	// minutes ago and has not reported its level yet, or every node runs
+	// x86-64-v3 for less than 10 minutes. Without drivers yet, their install
+	// waits.
+	ReasonCephCSINodeLevelPending = "NodeLevelPending"
+	// The build spec.features.rook.csi.imageVariant forces.
+	ReasonCephCSIOverride = "Override"
+	// A componentOverride sets the cephcsi image (rook-ceph's csi.cephcsi, an
+	// imageSet of ceph-csi-drivers): k4all sets none.
+	ReasonCephCSIComponentOverride = "ComponentOverride"
+)
+
+// Reasons of the RookMonitoring condition.
+const (
+	ReasonRookMonitoringEnabled     = "Enabled"
+	ReasonRookMonitoringDisabled    = "Disabled"
+	ReasonPrometheusOperatorMissing = "PrometheusOperatorMissing"
+)
+
+// Reasons of the UnknownRemediation condition.
+const (
+	// An id the catalog does not know.
+	ReasonUnknownRemediationID = "UnknownId"
+	// auto on a remediation the catalog does not mark autoAllowed.
+	ReasonAutoNotAllowed = "AutoNotAllowed"
 )
 
 // Values of NodeRolloutStatus.Phase.
@@ -508,6 +748,11 @@ type NodesStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	PerNode []NodeSettingsStatus `json:"perNode,omitempty"`
+	// What the rollout changed on other objects for a drain and must put
+	// back. A view: the durable copy is on each target (annotation
+	// k4all.magesgate.com/remediations).
+	// +optional
+	Remediations []RemediationRecordStatus `json:"remediations,omitempty"`
 }
 
 // NodeRolloutStatus is where the rollout of the node settings is.
@@ -537,6 +782,10 @@ type NodeSettingsStatus struct {
 	// What the node does or waits for, or why it refuses the settings.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// What holds this node's drain now: findings that block, or that wait
+	// for an answer.
+	// +optional
+	Blockers []Finding `json:"blockers,omitempty"`
 }
 
 // FeaturesStatus reports the observed state of each feature toggle.
@@ -549,6 +798,9 @@ type FeaturesStatus struct {
 	OVSCNIReady bool `json:"ovsCniReady,omitempty"`
 	// +optional
 	OVSBridgeReady bool `json:"ovsBridgeReady,omitempty"`
+	// The NFS classes of spec.features.nfs. Absent without NFS.
+	// +optional
+	NFS *NFSStatus `json:"nfs,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -579,5 +831,8 @@ type ClusterConfigList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&ClusterConfig{}, &ClusterConfigList{})
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(GroupVersion, &ClusterConfig{}, &ClusterConfigList{})
+		return nil
+	})
 }

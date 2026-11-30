@@ -23,6 +23,13 @@ linters:
     - unparam
     - unused
   settings:
+    goconst:
+      # goconst v1.9 (golangci-lint v2.12) also counts the strings of
+      # composite literals: the keys and values of the unstructured objects
+      # the hooks build. Left out, it finds what it found before.
+      exclude-types:
+        - Call
+        - CompositeLit
     revive:
       rules:
         - name: comment-spacings

@@ -3,7 +3,7 @@
 # twice: as the init container that installs the 169.254.169.254 redirect
 # (root, NET_ADMIN only) and as the server (uid 107, no capabilities,
 # read-only root). Tagged as the operator; built by build-operator.yml.
-FROM golang:1.24 AS builder
+FROM golang:1.26 AS builder
 LABEL org.opencontainers.image.source="https://github.com/gpillon/k4all-operator"
 ARG TARGETOS
 ARG TARGETARCH

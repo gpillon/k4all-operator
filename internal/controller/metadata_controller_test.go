@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -15,7 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,14 +39,14 @@ func ctrlConfigSkipNameValidation() config.Controller {
 // mdEnv is the shared envtest with KubeVirt's VirtualMachine kind, a fresh
 // namespace (labels: its PodSecurity) and a MetadataReconciler with the
 // settings given, reading as the operator does (no Secret cache).
-func mdEnv(t *testing.T, nsLabels map[string]string, md *k4allv1alpha1.MetadataSettings) (client.Client, *MetadataReconciler, string, *record.FakeRecorder) {
+func mdEnv(t *testing.T, nsLabels map[string]string, md *k4allv1alpha1.MetadataSettings) (client.Client, *MetadataReconciler, string, *events.FakeRecorder) {
 	t.Helper()
 	virtWorkloadAPIs(t)
 	c := envtestClient(t)
 	mdNamespaceSeq++
 	ns := fmt.Sprintf("md-%d-%d", time.Now().UnixNano()%100000, mdNamespaceSeq)
 	createAll(t, c, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: nsLabels}})
-	rec := record.NewFakeRecorder(100)
+	rec := events.NewFakeRecorder(100)
 	r := &MetadataReconciler{
 		Client: c, Reader: c, APIReader: c, Recorder: rec, Log: logr.Discard(),
 		Settings: func(context.Context) (hooks.MetadataSettings, error) {
@@ -113,7 +114,7 @@ func mdSecret(t *testing.T, c client.Client, ns, vm string) *corev1.Secret {
 	return s
 }
 
-func events(rec *record.FakeRecorder) []string {
+func recorded(rec *events.FakeRecorder) []string {
 	var out []string
 	for {
 		select {
@@ -320,13 +321,13 @@ func TestMetadataSecret_AMissingUserDataSecretIsSaid(t *testing.T) {
 	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Minute {
 		t.Fatalf("requeue %v", res.RequeueAfter)
 	}
-	ev := events(rec)
+	ev := recorded(rec)
 	if len(ev) != 1 || !strings.HasPrefix(ev[0], "Warning MetadataIncomplete") || !strings.Contains(ev[0], "web-ud") {
 		t.Fatalf("events %v", ev)
 	}
 	// the same again: no second Event
 	reconcileVM(t, r, ns, "web")
-	if ev := events(rec); len(ev) != 0 {
+	if ev := recorded(rec); len(ev) != 0 {
 		t.Fatalf("events again %v", ev)
 	}
 
@@ -387,7 +388,7 @@ func TestMetadataSecret_ABaselineNamespaceGetsAnEventInstead(t *testing.T) {
 		if mdSecret(t, c, ns, "web") != nil {
 			t.Fatalf("%s: a Secret", level)
 		}
-		ev := events(rec)
+		ev := recorded(rec)
 		if len(ev) != 1 || !strings.HasPrefix(ev[0], "Warning MetadataNotServed") || !strings.Contains(ev[0], level) ||
 			!strings.Contains(ev[0], "cloud-init disk") {
 			t.Fatalf("%s: events %v", level, ev)
@@ -406,7 +407,7 @@ func TestMetadataSecret_LeavesAnotherSecretOfTheName(t *testing.T) {
 	if string(s.Data["mine"]) != "x" || len(s.Data) != 1 {
 		t.Fatalf("the user's Secret was written: %v", s.Data)
 	}
-	if ev := events(rec); len(ev) != 1 || !strings.Contains(ev[0], "not k4all's") {
+	if ev := recorded(rec); len(ev) != 1 || !strings.Contains(ev[0], "not k4all's") {
 		t.Fatalf("events %v", ev)
 	}
 	// out of scope: still not deleted
@@ -442,7 +443,7 @@ func TestMetadataController_StartsWatchingWhenKubeVirtArrives(t *testing.T) {
 	}
 	r := &MetadataReconciler{
 		Client: mgr.GetClient(), Reader: mgr.GetCache(), APIReader: mgr.GetAPIReader(),
-		Recorder: record.NewFakeRecorder(100), Log: logr.Discard(), APIPollInterval: 200 * time.Millisecond,
+		Recorder: events.NewFakeRecorder(100), Log: logr.Discard(), APIPollInterval: 200 * time.Millisecond,
 		Settings: func(context.Context) (hooks.MetadataSettings, error) {
 			var spec k4allv1alpha1.ClusterConfigSpec
 			spec.Features.Virt.Enabled = true
@@ -510,7 +511,7 @@ func TestMetadataSecret_AUsersAssetTagIsSaid(t *testing.T) {
 	for _, vm := range []string{"acme", "nova", "none", "acme"} {
 		reconcileVM(t, r, ns, vm)
 	}
-	ev := events(rec)
+	ev := recorded(rec)
 	if len(ev) != 1 || !strings.HasPrefix(ev[0], "Warning MetadataChassisAsset") || !strings.Contains(ev[0], `"ACME-42"`) ||
 		!strings.Contains(ev[0], metadata.ChassisAsset) {
 		t.Fatalf("events %v", ev)
@@ -536,11 +537,11 @@ func TestMetadataSecret_AUsersAssetTagIsSaid(t *testing.T) {
 		reconcileVM(t, r, ns, "acme")
 	}
 	setAsset("")
-	if ev := events(rec); len(ev) != 0 {
+	if ev := recorded(rec); len(ev) != 0 {
 		t.Fatalf("events without the tag: %v", ev)
 	}
 	setAsset("Other")
-	if ev := events(rec); len(ev) != 1 || !strings.Contains(ev[0], `"Other"`) {
+	if ev := recorded(rec); len(ev) != 1 || !strings.Contains(ev[0], `"Other"`) {
 		t.Fatalf("events %v", ev)
 	}
 }
@@ -554,7 +555,7 @@ func TestMetadataSecret_EachWarningOnce(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		reconcileVM(t, r, ns, "web")
 	}
-	ev := strings.Join(events(rec), "\n")
+	ev := strings.Join(recorded(rec), "\n")
 	if strings.Count(ev, "Warning MetadataChassisAsset") != 1 || strings.Count(ev, "Warning MetadataIncomplete") != 1 {
 		t.Fatalf("events:\n%s", ev)
 	}
@@ -600,7 +601,7 @@ func TestMetadataSecret_KeptWhileTheComponentStaysForTheVirtGroup(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	r := &MetadataReconciler{Client: c, Reader: c, APIReader: c, Recorder: record.NewFakeRecorder(100), Log: logr.Discard()}
+	r := &MetadataReconciler{Client: c, Reader: c, APIReader: c, Recorder: events.NewFakeRecorder(100), Log: logr.Discard()}
 	createAll(t, c, testVM(ns, "web", optIn(), map[string]any{}))
 
 	metadataState(k4allv1alpha1.ComponentStateInstalled, "uninstall queued: waiting for hangar to be uninstalled first")
@@ -625,5 +626,32 @@ func TestMetadataSecret_KeptWhileTheComponentStaysForTheVirtGroup(t *testing.T) 
 	reconcileVM(t, r, ns, "web")
 	if mdSecret(t, c, ns, "web") != nil {
 		t.Fatal("metadata turned off, k4all-metadata still Installed: the Secret stays")
+	}
+}
+
+// The Events go through events.k8s.io/v1, whose API server refuses a note
+// over 1024 bytes: a longer message is cut, on a rune boundary; a % in it
+// is said as it is.
+func TestMetadataWarn_EventNotes(t *testing.T) {
+	rec := events.NewFakeRecorder(10)
+	r := &MetadataReconciler{Recorder: rec, Log: logr.Discard()}
+	vm := testVM("demo", "web", optIn(), map[string]any{})
+	vm.SetUID("uid-web")
+	long := strings.Repeat("é", eventNoteLimit)
+	r.warn(vm, map[string]string{"MetadataIncomplete": "100% of it: " + long})
+
+	ev := recorded(rec)
+	if len(ev) != 1 {
+		t.Fatalf("events %q, want one", ev)
+	}
+	note, ok := strings.CutPrefix(ev[0], "Warning MetadataIncomplete ")
+	if !ok || !strings.HasPrefix(note, "100% of it: é") || !strings.HasSuffix(note, "...") {
+		t.Fatalf("event %q, want the message cut with ...", ev[0])
+	}
+	if len(note) > eventNoteLimit || !utf8.ValidString(note) {
+		t.Fatalf("note of %d bytes (valid UTF-8: %v), want at most %d", len(note), utf8.ValidString(note), eventNoteLimit)
+	}
+	if short := "the metadata service serves this VM without what is missing"; eventNote(short) != short {
+		t.Fatalf("a short note is changed: %q", eventNote(short))
 	}
 }

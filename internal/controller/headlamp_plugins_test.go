@@ -106,7 +106,7 @@ func names(t *testing.T, values map[string]interface{}, list string) []string {
 		key = "mountPath"
 	}
 	entries, _ := values[list].([]interface{})
-	out := []string{}
+	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, fmt.Sprint(e.(map[string]interface{})[key]))
 	}

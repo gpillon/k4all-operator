@@ -3,11 +3,13 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -18,6 +20,14 @@ type CiliumHook struct {
 	BaseHook
 	client client.Client
 	log    logr.Logger
+	// recorder writes the Event of a cilium-config change; none when nil.
+	recorder events.EventRecorder
+	// preApply is the hash of cilium-config's data before the apply under
+	// way (PreInstall), "" when unknown: the first apply of an operator
+	// that never annotated it can still tell a change.
+	preApply string
+	// now is the clock; time.Now when nil (tests set it).
+	now func() time.Time
 }
 
 func NewCiliumHook(c client.Client, log logr.Logger) *CiliumHook {
@@ -29,16 +39,17 @@ func NewCiliumHook(c client.Client, log logr.Logger) *CiliumHook {
 // cni.exclusive off with Multus, devices ovs-bridge with
 // forceDeviceDetection with the OVS bridge. 3: ipam, the pool the cluster
 // runs (the chart default 10.0.0.0/8 before), spec.cluster.podNetwork on a
-// new cluster.
-const ciliumValuesRevision = "3"
+// new cluster. 4: k8sServiceHost/k8sServicePort with kubeProxyReplacement,
+// also next to kube-proxy (gpillon/k4all-operator#91).
+const ciliumValuesRevision = "4"
 
 // ValuesRevision implements ValuesRevisioner.
 func (h *CiliumHook) ValuesRevision() string { return ciliumValuesRevision }
 
 // PreInstall renders BuildCiliumValues, the IPAM: the pool Cilium runs, or
-// spec.cluster.podNetwork on a new cluster (ReadCiliumIPAM), and, on a
-// cluster without kube-proxy, the API server's endpoint
-// (ciliumAPIServerValues).
+// spec.cluster.podNetwork on a new cluster (ReadCiliumIPAM), and, with
+// kube-proxy replacement or on a cluster without kube-proxy, the API
+// server's endpoint (ciliumAPIServerValues).
 func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
 	ipam, err := ReadCiliumIPAM(ctx, h.client, spec.Namespace, config)
 	if err != nil {
@@ -46,11 +57,15 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 	}
 	extra := BuildCiliumValues(config)
 	extra["ipam"] = ipam.helmValues()
-	if err := ciliumAPIServerValues(ctx, h.client, name, config, extra); err != nil {
+	if err := ciliumAPIServerValues(ctx, h.client, h.log, name, config, extra); err != nil {
 		return nil, err
 	}
 	for k, v := range extra {
 		values[k] = v
+	}
+	h.preApply = ""
+	if cm, err := h.ciliumConfig(ctx, spec); err == nil && cm != nil {
+		h.preApply = configHash(cm.Data)
 	}
 	return values, nil
 }
@@ -99,7 +114,7 @@ const ovsBridgeDevice = "ovs-bridge"
 func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interface{} {
 	cilium := config.Networking.CNI.Cilium
 	values := map[string]interface{}{
-		"kubeProxyReplacement": true,
+		ciliumKPRValue: true,
 		"externalIPs": map[string]interface{}{
 			"enabled": true,
 		},

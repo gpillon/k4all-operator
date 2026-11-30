@@ -9,6 +9,9 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/readiness"
+	"github.com/gpillon/k4all-operator/internal/remediation"
+	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -109,6 +112,9 @@ type Action struct {
 	Pods          []string // Evict, EvictSelf
 	KubeletConfig string   // WriteConfig: the new data.kubelet, "" to keep it
 	Record        *Record  // WriteConfig
+	// ApplyRemediation and RestoreRemediation only: the record, as the
+	// status has it after this Decide.
+	Remediation *k4allv1alpha1.RemediationRecordStatus
 }
 
 // Input is the state Decide works from.
@@ -125,12 +131,24 @@ type Input struct {
 	Pods map[string][]drain.Pod
 	// UnhealthyPDBs are the budgets short of healthy pods, sorted.
 	UnhealthyPDBs []drain.PDB
-	// Blockers holds, by node, the pods its drain could never evict.
-	Blockers map[string][]drain.Blocker
-	// BarePods holds, by node, the pods its drain would move that declare
-	// no controller (namespace/name, sorted): a drain would delete them for
-	// good (k4all#99). Read only while no node is in its step.
-	BarePods map[string][]string
+	// Readiness is this reconcile's readiness check, nil when none ran.
+	// Before the step of the next node that drains (PlanReadiness.Next) it
+	// is that node's live check, with dry-run evictions: what it finds that
+	// blocks holds the node, not cordoned (every Blocks kind: the budgets
+	// that never allow a disruption of k4all#87 and the pods that declare
+	// no controller of k4all#99 among them).
+	Readiness *readiness.Result
+	// Catalog is the remediation catalog of the readiness rules; nil when
+	// they do not load: nothing is applied, records are still put back.
+	Catalog *readiness.RuleSet
+	// Records are the rollout's remediation records (hop nodes-<settings
+	// hash>), rebuilt from their targets and the previous status
+	// (remediation.Rebuild), with what their conditions say now.
+	Records []remediation.Observed
+	// Previous is the last status.nodes written, nil when none: the
+	// blockers of the node in its step (refused evictions, with options),
+	// whose answer is applied while it drains.
+	Previous *k4allv1alpha1.NodesStatus
 	// Drain is ClusterUpgrade k4all's spec.drain.
 	Drain drain.Settings
 	// UpgradeBusy says what of a ClusterUpgrade keeps a step from starting;
@@ -168,14 +186,20 @@ type decision struct {
 	status  k4allv1alpha1.NodesStatus
 	actions []Action
 	reason  string
+	// rm is the ledger of the rollout's remediations, recordActions its
+	// actions: they run before the node actions.
+	rm            *ledger.Ledger
+	recordActions []Action
 }
 
 // Decide returns the rollout status, the NodeSettingsRollout condition and
 // the actions to run now. It moves at most one node: the one in its step,
-// or else the next one that lacks the settings.
+// or else the next one that lacks the settings. Before the step of a node
+// that drains, its live check holds it, or the remediations answered for
+// it are applied; after the step they are put back.
 func Decide(in Input) Result {
 	desired := FromSpec(in.Spec)
-	if desired.Empty() && in.Record == nil && !anyAnnotated(in.Nodes) {
+	if desired.Empty() && in.Record == nil && !anyAnnotated(in.Nodes) && len(in.Records) == 0 {
 		return Result{}
 	}
 	d := &decision{in: in, desired: desired, hash: desired.Hash(), known: in.Record.known()}
@@ -188,7 +212,9 @@ func Decide(in Input) Result {
 	d.nodes = ordered(in.Nodes, self)
 	d.status.SettingsHash = d.hash
 	d.observe()
+	d.rm = d.newLedger()
 	d.run()
+	d.finishRecords()
 	return d.result()
 }
 
@@ -325,7 +351,7 @@ func (d *decision) run() {
 		return
 	}
 	if d.in.UpgradeBusy != "" {
-		d.block("UpgradeInProgress", "waits for the ClusterUpgrade: "+d.in.UpgradeBusy)
+		d.block(ReasonUpgradeInProgress, "waits for the ClusterUpgrade: "+d.in.UpgradeBusy)
 		return
 	}
 	if d.in.Spec != nil && d.in.Spec.Rollout != nil && d.in.Spec.Rollout.Paused {
@@ -343,6 +369,12 @@ func (d *decision) run() {
 		d.rolling(wait)
 		return
 	}
+	// A node done with its step gets the changes made for its drain back
+	// before the next one starts; a restore that failed holds them all.
+	if wait := d.rm.Gate(); wait != "" {
+		d.setPhase(k4allv1alpha1.NodeRolloutRolling, ReasonRestoring, wait)
+		return
+	}
 	d.startStep(pending[0], write)
 }
 
@@ -351,12 +383,8 @@ func (d *decision) startStep(i int, write *Action) {
 	n, ps := d.nodes[i], &d.status.PerNode[i]
 	class := d.classOf(n)
 	single := len(d.nodes) == 1
-	if class.Drains() && !single {
-		if why := drain.BlockedMessage(d.in.Blockers[n.Name], d.in.BarePods[n.Name]); why != "" {
-			ps.Message = why
-			d.block("DrainBlocked", n.Name+" "+ps.Message)
-			return
-		}
+	if class.Drains() && !single && d.hold(i) {
+		return
 	}
 	if write != nil {
 		d.actions = append(d.actions, *write)
@@ -409,12 +437,21 @@ func (d *decision) moveStep(i int, step Step) {
 		// Else the new settings do not fit: the drain goes on for the old ones.
 	}
 	single := len(d.nodes) == 1
-	p := drain.Drain(d.in.Pods[n.Name], step.Started, d.in.Now, d.in.Drain, single)
+	// An answer given while the node drains applies at once, and the pods
+	// that declare no controller an Accept lets go are evicted.
+	failed := d.rm.AnswerWhileDraining(d.previousBlockers(n.Name), n.Name)
+	p := drain.Drain(d.rm.AcceptedBarePods(d.in.Pods[n.Name], n.Name), step.Started, d.in.Now, d.in.Drain, single)
+	if p.Outcome != drain.Drained {
+		ps.Blockers = failed
+	}
 	switch p.Outcome {
 	case drain.Evicting:
 		d.actions = append(d.actions, Action{Kind: Evict, Node: n.Name, Pods: p.Evict})
 		ps.Phase, ps.Message = PhaseDraining, p.Message
-		d.rolling(n.Name + ": draining, " + p.Message)
+		if len(failed) > 0 {
+			ps.Message = ledger.Cut(p.Message + "; " + failed[0].Message + " (" + failedWaysOut + ")")
+		}
+		d.rolling(n.Name + ": draining, " + ps.Message)
 		return
 	case drain.TimedOut:
 		var evict []string
@@ -601,5 +638,5 @@ func (d *decision) result() Result {
 	if status.Rollout.Phase == k4allv1alpha1.NodeRolloutIdle {
 		c.Status = metav1.ConditionTrue
 	}
-	return Result{Status: &status, Condition: &c, Actions: d.actions}
+	return Result{Status: &status, Condition: &c, Actions: append(d.recordActions, d.actions...)}
 }

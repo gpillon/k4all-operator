@@ -179,26 +179,71 @@ func TestFeatureEnabled_RookFollowsTheClusterConfig(t *testing.T) {
 	}
 }
 
-// The CSI snapshot controller serves both features (D13): KubeVirt and
-// Hangar snapshot VM disks, and ceph-rbd has a VolumeSnapshotClass. It is on
-// with either, off with neither.
-func TestFeatureEnabled_SnapshotsWithVirtOrRook(t *testing.T) {
+// NFS is on only with features.nfs.enabled: a cluster without the nfs field
+// (every cluster before v2.7.2), or with it off, runs no csi-driver-nfs,
+// whatever its classes say. The group is csi-driver-nfs alone: the shared
+// snapshot controller follows its own gate.
+func TestFeatureEnabled_NFSFollowsTheClusterConfig(t *testing.T) {
+	everythingElse := k4allv1alpha1.FeaturesConfig{
+		Virt:   k4allv1alpha1.VirtConfig{Enabled: true},
+		ArgoCD: k4allv1alpha1.ArgoCDConfig{Enabled: true},
+		Rook:   &k4allv1alpha1.RookConfig{Enabled: true},
+	}
+	components := map[string]k4allv1alpha1.ComponentSpec{
+		"csi-driver-nfs": {Type: k4allv1alpha1.ComponentTypeHelm, Version: "4.13.6", FeatureGate: FeatureNFS},
+	}
+	classes := []k4allv1alpha1.NFSClass{{Name: "nas", Server: "nas.example.lan", Share: "/k8s"}}
+	for _, tc := range []struct {
+		name string
+		nfs  *k4allv1alpha1.NFSConfig
+		want bool
+	}{
+		{"no nfs field", nil, false},
+		{"nfs: {}", &k4allv1alpha1.NFSConfig{}, false},
+		{"classes, enabled false", &k4allv1alpha1.NFSConfig{Classes: classes}, false},
+		{"enabled true", &k4allv1alpha1.NFSConfig{Enabled: true}, true},
+		{"enabled true, classes", &k4allv1alpha1.NFSConfig{Enabled: true, Classes: classes}, true},
+	} {
+		features := everythingElse
+		features.NFS = tc.nfs
+		config := k4allv1alpha1.ClusterConfigSpec{Features: features}
+		if got := FeatureEnabled(FeatureNFS, config); got != tc.want {
+			t.Errorf("%s: nfs on %v, want %v", tc.name, got, tc.want)
+		}
+		if _, got := FilterActiveComponents(components, config)["csi-driver-nfs"]; got != tc.want {
+			t.Errorf("%s: csi-driver-nfs active %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The CSI snapshot controller serves the three features (D13, D18): KubeVirt
+// and Hangar snapshot VM disks, ceph-rbd and nfs have a VolumeSnapshotClass,
+// and csi-driver-nfs's csi-snapshotter needs the API. It is on with any of
+// them, off with none.
+func TestFeatureEnabled_SnapshotsWithVirtRookOrNFS(t *testing.T) {
 	rookOn := &k4allv1alpha1.RookConfig{Enabled: true}
+	nfsOn := &k4allv1alpha1.NFSConfig{Enabled: true}
 	for _, tc := range []struct {
 		name string
 		virt bool
 		rook *k4allv1alpha1.RookConfig
+		nfs  *k4allv1alpha1.NFSConfig
 		want bool
 	}{
-		{"neither", false, nil, false},
-		{"rook field off", false, &k4allv1alpha1.RookConfig{}, false},
-		{"virt", true, nil, true},
-		{"rook", false, rookOn, true},
-		{"both", true, rookOn, true},
+		{"none", false, nil, nil, false},
+		{"rook field off", false, &k4allv1alpha1.RookConfig{}, nil, false},
+		{"nfs field off, with classes", false, nil,
+			&k4allv1alpha1.NFSConfig{Classes: []k4allv1alpha1.NFSClass{{Name: "nas"}}}, false},
+		{"virt", true, nil, nil, true},
+		{"rook", false, rookOn, nil, true},
+		{"nfs", false, nil, nfsOn, true},
+		{"virt and rook", true, rookOn, nil, true},
+		{"all three", true, rookOn, nfsOn, true},
 	} {
 		config := k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{
 			Virt: k4allv1alpha1.VirtConfig{Enabled: tc.virt},
 			Rook: tc.rook,
+			NFS:  tc.nfs,
 		}}
 		if got := FeatureEnabled(FeatureSnapshots, config); got != tc.want {
 			t.Errorf("%s: snapshots on %v, want %v", tc.name, got, tc.want)
@@ -236,6 +281,43 @@ func TestFilterActiveComponents_HangarNodeAgent(t *testing.T) {
 		}
 		if _, got := active["hangar"]; got != tc.virt {
 			t.Errorf("%s: hangar active %v, want %v (with virt)", tc.name, got, tc.virt)
+		}
+	}
+}
+
+// Hangar's guest bridge, as its node agent: with virt unless the
+// ClusterConfig says guestBridge: false (absent: installed), and each switch
+// leaves the other component alone.
+func TestFilterActiveComponents_HangarGuestBridge(t *testing.T) {
+	components := map[string]k4allv1alpha1.ComponentSpec{
+		"hangar-node-agent":   {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.2.0", FeatureGate: FeatureVirt},
+		"hangar-guest-bridge": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.2.0", FeatureGate: FeatureVirt},
+	}
+	yes, no := true, false
+	for _, tc := range []struct {
+		name              string
+		virt              bool
+		hangar            *k4allv1alpha1.HangarSettings
+		bridge, nodeAgent bool
+	}{
+		{"virt off", false, nil, false, false},
+		{"virt off, guestBridge true", false, &k4allv1alpha1.HangarSettings{GuestBridge: &yes}, false, false},
+		{"virt, no hangar field", true, nil, true, true},
+		{"virt, hangar: {}", true, &k4allv1alpha1.HangarSettings{}, true, true},
+		{"virt, guestBridge true", true, &k4allv1alpha1.HangarSettings{GuestBridge: &yes}, true, true},
+		{"virt, guestBridge false", true, &k4allv1alpha1.HangarSettings{GuestBridge: &no}, false, true},
+		{"virt, nodeAgent false", true, &k4allv1alpha1.HangarSettings{NodeAgent: &no}, true, false},
+		{"virt, both false", true, &k4allv1alpha1.HangarSettings{NodeAgent: &no, GuestBridge: &no}, false, false},
+	} {
+		config := k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{
+			Virt: k4allv1alpha1.VirtConfig{Enabled: tc.virt, Hangar: tc.hangar},
+		}}
+		active := FilterActiveComponents(components, config)
+		if _, got := active["hangar-guest-bridge"]; got != tc.bridge {
+			t.Errorf("%s: hangar-guest-bridge active %v, want %v", tc.name, got, tc.bridge)
+		}
+		if _, got := active["hangar-node-agent"]; got != tc.nodeAgent {
+			t.Errorf("%s: hangar-node-agent active %v, want %v", tc.name, got, tc.nodeAgent)
 		}
 	}
 }

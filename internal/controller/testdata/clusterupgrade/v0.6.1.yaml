@@ -1,0 +1,71 @@
+# The ClusterUpgrade as k4all-operator v0.6.1 stores it during an upgrade:
+# the operator created it (spec.drain from the CRD defaults), a person set
+# targetRelease, and the status holds every field v0.6.1 writes.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterUpgrade
+metadata:
+  name: k4all
+spec:
+  targetRelease: v2.7.2
+  drain:
+    timeoutMinutes: 30
+    settleMinutes: 10
+status:
+  phase: Progressing
+  message: "draining worker-1.example.lan: 2 pods left"
+  currentRelease: v2.7.1
+  currentReleaseInfo:
+    version: v2.7.1
+    kind: patch
+    minFrom: v2.7.0
+    kubernetes: v1.36.3
+    crio: "1.36"
+    fedora: 45
+  currentHop: v2.7.2
+  path:
+    - release: v2.7.2
+      kind: patch
+      phase: InProgress
+      startedAt: "2026-11-27T10:00:00Z"
+  availableReleases:
+    - version: v2.7.2
+      kind: patch
+      minFrom: v2.7.0
+      kubernetes: v1.36.3
+      crio: "1.36"
+      fedora: 45
+      path: [v2.7.2]
+  nodes:
+    - name: bootstrap.example.lan
+      role: bootstrap
+      release: v2.7.2
+      phase: Done
+      hostPhase: COMMIT
+      startedAt: "2026-11-27T10:00:00Z"
+      completedAt: "2026-11-27T10:20:00Z"
+    - name: worker-1.example.lan
+      role: worker
+      release: v2.7.1
+      phase: Draining
+      message: "2 pods left"
+      drainStartedAt: "2026-11-27T10:25:00Z"
+      startedAt: "2026-11-27T10:25:00Z"
+    - name: worker-2.example.lan
+      role: worker
+      release: v2.7.1
+      phase: Pending
+      reason: NodeNotReady
+      message: "waits for worker-2.example.lan to be Ready"
+  graphUrl: https://github.com/gpillon/k4all/releases/latest/download/upgrade-graph.json
+  observedGeneration: 2
+  conditions:
+    - type: GraphAvailable
+      status: "True"
+      reason: GraphRead
+      message: "3 releases"
+      lastTransitionTime: "2026-11-27T09:00:00Z"
+    - type: Progressing
+      status: "True"
+      reason: Progressing
+      message: "draining worker-1.example.lan"
+      lastTransitionTime: "2026-11-27T10:00:00Z"

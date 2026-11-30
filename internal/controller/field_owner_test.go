@@ -40,7 +40,7 @@ func managedFieldsOf(t *testing.T, obj *unstructured.Unstructured, op metav1.Man
 			continue
 		}
 		fields := map[string]interface{}{}
-		if err := json.Unmarshal(e.FieldsV1.Raw, &fields); err != nil {
+		if err := json.Unmarshal(e.FieldsV1.GetRawBytes(), &fields); err != nil {
 			t.Fatal(err)
 		}
 		return fields

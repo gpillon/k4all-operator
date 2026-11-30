@@ -93,13 +93,13 @@ func TestRun_MovesNginxSettingsToTraefikOnceTraefikReplacesNginx(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rm := tc.rm
 			got, changed := run(t, rm, clusterConfig(k4allv1alpha1.IngressConfig{
-				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false},
+				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
 			}, nil))
 
 			if !changed {
 				t.Error("Run reported no change")
 			}
-			want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: false}
+			want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false}
 			if got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want {
 				t.Errorf("ingress.traefik = %+v, want %+v", got.Spec.Ingress.Traefik, want)
 			}
@@ -115,11 +115,11 @@ func TestRun_MovesNginxSettingsToTraefikOnceTraefikReplacesNginx(t *testing.T) {
 
 func TestRun_KeepsAnIngressTraefikAlreadySet(t *testing.T) {
 	got, _ := run(t, v26(), clusterConfig(k4allv1alpha1.IngressConfig{
-		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.194", IsDefault: false},
+		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
+		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.194", IsDefault: false},
 	}, nil))
 
-	want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.168.6.194", IsDefault: false}
+	want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.194", IsDefault: false}
 	if got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want {
 		t.Errorf("ingress.traefik = %+v, want %+v", got.Spec.Ingress.Traefik, want)
 	}
@@ -143,7 +143,7 @@ func TestRun_WaitsWhileNginxIsTheController(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, changed := run(t, rm, clusterConfig(k4allv1alpha1.IngressConfig{
-				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
+				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
 			}, nil))
 
 			if changed {
@@ -162,7 +162,7 @@ func TestRun_WaitsWhileNginxIsTheController(t *testing.T) {
 // A migration runs once: an ingress.nginx written after it stays.
 func TestRun_RunsOnce(t *testing.T) {
 	got, changed := run(t, v26(), clusterConfig(k4allv1alpha1.IngressConfig{
-		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.6.193", IsDefault: true},
+		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
 		Traefik: &k4allv1alpha1.TraefikIngressConfig{IsDefault: true},
 	}, map[string]string{AppliedAnnotation: "1"}))
 
