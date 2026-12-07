@@ -159,7 +159,7 @@ func (st *state) hostPortTaken(p *simPod, node string) bool {
 		return false
 	}
 	for _, q := range st.onNode(node) {
-		if q.key == p.key {
+		if q.key == p.key || !q.scheduled() {
 			continue
 		}
 		for _, hp := range q.hostPorts {
@@ -223,7 +223,8 @@ func (st *state) podAffinity(p *simPod, node *corev1.Node) misfit {
 }
 
 // affinityTermMet: a pod the term selects runs in node's topology domain;
-// or none runs anywhere and p selects itself (the first of a group).
+// or none runs anywhere and p selects itself (the first of a group). Here
+// and below, a finished pod does not count, as for the scheduler.
 func (st *state) affinityTermMet(p *simPod, term corev1.PodAffinityTerm, node *corev1.Node) bool {
 	if st.termMatchesInDomain(p, p.pod.Namespace, term, node) {
 		return true
@@ -233,7 +234,7 @@ func (st *state) affinityTermMet(p *simPod, term corev1.PodAffinityTerm, node *c
 		return false
 	}
 	for _, q := range st.pods {
-		if q.key != p.key && !q.gone && q.node != "" && termNamespaces(term, p.pod.Namespace, q.pod.Namespace) && sel.Matches(labels.Set(q.pod.Labels)) {
+		if q.key != p.key && q.scheduled() && termNamespaces(term, p.pod.Namespace, q.pod.Namespace) && sel.Matches(labels.Set(q.pod.Labels)) {
 			return false
 		}
 	}
@@ -253,7 +254,7 @@ func (st *state) termMatchesInDomain(p *simPod, ns string, term corev1.PodAffini
 		return false
 	}
 	for _, q := range st.pods {
-		if q.key == p.key || q.gone || q.node == "" || !termNamespaces(term, ns, q.pod.Namespace) || !sel.Matches(labels.Set(q.pod.Labels)) {
+		if q.key == p.key || !q.scheduled() || !termNamespaces(term, ns, q.pod.Namespace) || !sel.Matches(labels.Set(q.pod.Labels)) {
 			continue
 		}
 		if n := st.nodes[q.node]; n != nil && n.Labels[term.TopologyKey] == value {
@@ -267,7 +268,7 @@ func (st *state) termMatchesInDomain(p *simPod, ns string, term corev1.PodAffini
 // anti-affinity term that selects p.
 func (st *state) antiAffinityAgainst(p *simPod, node *corev1.Node) bool {
 	for _, q := range st.antiAffine {
-		if q.key == p.key || q.gone || q.node == "" {
+		if q.key == p.key || !q.scheduled() {
 			continue
 		}
 		qNode := st.nodes[q.node]
@@ -340,7 +341,7 @@ func (st *state) spreads(p *simPod, node *corev1.Node) bool {
 			}
 		}
 		for _, q := range st.pods {
-			if q.key == p.key || q.gone || q.node == "" || q.pod.Namespace != p.pod.Namespace || !sel.Matches(labels.Set(q.pod.Labels)) {
+			if q.key == p.key || !q.scheduled() || q.pod.Namespace != p.pod.Namespace || !sel.Matches(labels.Set(q.pod.Labels)) {
 				continue
 			}
 			if n := st.nodes[q.node]; n != nil {

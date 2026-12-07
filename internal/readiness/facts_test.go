@@ -259,6 +259,38 @@ func TestPlacementFilters(t *testing.T) {
 			s.Pods = append(s.Pods, p)
 		}, []string{"w2"}},
 		"pods count": {func(s *Snapshot) { s.Nodes[1].Status.Allocatable[corev1.ResourcePods] = *resourceQ("0") }, []string{"w2"}},
+		// A finished pod is not on its node for the scheduler: it counts for
+		// no affinity, anti-affinity, spread or host port.
+		"anti-affinity to a finished pod": {func(s *Snapshot) {
+			s.Pods[0].Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}}}}
+			s.Pods = append(s.Pods, pod("other-web", "w1", ownedBy("apps/v1", "ReplicaSet", "x"), withLabels("app", "web"), succeeded))
+		}, []string{"w1", "w2"}},
+		"anti-affinity of a finished pod": {func(s *Snapshot) {
+			p := pod("hater", "w2", ownedBy("apps/v1", "ReplicaSet", "x"), failed)
+			p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}}}}
+			s.Pods = append(s.Pods, p)
+		}, []string{"w1", "w2"}},
+		"affinity to a finished pod only": {func(s *Snapshot) {
+			s.Pods[0].Spec.Affinity = &corev1.Affinity{PodAffinity: &corev1.PodAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "cache"}}}}}}
+			s.Pods = append(s.Pods, pod("cache", "w2", ownedBy("apps/v1", "ReplicaSet", "x"), withLabels("app", "cache"), succeeded))
+		}, []string{}},
+		"spread with a finished pod": {func(s *Snapshot) {
+			s.Pods[0].Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: corev1.LabelHostname,
+				WhenUnsatisfiable: corev1.DoNotSchedule, LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}}}
+			s.Pods = append(s.Pods, pod("web-w1", "w1", ownedBy("apps/v1", "ReplicaSet", "x"), withLabels("app", "web"), failed))
+		}, []string{"w1", "w2"}},
+		"host port of a finished pod": {func(s *Snapshot) {
+			s.Pods[0].Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 80, HostPort: 8080}}
+			p := pod("port", "w1", ownedBy("apps/v1", "ReplicaSet", "x"), succeeded)
+			p.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 80, HostPort: 8080}}
+			s.Pods = append(s.Pods, p)
+		}, []string{"w1", "w2"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := &Snapshot{Nodes: three()}

@@ -121,6 +121,8 @@ func claim(name string) podOpt {
 
 func notRunning(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }
 
+func failed(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }
+
 func unready(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }
 
 func graceSeconds(s int64) podOpt {
