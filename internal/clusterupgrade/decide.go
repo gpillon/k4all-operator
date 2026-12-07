@@ -96,8 +96,12 @@ type Input struct {
 	GraphErr error
 	GraphURL string
 	Now      time.Time
-	// Retry asks again for the nodes that failed: the retry annotation.
+	// Retry asks again for the nodes that failed, and for the remediation
+	// records that failed: the retry annotation.
 	Retry bool
+	// RetryRecords are the remediation records the retry-remediation
+	// annotation names: retried alone, no node asked again.
+	RetryRecords []string
 	// Generation of the ClusterUpgrade, for the conditions.
 	Generation int64
 	// SelfNode is the node that runs the operator: last among the nodes of

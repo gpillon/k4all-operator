@@ -506,6 +506,151 @@ func TestRemediation_RestoreFailedStopsTheNextNode(t *testing.T) {
 	w.expectKinds(Cordon)
 }
 
+// #100: a retry, of the upgrade or of the failed record, leaves a failed
+// fix that an Accept answers for its node, or whose finding has another
+// option approved: the Accept, or that option, goes on. The retry of one
+// record touches no other.
+func TestRemediation_ARetryLeavesTheOtherAnswers(t *testing.T) {
+	const addReplica = "cnpg-add-replica"
+	failed := func(approvals ...k4allv1alpha1.RemediationApproval) *world {
+		w := newWorld(t, map[string][]readiness.Finding{"cp-0": {cnpgWith()}},
+			approve(window, pgCluster, k4allv1alpha1.ApprovalApply, ""))
+		w.decide()
+		w.in.Now = now.Add(11 * time.Minute)
+		w.decide()
+		if r := w.windowRecord(); r == nil || !remediation.FailedApply(*r) {
+			t.Fatalf("record %+v", r)
+		}
+		w.in.Now = now.Add(13 * time.Minute)
+		w.in.Spec.Approvals = append(w.in.Spec.Approvals, approvals...)
+		return w
+	}
+	retries := map[string]func(*world){
+		"the upgrade's retry": func(w *world) { w.in.Retry = true },
+		"that record's retry": func(w *world) { w.in.RetryRecords = []string{w.windowRecord().ID} },
+	}
+	for name, retry := range retries {
+		t.Run(name, func(t *testing.T) {
+			// Accepted on its card: cordoned without it.
+			w := failed(approve(window, pgCluster, k4allv1alpha1.ApprovalAccept, "cp-0"))
+			retry(w)
+			w.decide()
+			w.expectKinds(Cordon)
+
+			// Another option approved next to it: that option is applied.
+			w = failed(approve(addReplica, pgCluster, k4allv1alpha1.ApprovalApply, ""))
+			retry(w)
+			w.decide()
+			if len(w.actions) != 1 || w.actions[0].Kind != ApplyRemediation || w.actions[0].Record.Remediation != addReplica {
+				t.Errorf("actions %+v, want %s applied", w.actions, addReplica)
+			}
+		})
+	}
+
+	// Nothing else answers it: both retries apply it again.
+	for name, retry := range retries {
+		w := failed()
+		retry(w)
+		w.decide()
+		if len(w.actions) != 1 || w.actions[0].Kind != ApplyRemediation || w.actions[0].Record.Remediation != window {
+			t.Errorf("%s: actions %+v, want %s applied again", name, w.actions, window)
+		}
+	}
+	// The retry of another record: nothing.
+	w := failed()
+	w.in.RetryRecords = []string{"rm-0000000000"}
+	w.decide()
+	w.expectKinds()
+
+	// No check at this reconcile: the options are the last report's (the
+	// engine writes its findings; checked leaves them out).
+	for _, other := range []bool{true, false} {
+		w := failed()
+		if other {
+			w.in.Spec.Approvals = append(w.in.Spec.Approvals, approve(addReplica, pgCluster, k4allv1alpha1.ApprovalApply, ""))
+		}
+		w.in.Readiness = nil
+		w.in.Previous.Readiness.Nodes = []k4allv1alpha1.NodeReadiness{{Name: "cp-0",
+			Findings: []k4allv1alpha1.Finding{cnpgWith().Finding}}}
+		w.in.RetryRecords = []string{w.windowRecord().ID}
+		w.decide()
+		if r := w.windowRecord(); other != (r != nil && remediation.FailedApply(*r)) {
+			t.Errorf("another option approved %v, no check: record %+v", other, r)
+		}
+	}
+}
+
+// #100: the retry of one of two failed fixes of a node retries that one:
+// the other still holds the node, and the fix retried waits for it; once
+// the other is answered (an Accept), the fix retried is applied.
+func TestRemediation_ARetryOfOneOfTwoFailedFixes(t *testing.T) {
+	pg2 := ref("postgresql.cnpg.io", "Cluster", "db", "app-pg2")
+	second := cnpgWith()
+	second.Object = pg2
+	second.Remediations = nil
+	for _, o := range cnpgWith().Remediations {
+		o.Target = pg2
+		second.Remediations = append(second.Remediations, o)
+	}
+	w := newWorld(t, map[string][]readiness.Finding{"cp-0": {cnpgWith(), second}},
+		approve(window, pgCluster, k4allv1alpha1.ApprovalApply, ""), approve(window, pg2, k4allv1alpha1.ApprovalApply, ""))
+	w.decide()
+	w.in.Now = now.Add(11 * time.Minute)
+	w.decide()
+	if len(w.status.Remediations) != 2 {
+		t.Fatalf("records %+v", w.status.Remediations)
+	}
+	for _, r := range w.status.Remediations {
+		if !remediation.FailedApply(r) {
+			t.Fatalf("record %+v", r)
+		}
+	}
+	w.in.Now = now.Add(13 * time.Minute)
+
+	w.in.RetryRecords = []string{w.windowRecord().ID}
+	w.decide()
+	w.in.RetryRecords = nil
+	w.expectKinds()
+	if len(w.status.Remediations) != 1 || w.status.Remediations[0].Target != pg2 {
+		t.Errorf("records %+v, want pg2's failed record only", w.status.Remediations)
+	}
+	if b := w.cp0().Blockers; len(b) != 1 || b[0].Kind != readiness.KindRemediationFailed || b[0].Object != pg2 {
+		t.Errorf("blockers %+v, want pg2's failed fix", b)
+	}
+
+	w.in.Spec.Approvals = append(w.in.Spec.Approvals, approve(window, pg2, k4allv1alpha1.ApprovalAccept, "cp-0"))
+	w.decide()
+	if len(w.actions) != 1 || w.actions[0].Kind != ApplyRemediation || w.actions[0].Record.Target != pgCluster {
+		t.Errorf("actions %+v, want the window on app-pg applied", w.actions)
+	}
+}
+
+// The retry of a record whose restore failed tries it again; the retry of
+// another record does not.
+func TestRemediation_ARetryOfTheRecordTriesItsRestoreAgain(t *testing.T) {
+	w := withApplied(t)
+	w.in.Nodes[2].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
+	w.in.Readiness = checked(nil)
+	w.decide()
+	w.expectKinds(RestoreRemediation)
+	w.in.Now = now.Add(time.Hour)
+	w.decide()
+	r := w.windowRecord()
+	if !remediation.FailedRestore(*r) {
+		t.Fatalf("record %s %q", r.Phase, r.Message)
+	}
+	w.in.RetryRecords = []string{"rm-0000000000"}
+	w.decide()
+	w.expectKinds()
+	w.in.RetryRecords = []string{r.ID}
+	w.decide()
+	w.expectKinds(RestoreRemediation)
+	w.in.RetryRecords = nil
+	w.restored = true
+	w.decide()
+	w.expectKinds(Cordon)
+}
+
 // The restore annotation puts records back now, whatever restoreWhen says:
 // a node that will not come back.
 func TestRemediation_RestoreAnnotationForcesIt(t *testing.T) {

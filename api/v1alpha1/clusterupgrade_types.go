@@ -52,9 +52,25 @@ const (
 	// operator runs again the node that failed with reason DrainTimeout or
 	// Abandoned (cordoned, with no upgrade-target), starting its drain over
 	// with a full drain timeout, then asking for the hop again. It does not
-	// touch a node in HOLD, which k4all-upgrade resumes on the node. The
-	// operator removes the annotation after the reconcile that read it.
+	// touch a node in HOLD, which k4all-upgrade resumes on the node. It also
+	// retries every remediation record that failed, as
+	// ClusterUpgradeRetryRemediationAnnotation does for the records it
+	// names (a fix that an Accept or another approved option answers is
+	// not applied again). The operator removes the annotation after the
+	// reconcile that read it.
 	ClusterUpgradeRetryAnnotation = "k4all.magesgate.com/retry"
+	// Set by the user (or the UI) on the ClusterUpgrade, to the id of a
+	// remediation record (status.remediations[].id), or several ids
+	// separated by commas: the operator retries those records only. A fix
+	// whose apply failed is applied again, unless an Accept answers its
+	// finding for its node or another option of that finding is approved
+	// (then the record stays, and so does that answer); a restore that
+	// failed is tried again. No drain starts over, no other record is
+	// touched, and an id that names no record retries nothing. While another
+	// failed fix of the node holds it, a fix retried waits, approved, until
+	// that hold is answered. The operator removes the annotation after the
+	// reconcile that read it (v0.7.1; an older operator ignores it).
+	ClusterUpgradeRetryRemediationAnnotation = "k4all.magesgate.com/retry-remediation"
 
 	// Set by the user (or the UI) on the ClusterUpgrade, with any value: the
 	// operator checks the readiness again now, with dry-run evictions, and
