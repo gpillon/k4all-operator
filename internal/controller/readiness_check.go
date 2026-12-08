@@ -104,8 +104,14 @@ func (d drainer) dryRunEvict(ctx context.Context, namespace, name string) (readi
 // the report: the annotation drain-readiness, for k4all-upgrade there. A
 // merge patch of that key only, when drainReadinessValue says so. It is
 // never removed: k4all-upgrade judges it by its age, so a node the check left
-// out (done with the hop) keeps its last one.
+// out (done with the hop) keeps its last one. A check with no release (no
+// targetRelease, none available: one asked for with check-readiness, or one
+// awaiting a record's conditions) writes none: a verdict is about the drain
+// for a release, and the nodes keep their last one there too.
 func writeDrainReadiness(ctx context.Context, c client.Writer, res *readiness.Result, nodes []corev1.Node) error {
+	if res == nil || res.Report.Release == "" {
+		return nil
+	}
 	log := logf.FromContext(ctx)
 	for _, n := range nodes {
 		d, ok := res.DrainReadiness(n.Name)

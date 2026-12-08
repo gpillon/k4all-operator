@@ -77,16 +77,23 @@ func ingressClass(name, controller string) *networkingv1.IngressClass {
 // objs and returns the dashboard Ingress.
 func dashboard(t *testing.T, config k4allv1alpha1.ClusterConfigSpec, objs ...client.Object) *networkingv1.Ingress {
 	t.Helper()
-	s := operatorscheme.New()
-	s.AddKnownTypeWithName(middlewareGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(middlewareGVK.GroupVersion().WithKind("MiddlewareList"), &unstructured.UnstructuredList{})
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "cp1"},
 		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
 			{Type: corev1.NodeInternalIP, Address: dashboardNodeIP},
 		}},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(append(objs, node)...).Build()
+	return dashboardOn(t, []client.Object{node}, config, objs...)
+}
+
+// dashboardOn runs the headlamp post-install hook on a cluster of nodes with
+// objs and returns the dashboard Ingress.
+func dashboardOn(t *testing.T, nodes []client.Object, config k4allv1alpha1.ClusterConfigSpec, objs ...client.Object) *networkingv1.Ingress {
+	t.Helper()
+	s := operatorscheme.New()
+	s.AddKnownTypeWithName(middlewareGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(middlewareGVK.GroupVersion().WithKind("MiddlewareList"), &unstructured.UnstructuredList{})
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(append(objs, nodes...)...).Build()
 
 	hook := hooks.NewRegistry(c, logr.Discard()).Get("headlamp")
 	if err := hook.PostInstall(context.Background(), k4allv1alpha1.ComponentSpec{Namespace: "headlamp"}, config); err != nil {
@@ -246,6 +253,71 @@ func TestHeadlampHook_MovesItsRuleWhenTheIPChanges(t *testing.T) {
 	}
 	if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != "dashboard.10.11.12.13.nip.io" {
 		t.Errorf("%s = %q, want the new host", hooks.DashboardHostAnnotation, v)
+	}
+}
+
+// labNodes are the nodes of #103's lab: the bootstrap node, a control
+// plane, and two workers whose names sort first. Documentation addresses.
+func labNodes() []client.Object {
+	node := func(name, ip string, labels map[string]string, boot bool) *corev1.Node {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+			Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}}},
+		}
+		if boot {
+			n.Annotations = map[string]string{k4allv1alpha1.NodeTypeAnnotation: "bootstrap"}
+		}
+		return n
+	}
+	controlPlane := map[string]string{"node-role.kubernetes.io/control-plane": ""}
+	return []client.Object{
+		node("a-worker", "192.0.2.11", nil, false),
+		node("b-worker", "192.0.2.12", nil, false),
+		node("c-control", "192.0.2.13", controlPlane, false),
+		node("x-boot", "192.0.2.10", map[string]string{"node-role.kubernetes.io/control-plane": "", "node-role.kubernetes.io/worker": ""}, true),
+	}
+}
+
+// #103: operator v0.7.0 took the first node the cache listed. The lab's
+// dashboard Ingress had its annotation on a worker's host, a rule for the
+// other worker from an earlier reconcile, the bootstrap node's rule
+// (update-routes.sh) and the FQDN's. The hook's rule moves to the bootstrap
+// node's host, the workers' rules go (nothing answers there), the FQDN stays.
+func TestHeadlampHook_MovesOffTheWorkers(t *testing.T) {
+	w1, w2, boot := "dashboard.192.0.2.11.nip.io", "dashboard.192.0.2.12.nip.io", "dashboard.192.0.2.10.nip.io"
+	existing := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "headlamp", Name: "headlamp", Annotations: map[string]string{
+			hooks.DashboardHostAnnotation: w1,
+		}},
+		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: w1}, {Host: w2}, {Host: boot}, {Host: dashboardFQDN}}},
+	}
+
+	ing := dashboardOn(t, labNodes(), traefikOn(""), releaseManifest("traefik", "headlamp"), traefikIngressClass("traefik"),
+		redirectMiddleware(), existing)
+
+	if want := []string{boot, dashboardFQDN}; !reflect.DeepEqual(hosts(ing), want) {
+		t.Errorf("hosts = %v, want %v", hosts(ing), want)
+	}
+	if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != boot {
+		t.Errorf("%s = %q, want %q", hooks.DashboardHostAnnotation, v, boot)
+	}
+}
+
+// Headlamp's appliedHash follows the address of the node chosen when the
+// dashboard is on it, so that PostInstall runs again and moves the
+// Ingress; with a dedicated IP the nodes add nothing.
+func TestHeadlampHook_ClusterInputs(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(operatorscheme.New()).WithObjects(append(labNodes(), traefikIngressClass("traefik"))...).Build()
+	inputs, ok := hooks.NewRegistry(c, logr.Discard()).Get("headlamp").(hooks.ClusterInputs)
+	if !ok {
+		t.Fatal("the headlamp hook has no ClusterInputs: a cluster would keep a worker's dashboard host")
+	}
+	ctx := context.Background()
+	if got, err := inputs.ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, traefikOn("")); err != nil || got != "ingress-node-ip=192.0.2.10" {
+		t.Errorf("node ports: %q, %v", got, err)
+	}
+	if got, err := inputs.ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, traefikOn("198.51.100.30")); err != nil || got != "" {
+		t.Errorf("dedicated IP: %q, %v; want empty", got, err)
 	}
 }
 

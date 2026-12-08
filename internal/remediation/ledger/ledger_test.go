@@ -318,3 +318,147 @@ func TestRemediationFailedOnly(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 }
+
+// #100: Retry on one failed-fix card retried every failed fix of the node,
+// and an Accept or another option approved lost to it.
+
+var apiDep = k4allv1alpha1.ObjectRef{Group: "apps", Kind: "Deployment", Namespace: "shop", Name: "api"}
+
+// failedOn is the record of remediation id on target for held1, Failed in
+// its apply and put back.
+func failedOn(id string, target k4allv1alpha1.ObjectRef) remediation.Observed {
+	at := metav1.NewTime(at0.Add(-20 * time.Minute))
+	return remediation.Observed{RemediationRecordStatus: k4allv1alpha1.RemediationRecordStatus{
+		ID: remediation.ID(id, target, held1, theHop), Remediation: id, Target: target, Node: held1, Hop: theHop,
+		By: k4allv1alpha1.RemediationByApproval, Phase: k4allv1alpha1.RemediationFailed, AppliedAt: &at,
+		Message: remediation.ApplyFailedPrefix + "not ready after 10 minutes"}}
+}
+
+// apiNeverAllows is the finding of a second budget, on api, with its
+// scale-up only.
+func apiNeverAllows() readiness.Finding {
+	f := neverAllows()
+	f.Object = k4allv1alpha1.ObjectRef{Group: "policy", Kind: "PodDisruptionBudget", Namespace: "shop", Name: "api"}
+	f.Remediations = []k4allv1alpha1.RemediationOption{offer(scaleUp, apiDep)}
+	f.Pods = []string{"shop/api-1"}
+	return f
+}
+
+// offered is the node's findings as the readiness report lists them.
+func offered(found ...readiness.Finding) func(string) []k4allv1alpha1.Finding {
+	return func(node string) []k4allv1alpha1.Finding {
+		var out []k4allv1alpha1.Finding
+		for _, f := range found {
+			if f.Node == node {
+				out = append(out, f.Finding)
+			}
+		}
+		return out
+	}
+}
+
+// A retry of one record (the retry-remediation annotation) retries that
+// fix, and only that one: the other failed fix still holds the node, and
+// nothing is applied while it does. Once it is answered (an Accept), the
+// retried fix is applied again; the other is not.
+func TestARetryOfOneRecordRetriesItOnly(t *testing.T) {
+	found := []readiness.Finding{neverAllows(), apiNeverAllows()}
+	in := Input{Catalog: catalog(t), Records: []remediation.Observed{failedOn(scaleUp, webDep), failedOn(scaleUp, apiDep)},
+		Approvals: []remediation.Approval{apply(scaleUp, webDep), apply(scaleUp, apiDep)}, Hop: theHop, Nodes: nodes{}, Now: at0,
+		RetryIDs: []string{remediation.ID(scaleUp, webDep, held1, theHop)}, Offered: offered(found...)}
+	l := New(in)
+	nx := l.Next(found, held1, blocks)
+	if len(nx.Held) != 1 || nx.Held[0].Kind != readiness.KindRemediationFailed || nx.Held[0].Object != apiDep {
+		t.Errorf("held %+v, want api's failed scale-up only", nx.Held)
+	}
+	st := l.Status(false)
+	if len(st) != 1 || st[0].Target != apiDep || !remediation.FailedApply(st[0]) {
+		t.Fatalf("records %+v, want api's failed record only", st)
+	}
+
+	in.Records, in.RetryIDs = []remediation.Observed{{RemediationRecordStatus: st[0]}}, nil
+	in.Approvals = append(in.Approvals, accept(scaleUp, apiDep))
+	l = New(in)
+	l.Next(found, held1, blocks)
+	if got := appliedBy(l); len(got) != 1 || got[0] != scaleUp+" on Deployment shop/web" {
+		t.Errorf("applied %v, want the scale-up of web only", got)
+	}
+}
+
+// An id that names no record retries nothing: never every record.
+func TestARetryOfAnUnknownRecordRetriesNothing(t *testing.T) {
+	l := New(Input{Catalog: catalog(t), Records: []remediation.Observed{failedRecord(t)},
+		Approvals: []remediation.Approval{apply(scaleUp, webDep)}, Hop: theHop, Nodes: nodes{}, Now: at0,
+		RetryIDs: []string{"rm-0000000000", "2026-12-07T10:00:00.000Z"}})
+	expectFailedHold(t, l.Next([]readiness.Finding{neverAllows()}, held1, blocks))
+	if len(l.Actions()) != 0 {
+		t.Errorf("actions %+v", l.Actions())
+	}
+}
+
+// A retry, of the upgrade or of that record, leaves a failed fix an Accept
+// answers for its node: the node goes on without it. The Accept of the
+// failed fix's card, and an Accept of the finding (acknowledge or another
+// option), next to the standing Apply approval of the fix for every node.
+func TestARetryLeavesAnAcceptedFix(t *testing.T) {
+	webID := remediation.ID(scaleUp, webDep, held1, theHop)
+	for name, accepted := range map[string]remediation.Approval{
+		"the fix accepted":           accept(scaleUp, webDep),
+		"another option accepted":    accept(relax, webPDB),
+		"accepted for every node":    {Remediation: scaleUp, Target: webDep, Decision: k4allv1alpha1.ApprovalAccept},
+		"the fix accepted (retried)": accept(scaleUp, webDep),
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := Input{Catalog: catalog(t), Records: []remediation.Observed{failedRecord(t)},
+				Approvals: []remediation.Approval{apply(scaleUp, webDep), accepted}, Hop: theHop, Nodes: nodes{}, Now: at0,
+				Offered: offered(neverAllows()), Retry: true}
+			if strings.HasSuffix(name, "(retried)") {
+				in.Retry, in.RetryIDs = false, []string{webID}
+			}
+			l := New(in)
+			if nx := l.Next([]readiness.Finding{neverAllows()}, held1, blocks); len(nx.Held) != 0 || len(nx.Remediations) != 0 {
+				t.Errorf("next %+v, want the node let go", nx)
+			}
+			if got := appliedBy(l); len(got) != 0 {
+				t.Errorf("applied %v, want nothing", got)
+			}
+		})
+	}
+}
+
+// A retry leaves a failed fix whose finding has another option approved
+// for its node: that option goes on, the failed one is not applied again
+// (it is first in offer order).
+func TestARetryLeavesAFixWithAnotherOptionApproved(t *testing.T) {
+	for name, retry := range map[string]func(*Input){
+		"the upgrade's retry": func(in *Input) { in.Retry = true },
+		"that record's retry": func(in *Input) { in.RetryIDs = []string{remediation.ID(scaleUp, webDep, held1, theHop)} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := Input{Catalog: catalog(t), Records: []remediation.Observed{failedRecord(t)},
+				Approvals: []remediation.Approval{apply(scaleUp, webDep), apply(relax, webPDB)}, Hop: theHop, Nodes: nodes{},
+				Now: at0, Offered: offered(neverAllows())}
+			retry(&in)
+			l := New(in)
+			l.Next([]readiness.Finding{neverAllows()}, held1, blocks)
+			if got := appliedBy(l); len(got) != 1 || got[0] != relax+" on PodDisruptionBudget shop/web" {
+				t.Errorf("applied %v, want the relax", got)
+			}
+			if st := l.Status(false); len(st) != 2 || !remediation.FailedApply(st[0]) {
+				t.Errorf("records %+v, want the failed scale-up kept", st)
+			}
+		})
+	}
+}
+
+// Both options failed: the retry tries them again, the first in offer
+// order first, as before.
+func TestARetryOfTwoFailedOptions(t *testing.T) {
+	l := New(Input{Catalog: catalog(t), Records: []remediation.Observed{failedOn(scaleUp, webDep), failedOn(relax, webPDB)},
+		Approvals: []remediation.Approval{apply(scaleUp, webDep), apply(relax, webPDB)}, Hop: theHop, Nodes: nodes{},
+		Now: at0, Offered: offered(neverAllows()), Retry: true})
+	l.Next([]readiness.Finding{neverAllows()}, held1, blocks)
+	if got := appliedBy(l); len(got) != 1 || got[0] != scaleUp+" on Deployment shop/web" {
+		t.Errorf("applied %v, want the scale-up", got)
+	}
+}

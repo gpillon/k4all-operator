@@ -967,7 +967,9 @@ func atLeastVersion(a, b string) bool {
 }
 
 // reconcileRemovedComponents uninstalls components explicitly set to
-// management=Removed and marks them Removed. It returns false if any removal failed.
+// management=Removed and marks them Removed. A component the operator does
+// not manage (Unmanaged in its status) it refuses to remove
+// (refusedRemoval). It returns false if any removal failed or was refused.
 func (r *ReleaseReconciler) reconcileRemovedComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
 	removed map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
@@ -975,6 +977,17 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 	allOK := true
 	for name, spec := range removed {
 		prevStatus, hasPrev := rm.Status.Components[name]
+		if hasPrev && prevStatus.State == k4allv1alpha1.ComponentStateUnmanaged {
+			st := refusedRemoval(prevStatus, spec)
+			if st.Message != prevStatus.Message {
+				log.Info("removal refused: the operator does not manage the component", "name", name)
+				r.event(rm, corev1.EventTypeWarning, removalRefusedReason, removeComponentAction,
+					fmt.Sprintf("%s is not removed: %s", name, strings.TrimPrefix(st.Message, uninstallRefusedPrefix)))
+			}
+			rm.Status.Components[name] = st
+			allOK = false
+			continue
+		}
 		if hasPrev && (prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
 			prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
 			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling) {
@@ -1065,8 +1078,13 @@ func (r *ReleaseReconciler) markSwept(name string) {
 }
 
 // uninstallRefusedPrefix starts the message of a component whose hook
-// refuses its uninstall.
+// refuses its uninstall, or whose removal the operator refuses
+// (refusedRemoval).
 const uninstallRefusedPrefix = "uninstall refused: "
+
+// uninstallRefusedReason is the Ready condition's reason while components
+// are kept, their uninstall or removal refused.
+const uninstallRefusedReason = "UninstallRefused"
 
 // uninstallRefusal is why the component's hook, when it is an
 // UninstallGuard, refuses to let the component be uninstalled now; empty
@@ -1081,6 +1099,32 @@ func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string) s
 		return fmt.Sprintf("cannot tell whether %s may be uninstalled: %v", name, err)
 	}
 	return reason
+}
+
+// removalRefusedReason is the reason of the Event of a removal refused
+// because the operator does not manage the component (refusedRemoval).
+const removalRefusedReason = "RemovalRefused"
+
+// refusedRemoval is the status of a component set to management Removed
+// while the operator does not manage it (#104): Unmanaged in its status,
+// most often a component restored from 1.x that started Unmanaged. The
+// operator uninstalls nothing it did not install: the component stays
+// Unmanaged, with "uninstall refused: " and the way on in its message (the
+// Ready condition, k4all-upgrade and the addon read that prefix), and the
+// next reconcile refuses again until the management changes. It never
+// reads Removed while the component's objects run. A static pod whose
+// manifest the operator did not write (staticPodResult) is Unmanaged under
+// management Managed: its manifest is the host's to delete.
+func refusedRemoval(prev k4allv1alpha1.ComponentStatus, spec k4allv1alpha1.ComponentSpec) k4allv1alpha1.ComponentStatus {
+	why := "k4all-operator does not manage it (Unmanaged) and uninstalls nothing it does not manage: " +
+		"switch it to Managed first, then to Removed"
+	if spec.Type == k4allv1alpha1.ComponentTypeStaticPod {
+		why = "k4all-operator did not write its static pod manifest and removes only what it wrote: " +
+			"delete the manifest on the nodes, then set management Unmanaged"
+	}
+	st := prev
+	st.Message = uninstallRefusedPrefix + why
+	return st
 }
 
 // refusedUninstall is the status of a component kept installed because its
@@ -1235,7 +1279,7 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsFailed",
 			"one or more components failed to reconcile")
 	case len(refused) > 0:
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "UninstallRefused",
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, uninstallRefusedReason,
 			"components kept installed, their uninstall refused (see their status): "+strings.Join(refused, ", "))
 	case len(uninstalling) > 0:
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsUninstalling",

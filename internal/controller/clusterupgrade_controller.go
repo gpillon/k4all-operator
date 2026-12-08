@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,9 +47,12 @@ import (
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
-// GraphSource returns the upgrade graph published at a URL.
+// GraphSource returns the upgrade graph published at a URL: Get the one it
+// keeps (upgradegraph.Fetcher, read again every 10 minutes), Reread one read
+// again now (at most once a minute).
 type GraphSource interface {
 	Get(ctx context.Context, url string) (*upgradegraph.Graph, error)
+	Reread(ctx context.Context, url string) (*upgradegraph.Graph, error)
 }
 
 // ClusterUpgradeReconciler runs the ClusterUpgrade named k4all: it decides the
@@ -79,6 +83,16 @@ type ClusterUpgradeReconciler struct {
 	// restoredWhen is awaited from then (after a restart, from the first
 	// reconcile that sees it).
 	restoreStarted map[string]metav1.Time
+}
+
+// offers tells whether target is "" or a release of g that is not blocked:
+// one the plan can reach, if a path leads there.
+func offers(g *upgradegraph.Graph, target string) bool {
+	if target == "" {
+		return true
+	}
+	r, ok := g.Find(target)
+	return ok && !r.Blocked
 }
 
 // leavingRequeue is how soon a leader that evicted its own pod looks again,
@@ -124,7 +138,14 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		in.GraphURL = k4allv1alpha1.DefaultUpgradeGraphURL
 	}
 	_, in.Retry = cu.Annotations[k4allv1alpha1.ClusterUpgradeRetryAnnotation]
+	retryRecords, askedRetryRecords := cu.Annotations[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation]
+	in.RetryRecords = recordIDs(retryRecords)
 	in.Graph, in.GraphErr = r.Graphs.Get(ctx, in.GraphURL)
+	if in.Graph != nil && !offers(in.Graph, cu.Spec.TargetRelease) {
+		// Published since the last read, maybe: read the graph again
+		// before the plan fails with NoPath (k4all-operator#114).
+		in.Graph, in.GraphErr = r.Graphs.Reread(ctx, in.GraphURL)
+	}
 
 	unlock := r.Lock.lock()
 	defer unlock()
@@ -218,7 +239,8 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			return ctrl.Result{}, err
 		}
 	}
-	if err := r.consumeAsks(ctx, cu, in.Retry, wantCheck, askedRestore); err != nil {
+	if err := r.consumeAsks(ctx, cu, asks{retry: in.Retry, retryRecords: askedRetryRecords, check: wantCheck,
+		restore: askedRestore}); err != nil {
 		return ctrl.Result{}, err
 	}
 	after := requeueAfter(status)
@@ -288,17 +310,37 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 	return checks, nil
 }
 
+// asks are the admin's asks a reconcile read on the ClusterUpgrade.
+type asks struct {
+	retry, retryRecords, check, restore bool
+}
+
+// recordIDs are the record ids of the retry-remediation annotation:
+// separated by commas, blanks ignored.
+func recordIDs(value string) []string {
+	var out []string
+	for _, id := range strings.Split(value, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // consumeAsks removes the admin's asks this reconcile answered: the retry,
-// check-readiness and restore annotations.
-func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1alpha1.ClusterUpgrade, retry, check, restore bool) error {
+// retry-remediation, check-readiness and restore annotations.
+func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1alpha1.ClusterUpgrade, a asks) error {
 	consumed := map[string]interface{}{}
-	if retry {
+	if a.retry {
 		consumed[k4allv1alpha1.ClusterUpgradeRetryAnnotation] = nil
 	}
-	if check {
+	if a.retryRecords {
+		consumed[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation] = nil
+	}
+	if a.check {
 		consumed[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation] = nil
 	}
-	if restore {
+	if a.restore {
 		consumed[k4allv1alpha1.ClusterUpgradeRestoreAnnotation] = nil
 	}
 	if len(consumed) == 0 {

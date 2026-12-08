@@ -18,6 +18,7 @@ package ledger
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -66,8 +67,18 @@ type Input struct {
 	Nodes Nodes
 	Now   time.Time
 	// Retry is the retry annotation: a failed restore is tried again, a
-	// failed apply no longer on its target is dropped (applied again).
+	// failed apply no longer on its target is dropped (applied again),
+	// unless its finding is answered otherwise (answeredOtherwise).
 	Retry bool
+	// RetryIDs are the records the retry-remediation annotation names: as
+	// Retry, for those records only. An id that names no record retries
+	// nothing.
+	RetryIDs []string
+	// Offered are a node's latest findings, with their options (the
+	// readiness report, the node's blockers): a retry leaves a failed fix
+	// whose finding an Accept answers, or that has another option
+	// approved. nil: none known.
+	Offered func(node string) []k4allv1alpha1.Finding
 	// RetryRestores: a failed restore is tried again at each Decide, for an
 	// operation without a retry annotation (the rollout).
 	RetryRestores bool
@@ -200,10 +211,13 @@ func (l *Ledger) failApply(r *record, why string) {
 // change is ready, failed (put back, its node held) or late; a restored one
 // is done, or late (the restore failed). The retry annotation tries again a
 // failed restore, and drops a failed apply, so that it is applied again;
-// RetryRestores tries a failed restore again at every Decide after the one
-// that found it failed, so that the failure shows. The restore annotation
-// forces the restore of the records it names.
+// the retry-remediation annotation does the same for the records it names.
+// Neither drops a failed apply whose finding is answered otherwise
+// (answeredOtherwise). RetryRestores tries a failed restore again at every
+// Decide after the one that found it failed, so that the failure shows.
+// The restore annotation forces the restore of the records it names.
 func (l *Ledger) progress() {
+	keepFailed := l.answeredFailures()
 	kept := l.list[:0]
 	for _, r := range l.list {
 		failedNow := false
@@ -232,9 +246,9 @@ func (l *Ledger) progress() {
 			l.restore(r, true)
 		}
 		switch {
-		case (l.in.Retry || (l.in.RetryRestores && !failedNow)) && remediation.FailedRestore(r.RemediationRecordStatus) && !r.restoring:
+		case (l.retried(r) || (l.in.RetryRestores && !failedNow)) && remediation.FailedRestore(r.RemediationRecordStatus) && !r.restoring:
 			l.restore(r, false)
-		case l.in.Retry && remediation.FailedApply(r.RemediationRecordStatus) && !r.OnTarget:
+		case l.retried(r) && remediation.FailedApply(r.RemediationRecordStatus) && !r.OnTarget && !keepFailed[r.ID]:
 			delete(l.byID, r.ID)
 			continue
 		}
@@ -244,6 +258,81 @@ func (l *Ledger) progress() {
 		kept = append(kept, r)
 	}
 	l.list = kept
+}
+
+// answeredFailures are the ids of the records a retry asks for whose apply
+// failed and that are answered otherwise (answeredOtherwise): the retry
+// keeps them. Decided on the records as read, before any is dropped.
+func (l *Ledger) answeredFailures() map[string]bool {
+	out := map[string]bool{}
+	for _, r := range l.list {
+		if l.retried(r) && remediation.FailedApply(r.RemediationRecordStatus) && l.answeredOtherwise(r) {
+			out[r.ID] = true
+		}
+	}
+	return out
+}
+
+// retried tells whether a retry asks for r: the retry annotation, or the
+// retry-remediation annotation naming it.
+func (l *Ledger) retried(r *record) bool {
+	return l.in.Retry || slices.Contains(l.in.RetryIDs, r.ID)
+}
+
+// answeredOtherwise tells whether r, whose apply failed, is answered
+// without it on its node: an Accept of any option of a finding that offers
+// it (Input.Offered), or an Apply approval of another option of such a
+// finding whose own apply has not failed; with no such finding known, an
+// Accept of r itself, as failedUnanswered counts it. A retry keeps its
+// record then: dropped, r would be chosen again, first in offer order,
+// over the Accept and over the other option (#100).
+func (l *Ledger) answeredOtherwise(r *record) bool {
+	own := l.option(r)
+	var offered []k4allv1alpha1.Finding
+	if l.in.Offered != nil {
+		offered = l.in.Offered(r.Node)
+	}
+	known := false
+	for _, f := range offered {
+		if !offers(f, own) {
+			continue
+		}
+		known = true
+		for _, o := range f.Remediations {
+			entry := l.entry(o.Remediation)
+			for _, ap := range l.in.Approvals {
+				switch {
+				case !answers(ap, o, r.Node, f.Kind):
+				case ap.Decision == k4allv1alpha1.ApprovalAccept,
+					entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
+					return true
+				case o.Remediation == own.Remediation && o.Target == own.Target:
+				case entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff &&
+					l.failedFor(o.Remediation, o.Target, r.Node) == nil:
+					return true
+				}
+			}
+		}
+	}
+	if known {
+		return false
+	}
+	for _, ap := range l.in.Approvals {
+		if ap.Decision == k4allv1alpha1.ApprovalAccept && answers(ap, own, r.Node, "") {
+			return true
+		}
+	}
+	return false
+}
+
+// offers tells whether finding f offers option o.
+func offers(f k4allv1alpha1.Finding, o k4allv1alpha1.RemediationOption) bool {
+	for _, x := range f.Remediations {
+		if x.Remediation == o.Remediation && x.Target == o.Target {
+			return true
+		}
+	}
+	return false
 }
 
 // forced tells whether the restore annotation names r.
