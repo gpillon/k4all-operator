@@ -27,6 +27,9 @@ const nextRelease = "v2.6.0"
 type staticGraph struct{ graph *upgradegraph.Graph }
 
 func (s staticGraph) Get(context.Context, string) (*upgradegraph.Graph, error) { return s.graph, nil }
+func (s staticGraph) Reread(context.Context, string) (*upgradegraph.Graph, error) {
+	return s.graph, nil
+}
 
 func testGraph(t *testing.T) *upgradegraph.Graph {
 	t.Helper()
