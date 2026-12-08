@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -145,5 +146,31 @@ func TestVMShutsDownTwiceInAHop(t *testing.T) {
 	}
 	if s := res.Report.Summary; s.VMShutdowns != 2 || s.VMsDownUntilNodeBack != 0 {
 		t.Errorf("summary %+v", s)
+	}
+}
+
+// After a live migration the source launcher stays on its old node, phase
+// Succeeded; the new launcher carries KubeVirt's anti-affinity against the
+// VMI's pods. The finished pod does not keep the VM off its old node.
+func TestVMMigratesBackAfterAMigration(t *testing.T) {
+	s := &Snapshot{Nodes: kvNodes()}
+	const createdBy = "kubevirt.io/created-by"
+	launcher := vm(s, "web", "w1", strategy("LiveMigrate"))
+	withLabels(createdBy, "vmi-uid-web")(launcher)
+	launcher.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{createdBy: "vmi-uid-web"}}}}}}
+	source := pod("virt-launcher-web-fghij", "boot", ownedBy("kubevirt.io/v1", "VirtualMachineInstance", "web"),
+		withLabels("kubevirt.io", "virt-launcher", "vm.kubevirt.io/name", "web", createdBy, "vmi-uid-web"),
+		nodeSelector("kubevirt.io/schedulable", yes), requests(corev1.ResourceMemory, "1Gi"), succeeded)
+	s.Pods = append(s.Pods, source)
+	res := evaluate(t, s, Options{})
+	w1 := res.Node("w1")
+	f := findingOf(w1, "VMLiveMigrates")
+	if f == nil || f.Severity != "Info" || !strings.Contains(f.Message, "live, to boot") {
+		t.Fatalf("w1: %+v", w1.Findings)
+	}
+	if got := kinds(w1); got["Disrupts/"+KindVMShutdown] != 0 || got["Blocks/"+KindVMNotMigratable] != 0 {
+		t.Errorf("w1: %v", got)
 	}
 }

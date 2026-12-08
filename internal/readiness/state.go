@@ -92,6 +92,13 @@ func (p *simPod) ready() bool {
 	return false
 }
 
+// scheduled tells whether the scheduler sees the pod on its node: it is on
+// one, and neither finished nor gone. The scheduler does not watch finished
+// pods: they count for no affinity, anti-affinity, spread or host port.
+func (p *simPod) scheduled() bool {
+	return p.node != "" && !p.finished && !p.gone
+}
+
 // moves tells whether the drain moves the pod: not a DaemonSet, static,
 // finished or terminating pod. The operator's own pod moves, last.
 func (p *simPod) moves() bool {
