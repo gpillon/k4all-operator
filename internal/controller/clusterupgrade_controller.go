@@ -47,9 +47,12 @@ import (
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
-// GraphSource returns the upgrade graph published at a URL.
+// GraphSource returns the upgrade graph published at a URL: Get the one it
+// keeps (upgradegraph.Fetcher, read again every 10 minutes), Reread one read
+// again now (at most once a minute).
 type GraphSource interface {
 	Get(ctx context.Context, url string) (*upgradegraph.Graph, error)
+	Reread(ctx context.Context, url string) (*upgradegraph.Graph, error)
 }
 
 // ClusterUpgradeReconciler runs the ClusterUpgrade named k4all: it decides the
@@ -80,6 +83,16 @@ type ClusterUpgradeReconciler struct {
 	// restoredWhen is awaited from then (after a restart, from the first
 	// reconcile that sees it).
 	restoreStarted map[string]metav1.Time
+}
+
+// offers tells whether target is "" or a release of g that is not blocked:
+// one the plan can reach, if a path leads there.
+func offers(g *upgradegraph.Graph, target string) bool {
+	if target == "" {
+		return true
+	}
+	r, ok := g.Find(target)
+	return ok && !r.Blocked
 }
 
 // leavingRequeue is how soon a leader that evicted its own pod looks again,
@@ -128,6 +141,11 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	retryRecords, askedRetryRecords := cu.Annotations[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation]
 	in.RetryRecords = recordIDs(retryRecords)
 	in.Graph, in.GraphErr = r.Graphs.Get(ctx, in.GraphURL)
+	if in.Graph != nil && !offers(in.Graph, cu.Spec.TargetRelease) {
+		// Published since the last read, maybe: read the graph again
+		// before the plan fails with NoPath (k4all-operator#114).
+		in.Graph, in.GraphErr = r.Graphs.Reread(ctx, in.GraphURL)
+	}
 
 	unlock := r.Lock.lock()
 	defer unlock()
