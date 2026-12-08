@@ -69,6 +69,20 @@ func (h *TraefikHook) PreInstall(ctx context.Context, _ string, _ k4allv1alpha1.
 	return values, nil
 }
 
+// ClusterInputs implements ClusterInputs: without a dedicated IP, the
+// Service's externalIPs (and loadBalancerIP when Traefik is not the default
+// class) are the address of the node chosen (nodeInternalIP), so Traefik is
+// applied again when that address changes. A cluster where operator v0.7.0
+// published a worker's address gets the control plane's at the upgrade
+// (#103).
+func (h *TraefikHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec,
+	config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+	if traefikConfig(config.Ingress).DedicatedIP != "" {
+		return "", nil
+	}
+	return ingressNodeInputs(ctx, h.client)
+}
+
 // kubeVIPIngressIP is the ingress IP the host's kube-vip announces, through
 // the kube-vip LoadBalancer class: ingress.traefik.dedicatedIP when HA is
 // kube-vip. "" otherwise, and on clusters whose ClusterConfig has no

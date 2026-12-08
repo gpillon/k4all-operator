@@ -3,7 +3,6 @@ package hooks
 import (
 	"context"
 	"fmt"
-	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -266,26 +265,26 @@ var middlewareGVK = schema.GroupVersionKind{Group: "traefik.io", Version: "v1alp
 // cluster has Traefik's IngressClass (traefikClass), through NGINX before.
 // Without that IngressClass an existing Ingress keeps the class it has, and
 // a new one gets nginx.
-// It manages that rule, the class and its own annotations; other rules, the
-// tls entries and other annotations on the Ingress are left as they are.
+// It manages that rule, the class and its own annotations, and drops the
+// nip.io rules of the workers' addresses (withDashboardRule); other rules,
+// the tls entries and other annotations on the Ingress are left as they are.
 func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, config k4allv1alpha1.ClusterConfigSpec) error {
-	ip, err := h.detectClusterIP(ctx)
-	if err != nil {
-		h.log.Error(err, "cannot detect cluster IP for headlamp ingress, skipping")
-		return nil
-	}
 	traefikIngressClass, err := h.traefikClass(ctx)
 	if err != nil {
 		return err
 	}
 	onTraefik := traefikIngressClass != ""
-	// The controller's dedicated IP, when it has one, is where it listens.
-	dedicated := config.Ingress.NginxSettings().DedicatedIP
-	if onTraefik {
-		dedicated = traefikConfig(config.Ingress).DedicatedIP
-	}
-	if dedicated != "" {
-		ip = dedicated
+	// The controller's dedicated IP, when it has one, is where it listens;
+	// else the node's own ports, on the node nodeInternalIP chooses.
+	ip := dashboardDedicatedIP(config, onTraefik)
+	var elsewhere []string
+	if ip == "" {
+		nodes, err := readIngressNodes(ctx, h.client)
+		if err != nil {
+			h.log.Error(err, "cannot detect cluster IP for headlamp ingress, skipping")
+			return nil
+		}
+		ip, elsewhere = nodes.ip, nodes.elsewhere
 	}
 	redirect := false
 	if onTraefik {
@@ -338,7 +337,7 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 			"ingress", namespace+"/"+headlampReleaseName, "class", className)
 	}
 	ing.Spec.IngressClassName = &className
-	ing.Spec.Rules = withDashboardRule(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host)
+	ing.Spec.Rules = withDashboardRule(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host, nipHosts(elsewhere))
 	ing.Annotations[DashboardHostAnnotation] = host
 
 	if create {
@@ -348,10 +347,50 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 	return h.client.Update(ctx, ing)
 }
 
+// dashboardDedicatedIP is the ingress controller's dedicated IP, where the
+// dashboard is published when it has one: Traefik's once the cluster has
+// Traefik's IngressClass (onTraefik), NGINX's before. "" without one.
+func dashboardDedicatedIP(config k4allv1alpha1.ClusterConfigSpec, onTraefik bool) string {
+	if onTraefik {
+		return traefikConfig(config.Ingress).DedicatedIP
+	}
+	return config.Ingress.NginxSettings().DedicatedIP
+}
+
+// ClusterInputs implements ClusterInputs: without a dedicated IP, the
+// dashboard's host is dashboard.<address>.nip.io of the node chosen
+// (nodeInternalIP), so Headlamp is applied again, and its Ingress moved
+// (PostInstall), when that address changes. A cluster where operator v0.7.0
+// published a worker's address gets the control plane's at the upgrade
+// (#103).
+func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec,
+	config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+	class, err := h.traefikClass(ctx)
+	if err != nil {
+		return "", err
+	}
+	if dashboardDedicatedIP(config, class != "") != "" {
+		return "", nil
+	}
+	return ingressNodeInputs(ctx, h.client)
+}
+
+// nipHosts are the dashboard's nip.io hosts of ips.
+func nipHosts(ips []string) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, fmt.Sprintf("dashboard.%s.nip.io", ip))
+	}
+	return out
+}
+
 // withDashboardRule puts the dashboard rule for host in place of the one the
 // hook wrote before (owned), or of one already for host, or else after the
-// other rules.
-func withDashboardRule(rules []networkingv1.IngressRule, owned, host string) []networkingv1.IngressRule {
+// other rules. Rules whose host is in dead go: the nip.io hosts of the
+// nodes the ingress controller does not run on (the workers), where nothing
+// answers, that operator v0.7.0 and earlier, which took the first node the
+// cache listed, may have left (#103).
+func withDashboardRule(rules []networkingv1.IngressRule, owned, host string, dead []string) []networkingv1.IngressRule {
 	pathType := networkingv1.PathTypePrefix
 	rule := networkingv1.IngressRule{
 		Host: host,
@@ -370,7 +409,9 @@ func withDashboardRule(rules []networkingv1.IngressRule, owned, host string) []n
 	placed := false
 	for _, r := range rules {
 		if r.Host != host && (owned == "" || r.Host != owned) {
-			out = append(out, r)
+			if !slices.Contains(dead, r.Host) {
+				out = append(out, r)
+			}
 			continue
 		}
 		if !placed {
@@ -500,21 +541,4 @@ func (h *HeadlampHook) deleteLegacyAdminBinding(ctx context.Context) {
 	if err := h.client.Delete(ctx, legacy, client.Preconditions{UID: &legacy.UID}); err != nil && !errors.IsNotFound(err) {
 		h.log.V(1).Info("headlamp legacy CRB delete (best-effort)", "error", err)
 	}
-}
-
-func (h *HeadlampHook) detectClusterIP(ctx context.Context) (string, error) {
-	nodes := &corev1.NodeList{}
-	if err := h.client.List(ctx, nodes); err != nil {
-		return "", fmt.Errorf("list nodes: %w", err)
-	}
-	for _, node := range nodes.Items {
-		for _, addr := range node.Status.Addresses {
-			if addr.Type == corev1.NodeInternalIP {
-				if ip := net.ParseIP(addr.Address); ip != nil {
-					return addr.Address, nil
-				}
-			}
-		}
-	}
-	return "", fmt.Errorf("no node with InternalIP found")
 }

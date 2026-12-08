@@ -8,7 +8,9 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -154,4 +156,69 @@ func TestComponentValues_TraefikConfigWinsOverNginx(t *testing.T) {
 
 	expectValue(t, got, false, "ingressClass", "isDefaultClass")
 	expectValue(t, got, nodeIP, "service", "spec", "loadBalancerIP")
+}
+
+// #103: operator v0.7.0 published Traefik and the dashboard on the first
+// node the cache listed, a worker at times, and recorded their appliedHash
+// without that address. The address of the node chosen is now an input of
+// both: a cluster coming from v0.7.0 applies each once more, and the
+// values and the dashboard's Ingress move to the control plane. With a
+// dedicated IP the nodes are no input, and nothing is applied again.
+func TestReconcile_TheIngressNodeAppliesTraefikAndHeadlampAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		dedicated string
+		want      k4allv1alpha1.ComponentState
+	}{
+		{"on the node's ports", "", k4allv1alpha1.ComponentStateFailed},
+		{"on a dedicated IP", "198.51.100.30", k4allv1alpha1.ComponentStateInstalled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// "unsupported": applying fails at once, so Failed means applied again.
+			spec := k4allv1alpha1.ComponentSpec{Type: "unsupported", Version: "1"}
+			config := k4allv1alpha1.ClusterConfigSpec{
+				Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: calicoCNI}},
+				Ingress: k4allv1alpha1.IngressConfig{Traefik: &k4allv1alpha1.TraefikIngressConfig{
+					IsDefault: true, DedicatedIP: tc.dedicated}},
+			}
+			v070 := &ReleaseReconciler{hookReg: hooks.NewRegistry(nil, logr.Discard())}
+			status := map[string]k4allv1alpha1.ComponentStatus{}
+			for _, name := range []string{"traefik", "headlamp"} {
+				status[name] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1",
+					AppliedHash: v070.appliedHash(name, spec, config, nil)}
+			}
+			cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"traefik": spec, "headlamp": spec}, status)
+			cc := &k4allv1alpha1.ClusterConfig{}
+			if err := cl.c.Get(context.Background(), client.ObjectKey{Name: "k4all-cluster-config"}, cc); err != nil {
+				t.Fatal(err)
+			}
+			cc.Spec = config
+			if err := cl.c.Update(context.Background(), cc); err != nil {
+				t.Fatal(err)
+			}
+			// The cluster runs Traefik: the dashboard is on its dedicated IP.
+			class := &networkingv1.IngressClass{ObjectMeta: metav1.ObjectMeta{Name: "traefik"},
+				Spec: networkingv1.IngressClassSpec{Controller: "traefik.io/ingress-controller"}}
+			if err := cl.c.Create(context.Background(), class); err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []*corev1.Node{
+				{ObjectMeta: metav1.ObjectMeta{Name: "a-worker"},
+					Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.11"}}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "x-boot", Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+					Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.10"}}}},
+			} {
+				if err := cl.c.Create(context.Background(), n); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cl.reconcile()
+			for _, name := range []string{"traefik", "headlamp"} {
+				if st := cl.state(name); st != tc.want {
+					t.Errorf("%s: %s, want %s", name, st, tc.want)
+				}
+			}
+		})
+	}
 }
