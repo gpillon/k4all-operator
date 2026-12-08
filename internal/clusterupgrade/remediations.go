@@ -62,8 +62,42 @@ func newRemediations(in Input, hop string) *remediations {
 		Nodes:     nodes,
 		Now:       in.Now,
 		Retry:     in.Retry,
+		RetryIDs:  in.RetryRecords,
+		Offered:   func(node string) []k4allv1alpha1.Finding { return offeredOn(in, node) },
 		Restore:   in.Restore,
 	})}
+}
+
+// offeredOn are node's latest findings, with their options: the cluster's
+// and the node's of this reconcile's readiness check, else of the previous
+// report, and the node's blockers while it drains (refused evictions with
+// the options of its findings).
+func offeredOn(in Input, node string) []k4allv1alpha1.Finding {
+	var out []k4allv1alpha1.Finding
+	switch {
+	case in.Readiness != nil:
+		for _, f := range in.Readiness.Cluster {
+			out = append(out, f.Finding)
+		}
+		if n := in.Readiness.Node(node); n != nil {
+			for _, f := range n.Findings {
+				out = append(out, f.Finding)
+			}
+		}
+	case in.Previous.Readiness != nil:
+		out = append(out, in.Previous.Readiness.Cluster...)
+		for _, n := range in.Previous.Readiness.Nodes {
+			if n.Name == node {
+				out = append(out, n.Findings...)
+			}
+		}
+	}
+	for _, n := range in.Previous.Nodes {
+		if n.Name == node {
+			out = append(out, n.Blockers...)
+		}
+	}
+	return out
 }
 
 // actions are the ledger's actions as the upgrade's.

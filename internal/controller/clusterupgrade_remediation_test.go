@@ -358,6 +358,47 @@ func (b *upgradeTestbed) expectFailedRelax(cu k4allv1alpha1.ClusterUpgrade, id s
 	}
 }
 
+// #100: the retry-remediation annotation retries the record it names, and
+// the operator removes it. An id that names no record retries nothing.
+func TestClusterUpgrade_RetriesTheRecordTheAnnotationNames(t *testing.T) {
+	b := heldByABudget(t)
+	b.reconcile()
+	id := remediation.ID(relaxForNode, webPDB, "cu-cp", nextRelease)
+	pdb := b.budget("web")
+	pdb.Status.ObservedGeneration = pdb.Generation
+	if err := b.c.Status().Update(context.Background(), pdb); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(11 * time.Minute)
+	b.r.Now = func() time.Time { return later }
+	b.expectFailedRelax(b.reconcile(), id)
+	pdb = b.budget("web")
+	pdb.Status.ObservedGeneration = pdb.Generation
+	if err := b.c.Status().Update(context.Background(), pdb); err != nil {
+		t.Fatal(err)
+	}
+	b.r.Now = func() time.Time { return later.Add(2 * time.Minute) }
+
+	b.annotate(k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation, "rm-0000000000")
+	cu := b.reconcile()
+	if _, ok := cu.Annotations[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation]; ok {
+		t.Error("retry-remediation annotation left")
+	}
+	b.expectFailedRelax(cu, id)
+
+	b.annotate(k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation, " "+id+",rm-0000000000")
+	cu = b.reconcile()
+	if _, ok := cu.Annotations[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation]; ok {
+		t.Error("retry-remediation annotation left")
+	}
+	if rec := findRecord(cu, id); rec == nil || rec.Phase != k4allv1alpha1.RemediationApplying {
+		t.Errorf("record %+v, want the relax applied again", rec)
+	}
+	if len(recordsOnBudget(t, b.budget("web"))) != 1 {
+		t.Error("the relax is not on the budget again")
+	}
+}
+
 // The restore annotation is the admin's ask: the operator removes it.
 func TestClusterUpgrade_ConsumesTheRestoreAnnotation(t *testing.T) {
 	b := heldByABudget(t)
