@@ -241,6 +241,54 @@ func TestClusterUpgrade_ChecksEveryThirtyMinutesWithoutEvicting(t *testing.T) {
 	}
 }
 
+// A check asked for on a cluster with no release ahead (no targetRelease,
+// none available) is reported on the ClusterUpgrade, but writes no verdict
+// on the Nodes: a verdict is about a drain for a release, and there is none.
+// A verdict already on a node stays as it is (k4all-operator#112).
+func TestClusterUpgrade_CheckWithNoReleaseWritesNoVerdict(t *testing.T) {
+	// A verdict of an earlier check that had no release (v0.7.0 wrote one).
+	const earlier = `{"v":1,"at":"2026-11-30T10:00:00Z","release":"","blocks":0,"disrupts":0,"first":[]}`
+	b := newUpgradeTestbed(t,
+		upgradeNode("cu-cp", "bootstrap", nextRelease, k4allv1alpha1.NodeDrainReadinessAnnotation, earlier),
+		upgradeNode("cu-w", "worker", nextRelease))
+	clock := time.Now().UTC().Truncate(time.Second)
+	b.r.Now = func() time.Time { return clock }
+	cu := b.reconcile()
+	if len(cu.Status.AvailableReleases) != 0 || cu.Spec.TargetRelease != "" || cu.Status.Readiness != nil {
+		t.Fatalf("availableReleases %+v, targetRelease %q, readiness %+v: want none of them",
+			cu.Status.AvailableReleases, cu.Spec.TargetRelease, cu.Status.Readiness)
+	}
+	b.barePod("debug-z")
+
+	b.annotate(k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation, "now")
+	cu = b.reconcile()
+
+	if v, ok := cu.Annotations[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation]; ok {
+		t.Errorf("check-readiness annotation %q left after the check", v)
+	}
+	r := cu.Status.Readiness
+	if r == nil || !r.CheckedAt.Time.Equal(clock) || !r.DryRun || r.Release != "" || len(r.Nodes) != 2 {
+		t.Fatalf("readiness = %+v, want a dry-run report at %v for no release on both nodes", r, clock)
+	}
+	if got := r.Nodes[0]; got.Name != "cu-cp" || got.Summary.Blocks != 1 {
+		t.Errorf("report of %s: %+v, want the bare pod", got.Name, got.Summary)
+	}
+	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeIdle {
+		t.Errorf("phase %s, want Idle", cu.Status.Phase)
+	}
+	for _, c := range []string{k4allv1alpha1.ConditionBlocked, k4allv1alpha1.ConditionRulesInvalid} {
+		if got := meta.FindStatusCondition(cu.Status.Conditions, c); got == nil || got.Status != metav1.ConditionFalse {
+			t.Errorf("condition %s = %+v, want False", c, got)
+		}
+	}
+	if v, ok := b.node("cu-w").Annotations[k4allv1alpha1.NodeDrainReadinessAnnotation]; ok {
+		t.Errorf("cu-w got a verdict for no release: %s", v)
+	}
+	if v := b.node("cu-cp").Annotations[k4allv1alpha1.NodeDrainReadinessAnnotation]; v != earlier {
+		t.Errorf("cu-cp verdict = %s, want the earlier one kept: %s", v, earlier)
+	}
+}
+
 // Before the cordon the next node is checked with dry runs; a finding that
 // blocks holds it, with one DrainBlocked Event on the ClusterUpgrade and one
 // on the object, and the condition Blocked. Once it is gone the node is
