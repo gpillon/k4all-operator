@@ -8,7 +8,10 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
 func TestPDBArithmetic(t *testing.T) {
@@ -70,6 +73,60 @@ func TestPDBArithmetic(t *testing.T) {
 				if f.Object.Kind != "PodDisruptionBudget" || f.Pods[0] != testNS+"/"+names[0] {
 					t.Errorf("finding %+v", f)
 				}
+			}
+		})
+	}
+}
+
+// A budget's pod that is terminating: the replica a put-back removes, on
+// another node, unready. With minAvailable as a number the disruption
+// controller counts it in expectedPods and not in currentHealthy; the
+// check leaves it out of the pods expected, and the budget never lets the
+// pod on boot go (#116). With maxUnavailable or a percentage expectedPods
+// is the controller's scale: unchanged.
+func TestTerminatingPodOfABudget(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spec  policyv1.PodDisruptionBudgetSpec
+		extra []podOpt // the replica on w1
+		never bool
+	}{
+		"minAvailable 1, the extra replica terminating": {spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: ptr.To(intstr.FromInt32(1))}, extra: []podOpt{unready, terminating}, never: true},
+		"minAvailable 1, the extra replica unready, not terminating": {spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: ptr.To(intstr.FromInt32(1))}, extra: []podOpt{unready}},
+		"maxUnavailable 1, a replica terminating": {spec: policyv1.PodDisruptionBudgetSpec{
+			MaxUnavailable: ptr.To(intstr.FromInt32(1))}, extra: []podOpt{unready, terminating}},
+		"minAvailable 50%, a replica terminating": {spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: ptr.To(intstr.FromString("50%"))}, extra: []podOpt{unready, terminating}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &Snapshot{Nodes: three()}
+			names := deployment(s, "web", "boot", "w1")
+			s.Deployments[0].Spec.Replicas = ptr.To(int32(1))
+			for _, m := range tc.extra {
+				m(&s.Pods[1])
+			}
+			// The disruption controller's status: 2 pods expected, the one
+			// on boot healthy, 1 needed.
+			b := pdb("web", "web", 0, 1, 2, 1)
+			tc.spec.Selector = b.Spec.Selector
+			b.Spec = tc.spec
+			s.PDBs = append(s.PDBs, b)
+			res := evaluate(t, s, Options{})
+			f := findingOf(res.Node("boot"), KindPDBNeverAllows)
+			if !tc.never {
+				if f != nil {
+					t.Fatalf("PDBNeverAllows %+v", f)
+				}
+				return
+			}
+			want := "allows no disruption of pod " + testNS + "/" + names[0] + " (1 of 1 pods healthy, 1 needed): " +
+				"its drain would wait for ever"
+			if f == nil || f.Severity != k4allv1alpha1.FindingBlocks || f.Message != want {
+				t.Fatalf("PDBNeverAllows %+v, want the message %q", f, want)
+			}
+			if o := option(f, "pdb-scale-up"); o == nil || o.Target.Kind != kindDeployment || o.Target.Name != "web" {
+				t.Errorf("options %v: no pdb-scale-up of web", options(f))
 			}
 		})
 	}
