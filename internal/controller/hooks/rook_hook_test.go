@@ -351,7 +351,7 @@ func TestRookHook_TheImageApplyCreatesNoCephCluster(t *testing.T) {
 	live := getCephCluster(t, c)
 	deleteObject(t, c, newObject(cephAPIVersion, cephClusterKind, rookNamespace, cephClusterName))
 
-	if err := h.applyOwnedFields(context.Background(), live, "quay.io/ceph/ceph:v20.2.5", rookMonitoring{}); err == nil || !apierrors.IsConflict(err) {
+	if err := h.applyOwnedFields(context.Background(), live, "quay.io/ceph/ceph:v20.2.5", rookMonitoring{}, false); err == nil || !apierrors.IsConflict(err) {
 		t.Errorf("the image apply of a deleted CephCluster: %v, want a conflict (its uid)", err)
 	}
 	isGone(t, c, newObject(cephAPIVersion, cephClusterKind, rookNamespace, cephClusterName))
