@@ -487,12 +487,14 @@ func missingAnnotation(nodes []Node) string {
 // moveInFlight moves on the node the operator cordoned. Without a hop to run
 // (target emptied, reached or unreachable) a node still draining is let go,
 // unless the graph is only unreadable for now, and a node in the middle of
-// its hop finishes it. A node let go gets its completedAt: its drain moved
-// pods, so the next drain waits the settle time after it too.
+// its hop finishes it: the upgrade is stopping, or, when the graph is only
+// unreadable, the message says so (#124). A node let go gets its
+// completedAt: its drain moved pods, so the next drain waits the settle time
+// after it too.
 func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatus, i int, hop string, rm *remediations) []Action {
 	n := &status.Nodes[i]
 	if hop == "" && node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" {
-		if in.Graph == nil && in.Spec.TargetRelease != "" {
+		if graphUnreadable(in) {
 			n.Phase = k4allv1alpha1.NodeUpgradeDraining
 			return nil
 		}
@@ -509,6 +511,9 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.HostPhase+": "+n.Message
 	case n.Phase == k4allv1alpha1.NodeUpgradeFailed:
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.Message
+	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone && graphUnreadable(in):
+		status.Message = fmt.Sprintf("%s: %s is upgrading %s (cannot read the upgrade graph: %v; "+
+			"what comes next is decided once it can be read)", askedHop(node, hop), n.Name, n.HostPhase, in.GraphErr)
 	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone:
 		status.Message = "stopping after " + n.Name + " finishes its hop"
 	case n.Phase == k4allv1alpha1.NodeUpgradeDraining:
@@ -517,6 +522,12 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		status.Message = fmt.Sprintf("%s: %s is upgrading %s", askedHop(node, hop), n.Name, n.HostPhase)
 	}
 	return actions
+}
+
+// graphUnreadable tells that the upgrade has no hop to run only because the
+// graph cannot be read for now: the target is still set. That is no Stop.
+func graphUnreadable(in Input) bool {
+	return in.Graph == nil && in.Spec.TargetRelease != ""
 }
 
 // askedHop is the hop the node was asked for, or the current one.
