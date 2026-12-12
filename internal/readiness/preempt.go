@@ -26,8 +26,9 @@ import (
 // than the pod do; then the pod comes. When it does not fit, its victims are those of kube-scheduler's default preemption
 // (SelectVictimsOnNode): every pod of lower priority off the node, then back
 // one by one while the pod still fits, those whose budget their preemption
-// would break first, then the most important first (higher priority, then
-// older; what lands with the drain is newer than what ran there). The victims
+// would break first (the pods of a budget that move are not healthy yet),
+// then the most important first (higher priority, then older; what lands
+// with the drain is newer than what ran there). The victims
 // that ran there before the drain are Disrupts Capacity findings: one per VM,
 // about the VM, and one about the node for the other pods. A pod with two
 // nodes or more is left out: the pods that fill one leave room on the other.
@@ -35,6 +36,7 @@ import (
 // preemptions are the findings about the pods that the pods moving may
 // preempt on other nodes. It reads the state before anything moves.
 func (c *checker) preemptions(moving []*simPod, plans map[*simPod]*plan) []Finding {
+	ev := c.st.evicted(moving, plans)
 	var out []Finding
 	for _, p := range moving {
 		pl := plans[p]
@@ -42,10 +44,34 @@ func (c *checker) preemptions(moving []*simPod, plans map[*simPod]*plan) []Findi
 			continue
 		}
 		if target, ok := pl.onlyNode(); ok {
-			out = append(out, c.preempts(p, target, moving, plans)...)
+			out = append(out, c.st.preempts(p, target, ev)...)
 		}
 	}
 	return out
+}
+
+// evictions are the drain's evictions when a pod it moves comes back: every
+// pod that moves is evicted, and none of them is back yet.
+type evictions struct {
+	moving []*simPod
+	plans  map[*simPod]*plan
+	// The disruptions each budget allows then: its pods that move no longer
+	// count healthy (the disruption controller's arithmetic).
+	allowed map[*budget]int32
+}
+
+func (st *state) evicted(moving []*simPod, plans map[*simPod]*plan) *evictions {
+	ev := &evictions{moving: moving, plans: plans, allowed: map[*budget]int32{}}
+	for _, b := range st.budgets {
+		n := b.pdb.Status.DisruptionsAllowed
+		for _, q := range moving {
+			if b.selects(q) && q.running() && q.ready() {
+				n--
+			}
+		}
+		ev.allowed[b] = max(n, 0)
+	}
+	return ev
 }
 
 func neverPreempts(p *corev1.Pod) bool {
@@ -123,8 +149,7 @@ func (l *load) take(p *simPod) {
 // only, may preempt there: when every other pod that moves there lands
 // first, or only those of lower priority (the others come after it; else
 // they may leave no room that a preemption could make).
-func (c *checker) preempts(p *simPod, target string, moving []*simPod, plans map[*simPod]*plan) []Finding {
-	st := c.st
+func (st *state) preempts(p *simPod, target string, ev *evictions) []Finding {
 	prio := priority(p.pod)
 	var there []occupant
 	lower := false
@@ -139,16 +164,16 @@ func (c *checker) preempts(p *simPod, target string, moving []*simPod, plans map
 		return nil
 	}
 	var first, lowerFirst []*simPod
-	for _, q := range moving {
-		if q != p && plans[q].landsOn(target) {
+	for _, q := range ev.moving {
+		if q != p && ev.plans[q].landsOn(target) {
 			first = append(first, q)
 			if priority(q.pod) < prio {
 				lowerFirst = append(lowerFirst, q)
 			}
 		}
 	}
-	victims := st.victims(p, target, there, first)
-	for _, v := range st.victims(p, target, there, lowerFirst) {
+	victims := st.victims(p, target, there, first, ev.allowed)
+	for _, v := range st.victims(p, target, there, lowerFirst, ev.allowed) {
 		if !slices.Contains(victims, v) {
 			victims = append(victims, v)
 		}
@@ -157,9 +182,10 @@ func (c *checker) preempts(p *simPod, target string, moving []*simPod, plans map
 }
 
 // victims are the pods there, on target, that p preempts when the pods
-// first land there before it, highest priority first, each while it fits:
-// none when p fits, or when preempting cannot make its room.
-func (st *state) victims(p *simPod, target string, there []occupant, first []*simPod) []*simPod {
+// first land there before it, highest priority first, each while it fits,
+// and the budgets allow what allowed says: none when p fits, or when
+// preempting cannot make its room.
+func (st *state) victims(p *simPod, target string, there []occupant, first []*simPod, allowed map[*budget]int32) []*simPod {
 	prio := priority(p.pod)
 	l := &load{alloc: st.nodes[target].Status.Allocatable, used: corev1.ResourceList{}, count: st.podCount[target]}
 	add(l.used, st.used[target])
@@ -195,7 +221,7 @@ func (st *state) victims(p *simPod, target string, there []occupant, first []*si
 		return nil
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return moreImportant(candidates[i], candidates[j]) })
-	protected := st.protected(candidates)
+	protected := st.protected(candidates, allowed)
 	var victims []*simPod
 	reprieve := func(o occupant) {
 		l.put(o.p)
@@ -240,9 +266,9 @@ func started(p *corev1.Pod) time.Time {
 }
 
 // protected are the occupants, in the order given, whose preemption would
-// break a budget: kube-scheduler reprieves them first
-// (filterPodsWithPDBViolation).
-func (st *state) protected(occupants []occupant) map[*simPod]bool {
+// break a budget that allows what allowed says: kube-scheduler reprieves
+// them first (filterPodsWithPDBViolation).
+func (st *state) protected(occupants []occupant, allowed map[*budget]int32) map[*simPod]bool {
 	left := map[*budget]int32{}
 	out := map[*simPod]bool{}
 	for _, o := range occupants {
@@ -255,7 +281,7 @@ func (st *state) protected(occupants []occupant) map[*simPod]bool {
 			}
 			n, seen := left[b]
 			if !seen {
-				n = b.pdb.Status.DisruptionsAllowed
+				n = allowed[b]
 			}
 			left[b] = n - 1
 			if n-1 < 0 {

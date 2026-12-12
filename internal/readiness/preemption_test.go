@@ -159,6 +159,24 @@ func TestDrainMayPreemptBeforeOthersLand(t *testing.T) {
 	}
 }
 
+// Of the VM's priority but newer, the pods that fill w1 go first, unless a
+// budget covers them: while their drain goes on, it allows no disruption,
+// and the scheduler spares them before the VM.
+func TestDrainMayPreemptAVMBeforeBudgetedPods(t *testing.T) {
+	s := preemptionCluster()
+	for i := range s.Pods {
+		if strings.HasPrefix(s.Pods[i].Name, "infra-") {
+			withPriority("", 0)(&s.Pods[i])
+		}
+	}
+	s.PDBs = append(s.PDBs, pdb("infra", "infra", 2, 4, 4, 2))
+	res := evaluate(t, s, Options{Order: []string{"w2"}})
+	got := preemptions(res.Node("w2"))
+	if len(got) != 1 || got[0].Object.Name != vm1 {
+		t.Fatalf("preemptions %+v", got)
+	}
+}
+
 // The worst case is no case for a finding when nothing is lost in it.
 func TestDrainPreemptsNothing(t *testing.T) {
 	for name, mod := range map[string]func(*Snapshot){
