@@ -27,8 +27,9 @@ const (
 	KindNoRoomElsewhere = "NoRoomElsewhere"
 	// Blocks: a pod no controller recreates; deleting it is the admin's call.
 	KindBarePod = "BarePod"
-	// Disrupts when what moves does not fit on the other nodes, Info when
-	// it takes most of their room.
+	// Disrupts when what moves does not fit on the other nodes, or may
+	// preempt lower-priority pods there (about the VM, or the node, that
+	// would lose them); Info when it takes most of their room.
 	KindCapacity = "Capacity"
 	// Info (folded per node): every replica of a workload here, no budget.
 	KindAllReplicasHere = "AllReplicasHere"

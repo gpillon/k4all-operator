@@ -121,14 +121,18 @@ func (a nodeAffinity) matches(n *corev1.Node) bool {
 // room tells whether node has the room p requests, every resource and one
 // more pod.
 func (st *state) room(p *simPod, node string) bool {
-	alloc := st.nodes[node].Status.Allocatable
-	used := st.used[node]
+	return roomIn(st.nodes[node].Status.Allocatable, st.used[node], st.podCount[node], p.requests)
+}
+
+// roomIn tells whether a node with alloc, whose count pods request used,
+// has the room for one more pod that requests requests.
+func roomIn(alloc, used corev1.ResourceList, count int64, requests corev1.ResourceList) bool {
 	if pods, ok := alloc[corev1.ResourcePods]; ok {
-		if st.podCount[node]+1 > pods.Value() {
+		if count+1 > pods.Value() {
 			return false
 		}
 	}
-	for name, want := range p.requests {
+	for name, want := range requests {
 		if want.IsZero() || name == corev1.ResourcePods {
 			continue
 		}

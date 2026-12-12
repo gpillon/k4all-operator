@@ -344,8 +344,8 @@ func (c *checker) whyNoMigration(pl *plan) string {
 
 // drain moves the pods of node where its drain sends them, in priority
 // order, and gives the findings that depend on it: VM shutdowns and
-// capacity. Pods with nowhere to go stay: they run again once the node is
-// back.
+// capacity, and the pods it may preempt elsewhere (preemptions). Pods with
+// nowhere to go stay: they run again once the node is back.
 func (c *checker) drain(node string, moving []*simPod, plans map[*simPod]*plan, res *NodeResult) []Finding {
 	st := c.st
 	free := c.freeElsewhere(node)
@@ -357,7 +357,7 @@ func (c *checker) drain(node string, moving []*simPod, plans map[*simPod]*plan, 
 		}
 		return order[i].key < order[j].key
 	})
-	var out []Finding
+	out := c.preemptions(order, plans)
 	var short []*simPod
 	asked := corev1.ResourceList{}
 	for _, p := range order {

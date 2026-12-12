@@ -23,6 +23,9 @@ const (
 	infra    int32 = 1000000
 )
 
+// vm1 is the VM on w1.
+const vm1 = "vm1"
+
 func withPriority(class string, value int32) podOpt {
 	return func(p *corev1.Pod) {
 		p.Spec.PriorityClassName = class
@@ -48,7 +51,7 @@ func antiAffine(app string) podOpt {
 func preemptionCluster() *Snapshot {
 	s := &Snapshot{Nodes: three()}
 	s.Nodes[1].Status.Allocatable[corev1.ResourceMemory] = *resourceQ("4Gi")
-	vm(s, "vm1", "w1", strategy("None"), notMigratable("HostDeviceNotLiveMigratable"))
+	vm(s, vm1, "w1", strategy("None"), notMigratable("HostDeviceNotLiveMigratable"))
 	requests(corev1.ResourceMemory, "3Gi")(&s.Pods[len(s.Pods)-1])
 	for _, m := range []struct{ name, node string }{{"mgr-a", "boot"}, {"mgr-b", "w2"}} {
 		s.Pods = append(s.Pods, pod(m.name, m.node, ownedBy("apps/v1", "ReplicaSet", m.name+"-6f7d8"), withLabels("app", "mgr"),
@@ -96,7 +99,7 @@ func TestDrainMayPreemptAVM(t *testing.T) {
 		t.Fatalf("%d preemption findings, want 1 that names the VM", len(got))
 	}
 	f := got[0]
-	if f.Severity != k4allv1alpha1.FindingDisrupts || f.Object.Kind != kindVM || f.Object.Name != "vm1" {
+	if f.Severity != k4allv1alpha1.FindingDisrupts || f.Object.Kind != kindVM || f.Object.Name != vm1 {
 		t.Errorf("finding %s/%s about %+v", f.Severity, f.Kind, f.Object)
 	}
 	for _, want := range []string{"may preempt VM apps/vm1 on w1", "pod apps/mgr-b has no other node"} {
@@ -118,7 +121,83 @@ func TestDrainMayPreemptAVMAtOnce(t *testing.T) {
 	res := evaluate(t, s, Options{Order: []string{"w2"}})
 	moves(t, res, "w2")
 	got := preemptions(res.Node("w2"))
-	if len(got) != 1 || got[0].Object.Name != "vm1" || !strings.Contains(got[0].Message, "w1 has no room for it now") {
+	if len(got) != 1 || got[0].Object.Name != vm1 || !strings.Contains(got[0].Message, "w1 has no room for it now") {
 		t.Fatalf("preemptions %+v", got)
+	}
+}
+
+// Pods that are not VMs are named together, on their node.
+func TestDrainMayPreemptPods(t *testing.T) {
+	s := preemptionCluster()
+	s.Pods[0].Spec.NodeName = "boot" // the VM runs elsewhere
+	s.VMIs[0].Object["status"].(map[string]any)["nodeName"] = "boot"
+	deployment(s, "batch", "w1")
+	requests(corev1.ResourceMemory, "3Gi")(&s.Pods[len(s.Pods)-1])
+	res := evaluate(t, s, Options{Order: []string{"w2"}})
+	got := preemptions(res.Node("w2"))
+	if len(got) != 1 || got[0].Object.Kind != kindNode || got[0].Object.Name != "w1" ||
+		!strings.Contains(got[0].Message, "may preempt pod apps/batch-5d9c8-0 on w1") {
+		t.Fatalf("preemptions %+v", got)
+	}
+}
+
+// When the critical pods that move with it come first, preempting the VM
+// would not make the room it needs; when they come after it, it does.
+func TestDrainMayPreemptBeforeOthersLand(t *testing.T) {
+	s := preemptionCluster()
+	s.Pods = s.Pods[:3] // no infrastructure pods
+	requests(corev1.ResourceMemory, "256Mi")(&s.Pods[0])
+	s.Pods = append(s.Pods,
+		pod("db", "w1", ownedBy("apps/v1", "ReplicaSet", "db-5f6c7"), withPriority("system-cluster-critical", critical),
+			requests(corev1.ResourceMemory, "3584Mi")),
+		pod("agent", "w2", ownedBy("apps/v1", "ReplicaSet", "agent-8d9e0"), withPriority("system-cluster-critical", critical),
+			requests(corev1.ResourceMemory, "256Mi")))
+	res := evaluate(t, s, Options{Order: []string{"w2"}})
+	got := preemptions(res.Node("w2"))
+	if len(got) != 1 || got[0].Object.Name != vm1 || !strings.Contains(got[0].Message, "w1 has no room for it now") {
+		t.Fatalf("preemptions %+v", got)
+	}
+}
+
+// The worst case is no case for a finding when nothing is lost in it.
+func TestDrainPreemptsNothing(t *testing.T) {
+	for name, mod := range map[string]func(*Snapshot){
+		"it fits even when the others fill its node first": func(s *Snapshot) {
+			s.Nodes[1].Status.Allocatable[corev1.ResourceMemory] = *resourceQ("6Gi")
+		},
+		"no pod of lower priority on its node": func(s *Snapshot) {
+			withPriority("system-cluster-critical", critical)(&s.Pods[0])
+		},
+		"two nodes it can go to": func(s *Snapshot) {
+			s.Pods = append(s.Pods[:1], s.Pods[2:]...) // no mgr-a on boot
+		},
+		"the others have the VM's priority: newer, they go first": func(s *Snapshot) {
+			for i := range s.Pods {
+				if strings.HasPrefix(s.Pods[i].Name, "infra-") {
+					withPriority("", 0)(&s.Pods[i])
+				}
+			}
+		},
+		"a budget protects the VM: it is reprieved first": func(s *Snapshot) {
+			b := pdb("kubevirt-disruption-budget-vm1", "", 0, 1, 1, 1)
+			b.Spec.Selector.MatchLabels = map[string]string{"vm.kubevirt.io/name": vm1}
+			s.PDBs = append(s.PDBs, b)
+		},
+		"it never preempts": func(s *Snapshot) {
+			s.Pods[2].Spec.PreemptionPolicy = ptr.To(corev1.PreemptNever)
+		},
+		"preempting cannot make the room": func(s *Snapshot) {
+			requests(corev1.ResourceMemory, "5Gi")(&s.Pods[2])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := preemptionCluster()
+			mod(s)
+			res := evaluate(t, s, Options{Order: []string{"w2"}})
+			if got := preemptions(res.Node("w2")); len(got) > 0 {
+				moves(t, res, "w2")
+				t.Errorf("preemptions %+v", got)
+			}
+		})
 	}
 }
