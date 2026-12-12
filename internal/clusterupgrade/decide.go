@@ -237,7 +237,8 @@ const (
 // waitForPDBs names the PodDisruptionBudget the next node waits for. After a
 // node finishes its hop its pods start again elsewhere; until every budget
 // has its healthy pods back, the next drain would be refused. The wait ends
-// settleMinutes after the last node finished.
+// settleMinutes after the operator last let a node go (its completedAt):
+// after its hop, or after a drain that a Stop ended.
 func waitForPDBs(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 	var last time.Time
 	for _, n := range status.Nodes {
@@ -369,7 +370,7 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			Phase:       k4allv1alpha1.NodeUpgradeDone,
 			HostPhase:   n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation],
 			StartedAt:   prev.StartedAt,
-			CompletedAt: prev.CompletedAt,
+			CompletedAt: completedAt(in, n, prev),
 		})
 		if release != "" && (status.CurrentRelease == "" || older(release, status.CurrentRelease)) {
 			status.CurrentRelease = release
@@ -391,6 +392,24 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 		}
 	}
 	return status
+}
+
+// completedAt is the node's completedAt: the last status's, or now when the
+// operator let the node go in a pass whose status write was lost (a stale
+// read, a failed patch, a manager stopped before it). The last status then
+// has the node Draining or Upgrading with no completedAt, or one older than
+// its startedAt (an earlier hop's), and the Node is no longer in flight: its
+// Finish erased what that pass saw, so no later pass can write the real time
+// (k4all-operator#120). An entry Done with startedAt only stays open:
+// nothing tells when it ended.
+func completedAt(in Input, node Node, prev k4allv1alpha1.NodeUpgradeStatus) *metav1.Time {
+	moving := prev.Phase == k4allv1alpha1.NodeUpgradeDraining || prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading
+	open := prev.CompletedAt == nil || (prev.StartedAt != nil && prev.CompletedAt.Before(prev.StartedAt))
+	if !moving || !open || node.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+		return prev.CompletedAt
+	}
+	completed := metav1.NewTime(in.Now)
+	return &completed
 }
 
 func releaseInfo(r upgradegraph.Release) k4allv1alpha1.ReleaseInfo {
@@ -468,7 +487,8 @@ func missingAnnotation(nodes []Node) string {
 // moveInFlight moves on the node the operator cordoned. Without a hop to run
 // (target emptied, reached or unreachable) a node still draining is let go,
 // unless the graph is only unreadable for now, and a node in the middle of
-// its hop finishes it.
+// its hop finishes it. A node let go gets its completedAt: its drain moved
+// pods, so the next drain waits the settle time after it too.
 func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatus, i int, hop string, rm *remediations) []Action {
 	n := &status.Nodes[i]
 	if hop == "" && node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" {
@@ -477,6 +497,8 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 			return nil
 		}
 		n.Phase = k4allv1alpha1.NodeUpgradeDone
+		completed := metav1.NewTime(in.Now)
+		n.CompletedAt = &completed
 		return []Action{{Kind: Finish, Node: n.Name}}
 	}
 

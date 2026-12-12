@@ -360,7 +360,8 @@ type NodeUpgradeStatus struct {
 	// When the operator started the node's latest hop (its cordon).
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
-	// When the node finished its latest hop.
+	// When the operator let the node go after its latest hop, or after a
+	// drain that a Stop ended (Finish).
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 	// What holds this node now: findings that block, or that wait for an
