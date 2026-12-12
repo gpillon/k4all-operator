@@ -8,6 +8,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -203,6 +204,43 @@ func TestNodeSettings_RollsHugepagesOutOneNodeAtATime(t *testing.T) {
 	}
 	if b.node("ns-cp").Spec.Unschedulable {
 		t.Errorf("ns-cp still cordoned")
+	}
+}
+
+// The rollout's next node, like a ClusterUpgrade's, waits only for a budget
+// really short of its pods, not for one that selects no pod (#123).
+func TestNodeSettings_NextNodeDoesNotWaitForABudgetThatSelectsNoPod(t *testing.T) {
+	b := newSettingsTestbed(t, settingsNode("ns-cp", "bootstrap"), settingsNode("ns-w", "worker"))
+	spec := &k4allv1alpha1.NodesConfig{Hugepages: map[string]int32{"1Gi": 2}}
+	b.setNodes(spec)
+	hash := nodesettings.FromSpec(spec).Hash()
+	b.reconcile() // cordon ns-w
+	b.reconcile() // nothing to evict: the target
+	b.agentApplies("ns-w", hash)
+	b.reconcile() // finish
+	if w := b.node("ns-w"); w.Spec.Unschedulable || w.Annotations[nodesettings.StepAnnotation] != "" {
+		t.Fatalf("ns-w not finished: unschedulable=%v annotations=%v", w.Spec.Unschedulable, w.Annotations)
+	}
+
+	// The orphan sorts first: a wait for it would name it.
+	createPDB(t, b.c, "a-orphan", map[string]string{"app": "removed"}, policyv1.PodDisruptionBudgetStatus{
+		CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 0})
+	short := createPDB(t, b.c, "b-short", map[string]string{"app": "moved"}, policyv1.PodDisruptionBudgetStatus{
+		CurrentHealthy: 1, DesiredHealthy: 2, ExpectedPods: 2})
+
+	cc := b.reconcile()
+	if want := "waiting for PDB default/b-short: 1/2 healthy"; cc.Status.Nodes.Rollout.Message != want {
+		t.Errorf("rollout message = %q, want %q", cc.Status.Nodes.Rollout.Message, want)
+	}
+	if b.node("ns-cp").Spec.Unschedulable {
+		t.Fatalf("ns-cp cordoned while default/b-short is short of healthy pods")
+	}
+
+	setPDBStatus(t, b.c, short, policyv1.PodDisruptionBudgetStatus{CurrentHealthy: 2, DesiredHealthy: 2, ExpectedPods: 2})
+	cc = b.reconcile()
+	if !b.node("ns-cp").Spec.Unschedulable {
+		t.Errorf("ns-cp not cordoned once default/b-short is healthy (rollout message %q): it waits for the budget that selects no pod",
+			cc.Status.Nodes.Rollout.Message)
 	}
 }
 

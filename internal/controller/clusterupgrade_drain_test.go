@@ -14,6 +14,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/kustomize/api/krusty"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 )
@@ -115,6 +116,14 @@ func (b *upgradeTestbed) runningPod(p *corev1.Pod, labels map[string]string) {
 // disruption controller (absent from envtest) would report.
 func (b *upgradeTestbed) pdb(name string, labels map[string]string, status policyv1.PodDisruptionBudgetStatus) *policyv1.PodDisruptionBudget {
 	b.t.Helper()
+	return createPDB(b.t, b.c, name, labels, status)
+}
+
+// createPDB creates a budget in default on the pods with labels, with the
+// status the disruption controller (absent from envtest) would report.
+func createPDB(t *testing.T, c client.Client, name string, labels map[string]string,
+	status policyv1.PodDisruptionBudgetStatus) *policyv1.PodDisruptionBudget {
+	t.Helper()
 	minAvailable := intstr.FromInt32(1)
 	p := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
@@ -123,16 +132,66 @@ func (b *upgradeTestbed) pdb(name string, labels map[string]string, status polic
 			Selector:     &metav1.LabelSelector{MatchLabels: labels},
 		},
 	}
-	if err := b.c.Create(context.Background(), p); err != nil {
-		b.t.Fatal(err)
+	if err := c.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
 	}
-	b.t.Cleanup(func() { _ = b.c.Delete(context.Background(), p) })
+	t.Cleanup(func() { _ = c.Delete(context.Background(), p) })
+	setPDBStatus(t, c, p, status)
+	return p
+}
+
+// setPDBStatus writes the budget's status, as the disruption controller would.
+func setPDBStatus(t *testing.T, c client.Client, p *policyv1.PodDisruptionBudget, status policyv1.PodDisruptionBudgetStatus) {
+	t.Helper()
 	status.ObservedGeneration = p.Generation
 	p.Status = status
-	if err := b.c.Status().Update(context.Background(), p); err != nil {
-		b.t.Fatal(err)
+	if err := c.Status().Update(context.Background(), p); err != nil {
+		t.Fatal(err)
 	}
-	return p
+}
+
+// A budget whose workload is gone selects no pod (expectedPods 0): it stays
+// short of healthy pods for ever and protects none. The next node waits only
+// for a budget really short of its pods (#123).
+func TestClusterUpgrade_NextNodeDoesNotWaitForABudgetThatSelectsNoPod(t *testing.T) {
+	b := newUpgradeTestbed(t,
+		upgradeNode("cu-cp", "bootstrap", "v2.5.0"),
+		upgradeNode("cu-w", "worker", "v2.5.0"))
+	b.reconcile()
+	b.targetNextRelease()
+	b.reconcile() // cordon
+	b.reconcile() // nothing to evict: upgrade-target
+	n := b.node("cu-cp")
+	n.Annotations[k4allv1alpha1.NodeReleaseAnnotation] = nextRelease
+	n.Annotations[k4allv1alpha1.NodeUpgradeDoneAnnotation] = nextRelease
+	if err := b.c.Update(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	b.reconcile() // finish
+	if b.node("cu-cp").Spec.Unschedulable {
+		t.Fatalf("cu-cp not finished")
+	}
+
+	// The orphan sorts first: a wait for it would name it.
+	b.pdb("a-orphan", map[string]string{"app": "removed"}, policyv1.PodDisruptionBudgetStatus{
+		CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 0})
+	short := b.pdb("b-short", map[string]string{"app": "moved"}, policyv1.PodDisruptionBudgetStatus{
+		CurrentHealthy: 1, DesiredHealthy: 2, ExpectedPods: 2})
+
+	cu := b.reconcile()
+	if want := nextRelease + ": waiting for PDB default/b-short: 1/2 healthy"; cu.Status.Message != want {
+		t.Errorf("message = %q, want %q", cu.Status.Message, want)
+	}
+	if b.node("cu-w").Spec.Unschedulable {
+		t.Fatalf("cu-w cordoned while default/b-short is short of healthy pods")
+	}
+
+	setPDBStatus(t, b.c, short, policyv1.PodDisruptionBudgetStatus{CurrentHealthy: 2, DesiredHealthy: 2, ExpectedPods: 2})
+	cu = b.reconcile()
+	if !b.node("cu-w").Spec.Unschedulable {
+		t.Errorf("cu-w not cordoned once default/b-short is healthy (message %q): it waits for the budget that selects no pod",
+			cu.Status.Message)
+	}
 }
 
 // A single-instance CloudNativePG primary: its budget is healthy (1/1) and
