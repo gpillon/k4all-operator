@@ -36,8 +36,9 @@ const defaultCephImage = "quay.io/ceph/ceph:v20.2.4"
 // RookHook creates the Ceph cluster of the rook-ceph component with k4all's
 // defaults, once: the CephCluster, then left to its admins (Cairn, kubectl),
 // so their day-2 changes stay. Of the CephCluster it created k4all keeps the
-// Ceph image (D18) and, while features.rook.monitoring runs, the monitoring
-// fields (keepOwnedFields).
+// Ceph image (D18), while features.rook.monitoring runs the monitoring
+// fields, and while every pool keeps one copy
+// continueUpgradeAfterChecksEvenIfNotHealthy (keepOwnedFields).
 type RookHook struct {
 	BaseHook
 	client client.Client
@@ -59,8 +60,9 @@ func NewRookHook(c client.Client, log logr.Logger) *RookHook {
 // when wanted, the CephFS filesystem and its classes (filesystemWanted). The
 // seed record in the rook-ceph namespace says which; Cleanup drops it. Then
 // it turns the crash collector of a CephCluster it created before v2.7.2 on,
-// once (crashCollectorOnce), puts the component's image and the monitoring
-// fields in the CephCluster it created (keepOwnedFields), and keeps k4all's
+// once (crashCollectorOnce), puts the component's image, the monitoring
+// fields and, on pools of one copy, continueUpgradeAfterChecksEvenIfNotHealthy
+// in the CephCluster it created (keepOwnedFields), and keeps k4all's
 // Ceph alert rules (syncAlertRules). The reconciler runs Sync after every
 // apply of rook-ceph and at every reconcile.
 func (h *RookHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
@@ -245,13 +247,22 @@ func (h *RookHook) fillEmptySpec(ctx context.Context, seed client.Object) (strin
 //   - while monitoring runs (features.rook.monitoring with a Prometheus
 //     Operator), spec.monitoring.enabled and spec.labels.monitoring, the
 //     labels of Rook's ServiceMonitors. Once it stops, the next apply leaves
-//     them out and the API server removes them.
+//     them out and the API server removes them;
+//   - while every pool keeps one copy (singleCopy: a single node),
+//     spec.continueUpgradeAfterChecksEvenIfNotHealthy true, or Rook never
+//     updates the OSDs (#125). Once a pool has more copies, the next apply
+//     leaves it out: the API server removes k4all's true, and keeps one an
+//     admin set too, whose field manager still owns it.
 //
 // A CephCluster k4all found is its admin's, image included, and one deleted
 // is not created again.
 func (h *RookHook) keepOwnedFields(ctx context.Context, record *corev1.ConfigMap, image string, monitoring rookMonitoring) error {
 	if !strings.HasPrefix(record.Data[seedKey(cephClusterKind, cephClusterName)], seedCreated) {
 		return nil
+	}
+	singleCopy, err := h.singleCopy(ctx)
+	if err != nil {
+		return err
 	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		live := &unstructured.Unstructured{}
@@ -264,7 +275,7 @@ func (h *RookHook) keepOwnedFields(ctx context.Context, record *corev1.ConfigMap
 		if err != nil {
 			return fmt.Errorf("get CephCluster %s/%s: %w", rookNamespace, cephClusterName, err)
 		}
-		return h.applyOwnedFields(ctx, live, image, monitoring)
+		return h.applyOwnedFields(ctx, live, image, monitoring, singleCopy)
 	})
 }
 
@@ -274,7 +285,8 @@ func (h *RookHook) keepOwnedFields(ctx context.Context, record *corev1.ConfigMap
 // CephCluster deleted in between, with these fields alone and Rook's
 // defaults; a resourceVersion does not stop that. Unchanged, it writes
 // nothing.
-func (h *RookHook) applyOwnedFields(ctx context.Context, live *unstructured.Unstructured, image string, monitoring rookMonitoring) error {
+func (h *RookHook) applyOwnedFields(ctx context.Context, live *unstructured.Unstructured, image string, monitoring rookMonitoring,
+	singleCopy bool) error {
 	spec := map[string]interface{}{
 		"cephVersion": map[string]interface{}{"image": image},
 	}
@@ -285,6 +297,9 @@ func (h *RookHook) applyOwnedFields(ctx context.Context, live *unstructured.Unst
 		}
 		spec["monitoring"] = map[string]interface{}{"enabled": true}
 		spec["labels"] = map[string]interface{}{"monitoring": labels}
+	}
+	if singleCopy {
+		spec[continueUpdatesField] = true
 	}
 	apply := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": cephAPIVersion,
@@ -298,7 +313,7 @@ func (h *RookHook) applyOwnedFields(ctx context.Context, live *unstructured.Unst
 	}}
 	if err := h.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(apply),
 		client.FieldOwner(ownedFieldManager), client.ForceOwnership); err != nil {
-		return fmt.Errorf("apply the Ceph image %s and the monitoring fields to CephCluster %s/%s: %w",
+		return fmt.Errorf("apply the Ceph image %s and k4all's other fields to CephCluster %s/%s: %w",
 			image, live.GetNamespace(), live.GetName(), err)
 	}
 	return nil

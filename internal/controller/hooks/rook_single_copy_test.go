@@ -155,6 +155,20 @@ func TestRookHook_DropsItsContinueWhenAPoolHasCopies(t *testing.T) {
 		t.Fatal("the erasure-coded pool gone: continueUpgradeAfterChecksEvenIfNotHealthy not true again")
 	}
 
+	// A data pool of cephfs with 2 copies, and back to one.
+	fs := getObject(t, c, cephAPIVersion, cephFilesystemKind, rookNamespace, cephFSName)
+	for _, size := range []int{2, 1} {
+		patch := fmt.Sprintf(`[{"op":"replace","path":"/spec/dataPools/0/replicated/size","value":%d}]`, size)
+		if err := c.Patch(context.Background(), fs, client.RawPatch(types.JSONPatchType, []byte(patch)),
+			client.FieldOwner("cairn")); err != nil {
+			t.Fatal(err)
+		}
+		syncRookWith(t, c, rookConfig(nil, nil))
+		if on, set := continueUpdates(t, c); set != (size == 1) {
+			t.Errorf("cephfs data pool of %d copies: continueUpgradeAfterChecksEvenIfNotHealthy %t (set %t)", size, on, set)
+		}
+	}
+
 	setPoolSize(t, c, cephPoolName, 3)
 	syncRookWith(t, c, rookConfig(nil, nil))
 	if on, set := continueUpdates(t, c); set {
