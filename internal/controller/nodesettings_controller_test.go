@@ -217,9 +217,9 @@ func TestNodeSettings_NextNodeDoesNotWaitForABudgetThatSelectsNoPod(t *testing.T
 	b.reconcile() // cordon ns-w
 	b.reconcile() // nothing to evict: the target
 	b.agentApplies("ns-w", hash)
-	cc := b.reconcile() // finish
-	if perNodePhase(cc, "ns-w") != nodesettings.PhaseDone {
-		t.Fatalf("ns-w phase = %s, want Done", perNodePhase(cc, "ns-w"))
+	b.reconcile() // finish
+	if w := b.node("ns-w"); w.Spec.Unschedulable || w.Annotations[nodesettings.StepAnnotation] != "" {
+		t.Fatalf("ns-w not finished: unschedulable=%v annotations=%v", w.Spec.Unschedulable, w.Annotations)
 	}
 
 	// The orphan sorts first: a wait for it would name it.
@@ -228,7 +228,7 @@ func TestNodeSettings_NextNodeDoesNotWaitForABudgetThatSelectsNoPod(t *testing.T
 	short := createPDB(t, b.c, "b-short", map[string]string{"app": "moved"}, policyv1.PodDisruptionBudgetStatus{
 		CurrentHealthy: 1, DesiredHealthy: 2, ExpectedPods: 2})
 
-	cc = b.reconcile()
+	cc := b.reconcile()
 	if want := "waiting for PDB default/b-short: 1/2 healthy"; cc.Status.Nodes.Rollout.Message != want {
 		t.Errorf("rollout message = %q, want %q", cc.Status.Nodes.Rollout.Message, want)
 	}
