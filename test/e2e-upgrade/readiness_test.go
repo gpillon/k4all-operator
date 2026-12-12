@@ -34,6 +34,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -49,8 +50,10 @@ import (
 // replica under a budget that never lets it go, and a pod no controller
 // owns. Run 1 answers with approvals (v2.6.2), run 2 with a mode auto in
 // the ClusterConfig (v2.6.3); in run 2 the replica pdb-scale-up adds never
-// gets ready, and another fix is approved instead (k4all-operator#96). The
-// specs read only API objects, Events and metrics.
+// gets ready, a Retry right after the put-back applies the fix again before
+// any cordon while that replica is still terminating (k4all-operator#116),
+// it fails again, and another fix is approved instead (k4all-operator#96).
+// The specs read only API objects, Events and metrics.
 
 const (
 	readinessNamespace = "k4all-e2e-readiness"
@@ -75,6 +78,10 @@ const (
 	// Ready once the suite sets its condition, so that the replica
 	// pdb-scale-up adds never is.
 	readyGate = "e2e.k4all.magesgate.com/ready"
+	// webStopSeconds is the grace period of web's pods in run 2, whose
+	// container ignores SIGTERM: a pod of web the put-back removes is
+	// Terminating that long (k4all-operator#116).
+	webStopSeconds = 120
 )
 
 // The objects the findings and remediations are about.
@@ -116,6 +123,8 @@ func readinessSpecs(agent **fakeAgent, order *[]string) {
 	It("ignores the approvals of the previous release, and refuses auto where the catalog does not allow it",
 		s.ignoresOldApprovals)
 	It("goes on once the approvals name the new release", s.approvesAgain)
+	It("applies the fix again before any cordon on a Retry, while the replica the put-back removes terminates",
+		s.retriesBeforeTheCordon)
 	It("holds the second worker with RemediationFailed, not cordoned, when the replica it adds is never ready",
 		s.heldByAFailedFix)
 	It("applies the other fix once approved, the failed approval still standing, then drains the node",
@@ -593,6 +602,191 @@ func (s *readiness) approvesAgain() {
 	s.expectEvent("RemediationApplied", webRef, pdbScaleUp+" on Deployment "+refName(webRef)+" (approval)")
 }
 
+// retriesBeforeTheCordon (k4all-operator#116): the replica pdb-scale-up adds
+// never gets ready; after the entry's ready timeout k4all puts the count
+// back, and that replica stays Terminating for webStopSeconds (its
+// container ignores SIGTERM). A Retry of the failed fix comes meanwhile,
+// seconds after the put-back. It drops the failed record, and the fix,
+// still approved, must be applied again before the node is cordoned, not
+// during its drain. The fix is not let take effect: it fails again
+// (heldByAFailedFix).
+func (s *readiness) retriesBeforeTheCordon() {
+	By("finding the replica " + pdbScaleUp + " added: the pod of web that is not ready")
+	extra := unreadyWebPod()
+
+	By("waiting out the ready timeout of " + pdbScaleUp + ", then for the count put back")
+	rec := s.recordFor(pdbScaleUp, s.second, autoRelease)
+	Eventually(func(g Gomega) {
+		got := recordStatus(s.running(g), rec.ID)
+		g.Expect(got.Phase).To(Equal(k4allv1alpha1.RemediationFailed), "%+v", got)
+	}, 15*time.Minute, trackInterval).Should(Succeed())
+	// A Retry read while the record is still on its target drops nothing.
+	Eventually(func(g Gomega) {
+		g.Expect(jsonField(webRef, "{.spec.replicas}")).To(Equal("1"))
+		u := object(g, webRef)
+		g.Expect(u.GetLabels()).NotTo(HaveKey(k4allv1alpha1.RemediatedLabel))
+		g.Expect(u.GetAnnotations()).NotTo(HaveKey(k4allv1alpha1.RemediationsAnnotation))
+	}, 2*time.Minute, trackInterval).Should(Succeed())
+	putBack := time.Now()
+
+	By("sending Retry for the failed fix while " + extra + " is still terminating")
+	// The ReplicaSet deletes the replica a moment after the count is back.
+	Eventually(func(g Gomega) {
+		p := webPod(extra)
+		if p == nil {
+			StopTrying(extra + " is gone before the Retry: no window to test").Now()
+		}
+		g.Expect(p.DeletionTimestamp).NotTo(BeNil(), "%s is not terminating: the put-back removed another pod", extra)
+	}, 30*time.Second, trackInterval).Should(Succeed())
+	logBudget("before the Retry", extra)
+	cu, err := clusterUpgrade()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(nodeStatus(cu, s.second).Phase).To(Equal(k4allv1alpha1.NodeUpgradePending), "%s before the Retry", s.second)
+	Expect(cordoned(s.second)).To(BeFalse(), "%s cordoned before the Retry", s.second)
+	kubectlMustSucceed("annotate", "clusterupgrade", k4allv1alpha1.ClusterUpgradeName,
+		k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation+"="+rec.ID, "--overwrite")
+	_, _ = fmt.Fprintf(GinkgoWriter, "Retry of %s sent %s after the put-back\n", rec.ID,
+		time.Since(putBack).Round(time.Second))
+
+	By("reading the Retry while " + extra + " is still terminating")
+	Eventually(func(g Gomega) {
+		cu := s.running(g)
+		s.notDrained(g, cu, "once the Retry was sent")
+		g.Expect(cu.Annotations).NotTo(HaveKey(k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation))
+	}, time.Minute, trackInterval).Should(Succeed())
+	logBudget("once the operator read the Retry", extra)
+	p := webPod(extra)
+	Expect(p).NotTo(BeNil(), "%s gone once the operator read the Retry: the spec proves nothing", extra)
+	Expect(p.DeletionTimestamp).NotTo(BeNil(),
+		"%s no longer terminating once the operator read the Retry: the spec proves nothing", extra)
+	s.logSecond()
+
+	By("applying the fix again, " + s.second + " not cordoned")
+	Eventually(func(g Gomega) {
+		cu := s.running(g)
+		s.notDrained(g, cu, "before the retried fix was applied again")
+		got := recordStatus(cu, rec.ID)
+		g.Expect(got.Phase).To(BeElementOf(k4allv1alpha1.RemediationApplying, k4allv1alpha1.RemediationApplied), "%+v", got)
+		g.Expect(jsonField(webRef, "{.spec.replicas}")).To(Equal("2"))
+	}, 2*time.Minute, trackInterval).Should(Succeed())
+	s.logSecond()
+	Consistently(func(g Gomega) {
+		cu := s.running(g)
+		s.notDrained(g, cu, "while the retried fix is awaited")
+		g.Expect(nodeStatus(cu, s.second).Phase).To(Equal(k4allv1alpha1.NodeUpgradePending))
+	}, 20*time.Second, trackInterval).Should(Succeed())
+	Expect(s.track.path(s.second)).NotTo(ContainElement(HavePrefix(string(k4allv1alpha1.NodeUpgradeDraining) + "/")))
+}
+
+// notDrained stops g once the second worker is cordoned, or draining or in
+// its hop: its drain started before the fix it waits for
+// (k4all-operator#116).
+func (s *readiness) notDrained(g Gomega, cu *k4allv1alpha1.ClusterUpgrade, when string) {
+	n := &corev1.Node{}
+	g.Expect(getJSON(n, "get", "node", s.second)).To(Succeed())
+	st := nodeStatus(cu, s.second)
+	if !n.Spec.Unschedulable && st.Phase != k4allv1alpha1.NodeUpgradeDraining &&
+		st.Phase != k4allv1alpha1.NodeUpgradeUpgrading {
+		return
+	}
+	s.logSecond()
+	StopTrying(fmt.Sprintf("%s %s: cordoned %v, phase %s/%s, blockers %v: its drain started before the approved "+
+		"fix was applied again (k4all-operator#116)", s.second, when, n.Spec.Unschedulable, st.Phase, st.Reason,
+		blocking(st.Blockers))).Now()
+}
+
+// logSecond writes the second worker's status, its findings in the last
+// readiness report and the record of pdb-scale-up.
+func (s *readiness) logSecond() {
+	cu, err := clusterUpgrade()
+	if err != nil {
+		_, _ = fmt.Fprintf(GinkgoWriter, "ClusterUpgrade: %v\n", err)
+		return
+	}
+	st := nodeStatus(cu, s.second)
+	_, _ = fmt.Fprintf(GinkgoWriter, "%s: phase %s/%s, message %q\n", s.second, st.Phase, st.Reason, st.Message)
+	for _, f := range st.Blockers {
+		_, _ = fmt.Fprintf(GinkgoWriter, "  blocker %s %s: %s\n", f.Kind, refText(f.Object), f.Message)
+	}
+	if cu.Status.Readiness != nil {
+		_, _ = fmt.Fprintf(GinkgoWriter, "  report checked at %s (dry run %v)\n",
+			cu.Status.Readiness.CheckedAt.Format(time.RFC3339), cu.Status.Readiness.DryRun)
+		for _, f := range nodeReport(cu.Status.Readiness, s.second).Findings {
+			_, _ = fmt.Fprintf(GinkgoWriter, "  finding %s %s %s: %s\n", f.Severity, f.Kind, refText(f.Object), f.Message)
+		}
+	}
+	for _, r := range cu.Status.Remediations {
+		if r.Remediation == pdbScaleUp && r.Node == s.second {
+			_, _ = fmt.Fprintf(GinkgoWriter, "  record %s %s: %s\n", r.ID, r.Phase, r.Message)
+		}
+	}
+}
+
+// logBudget writes the status of web's budget and its pods, extra among
+// them: the disruption controller's arithmetic while extra terminates.
+func logBudget(when, extra string) {
+	b := &policyv1.PodDisruptionBudget{}
+	if err := getJSON(b, "get", "pdb", webPDBRef.Name, "-n", readinessNamespace); err != nil {
+		_, _ = fmt.Fprintf(GinkgoWriter, "budget %s %s: %v\n", webPDBRef.Name, when, err)
+		return
+	}
+	st := b.Status
+	_, _ = fmt.Fprintf(GinkgoWriter, "budget %s %s: expectedPods %d, currentHealthy %d, desiredHealthy %d, "+
+		"disruptionsAllowed %d (observedGeneration %d, generation %d)\n", webPDBRef.Name, when, st.ExpectedPods,
+		st.CurrentHealthy, st.DesiredHealthy, st.DisruptionsAllowed, st.ObservedGeneration, b.Generation)
+	pods := &corev1.PodList{}
+	if err := getJSON(pods, "get", "pods", "-n", readinessNamespace, "-l", "app=web"); err != nil {
+		return
+	}
+	for _, p := range pods.Items {
+		_, _ = fmt.Fprintf(GinkgoWriter, "  pod %s on %s: phase %s, ready %v, terminating %v, extra %v\n", p.Name,
+			p.Spec.NodeName, p.Status.Phase, podReady(p), p.DeletionTimestamp != nil, p.Name == extra)
+	}
+}
+
+// unreadyWebPod waits for the one running pod of web that is not Ready nor
+// being deleted, the replica pdb-scale-up added, and names it.
+func unreadyWebPod() string {
+	var name string
+	EventuallyWithOffset(1, func(g Gomega) {
+		pods := &corev1.PodList{}
+		g.Expect(getJSON(pods, "get", "pods", "-n", readinessNamespace, "-l", "app=web")).To(Succeed())
+		var unready []string
+		for _, p := range pods.Items {
+			if p.DeletionTimestamp == nil && !podReady(p) {
+				g.Expect(p.Status.Phase).To(Equal(corev1.PodRunning), "pod %s", p.Name)
+				g.Expect(p.Spec.TerminationGracePeriodSeconds).To(HaveValue(BeNumerically("==", webStopSeconds)),
+					"pod %s", p.Name)
+				unready = append(unready, p.Name)
+			}
+		}
+		g.Expect(unready).To(HaveLen(1), "pods of web not ready")
+		name = unready[0]
+	}, 2*time.Minute, trackInterval).Should(Succeed())
+	return name
+}
+
+func podReady(p corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// webPod is the pod name of the readiness namespace, nil once it is gone.
+func webPod(name string) *corev1.Pod {
+	p := &corev1.Pod{}
+	out, err := kubectl("get", "pod", name, "-n", readinessNamespace, "--ignore-not-found", "-o", "json")
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), out)
+	if out == "" {
+		return nil
+	}
+	ExpectWithOffset(1, json.Unmarshal([]byte(out), p)).To(Succeed())
+	return p
+}
+
 // heldByAFailedFix: the replica pdb-scale-up adds never gets ready (its
 // readiness gate is never set). After the entry's ready timeout k4all puts
 // the count back and holds the node, not cordoned, with a RemediationFailed
@@ -656,10 +850,14 @@ func (s *readiness) appliesTheOtherFix() {
 
 // gatedWebOn rolls web out again on node with the readiness gate, and sets
 // the gate of its new pod: that one is Ready, a replica added later is not.
+// Its container ignores SIGTERM, with a grace period of webStopSeconds: a
+// pod of web being deleted stays Terminating that long.
 func (s *readiness) gatedWebOn(node string) {
 	s.onlyOn(node, func() {
 		kubectlMustSucceed("patch", "deployment", "web", "-n", readinessNamespace, "--type=strategic", "-p",
-			`{"spec":{"template":{"spec":{"readinessGates":[{"conditionType":"`+readyGate+`"}]}}}}`)
+			`{"spec":{"template":{"spec":{"readinessGates":[{"conditionType":"`+readyGate+`"}],`+
+				`"terminationGracePeriodSeconds":`+strconv.Itoa(webStopSeconds)+`,`+
+				`"containers":[{"name":"sleep","command":["sh","-c","trap '' TERM; while true; do sleep 5; done"]}]}}}}`)
 		var pod string
 		Eventually(func(g Gomega) {
 			pods := &corev1.PodList{}

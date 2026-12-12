@@ -56,6 +56,8 @@ type nodeBudget struct {
 	b *budget
 	// The pods here the eviction API checks the budget for.
 	here []*simPod
+	// The pods it expects, but the terminating ones (budget.expected).
+	expected int32
 	// The budget allows no disruption although every pod it expects is
 	// healthy.
 	neverAllows bool
@@ -203,8 +205,9 @@ func (c *checker) budgets(moving []*simPod, plans map[*simPod]*plan) []*nodeBudg
 		}
 		s := b.pdb.Status
 		k := int32(len(nb.here))
+		nb.expected = b.expected(c.st.pods)
 		switch {
-		case s.DisruptionsAllowed == 0 && s.CurrentHealthy >= s.ExpectedPods:
+		case s.DisruptionsAllowed == 0 && s.CurrentHealthy >= nb.expected:
 			nb.neverAllows = true
 		case s.DisruptionsAllowed > 0 && k > s.DisruptionsAllowed && int32(nb.stuck) >= s.DisruptionsAllowed:
 			nb.exhausted = true
@@ -230,7 +233,7 @@ func (c *checker) budgetFindings(budgets []*nodeBudget, node string) []Finding {
 			for _, p := range nb.here {
 				f := finding(k4allv1alpha1.FindingBlocks, KindPDBNeverAllows, ref, fmt.Sprintf(
 					"allows no disruption of pod %s (%d of %d pods healthy, %d needed): its drain would wait for ever",
-					p.key, s.CurrentHealthy, s.ExpectedPods, s.DesiredHealthy))
+					p.key, s.CurrentHealthy, nb.expected, s.DesiredHealthy))
 				f.Pods = []string{p.key}
 				f.Remediations = c.offers(KindPDBNeverAllows, nil, c.cur[p.key], p, ref)
 				out = append(out, f)

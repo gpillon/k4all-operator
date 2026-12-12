@@ -125,6 +125,11 @@ func failed(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }
 
 func unready(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }
 
+// terminating is a pod being deleted, still running for its grace period.
+func terminating(p *corev1.Pod) {
+	p.DeletionTimestamp = ptr.To(metav1.NewTime(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)))
+}
+
 func graceSeconds(s int64) podOpt {
 	return func(p *corev1.Pod) { p.Spec.TerminationGracePeriodSeconds = ptr.To(s) }
 }

@@ -191,6 +191,28 @@ func allowedWithOneMore(pdb *policyv1.PodDisruptionBudget) int64 {
 	return max(healthy-int64(desired), 0)
 }
 
+// expected is the pods the budget expects, as its status gives them, less,
+// for minAvailable as a number, the pods of pods it selects that are
+// terminating. The disruption controller counts every pod it selects in
+// expectedPods then, a terminating one too, and none of those in
+// currentHealthy: while the replica a put-back removes terminates, the
+// budget reads short of a healthy pod, although it never lets the others
+// go (#116). With maxUnavailable or a percentage, expectedPods is the
+// scale of the pods' controllers, which a terminating pod is no longer
+// part of.
+func (b *budget) expected(pods []*simPod) int32 {
+	n := b.pdb.Status.ExpectedPods
+	if m := b.pdb.Spec.MinAvailable; b.pdb.Spec.MaxUnavailable != nil || m == nil || m.Type != intstr.Int {
+		return n
+	}
+	for _, p := range pods {
+		if p.pod.DeletionTimestamp != nil && b.selects(p) {
+			n--
+		}
+	}
+	return max(n, 0)
+}
+
 func (b *budget) key() objKey {
 	return objKey{Group: "policy", Kind: "PodDisruptionBudget", Namespace: b.pdb.Namespace, Name: b.pdb.Name}
 }
