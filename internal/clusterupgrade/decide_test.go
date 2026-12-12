@@ -563,6 +563,47 @@ func TestDecide_EmptiedTargetLetsTheHopInProgressFinish(t *testing.T) {
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "stopping after cp-0 finishes its hop")
 }
 
+// Right after a node's reboot the graph may not be readable yet (the
+// cluster DNS is not up). With the target still set that is no Stop: the
+// node goes on with its hop as with the graph, nothing finishes it early,
+// and the message says the graph is unreadable (#124). A cleared target
+// still stops after the hop.
+func TestDecide_UnreadableGraphMidHopIsNoStop(t *testing.T) {
+	graphErr := errors.New("GET upgrade-graph.json: 503")
+	for _, host := range []string{"REBOOT", "SYNC"} {
+		t.Run(host, func(t *testing.T) {
+			readable := upgrading(t, "v2.5.0", k4allv1alpha1.NodeUpgradePhaseAnnotation, host)
+			withGraph, wantActions := Decide(readable)
+
+			in := upgrading(t, "v2.5.0", k4allv1alpha1.NodeUpgradePhaseAnnotation, host)
+			in.Graph, in.GraphErr = nil, graphErr
+			status, actions := Decide(in)
+
+			expectActions(t, actions, wantActions...)
+			for _, a := range actions {
+				if a.Kind == Finish {
+					t.Errorf("actions = %+v: the hop is finished while the graph is unreadable", actions)
+				}
+			}
+			if got := status.Nodes[0]; !reflect.DeepEqual(got, withGraph.Nodes[0]) || got.CompletedAt != nil {
+				t.Errorf("cp-0 = %+v, want %+v as with the graph, and no completedAt", got, withGraph.Nodes[0])
+			}
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.6.0: cp-0 is upgrading "+host+
+				" (cannot read the upgrade graph: GET upgrade-graph.json: 503; what comes next is decided once it can be read)")
+		})
+	}
+
+	t.Run("target cleared", func(t *testing.T) {
+		in := upgrading(t, "v2.5.0", k4allv1alpha1.NodeUpgradePhaseAnnotation, "REBOOT")
+		in.Spec.TargetRelease = ""
+		in.Graph, in.GraphErr = nil, graphErr
+
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "stopping after cp-0 finishes its hop")
+	})
+}
+
 func TestDecide_RefusesADowngrade(t *testing.T) {
 	status, actions := Decide(Input{Spec: target("v2.4.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
 
