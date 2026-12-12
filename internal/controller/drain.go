@@ -173,6 +173,9 @@ func refusalOf(pod string, err error) drain.Refusal {
 
 // unhealthyPDBs lists, sorted, the PodDisruptionBudgets with fewer healthy
 // pods than they want, among the ones the disruption controller has seen.
+// A budget that expects no pod is left out: it selects none (its workload
+// is gone, or scaled to zero), so it refuses no eviction and has no healthy
+// pods to get back; waiting for it would only cost the settle time (#123).
 func (d drainer) unhealthyPDBs(ctx context.Context) ([]drain.PDB, error) {
 	list := &policyv1.PodDisruptionBudgetList{}
 	if err := d.List(ctx, list); err != nil {
@@ -180,7 +183,8 @@ func (d drainer) unhealthyPDBs(ctx context.Context) ([]drain.PDB, error) {
 	}
 	out := make([]drain.PDB, 0, len(list.Items))
 	for _, p := range list.Items {
-		if p.Status.ObservedGeneration < p.Generation || p.Status.CurrentHealthy >= p.Status.DesiredHealthy {
+		if p.Status.ObservedGeneration < p.Generation || p.Status.CurrentHealthy >= p.Status.DesiredHealthy ||
+			p.Status.ExpectedPods == 0 {
 			continue
 		}
 		out = append(out, drain.PDB{Namespace: p.Namespace, Name: p.Name,
