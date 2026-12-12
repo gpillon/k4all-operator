@@ -575,6 +575,19 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 				path = append(path, h.Release+" "+h.Kind+" "+string(h.Phase))
 			}
 			Expect(path).To(Equal([]string{"v2.6.0 minor Done", targetRelease + " patch Done"}))
+			// Every node ran the last hop: each has its times, from that hop
+			// (k4all-operator#120).
+			last := cu.Status.Path[len(cu.Status.Path)-1]
+			Expect(cu.Status.Nodes).To(HaveLen(len(order)))
+			for _, n := range cu.Status.Nodes {
+				Expect(n.Phase).To(Equal(k4allv1alpha1.NodeUpgradeDone), "%s", n.Name)
+				Expect(n.StartedAt).NotTo(BeNil(), "%s has no startedAt", n.Name)
+				Expect(n.CompletedAt).NotTo(BeNil(), "%s has no completedAt", n.Name)
+				Expect(n.StartedAt.Before(last.StartedAt)).To(BeFalse(),
+					"%s started at %v, before the hop %s (%v)", n.Name, n.StartedAt, last.Release, last.StartedAt)
+				Expect(n.CompletedAt.Before(n.StartedAt)).To(BeFalse(),
+					"%s completed at %v, before it started (%v)", n.Name, n.CompletedAt, n.StartedAt)
+			}
 			Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionSucceeded)).To(BeTrue())
 			Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionGraphAvailable)).To(BeTrue())
 			kubectlMustSucceed("rollout", "status", "-n", testNamespace, "deployment/workload", "--timeout=3m")

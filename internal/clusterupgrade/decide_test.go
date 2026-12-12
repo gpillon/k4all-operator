@@ -704,6 +704,153 @@ func TestDecide_TimesHopsAndNodes(t *testing.T) {
 	}
 }
 
+// letGo is nodes after the Finish of name ran: no upgrade-cordoned,
+// upgrade-target or upgrade-done, and uncordoned.
+func letGo(nodes []Node, name string) []Node {
+	out := make([]Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Name == name {
+			annotations := map[string]string{}
+			for k, v := range n.Annotations {
+				annotations[k] = v
+			}
+			for _, key := range []string{k4allv1alpha1.NodeUpgradeCordonedAnnotation,
+				k4allv1alpha1.NodeUpgradeTargetAnnotation, k4allv1alpha1.NodeUpgradeDoneAnnotation} {
+				delete(annotations, key)
+			}
+			n.Annotations, n.Unschedulable = annotations, false
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// finishedUnwritten is the pass after the one that finished cp-0's hop
+// (k4all-operator#120): its Finish ran, its status write did not (a stale
+// read of the ClusterUpgrade, a failed patch, a manager stopped in
+// between). The last status has cp-0 Upgrading since startedAt, with no
+// completedAt; the Node no longer says the hop was done.
+func finishedUnwritten(t *testing.T, startedAt time.Time) Input {
+	in := upgrading(t, firstHop)
+	started := metav1.NewTime(startedAt)
+	in.Previous.Nodes[0].StartedAt = &started
+	in.Nodes = letGo(in.Nodes, "cp-0")
+	in.Now = now.Add(time.Minute)
+	return in
+}
+
+func expectCompletedAt(t *testing.T, n k4allv1alpha1.NodeUpgradeStatus, want time.Time) {
+	t.Helper()
+	if n.Phase != k4allv1alpha1.NodeUpgradeDone || n.CompletedAt == nil || !n.CompletedAt.Time.Equal(want) {
+		t.Errorf("%s = %s, completedAt %v; want Done, completed at %v", n.Name, n.Phase, n.CompletedAt, want)
+	}
+}
+
+// Only the pass that finishes a node sees its upgrade-done, and its Finish
+// erases it. A next pass that finds the node no longer in flight, with no
+// completedAt in the last status, writes it at its own time: a lost write
+// costs a reconcile, not the field (k4all-operator#120).
+func TestDecide_CompletedAtSurvivesALostStatusWrite(t *testing.T) {
+	started := now.Add(-10 * time.Minute)
+
+	t.Run("the pass that finishes the node writes it", func(t *testing.T) {
+		in := upgrading(t, firstHop, k4allv1alpha1.NodeUpgradeDoneAnnotation, firstHop)
+		status, actions := Decide(in)
+		expectActions(t, actions, Action{Kind: Finish, Node: "cp-0"})
+		expectCompletedAt(t, status.Nodes[0], now)
+	})
+
+	t.Run("the next pass writes it when that write was lost", func(t *testing.T) {
+		in := finishedUnwritten(t, started)
+		status, _ := Decide(in)
+		expectCompletedAt(t, status.Nodes[0], in.Now)
+		if s := status.Nodes[0].StartedAt; s == nil || !s.Time.Equal(started) {
+			t.Errorf("cp-0 startedAt = %v, want %v", s, started)
+		}
+	})
+
+	t.Run("once: a later pass keeps it", func(t *testing.T) {
+		in := finishedUnwritten(t, started)
+		first, _ := Decide(in)
+		in.Previous, in.Now = first, in.Now.Add(time.Minute)
+		status, _ := Decide(in)
+		expectCompletedAt(t, status.Nodes[0], now.Add(time.Minute))
+	})
+
+	t.Run("one older than startedAt, from the hop before", func(t *testing.T) {
+		in := finishedUnwritten(t, started)
+		before := metav1.NewTime(started.Add(-time.Hour))
+		in.Previous.Nodes[0].CompletedAt = &before
+		status, _ := Decide(in)
+		expectCompletedAt(t, status.Nodes[0], in.Now)
+	})
+
+	t.Run("a node a Stop let go", func(t *testing.T) {
+		in := draining(t, now.Add(-time.Minute), 2)
+		in.Spec.TargetRelease = ""
+		drainStart := metav1.NewTime(now.Add(-time.Minute))
+		in.Previous.Nodes[0].StartedAt = &drainStart
+		in.Nodes = letGo(in.Nodes, "cp-0")
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectCompletedAt(t, status.Nodes[0], now)
+	})
+}
+
+// Entries a lost write left open under an earlier operator (phase Done,
+// startedAt only) stay as they are: nothing tells when their hop ended
+// (k4all-operator#120).
+func TestDecide_LeavesAnOpenEntryOfANodeDoneAsItIs(t *testing.T) {
+	in := settled(t, time.Minute)
+	started := metav1.NewTime(now.Add(-time.Hour))
+	in.Previous.Nodes[0].StartedAt, in.Previous.Nodes[0].CompletedAt = &started, nil
+
+	status, _ := Decide(in)
+	if cp0 := status.Nodes[0]; cp0.CompletedAt != nil || cp0.StartedAt == nil || !cp0.StartedAt.Time.Equal(started.Time) {
+		t.Errorf("cp-0 started %v completed %v, want started %v and no completedAt", cp0.StartedAt, cp0.CompletedAt, started)
+	}
+}
+
+// The next drain waits the settle time after a node whose completedAt came
+// from a later pass, as after any other (k4all-operator#120).
+func TestDecide_WaitsForThePDBsAfterACompletedAtWrittenLate(t *testing.T) {
+	in := finishedUnwritten(t, now.Add(-10*time.Minute))
+	in.UnhealthyPDBs = []PDB{calicoAPIServer}
+
+	status, actions := Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing,
+		"v2.6.0: waiting for PDB calico-system/calico-apiserver: 1/2 healthy")
+
+	in.Previous, in.Now = status, in.Now.Add(11*time.Minute)
+	_, actions = Decide(in)
+	expectActions(t, actions, Action{Kind: Cordon, Node: "cp-1"})
+}
+
+// A Stop (targetRelease emptied) lets a draining node go with completedAt:
+// its drain moved pods, so the next drain waits the settle time after it
+// too (k4all-operator#120).
+func TestDecide_StopGivesTheDrainingNodeACompletedAt(t *testing.T) {
+	in := draining(t, now.Add(-time.Minute), 2)
+	in.Spec.TargetRelease = ""
+	drainStart := metav1.NewTime(now.Add(-time.Minute))
+	in.Previous.Nodes[0].StartedAt = &drainStart
+
+	status, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: Finish, Node: "cp-0"})
+	expectCompletedAt(t, status.Nodes[0], now)
+
+	// Started again a minute later: budgets short of pods hold the drain.
+	in.Spec.TargetRelease = "v2.7.0"
+	in.Previous, in.Nodes, in.Pods = status, letGo(in.Nodes, "cp-0"), nil
+	in.UnhealthyPDBs = []PDB{calicoAPIServer}
+	in.Now = now.Add(time.Minute)
+	status, actions = Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing,
+		"v2.6.0: waiting for PDB calico-system/calico-apiserver: 1/2 healthy")
+}
+
 func TestDecide_ConditionsFollowThePhase(t *testing.T) {
 	status, _ := Decide(Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
 	for typ, want := range map[string]metav1.ConditionStatus{

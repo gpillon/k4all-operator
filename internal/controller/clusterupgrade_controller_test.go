@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // nextRelease is the release after v2.5.0 in testGraph.
@@ -405,6 +406,67 @@ func TestClusterUpgrade_FinishesTheNodeWhenTheHostIsDone(t *testing.T) {
 	}
 	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded {
 		t.Errorf("phase = %s, want Succeeded", cu.Status.Phase)
+	}
+}
+
+// cachedBehind is a client whose Get of the ClusterUpgrade returns stale, as
+// a cache that has not seen the last status write yet; the rest it reads and
+// writes on the API server.
+func cachedBehind(t *testing.T, stale *k4allv1alpha1.ClusterUpgrade) client.Client {
+	t.Helper()
+	ww, err := client.NewWithWatch(envtestConfig(t), client.Options{Scheme: gateScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return interceptor.NewClient(ww, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cu, ok := obj.(*k4allv1alpha1.ClusterUpgrade); ok {
+				stale.DeepCopyInto(cu)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+// The Finish of a node queues the next reconcile at once (the Node watch),
+// maybe before the cache has the status that finished it. Read from the
+// cache, that reconcile would write the node back with no completedAt, and
+// nothing on the Node tells any more when it finished: the ClusterUpgrade
+// is read past the cache, as the Nodes are (k4all-operator#120).
+func TestClusterUpgrade_KeepsTheCompletedAtTheCacheHasNotSeen(t *testing.T) {
+	b := newUpgradeTestbed(t,
+		upgradeNode("cu-cp", "bootstrap", "v2.5.0"),
+		upgradeNode("cu-w", "worker", "v2.5.0"))
+	clock := time.Now().Truncate(time.Second)
+	b.r.Now = func() time.Time { return clock }
+	b.reconcile()
+	b.targetNextRelease()
+	b.reconcile() // cordon
+	stale := b.reconcile()
+	if cp := stale.Status.Nodes[0]; cp.Phase != k4allv1alpha1.NodeUpgradeUpgrading {
+		t.Fatalf("cu-cp = %s %q, want Upgrading", cp.Phase, cp.Message)
+	}
+
+	// k4all-upgrade finished the hop; the operator lets the node go.
+	n := b.node("cu-cp")
+	n.Annotations[k4allv1alpha1.NodeReleaseAnnotation] = nextRelease
+	n.Annotations[k4allv1alpha1.NodeUpgradeDoneAnnotation] = nextRelease
+	if err := b.c.Update(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Minute)
+	finished := clock
+	cu := b.reconcile()
+	if c := cu.Status.Nodes[0].CompletedAt; c == nil || !c.Time.Equal(finished) {
+		t.Fatalf("cu-cp completedAt = %v, want %v", c, finished)
+	}
+
+	b.r.Client = cachedBehind(t, &stale)
+	clock = clock.Add(time.Minute)
+	cu = b.reconcile()
+	if cp := cu.Status.Nodes[0]; cp.Phase != k4allv1alpha1.NodeUpgradeDone || cp.CompletedAt == nil || !cp.CompletedAt.Time.Equal(finished) {
+		t.Errorf("cu-cp = %s, completedAt %v; want Done, completed at %v", cp.Phase, cp.CompletedAt, finished)
 	}
 }
 

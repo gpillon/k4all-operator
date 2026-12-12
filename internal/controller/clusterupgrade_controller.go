@@ -61,7 +61,9 @@ type GraphSource interface {
 type ClusterUpgradeReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
-	// APIReader lists the pods of a node without caching every pod.
+	// APIReader reads past the cache: the ClusterUpgrade, so that each
+	// reconcile starts from the last status written, the Nodes, and the pods
+	// of a node without caching every pod.
 	APIReader client.Reader
 	Graphs    GraphSource
 	// Self is the operator's own pod: the drain never counts it, so the
@@ -118,7 +120,11 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 	cu := &k4allv1alpha1.ClusterUpgrade{}
-	if err := r.Get(ctx, req.NamespacedName, cu); apierrors.IsNotFound(err) {
+	// Past the cache, as the Nodes: the status is Decide's Previous. A cached
+	// copy from before the reconcile that finished a node (its Finish queues
+	// the next one at once) would write that node back without completedAt,
+	// and the Node no longer tells when it finished (k4all-operator#120).
+	if err := r.liveReader().Get(ctx, req.NamespacedName, cu); apierrors.IsNotFound(err) {
 		cu = &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName}}
 		if err := r.Create(ctx, cu); err != nil {
 			return ctrl.Result{}, fmt.Errorf("create ClusterUpgrade %s: %w", cu.Name, err)
@@ -154,7 +160,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	in.Now = r.now()
 	nodeList := &corev1.NodeList{}
-	if err := r.nodeReader().List(ctx, nodeList); err != nil {
+	if err := r.liveReader().List(ctx, nodeList); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
 	}
 	d := r.drainer()
@@ -397,7 +403,7 @@ func (r *ClusterUpgradeReconciler) remediator(in clusterupgrade.Input) remediato
 	if r.restoreStarted == nil {
 		r.restoreStarted = map[string]metav1.Time{}
 	}
-	return remediator{act: remediation.Actuator{Client: r.Client, Reader: r.nodeReader()}, catalog: in.Catalog, now: in.Now,
+	return remediator{act: remediation.Actuator{Client: r.Client, Reader: r.liveReader()}, catalog: in.Catalog, now: in.Now,
 		done: func(node, hop string) bool { return clusterupgrade.NodeDone(in.Nodes, node, hop) }, started: r.restoreStarted}
 }
 
@@ -444,11 +450,12 @@ func requeueAfter(status k4allv1alpha1.ClusterUpgradeStatus) time.Duration {
 
 // drainer drains with this reconciler's clients.
 func (r *ClusterUpgradeReconciler) drainer() drainer {
-	return drainer{Client: r.Client, APIReader: r.nodeReader(), Self: r.Self}
+	return drainer{Client: r.Client, APIReader: r.liveReader(), Self: r.Self}
 }
 
-// nodeReader reads the Nodes past the cache (NodeLock).
-func (r *ClusterUpgradeReconciler) nodeReader() client.Reader {
+// liveReader reads past the cache: the ClusterUpgrade, the Nodes
+// (NodeLock), the pods of a node and the remediation targets.
+func (r *ClusterUpgradeReconciler) liveReader() client.Reader {
 	if r.APIReader != nil {
 		return r.APIReader
 	}
