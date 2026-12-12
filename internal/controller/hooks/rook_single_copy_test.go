@@ -244,3 +244,54 @@ func TestRookHook_LeavesTheOSDUpdateChecksOfAFoundCephCluster(t *testing.T) {
 		t.Errorf("continueUpgradeAfterChecksEvenIfNotHealthy set (%t) on a CephCluster k4all found", on)
 	}
 }
+
+// The pools of each Rook kind, and whether each keeps one copy. An object
+// store on shared pools (CephBlockPools) makes none of its own, also with
+// the empty specs Rook's own writes leave.
+func TestPoolSpecsKeepOneCopy(t *testing.T) {
+	pool := func(size int64) map[string]interface{} {
+		return map[string]interface{}{"replicated": map[string]interface{}{"size": size}}
+	}
+	ec := map[string]interface{}{"erasureCoded": map[string]interface{}{"dataChunks": int64(2), "codingChunks": int64(1)}}
+	empty := map[string]interface{}{
+		"replicated":   map[string]interface{}{"size": int64(0)},
+		"erasureCoded": map[string]interface{}{"dataChunks": int64(0), "codingChunks": int64(0)},
+	}
+	type verdict struct{ one, isPool bool }
+	for name, tc := range map[string]struct {
+		kind string
+		spec map[string]interface{}
+		want []verdict
+	}{
+		"block pool of one copy":   {cephBlockPoolKind, pool(1), []verdict{{true, true}}},
+		"block pool of 3 copies":   {cephBlockPoolKind, pool(3), []verdict{{false, true}}},
+		"erasure-coded block pool": {cephBlockPoolKind, ec, []verdict{{false, true}}},
+		"filesystem": {cephFilesystemKind, map[string]interface{}{
+			"metadataPool": pool(1),
+			"dataPools":    []interface{}{pool(1), ec},
+		}, []verdict{{true, true}, {true, true}, {false, true}}},
+		"object store": {cephObjectStoreKind, map[string]interface{}{"metadataPool": pool(1), "dataPool": pool(2)},
+			[]verdict{{true, true}, {false, true}}},
+		"object store on shared pools": {cephObjectStoreKind, map[string]interface{}{
+			"sharedPools": map[string]interface{}{"metadataPoolName": "meta", "dataPoolName": "data"},
+		}, nil},
+		"object store on shared pools, empty specs": {cephObjectStoreKind, map[string]interface{}{
+			"metadataPool": empty, "dataPool": empty,
+		}, []verdict{{false, false}, {false, false}}},
+		"object zone": {cephObjectZoneKind, map[string]interface{}{"metadataPool": pool(1), "dataPool": ec},
+			[]verdict{{true, true}, {false, true}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			obj := newObject(cephAPIVersion, tc.kind, rookNamespace, "x")
+			obj.Object["spec"] = tc.spec
+			var got []verdict
+			for _, p := range poolSpecs(tc.kind, obj) {
+				one, isPool := keepsOneCopy(p)
+				got = append(got, verdict{one, isPool})
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("pools %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
