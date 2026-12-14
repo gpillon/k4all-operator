@@ -177,11 +177,29 @@ func TestVeleroReady_BeforeVeleroIsInstalled(t *testing.T) {
 		"ReleaseManifest k4all has no velero component")
 
 	cond, set = veleroReady(t, config, veleroInRelease("velero", k4allv1alpha1.ComponentStateFailed, "helm install: timed out"))
-	expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstalling,
+	expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstallFailed,
 		"velero is Failed: helm install: timed out")
 
 	cond, set = veleroReady(t, config, veleroInRelease("velero", "", ""))
 	expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstalling, "velero is Pending")
+}
+
+// A velero component the operator does not manage says so, whatever its
+// state: not Installing forever.
+func TestVeleroReady_NotManaged(t *testing.T) {
+	config := veleroConfigOn(k4allv1alpha1.VeleroConfig{})
+	for mgmt, state := range map[k4allv1alpha1.ComponentManagement]k4allv1alpha1.ComponentState{
+		k4allv1alpha1.ComponentManagementUnmanaged: k4allv1alpha1.ComponentStateUnmanaged,
+		k4allv1alpha1.ComponentManagementRemoved:   k4allv1alpha1.ComponentStateRemoved,
+	} {
+		rm := veleroInRelease("velero", state, "")
+		spec := rm.Spec.Components["velero"]
+		spec.Management = mgmt
+		rm.Spec.Components["velero"] = spec
+		cond, set := veleroReady(t, config, rm, runningVelero("velero")...)
+		expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNotManaged,
+			"velero with management "+string(mgmt), "neither installs nor checks it", "velero is "+string(state))
+	}
 }
 
 // The server first: missing, or not available with the Deployment's own
@@ -324,6 +342,8 @@ func TestVeleroComingUp(t *testing.T) {
 		k4allv1alpha1.ReasonVeleroServerUnavailable:           true,
 		k4allv1alpha1.ReasonVeleroNodeAgentsNotReady:          true,
 		k4allv1alpha1.ReasonVeleroNotInRelease:                false,
+		k4allv1alpha1.ReasonVeleroNotManaged:                  false,
+		k4allv1alpha1.ReasonVeleroInstallFailed:               false,
 		k4allv1alpha1.ReasonVeleroNoStorageLocation:           false,
 		k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable: false,
 	} {
@@ -457,7 +477,7 @@ func TestReconcile_VeleroReadySaysInstallingBeforeHelmRuns(t *testing.T) {
 	ready := &metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionTrue,
 		Reason: k4allv1alpha1.ReasonVeleroReady, Message: "Server available", LastTransitionTime: metav1.Now()}
 	failed := &metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionFalse,
-		Reason: k4allv1alpha1.ReasonVeleroInstalling, Message: "velero is Failed: timed out", LastTransitionTime: metav1.Now()}
+		Reason: k4allv1alpha1.ReasonVeleroInstallFailed, Message: "velero is Failed: timed out", LastTransitionTime: metav1.Now()}
 	for _, tc := range []struct {
 		name          string
 		status        k4allv1alpha1.ComponentStatus
@@ -510,8 +530,8 @@ func TestReconcile_VeleroReadySaysInstallingBeforeHelmRuns(t *testing.T) {
 				t.Errorf("VeleroReady while Helm would run: %+v, want %s (%s)", probe.seen, tc.reason, tc.about)
 			}
 			if after := cl.condition(k4allv1alpha1.ConditionVeleroReady); after == nil ||
-				after.Reason != k4allv1alpha1.ReasonVeleroInstalling || !strings.HasPrefix(after.Message, "velero is Failed") {
-				t.Errorf("VeleroReady after the failed apply: %+v, want VeleroInstalling (velero is Failed: ...)", after)
+				after.Reason != k4allv1alpha1.ReasonVeleroInstallFailed || !strings.HasPrefix(after.Message, "velero is Failed") {
+				t.Errorf("VeleroReady after the failed apply: %+v, want InstallFailed (velero is Failed: ...)", after)
 			}
 		})
 	}

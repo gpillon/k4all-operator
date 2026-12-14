@@ -110,16 +110,18 @@ func (r *ReleaseReconciler) veleroLocationsMoved(ctx context.Context) bool {
 // veleroComingUp tells whether conditions have VeleroReady not True for a
 // reason the cluster moves past on its own: Velero installing, its server
 // or node agents starting, a failed check. Not while it waits on a person
-// (no storage location, none Available: their poll follows them), nor
-// while its uninstall is refused, queued or failed: the reconcile comes
-// back for those already (uninstallRefusedPollInterval, failedRetry).
+// (no storage location, none Available: their poll follows them; velero
+// not managed), nor while its install failed or its uninstall is refused,
+// queued or failed: the reconcile comes back for those already
+// (failedRetry with its growing wait, uninstallRefusedPollInterval).
 func veleroComingUp(conditions []metav1.Condition) bool {
 	cond := meta.FindStatusCondition(conditions, k4allv1alpha1.ConditionVeleroReady)
 	if cond == nil || cond.Status == metav1.ConditionTrue {
 		return false
 	}
 	switch cond.Reason {
-	case k4allv1alpha1.ReasonVeleroNotInRelease, k4allv1alpha1.ReasonVeleroNoStorageLocation,
+	case k4allv1alpha1.ReasonVeleroNotInRelease, k4allv1alpha1.ReasonVeleroNotManaged,
+		k4allv1alpha1.ReasonVeleroInstallFailed, k4allv1alpha1.ReasonVeleroNoStorageLocation,
 		k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable, k4allv1alpha1.ReasonVeleroUninstallRefused,
 		k4allv1alpha1.ReasonVeleroUninstalling:
 		return false
@@ -160,11 +162,12 @@ func (r *ReleaseReconciler) veleroInstallStarts(
 // The reason is the first of: velero's uninstall refused (UninstallRefused,
 // with the refusal: Velero still runs, whatever the feature says), Velero
 // off and its uninstall queued or failed (VeleroUninstalling); then, with
-// Velero on: no velero in the release (NotInRelease), velero not installed
-// (VeleroInstalling), the server Deployment not available
-// (ServerUnavailable), the node agent on fewer nodes than it should be
-// (NodeAgentsNotReady, only when wanted), no BackupStorageLocation
-// (NoStorageLocation: add one in Cellar), none Available
+// Velero on: no velero in the release (NotInRelease), velero with
+// management Unmanaged or Removed (NotManaged), its install or upgrade
+// failed (InstallFailed), velero not installed (VeleroInstalling), the
+// server Deployment not available (ServerUnavailable), the node agent on
+// fewer nodes than it should be (NodeAgentsNotReady, only when wanted), no
+// BackupStorageLocation (NoStorageLocation: add one in Cellar), none Available
 // (StorageLocationsUnavailable); True with some locations not Available
 // (SomeStorageLocationsUnavailable) or all Available (Ready). The message
 // says what is missing first, then the server, the node agents and the
@@ -203,12 +206,20 @@ func (r *ReleaseReconciler) veleroReadyCondition(
 		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNotInRelease, fmt.Sprintf(
 			"ReleaseManifest %s has no %s component: this k4all release does not ship Velero", rm.Name, hooks.VeleroComponent))
 	}
-	if st.State != k4allv1alpha1.ComponentStateInstalled {
-		message := fmt.Sprintf("%s is %s", hooks.VeleroComponent, orPending(st.State))
-		if st.Message != "" {
-			message += ": " + st.Message
-		}
-		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstalling, message)
+	about := fmt.Sprintf("%s is %s", hooks.VeleroComponent, orPending(st.State))
+	if st.Message != "" {
+		about += ": " + st.Message
+	}
+	switch {
+	case spec.Management == k4allv1alpha1.ComponentManagementUnmanaged ||
+		spec.Management == k4allv1alpha1.ComponentManagementRemoved:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNotManaged, fmt.Sprintf(
+			"ReleaseManifest %s has %s with management %s: k4all-operator neither installs nor checks it (%s)",
+			rm.Name, hooks.VeleroComponent, spec.Management, about))
+	case st.State == k4allv1alpha1.ComponentStateFailed:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstallFailed, about)
+	case st.State != k4allv1alpha1.ComponentStateInstalled:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstalling, about)
 	}
 	ns := hooks.VeleroNamespace(spec.Namespace)
 	state, err := hooks.ReadVelero(ctx, r.Client, ns)

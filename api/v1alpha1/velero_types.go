@@ -130,9 +130,18 @@ const (
 	// ReasonVeleroNotInRelease (False): the cluster's release
 	// (ReleaseManifest) has no velero component: it does not ship Velero.
 	ReasonVeleroNotInRelease = "NotInRelease"
+	// ReasonVeleroNotManaged (False): the release's velero component has
+	// management Unmanaged or Removed: k4all-operator neither installs nor
+	// checks it. The message has the component's state.
+	ReasonVeleroNotManaged = "NotManaged"
+	// ReasonVeleroInstallFailed (False): the velero component's install or
+	// upgrade failed; the message has the component's error. The operator
+	// tries again with a growing wait, unless the failure waits on a person
+	// (a refused downgrade or values drop).
+	ReasonVeleroInstallFailed = "InstallFailed"
 	// ReasonVeleroInstalling (False): the velero component is being
-	// installed (set before Helm runs), is not installed yet, or its
-	// install or upgrade failed; the message has the component's state.
+	// installed (set before Helm runs) or is not installed yet; the message
+	// has the component's state.
 	ReasonVeleroInstalling = "VeleroInstalling"
 	// ReasonVeleroCheckFailed (Unknown): the operator could not read
 	// Velero's objects; the message has the error.
