@@ -286,6 +286,7 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 		nfs.toolsImage = o.toolsImage
 	}
 	r.hooks[NFSComponent] = nfs
+	r.hooks[VeleroComponent] = NewVeleroHook(c, log.WithName("hook-velero"))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
 	r.hooks[MetadataComponent] = md
