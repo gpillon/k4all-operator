@@ -1,0 +1,82 @@
+# The velero and cellar components as the k4all release carries them
+# (fcos-k8s ai/velero/spec.md §3.3, D6): chart vmware-tanzu/velero 12.2.5
+# with the v1.19.0 image until chart 13.0.0, the S3 plugin always and the
+# KubeVirt plugin (the hook drops it without virt), no location, schedule
+# or credentials in the values (Cellar makes them), CSI snapshots on,
+# metrics without a ServiceMonitor, modest resources. The values the
+# ClusterConfig decides (node agent, defaults, ConfigMap flags) are the
+# velero hook's. Cellar's roles come from its GitHub Release.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ReleaseManifest
+metadata:
+  name: k4all
+spec:
+  components:
+    velero:
+      type: helm
+      version: "12.2.5"
+      repo: "https://vmware-tanzu.github.io/helm-charts"
+      chart: velero
+      namespace: velero
+      values:
+        image:
+          repository: velero/velero
+          tag: v1.19.0
+        upgradeCRDs: true
+        cleanUpCRDs: false
+        initContainers:
+          - name: velero-plugin-for-aws
+            image: velero/velero-plugin-for-aws:v1.15.0
+            imagePullPolicy: IfNotPresent
+            volumeMounts:
+              - mountPath: /target
+                name: plugins
+          - name: kubevirt-velero-plugin
+            image: quay.io/kubevirt/kubevirt-velero-plugin:v0.9.1
+            imagePullPolicy: IfNotPresent
+            volumeMounts:
+              - mountPath: /target
+                name: plugins
+        configuration:
+          backupStorageLocation: []
+          volumeSnapshotLocation: []
+          features: EnableCSI
+          uploaderType: kopia
+        snapshotsEnabled: false
+        credentials:
+          useSecret: false
+        schedules: {}
+        metrics:
+          enabled: true
+          serviceMonitor:
+            enabled: false
+          nodeAgentPodMonitor:
+            enabled: false
+          prometheusRule:
+            enabled: false
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            memory: 512Mi
+        nodeAgent:
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+      featureGate: velero
+      dependsOn:
+        - snapshot-controller
+      custom: {}
+
+    cellar:
+      type: manifest
+      version: "v0.1.0"
+      source: "https://github.com/kalik1/cellar/releases/download/{{ version }}/cellar-cluster.yaml"
+      featureGate: velero
+      dependsOn:
+        - velero
+      custom: {}

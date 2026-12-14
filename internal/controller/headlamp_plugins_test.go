@@ -37,6 +37,7 @@ const (
 	k4allPluginImage  = "ghcr.io/gpillon/k4all-headlamp-plugin:0.2.0"
 	hangarPluginImage = "ghcr.io/kalik1/hangar-headlamp-plugin:0.1.0"
 	cairnPluginImage  = "ghcr.io/kalik1/cairn-headlamp-plugin:0.1.0"
+	cellarPluginImage = "ghcr.io/kalik1/cellar-headlamp-plugin:0.1.0"
 )
 
 // pluginValues are Helm values with the plugins, given as name=image pairs.
@@ -168,6 +169,30 @@ func TestHeadlampPlugins_CairnWithRook(t *testing.T) {
 	off := virtOn()
 	off.Features.Rook = &k4allv1alpha1.RookConfig{Enabled: false}
 	expectPlugins(t, helmValues(t, r, headlampRelease(t), off), "k4all-plugin", "hangar-plugin")
+}
+
+// Cellar is the console of Velero: Headlamp loads it with features.velero
+// enabled, keeps it while Velero's uninstall is held (a backup runs), and
+// drops it once Velero is off and gone.
+func TestHeadlampPlugins_CellarWithVelero(t *testing.T) {
+	r := newValuesReconciler()
+	release := k4allv1alpha1.ComponentSpec{
+		Type: k4allv1alpha1.ComponentTypeHelm, Version: "0.46.0", Namespace: "headlamp",
+		Values: rawValues(t, pluginValues(t,
+			"k4all-plugin", k4allPluginImage,
+			"hangar-plugin", hangarPluginImage,
+			"cairn-plugin", cairnPluginImage,
+			"cellar-plugin", cellarPluginImage)),
+	}
+	veleroOn := virtOn()
+	veleroOn.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: true}
+	expectPlugins(t, helmValues(t, r, release, veleroOn), "k4all-plugin", "hangar-plugin", "cellar-plugin")
+
+	veleroOff := virtOn()
+	veleroOff.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: false}
+	expectPlugins(t, helmValues(t, r, release, veleroOff, "velero"), "k4all-plugin", "hangar-plugin", "cellar-plugin")
+	expectPlugins(t, helmValues(t, r, release, veleroOff), "k4all-plugin", "hangar-plugin")
+	expectPlugins(t, helmValues(t, r, release, k4allv1alpha1.ClusterConfigSpec{}), "k4all-plugin")
 }
 
 // The v2.7.0 VM round (F6): Rook turned off with a CephCluster is refused,

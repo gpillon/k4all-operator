@@ -407,7 +407,9 @@ func (h *NFSHook) writeState(ctx context.Context, st *nfsState, key string, valu
 // seedSnapshotClass creates the VolumeSnapshotClass nfs once, when the
 // cluster serves the snapshot API, as the seed manager: from then on it is
 // the admins'. One found there is recorded and left alone; one an admin
-// deleted is not created again.
+// deleted is not created again. It carries the hook's component label, and
+// Velero's (gpillon/k4all#134; one an earlier operator created keeps the
+// labels it has: Cellar marks it).
 func (h *NFSHook) seedSnapshotClass(ctx context.Context, st *nfsState) error {
 	if _, done := st.data[nfsSeedKey]; done {
 		return nil
@@ -416,7 +418,7 @@ func (h *NFSHook) seedSnapshotClass(ctx context.Context, st *nfsState) error {
 	vsc := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion":     snapshotAPIVersion,
 		"kind":           snapshotClassKind,
-		"metadata":       map[string]interface{}{"name": nfsSnapshotClassName, "labels": toInterfaceMap(labels)},
+		"metadata":       map[string]interface{}{"name": nfsSnapshotClassName, "labels": veleroSnapshotClassLabels(labels)},
 		"driver":         nfsDriver,
 		"deletionPolicy": "Delete",
 	}}
@@ -435,14 +437,6 @@ func (h *NFSHook) seedSnapshotClass(ctx context.Context, st *nfsState) error {
 	}
 	value := how + " " + h.now().UTC().Format(time.RFC3339)
 	return h.writeState(ctx, st, nfsSeedKey, &value)
-}
-
-func toInterfaceMap(m map[string]string) map[string]interface{} {
-	out := make(map[string]interface{}, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }
 
 // UninstallBlocked refuses the uninstall of csi-driver-nfs while a
@@ -481,13 +475,13 @@ func (h *NFSHook) UninstallBlocked(ctx context.Context, name string) (string, er
 	return "", nil
 }
 
-// listAll lists every object of a kind from the API server; none when the
-// kind is not served.
-func listAll(ctx context.Context, c client.Client, apiVersion, kind string) ([]unstructured.Unstructured, error) {
+// listAll lists every object of a kind from the API server (or those opts
+// select: a namespace); none when the kind is not served.
+func listAll(ctx context.Context, c client.Client, apiVersion, kind string, opts ...client.ListOption) ([]unstructured.Unstructured, error) {
 	list := &unstructured.UnstructuredList{}
 	list.SetAPIVersion(apiVersion)
 	list.SetKind(kind + "List")
-	if err := c.List(ctx, list); err != nil {
+	if err := c.List(ctx, list, opts...); err != nil {
 		if kindNotServed(err) {
 			return nil, nil
 		}

@@ -85,6 +85,16 @@ type UninstallGuard interface {
 	UninstallBlocked(ctx context.Context, name string) (reason string, err error)
 }
 
+// SpecUninstallGuard is an UninstallGuard that needs the component's spec
+// in the release to tell (Velero: its work is in the component's namespace,
+// and only there). The reconciler asks UninstallBlockedFor, with that spec,
+// instead of UninstallBlocked; UninstallBlocked answers for a component
+// that names no namespace.
+type SpecUninstallGuard interface {
+	UninstallGuard
+	UninstallBlockedFor(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) (reason string, err error)
+}
+
 // UninstallPreparer is implemented by a hook whose component's operator must
 // uninstall what it created before k4all deletes the operator: KubeVirt and
 // CDI create CRDs, webhooks and APIServices that are in no manifest, and
@@ -286,6 +296,7 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 		nfs.toolsImage = o.toolsImage
 	}
 	r.hooks[NFSComponent] = nfs
+	r.hooks[VeleroComponent] = NewVeleroHook(c, log.WithName("hook-velero"))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
 	r.hooks[MetadataComponent] = md

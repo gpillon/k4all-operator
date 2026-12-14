@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -49,8 +50,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // ReleaseReconciler watches ReleaseManifest and ClusterConfig CRs
@@ -73,6 +76,12 @@ type ReleaseReconciler struct {
 	// swept are the Removed components whose hook's SweepRemoved has run
 	// since the operator started (sweepRemoved).
 	swept map[string]bool
+	// veleroLocations are the storage locations VeleroReady was last
+	// computed from while it waits on them; nil when it does not.
+	veleroLocations atomic.Pointer[veleroLocationsSeen]
+	// veleroPoll asks for a reconcile when they changed
+	// (pollVeleroLocations).
+	veleroPoll chan event.GenericEvent
 }
 
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch;create;update;patch;delete
@@ -276,7 +285,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec)
 	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec)
 	held := heldFeatures(rm, active)
-	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held)
+	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
+		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
@@ -303,6 +313,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if rookComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, rookReadyPollInterval)
+	}
+	if veleroComingUp(config.Status.Conditions) {
+		requeue = sooner(requeue, veleroReadyPollInterval)
 	}
 	requeue = sooner(requeue, failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
@@ -498,13 +511,16 @@ func heldFeatures(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1al
 // reconcileActiveComponents installs or upgrades the active components in
 // dependency order, running the PreInstall/PostInstall hooks around each one.
 // A component with an upgradePath moves by one step per call. held are the
-// features off whose components are still installed (heldFeatures). It
-// returns false if any component failed, stepsLeft when some component is
-// mid-path, and hookRequeue when a hook's Sync asked to run again that soon
-// (0: none asked).
+// features off whose components are still installed (heldFeatures).
+// applying is called before a component's values are prepared and it is
+// applied, with its name and its state until then: the status is written
+// at the end of the reconcile only. It returns false if any component failed,
+// stepsLeft when some component is mid-path, and hookRequeue when a hook's
+// Sync asked to run again that soon (0: none asked).
 func (r *ReleaseReconciler) reconcileActiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, order []string,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+	applying func(name string, state k4allv1alpha1.ComponentState),
 ) (allOK, stepsLeft bool, hookRequeue time.Duration) {
 	allOK = true
 	for _, name := range order {
@@ -593,6 +609,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		toApply, intermediate := engine.UpgradeStep(spec, start)
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
 			"target", spec.Version)
+		applying(name, currentStatus.State)
 
 		extraValues, valuesErr := r.componentValues(ctx, name, toApply, config, held)
 		var valuesWait hooks.Waiting
@@ -992,7 +1009,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
 			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling) {
 			if !uninstallStarted(prevStatus) {
-				if reason := r.uninstallRefusal(ctx, name); reason != "" {
+				if reason := r.uninstallRefusal(ctx, name, spec); reason != "" {
 					log.Info("removal refused by the component's hook", "name", name, "reason", reason)
 					rm.Status.Components[name] = refusedUninstall(prevStatus, reason)
 					allOK = false
@@ -1088,13 +1105,20 @@ const uninstallRefusedReason = "UninstallRefused"
 
 // uninstallRefusal is why the component's hook, when it is an
 // UninstallGuard, refuses to let the component be uninstalled now; empty
-// when it lets it, or has no say. A hook that cannot tell refuses.
-func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string) string {
+// when it lets it, or has no say. A hook that cannot tell refuses. spec is
+// the component in the release, for a SpecUninstallGuard.
+func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) string {
 	guard, ok := r.hookReg.Get(name).(hooks.UninstallGuard)
 	if !ok {
 		return ""
 	}
-	reason, err := guard.UninstallBlocked(ctx, name)
+	var reason string
+	var err error
+	if specGuard, withSpec := guard.(hooks.SpecUninstallGuard); withSpec {
+		reason, err = specGuard.UninstallBlockedFor(ctx, name, spec)
+	} else {
+		reason, err = guard.UninstallBlocked(ctx, name)
+	}
 	if err != nil {
 		return fmt.Sprintf("cannot tell whether %s may be uninstalled: %v", name, err)
 	}
@@ -1350,6 +1374,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMetadataService)
+	}
+	if cond, ok := r.veleroReadyCondition(ctx, config, rm); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
 	}
 
 	r.patchClusterConfigStatus(ctx, config)
@@ -1617,8 +1646,16 @@ var nfsProbeAsked = predicate.Funcs{
 // spec, and its nfs-probe annotation. Not its status: every reconcile writes
 // it (lastReconcileTime), and a reconcile that ran into the next second
 // would start the next one at once, trying a failed component again with no
-// backoff.
+// backoff. It also starts, with the manager, the poll of Velero's storage
+// locations (pollVeleroLocations), which asks for a reconcile through a
+// channel.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.veleroPoll = make(chan event.GenericEvent, 1)
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		return r.pollVeleroLocations(ctx, veleroLocationsPollInterval)
+	})); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&k4allv1alpha1.ReleaseManifest{}).
 		Watches(&k4allv1alpha1.ClusterConfig{}, handler.EnqueueRequestsFromMapFunc(
@@ -1642,6 +1679,9 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// (gpillon/k4all-operator#97), not at the next resync.
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
 			builder.WithPredicates(hooks.CiliumAgentChange)).
+		// Velero's storage locations, polled while VeleroReady waits on
+		// them: their CRDs may be absent, so no watch.
+		WatchesRawSource(source.Channel(r.veleroPoll, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests))).
 		Named("release").
 		Complete(r)
 }

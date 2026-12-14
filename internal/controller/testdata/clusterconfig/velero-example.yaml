@@ -1,0 +1,27 @@
+# The ClusterConfig fields of Velero backups (fcos-k8s ai/velero/spec.md
+# §3.2): spec.features.velero and the VeleroReady condition, as the spec's
+# example has them.
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: k4all-cluster-config
+spec:
+  networking:
+    cni:
+      type: cilium
+  features:
+    velero:
+      enabled: true
+      nodeAgent: true
+      defaults:
+        volumeMethod: SnapshotAndCopy
+        backupTTL: 720h
+  cluster: {}
+status:
+  conditions:
+    - type: VeleroReady
+      status: "False"
+      reason: NoStorageLocation
+      message: "No storage location yet: add one in Cellar. Server available; node agents ready on 1 of 1 nodes"
+      lastTransitionTime: "2026-12-14T10:00:00Z"
+      observedGeneration: 1

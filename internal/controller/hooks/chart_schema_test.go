@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -24,7 +25,10 @@ import (
 // through the schema of each chart version k4all v2.7.2 pins that ships
 // one, with Helm's own check, after the engine's NormalizeHelmValues, as
 // HelmInstaller applies them. The schemas are kept verbatim from the charts
-// in testdata/upstream/<chart>/<version>/values.schema.json. Of the other
+// in testdata/upstream/<chart>/<version>/values.schema.json. Velero's
+// schema requires keys at the top level, which only the chart's own values
+// have: its values are checked as Helm does, on the chart's values with
+// the release's and the hook's on top (renderVelero). Of the other
 // pinned charts, cert-manager has a schema and no hook (its values are the
 // release's, decoded from JSON); TopoLVM's cert-manager subchart has one
 // and is off; Rook, ceph-csi-drivers, csi-driver-nfs and Argo CD have none.
@@ -35,6 +39,7 @@ var pinnedSchemas = map[string][]string{
 	"cilium":   {"1.20.5", "1.19.10"},
 	"traefik":  {"42.4.3"},
 	"headlamp": {"0.46.0"},
+	"velero":   {"12.2.5"},
 }
 
 func chartSchema(t *testing.T, chart, version string) []byte {
@@ -236,5 +241,34 @@ func TestChartSchemas_HeadlampTakesTheMergedPluginLists(t *testing.T) {
 			}
 			expectSchemasTake(t, "headlamp", values)
 		})
+	}
+}
+
+// The velero values of every ClusterConfig the hook knows, on the release's
+// (testdata/release), pass chart 12.2.5's schema as Helm checks it: on the
+// chart's own values with them on top. The check is live: a storage
+// location without its provider and bucket is refused.
+func TestChartSchemas_VeleroTakesTheHooksValues(t *testing.T) {
+	spec := veleroRelease(t)
+	off := false
+	week := &metav1.Duration{Duration: 7 * 24 * time.Hour}
+	for name, config := range map[string]k4allv1alpha1.ClusterConfigSpec{
+		"the defaults":   veleroOn(false, k4allv1alpha1.VeleroConfig{}),
+		"virt":           veleroOn(true, k4allv1alpha1.VeleroConfig{}),
+		"no node agent":  veleroOn(false, k4allv1alpha1.VeleroConfig{NodeAgent: &off}),
+		"file copy, TTL": veleroOn(true, k4allv1alpha1.VeleroConfig{Defaults: &k4allv1alpha1.VeleroDefaults{VolumeMethod: k4allv1alpha1.VeleroVolumeMethodFileCopy, BackupTTL: week}}),
+		"snapshots, TTL": veleroOn(false, k4allv1alpha1.VeleroConfig{Defaults: &k4allv1alpha1.VeleroDefaults{VolumeMethod: k4allv1alpha1.VeleroVolumeMethodSnapshot, BackupTTL: week}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			renderVelero(t, helmVeleroValues(t, spec, hookValues(t, spec, config)))
+		})
+	}
+
+	values := helmVeleroValues(t, spec, hookValues(t, spec, veleroOn(false, k4allv1alpha1.VeleroConfig{})))
+	values["configuration"].(map[string]interface{})["backupStorageLocation"] = []interface{}{map[string]interface{}{"name": "default"}}
+	_, err := chartutil.ToRenderValues(veleroChart(t), values,
+		chartutil.ReleaseOptions{Name: VeleroComponent, Namespace: veleroNamespace, IsInstall: true}, chartutil.DefaultCapabilities)
+	if err == nil || !strings.Contains(err.Error(), "provider") {
+		t.Errorf("a storage location without provider: err = %v, want the schema's refusal", err)
 	}
 }

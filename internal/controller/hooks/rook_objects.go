@@ -184,12 +184,14 @@ func cephStorageClass(plan rookPlan) *storagev1.StorageClass {
 	}
 }
 
-// cephSnapshotClass is the VolumeSnapshotClass of ceph-rbd.
+// cephSnapshotClass is the VolumeSnapshotClass of ceph-rbd, labelled as the
+// one Velero takes for the driver (gpillon/k4all#134; one an earlier
+// operator created keeps the labels it has: Cellar marks it).
 func cephSnapshotClass() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": snapshotAPIVersion,
 		"kind":       snapshotClassKind,
-		"metadata":   map[string]interface{}{"name": cephSnapshotClassName},
+		"metadata":   map[string]interface{}{"name": cephSnapshotClassName, "labels": veleroSnapshotClassLabels(nil)},
 		"driver":     cephRBDDriver,
 		"parameters": map[string]interface{}{
 			"clusterID": rookNamespace,
@@ -375,12 +377,13 @@ func cephFSStorageClass(plan rookPlan) *storagev1.StorageClass {
 	}
 }
 
-// cephFSSnapshotClass is the VolumeSnapshotClass of ceph-cephfs.
+// cephFSSnapshotClass is the VolumeSnapshotClass of ceph-cephfs, labelled
+// for Velero as cephSnapshotClass.
 func cephFSSnapshotClass() *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": snapshotAPIVersion,
 		"kind":       snapshotClassKind,
-		"metadata":   map[string]interface{}{"name": cephFSSnapshotClassName},
+		"metadata":   map[string]interface{}{"name": cephFSSnapshotClassName, "labels": veleroSnapshotClassLabels(nil)},
 		"driver":     cephFSDriver,
 		"parameters": map[string]interface{}{
 			"clusterID": rookNamespace,

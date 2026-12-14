@@ -256,16 +256,21 @@ func (h *TopolvmHook) saveStorageProfile(ctx context.Context) error {
 
 // Sync puts back the StorageProfile spec saved before topolvm-provisioner
 // was recreated, once CDI has created the profile for the new class
-// (storageProfileKeeper.restore), and hands the cluster's default
-// StorageClass over (syncDefaultClass). The reconciler runs it after every
-// install of TopoLVM and on every reconcile.
+// (storageProfileKeeper.restore), hands the cluster's default StorageClass
+// over (syncDefaultClass), and creates TopoLVM's VolumeSnapshotClass once
+// the snapshot API is served (seedSnapshotClass). The reconciler runs it
+// after every install of TopoLVM and on every reconcile.
 func (h *TopolvmHook) Sync(ctx context.Context, _ k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
 	after, err := h.profileKeeper().restore(ctx)
 	if err != nil {
 		return after, err
 	}
 	wait, err := h.syncDefaultClass(ctx, config)
-	return sooner(after, wait), err
+	after = sooner(after, wait)
+	if err != nil {
+		return after, err
+	}
+	return after, h.seedSnapshotClass(ctx)
 }
 
 // sooner is the shorter of two positive durations, 0 standing for none.

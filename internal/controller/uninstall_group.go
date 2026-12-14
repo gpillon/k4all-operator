@@ -131,7 +131,7 @@ func (r *ReleaseReconciler) uninstallRefusals(
 		if !mayRefuse(name) {
 			continue
 		}
-		reason := r.uninstallRefusal(ctx, name)
+		reason := r.uninstallRefusal(ctx, name, rm.Spec.Components[name])
 		if reason == "" {
 			continue
 		}
