@@ -315,6 +315,10 @@ type FeaturesConfig struct {
 	// Optional: absent or not enabled, k4all installs no NFS driver.
 	// +optional
 	NFS *NFSConfig `json:"nfs,omitempty"` // a pointer, as rook: a Go client must not add nfs: {}
+	// Velero backups, with the Cellar console. Optional: absent or not
+	// enabled, k4all installs no Velero.
+	// +optional
+	Velero *VeleroConfig `json:"velero,omitempty"` // a pointer, as rook: a Go client must not add velero: {}
 }
 
 type VirtConfig struct {
