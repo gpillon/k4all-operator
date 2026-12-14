@@ -662,8 +662,8 @@ type ClusterConfigStatus struct {
 // dashboard.<domain>, so the two always agree.
 type IngressStatus struct {
 	// The ingress IP: the controller's dedicated IP, or else the InternalIP
-	// of the control-plane node the operator chooses (the bootstrap node
-	// first).
+	// of the node the operator chooses: a control plane, the bootstrap node
+	// first (any node on a cluster with no control-plane label).
 	// +optional
 	IP string `json:"ip,omitempty"`
 	// The ingress domain: routes are named <name>.<domain>. Today always

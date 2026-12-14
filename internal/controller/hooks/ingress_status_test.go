@@ -10,7 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -71,6 +71,17 @@ func ingressCases() []ingressCase {
 			want:   &k4allv1alpha1.IngressStatus{IP: "192.0.2.10", Domain: "192.0.2.10.nip.io", ClassName: "edge"},
 		},
 		{
+			// Not set up by k4all: no control-plane label, any node by
+			// name.
+			name:   "no control-plane label",
+			config: traefikOn(""),
+			objs: []client.Object{
+				unlabelledNode("b-node", "192.0.2.22"), unlabelledNode("a-node", "192.0.2.21"),
+				traefikIngressClass("traefik"),
+			},
+			want: &k4allv1alpha1.IngressStatus{IP: "192.0.2.21", Domain: "192.0.2.21.nip.io", ClassName: "traefik"},
+		},
+		{
 			name:   "no node to choose",
 			config: traefikOn(""),
 			objs:   []client.Object{traefikIngressClass("traefik")},
@@ -100,10 +111,7 @@ func TestReadIngressStatus(t *testing.T) {
 func TestDashboardHostIsTheIngressDomain(t *testing.T) {
 	for _, tc := range ingressCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			s := operatorscheme.New()
-			s.AddKnownTypeWithName(middlewareGVK, &unstructured.Unstructured{})
-			s.AddKnownTypeWithName(middlewareGVK.GroupVersion().WithKind("MiddlewareList"), &unstructured.UnstructuredList{})
-			c := fake.NewClientBuilder().WithScheme(s).WithObjects(append(tc.objs, redirectMiddleware())...).Build()
+			c := fake.NewClientBuilder().WithScheme(dashboardScheme()).WithObjects(append(tc.objs, redirectMiddleware())...).Build()
 			ctx := context.Background()
 
 			hook := hooks.NewRegistry(c, logr.Discard()).Get("headlamp")
@@ -154,14 +162,7 @@ func TestReadIngressStatus_AFailedListIsAnError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := fake.NewClientBuilder().WithScheme(operatorscheme.New()).
 				WithObjects(append(labNodes(), traefikIngressClass("traefik"))...).Build()
-			c := interceptor.NewClient(base, interceptor.Funcs{
-				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					if reflect.TypeOf(list) == reflect.TypeOf(tc.fails) {
-						return errors.New("the cache is not synced")
-					}
-					return cl.List(ctx, list, opts...)
-				},
-			})
+			c := failingList(base, tc.fails)
 			got, err := hooks.ReadIngressStatus(context.Background(), c, traefikOn(""))
 			if err == nil {
 				t.Fatalf("status.ingress = %+v and no error, want the list's error", got)
@@ -173,19 +174,9 @@ func TestReadIngressStatus_AFailedListIsAnError(t *testing.T) {
 // The hook leaves the dashboard Ingress alone when it cannot list the nodes
 // (no dedicated IP): Headlamp's install does not fail for it.
 func TestHeadlampHook_SkipsTheIngressWhenTheNodesCannotBeListed(t *testing.T) {
-	s := operatorscheme.New()
-	s.AddKnownTypeWithName(middlewareGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(middlewareGVK.GroupVersion().WithKind("MiddlewareList"), &unstructured.UnstructuredList{})
-	base := fake.NewClientBuilder().WithScheme(s).
+	base := fake.NewClientBuilder().WithScheme(dashboardScheme()).
 		WithObjects(append(labNodes(), traefikIngressClass("traefik"), redirectMiddleware())...).Build()
-	c := interceptor.NewClient(base, interceptor.Funcs{
-		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*corev1.NodeList); ok {
-				return errors.New("the cache is not synced")
-			}
-			return cl.List(ctx, list, opts...)
-		},
-	})
+	c := failingList(base, &corev1.NodeList{})
 	ctx := context.Background()
 
 	hook := hooks.NewRegistry(c, logr.Discard()).Get("headlamp")
@@ -195,5 +186,26 @@ func TestHeadlampHook_SkipsTheIngressWhenTheNodesCannotBeListed(t *testing.T) {
 	err := c.Get(ctx, types.NamespacedName{Namespace: "headlamp", Name: "headlamp"}, &networkingv1.Ingress{})
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("dashboard Ingress: %v, want none", err)
+	}
+}
+
+// failingList is c with every list of the type of fails failing.
+func failingList(c client.WithWatch, fails client.ObjectList) client.Client {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if reflect.TypeOf(list) == reflect.TypeOf(fails) {
+				return errors.New("the cache is not synced")
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	})
+}
+
+// unlabelledNode is a node with InternalIP ip and no k4all label or
+// annotation.
+func unlabelledNode(name, ip string) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}}},
 	}
 }

@@ -306,12 +306,13 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 		ing.Annotations = map[string]string{}
 	}
 
-	className := nginxClass
-	if !create && ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName != "" {
+	// k4all's class, as status.ingress has it; before Traefik's
+	// IngressClass an existing Ingress keeps the class it has.
+	className := endpoint.className
+	if !onTraefik && !create && ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName != "" {
 		className = *ing.Spec.IngressClassName
 	}
 	if onTraefik {
-		className = endpoint.className
 		for key := range ing.Annotations {
 			if strings.HasPrefix(key, nginxAnnotationPrefix) {
 				delete(ing.Annotations, key)
@@ -339,18 +340,8 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 	return h.client.Update(ctx, ing)
 }
 
-// dashboardDedicatedIP is the ingress controller's dedicated IP, where the
-// dashboard is published when it has one: Traefik's once the cluster has
-// Traefik's IngressClass (onTraefik), NGINX's before. "" without one.
-func dashboardDedicatedIP(config k4allv1alpha1.ClusterConfigSpec, onTraefik bool) string {
-	if onTraefik {
-		return traefikConfig(config.Ingress).DedicatedIP
-	}
-	return config.Ingress.NginxSettings().DedicatedIP
-}
-
 // ClusterInputs implements ClusterInputs: without a dedicated IP, the
-// dashboard's host is dashboard.<address>.nip.io of the node chosen
+// dashboard's host is dashboard.<ingress domain> of the node chosen
 // (nodeInternalIP), so Headlamp is applied again, and its Ingress moved
 // (PostInstall), when that address changes. A cluster where operator v0.7.0
 // published a worker's address gets the control plane's at the upgrade
@@ -361,7 +352,7 @@ func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compon
 	if err != nil {
 		return "", err
 	}
-	if dashboardDedicatedIP(config, class != "") != "" {
+	if ingressDedicatedIP(config, class != "") != "" {
 		return "", nil
 	}
 	return ingressNodeInputs(ctx, h.client)
@@ -371,7 +362,7 @@ func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compon
 func nipHosts(ips []string) []string {
 	out := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		out = append(out, fmt.Sprintf("dashboard.%s.nip.io", ip))
+		out = append(out, "dashboard."+nipDomain(ip))
 	}
 	return out
 }
