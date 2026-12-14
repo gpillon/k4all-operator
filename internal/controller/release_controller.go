@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -49,8 +50,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // ReleaseReconciler watches ReleaseManifest and ClusterConfig CRs
@@ -73,6 +76,12 @@ type ReleaseReconciler struct {
 	// swept are the Removed components whose hook's SweepRemoved has run
 	// since the operator started (sweepRemoved).
 	swept map[string]bool
+	// veleroLocations are the storage locations VeleroReady was last
+	// computed from while it waits on them; nil when it does not.
+	veleroLocations atomic.Pointer[veleroLocationsSeen]
+	// veleroPoll asks for a reconcile when they changed
+	// (pollVeleroLocations).
+	veleroPoll chan event.GenericEvent
 }
 
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch;create;update;patch;delete
@@ -1637,8 +1646,16 @@ var nfsProbeAsked = predicate.Funcs{
 // spec, and its nfs-probe annotation. Not its status: every reconcile writes
 // it (lastReconcileTime), and a reconcile that ran into the next second
 // would start the next one at once, trying a failed component again with no
-// backoff.
+// backoff. It also starts, with the manager, the poll of Velero's storage
+// locations (pollVeleroLocations), which asks for a reconcile through a
+// channel.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.veleroPoll = make(chan event.GenericEvent, 1)
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		return r.pollVeleroLocations(ctx, veleroLocationsPollInterval)
+	})); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&k4allv1alpha1.ReleaseManifest{}).
 		Watches(&k4allv1alpha1.ClusterConfig{}, handler.EnqueueRequestsFromMapFunc(
@@ -1662,6 +1679,9 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// (gpillon/k4all-operator#97), not at the next resync.
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
 			builder.WithPredicates(hooks.CiliumAgentChange)).
+		// Velero's storage locations, polled while VeleroReady waits on
+		// them: their CRDs may be absent, so no watch.
+		WatchesRawSource(source.Channel(r.veleroPoll, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests))).
 		Named("release").
 		Complete(r)
 }

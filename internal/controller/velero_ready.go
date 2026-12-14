@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
@@ -21,6 +22,90 @@ import (
 // storage locations, so VeleroReady would otherwise lag behind them until
 // the periodic resync.
 const veleroReadyPollInterval = 30 * time.Second
+
+// veleroLocationsPollInterval is how often, between reconciles, the
+// operator lists Velero's storage locations while VeleroReady waits on them
+// (veleroWaitsOnLocations): nothing watches them, since Velero's CRDs may
+// be absent and come and go with its chart, and a location Cellar added,
+// or one that turned Available or not, would otherwise show at the resync
+// only. Each tick is one List of BackupStorageLocations; a reconcile
+// follows only when they changed (pollVeleroLocations).
+const veleroLocationsPollInterval = time.Minute
+
+// veleroLocationsSeen are the storage locations VeleroReady was last
+// computed from, while it waits on them: Velero's namespace, and their
+// veleroLocationsKey.
+type veleroLocationsSeen struct {
+	namespace string
+	key       string
+}
+
+// veleroWaitsOnLocations tells whether VeleroReady's reason waits on the
+// storage locations: none yet, none Available, some not Available. Those
+// may last for good (a location left broken), so they are followed by the
+// locations poll, not by a reconcile every 30s.
+func veleroWaitsOnLocations(reason string) bool {
+	switch reason {
+	case k4allv1alpha1.ReasonVeleroNoStorageLocation, k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable,
+		k4allv1alpha1.ReasonVeleroSomeStorageLocationsUnavailable:
+		return true
+	}
+	return false
+}
+
+// veleroLocationsKey is what of the storage locations decides VeleroReady's
+// reason and counts: each one's name, phase, and whether it is the
+// default. Not Velero's message on one, which may change at each
+// validation (an S3 error's request ID): the resync brings that.
+func veleroLocationsKey(locations []unstructured.Unstructured) string {
+	lines := make([]string, 0, len(locations))
+	for i := range locations {
+		phase, _, _ := unstructured.NestedString(locations[i].Object, "status", "phase")
+		isDefault, _, _ := unstructured.NestedBool(locations[i].Object, "spec", "default")
+		lines = append(lines, fmt.Sprintf("%s %s %t", locations[i].GetName(), phase, isDefault))
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
+
+// pollVeleroLocations lists Velero's storage locations every interval
+// while VeleroReady waits on them, and starts a reconcile (veleroPoll) when
+// they changed since it was computed. It runs while the operator leads,
+// until ctx ends.
+func (r *ReleaseReconciler) pollVeleroLocations(ctx context.Context, every time.Duration) error {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		if !r.veleroLocationsMoved(ctx) {
+			continue
+		}
+		select {
+		case r.veleroPoll <- event.GenericEvent{Object: &k4allv1alpha1.ReleaseManifest{}}:
+		default: // a reconcile is asked already
+		}
+	}
+}
+
+// veleroLocationsMoved tells whether Velero's storage locations differ from
+// those VeleroReady was computed from, while it waits on them: one List.
+// Not while it does not wait on them, nor when the List fails (logged).
+func (r *ReleaseReconciler) veleroLocationsMoved(ctx context.Context) bool {
+	seen := r.veleroLocations.Load()
+	if seen == nil {
+		return false
+	}
+	locations, err := hooks.ReadVeleroLocations(ctx, r.Client, seen.namespace)
+	if err != nil {
+		r.Log.Error(err, "cannot read Velero's storage locations: VeleroReady waits for the next reconcile")
+		return false
+	}
+	return veleroLocationsKey(locations) != seen.key
+}
 
 // veleroComingUp tells whether conditions have VeleroReady not True for a
 // reason the cluster moves past on its own: Velero installing, its server
@@ -84,12 +169,21 @@ func (r *ReleaseReconciler) veleroInstallStarts(
 // (SomeStorageLocationsUnavailable) or all Available (Ready). The message
 // says what is missing first, then the server, the node agents and the
 // locations, with Velero's own message for each location not Available.
+//
+// While the reason waits on the storage locations (veleroWaitsOnLocations),
+// it records them for the locations poll (veleroLocations); otherwise it
+// clears the record.
 func (r *ReleaseReconciler) veleroReadyCondition(
 	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest,
 ) (metav1.Condition, bool) {
+	r.veleroLocations.Store(nil)
+	var seen *veleroLocationsSeen // once the locations are read
 	cond := metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, ObservedGeneration: config.Generation}
 	set := func(status metav1.ConditionStatus, reason, message string) (metav1.Condition, bool) {
 		cond.Status, cond.Reason, cond.Message = status, reason, message
+		if seen != nil && veleroWaitsOnLocations(reason) {
+			r.veleroLocations.Store(seen)
+		}
 		return cond, true
 	}
 	st := rm.Status.Components[hooks.VeleroComponent]
@@ -130,6 +224,7 @@ func (r *ReleaseReconciler) veleroReadyCondition(
 		agents, agentsUp = veleroNodeAgents(state)
 		parts = append(parts, agents)
 	}
+	seen = &veleroLocationsSeen{namespace: ns, key: veleroLocationsKey(state.StorageLocations)}
 	total := len(state.StorageLocations)
 	locations, available := veleroLocations(state)
 	if total > 0 {

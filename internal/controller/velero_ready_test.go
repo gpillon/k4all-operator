@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -15,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
@@ -512,5 +514,123 @@ func TestReconcile_VeleroReadySaysInstallingBeforeHelmRuns(t *testing.T) {
 				t.Errorf("VeleroReady after the failed apply: %+v, want VeleroInstalling (velero is Failed: ...)", after)
 			}
 		})
+	}
+}
+
+// setMinio changes the status of the BackupStorageLocation minio in ns.
+func setMinio(t *testing.T, c client.Client, ns, phase, message string) {
+	t.Helper()
+	u := storageLocation(ns, "minio", "", "", false)
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(u), u); err != nil {
+		t.Fatal(err)
+	}
+	u.Object["status"] = map[string]interface{}{"phase": phase, "message": message}
+	if err := c.Update(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While VeleroReady waits on the storage locations (none, none Available,
+// some not Available), the reconcile records them, in Velero's namespace,
+// for the locations poll; otherwise it clears the record, and the poll
+// lists nothing.
+func TestVeleroReady_RecordsTheLocationsItWaitsOn(t *testing.T) {
+	ctx := context.Background()
+	config := veleroConfigOn(k4allv1alpha1.VeleroConfig{})
+	rm := veleroInRelease("backups", k4allv1alpha1.ComponentStateInstalled, "")
+	c := fake.NewClientBuilder().WithScheme(gateScheme(t)).WithObjects(append(runningVelero("backups"),
+		storageLocation("backups", "minio", "Unavailable", "AccessDenied", true))...).Build()
+	r := &ReleaseReconciler{Client: c, Log: logr.Discard()}
+
+	cond, _ := r.veleroReadyCondition(ctx, &config, rm)
+	seen := r.veleroLocations.Load()
+	if cond.Reason != k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable || seen == nil ||
+		seen.namespace != "backups" || seen.key != "minio Unavailable true" {
+		t.Errorf("%s: recorded %+v, want minio Unavailable in backups", cond.Reason, seen)
+	}
+
+	setMinio(t, c, "backups", "Available", "")
+	cond, _ = r.veleroReadyCondition(ctx, &config, rm)
+	if seen := r.veleroLocations.Load(); cond.Reason != k4allv1alpha1.ReasonVeleroReady || seen != nil {
+		t.Errorf("%s: recorded %+v, want nothing once Ready", cond.Reason, seen)
+	}
+
+	setMinio(t, c, "backups", "Unavailable", "")
+	r.veleroReadyCondition(ctx, &config, rm)
+	if r.veleroLocations.Load() == nil {
+		t.Fatal("nothing recorded with the location Unavailable again")
+	}
+	off := veleroConfigOff()
+	if _, set := r.veleroReadyCondition(ctx, &off, rm); set || r.veleroLocations.Load() != nil {
+		t.Errorf("Velero off: recorded %+v, want nothing", r.veleroLocations.Load())
+	}
+}
+
+// The poll's check: one List of the storage locations, while VeleroReady
+// waits on them, and none otherwise. It sees a location added, or one that
+// turns Available or default; not a new message from Velero on one (an S3
+// error's request ID changes at each validation).
+func TestVeleroLocationsMoved(t *testing.T) {
+	ctx := context.Background()
+	minio := storageLocation("velero", "minio", "Unavailable", "AccessDenied, request 1", true)
+	base := fake.NewClientBuilder().WithScheme(gateScheme(t)).WithObjects(minio).Build()
+	lists := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lists++
+			return cl.List(ctx, list, opts...)
+		},
+	})
+	r := &ReleaseReconciler{Client: c, Log: logr.Discard()}
+
+	if r.veleroLocationsMoved(ctx) || lists != 0 {
+		t.Fatalf("nothing recorded: moved, or %d Lists; want neither", lists)
+	}
+	r.veleroLocations.Store(&veleroLocationsSeen{namespace: "velero",
+		key: veleroLocationsKey([]unstructured.Unstructured{*minio})})
+	if r.veleroLocationsMoved(ctx) || lists != 1 {
+		t.Fatalf("the same locations: moved, or %d Lists; want not moved, 1 List", lists)
+	}
+	setMinio(t, base, "velero", "Unavailable", "AccessDenied, request 2")
+	if r.veleroLocationsMoved(ctx) {
+		t.Error("only Velero's message changed: moved, want not")
+	}
+	setMinio(t, base, "velero", "Available", "")
+	if !r.veleroLocationsMoved(ctx) {
+		t.Error("the location turned Available: not moved")
+	}
+	setMinio(t, base, "velero", "Unavailable", "AccessDenied")
+	if err := base.Create(ctx, storageLocation("velero", "rgw", "", "", false)); err != nil {
+		t.Fatal(err)
+	}
+	if !r.veleroLocationsMoved(ctx) {
+		t.Error("a location added: not moved")
+	}
+}
+
+// The poll asks for a reconcile through its channel when the locations
+// moved, and stops with the manager.
+func TestPollVeleroLocations_AsksForAReconcile(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(gateScheme(t)).
+		WithObjects(storageLocation("velero", "minio", "Available", "", true)).Build()
+	r := &ReleaseReconciler{Client: c, Log: logr.Discard(), veleroPoll: make(chan event.GenericEvent, 1)}
+	r.veleroLocations.Store(&veleroLocationsSeen{namespace: "velero"}) // seen: none yet
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.pollVeleroLocations(ctx, 10*time.Millisecond) }()
+	select {
+	case <-r.veleroPoll:
+	case <-time.After(5 * time.Second):
+		t.Error("no reconcile asked within 5s of a location added")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("poll ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the poll goes on after its context ended")
 	}
 }

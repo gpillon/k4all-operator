@@ -34,17 +34,23 @@ func ReadVelero(ctx context.Context, c client.Client, namespace string) (VeleroS
 	if state.NodeAgent, err = getUnstructured(ctx, c, "apps/v1", "DaemonSet", namespace, VeleroNodeAgentDaemonSet); err != nil {
 		return state, err
 	}
+	state.StorageLocations, err = ReadVeleroLocations(ctx, c, namespace)
+	return state, err
+}
+
+// ReadVeleroLocations lists the BackupStorageLocations in namespace, from
+// the API server (one List, no informer); none without Velero's CRDs.
+func ReadVeleroLocations(ctx context.Context, c client.Client, namespace string) ([]unstructured.Unstructured, error) {
 	list := &unstructured.UnstructuredList{}
 	list.SetAPIVersion(veleroAPIVersion)
 	list.SetKind(veleroStorageLocationKind + "List")
 	if err := c.List(ctx, list, client.InNamespace(namespace)); err != nil {
 		if kindNotServed(err) {
-			return state, nil
+			return nil, nil
 		}
-		return state, fmt.Errorf("list BackupStorageLocations in %s: %w", namespace, err)
+		return nil, fmt.Errorf("list BackupStorageLocations in %s: %w", namespace, err)
 	}
-	state.StorageLocations = list.Items
-	return state, nil
+	return list.Items, nil
 }
 
 // VeleroNamespace is the namespace of the velero component: its namespace
