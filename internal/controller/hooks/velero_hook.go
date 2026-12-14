@@ -109,16 +109,22 @@ type veleroSeed struct {
 //   - the node agent's (exactly one key): the file copy pods privileged,
 //     which mount the kubelet's pod directories from the host, and an
 //     SELinux-enforcing node allows only to a privileged pod (Velero's
-//     node-agent-configmap and file-system-backup docs). backupPVC
-//     (readOnly, spcNoRelabeling) is left to the lab and to Cellar: the
-//     sources do not settle it for TopoLVM and ceph-csi;
+//     node-agent-configmap and file-system-backup docs). A data mover
+//     backup of ceph-cephfs mounts the snapshot read-only (backupPVC
+//     readOnly, spcNoRelabeling): ceph-csi then gives a snapshot-backed
+//     volume instead of cloning the whole volume, and the pod, which cannot
+//     relabel a read-only volume, runs as spc_t (seen on kubone.lab
+//     2026-12-14: no clone, no AVC). Not for ceph-rbd or TopoLVM: not
+//     tried there;
 //   - the repository maintenance jobs' (key global): the 3 last jobs kept,
 //     as the chart's own default;
 //   - the backup repositories' (key kopia): empty, Velero's defaults;
 //   - the global volume policies (exactly one key): no policy, as without
 //     the flag.
 var veleroSeeds = []veleroSeed{
-	{VeleroNodeAgentConfigMap, "node-agent-config.json", "{\n  \"privilegedFsBackup\": true\n}\n"},
+	{VeleroNodeAgentConfigMap, "node-agent-config.json", "{\n  \"privilegedFsBackup\": true,\n" +
+		"  \"backupPVC\": {\n    \"" + cephFSStorageClassName + "\": {\n" +
+		"      \"readOnly\": true,\n      \"spcNoRelabeling\": true\n    }\n  }\n}\n"},
 	{VeleroRepoMaintenanceConfigMap, "global", "{\n  \"keepLatestMaintenanceJobs\": 3\n}\n"},
 	{VeleroBackupRepositoryConfigMap, "kopia", "{}\n"},
 	{VeleroGlobalVolumePoliciesConfigMap, "volume-policies.yaml", "version: v1\nvolumePolicies: []\n"},

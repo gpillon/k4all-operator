@@ -373,9 +373,20 @@ func TestVeleroHook_SeedsAreWhatVeleroReads(t *testing.T) {
 		case VeleroNodeAgentConfigMap:
 			var cfg struct {
 				PrivilegedFsBackup bool `json:"privilegedFsBackup"`
+				BackupPVC          map[string]struct {
+					StorageClass    string `json:"storageClass"`
+					ReadOnly        bool   `json:"readOnly"`
+					SPCNoRelabeling bool   `json:"spcNoRelabeling"`
+				} `json:"backupPVC"`
 			}
 			if err := json.Unmarshal([]byte(s.value), &cfg); err != nil || !cfg.PrivilegedFsBackup {
 				t.Errorf("%s: %q decodes to %+v (%v), want privilegedFsBackup", s.name, s.value, cfg, err)
+			}
+			// CephFS only: a read-only backup volume, without relabeling (spc_t), and
+			// the volume's own class (no storageClass).
+			pvc, ok := cfg.BackupPVC[cephFSStorageClassName]
+			if len(cfg.BackupPVC) != 1 || !ok || !pvc.ReadOnly || !pvc.SPCNoRelabeling || pvc.StorageClass != "" {
+				t.Errorf("%s: backupPVC = %+v, want only %s with readOnly and spcNoRelabeling", s.name, cfg.BackupPVC, cephFSStorageClassName)
 			}
 		case VeleroRepoMaintenanceConfigMap:
 			var cfg struct {
