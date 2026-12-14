@@ -112,17 +112,27 @@ func (v *VeleroConfig) EffectiveVolumeMethod() string {
 
 // ConditionVeleroReady reports the Velero of spec.features.velero: its
 // server, its node agents and the backup storage locations Cellar made.
-// Absent when Velero is off.
+// Absent when Velero is off and not installed.
 const ConditionVeleroReady = "VeleroReady"
 
 // Reasons of the VeleroReady condition. The first that applies wins, in this
 // order; the message says what is missing and what to do.
 const (
+	// ReasonVeleroUninstallRefused (False): Velero is turned off (or its
+	// component set to management Removed), and stays installed: its
+	// uninstall is refused while Velero has work in progress. The message
+	// has the refusal, with what to do.
+	ReasonVeleroUninstallRefused = "UninstallRefused"
+	// ReasonVeleroUninstalling (False): Velero is turned off, and its
+	// uninstall waits for another component's or failed and is tried
+	// again; the message has the component's.
+	ReasonVeleroUninstalling = "VeleroUninstalling"
 	// ReasonVeleroNotInRelease (False): the cluster's release
 	// (ReleaseManifest) has no velero component: it does not ship Velero.
 	ReasonVeleroNotInRelease = "NotInRelease"
-	// ReasonVeleroInstalling (False): the velero component is not installed
-	// yet, or its install failed; the message has the component's state.
+	// ReasonVeleroInstalling (False): the velero component is being
+	// installed (set before Helm runs), is not installed yet, or its
+	// install or upgrade failed; the message has the component's state.
 	ReasonVeleroInstalling = "VeleroInstalling"
 	// ReasonVeleroCheckFailed (Unknown): the operator could not read
 	// Velero's objects; the message has the error.

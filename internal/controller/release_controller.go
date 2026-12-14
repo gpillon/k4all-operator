@@ -276,7 +276,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec)
 	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec)
 	held := heldFeatures(rm, active)
-	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held)
+	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
+		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
@@ -501,13 +502,16 @@ func heldFeatures(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1al
 // reconcileActiveComponents installs or upgrades the active components in
 // dependency order, running the PreInstall/PostInstall hooks around each one.
 // A component with an upgradePath moves by one step per call. held are the
-// features off whose components are still installed (heldFeatures). It
-// returns false if any component failed, stepsLeft when some component is
-// mid-path, and hookRequeue when a hook's Sync asked to run again that soon
-// (0: none asked).
+// features off whose components are still installed (heldFeatures).
+// applying is called before a component's values are prepared and it is
+// applied, with its name and its state until then: the status is written
+// at the end of the reconcile only. It returns false if any component failed,
+// stepsLeft when some component is mid-path, and hookRequeue when a hook's
+// Sync asked to run again that soon (0: none asked).
 func (r *ReleaseReconciler) reconcileActiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, order []string,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
+	applying func(name string, state k4allv1alpha1.ComponentState),
 ) (allOK, stepsLeft bool, hookRequeue time.Duration) {
 	allOK = true
 	for _, name := range order {
@@ -596,6 +600,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		toApply, intermediate := engine.UpgradeStep(spec, start)
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
 			"target", spec.Version)
+		applying(name, currentStatus.State)
 
 		extraValues, valuesErr := r.componentValues(ctx, name, toApply, config, held)
 		var valuesWait hooks.Waiting

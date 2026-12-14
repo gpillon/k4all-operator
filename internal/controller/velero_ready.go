@@ -25,7 +25,9 @@ const veleroReadyPollInterval = 30 * time.Second
 // veleroComingUp tells whether conditions have VeleroReady not True for a
 // reason the cluster moves past on its own: Velero installing, its server
 // or node agents starting, a failed check. Not while it waits on a person
-// (no storage location, none Available): the resync is enough there.
+// (no storage location, none Available: their poll follows them), nor
+// while its uninstall is refused, queued or failed: the reconcile comes
+// back for those already (uninstallRefusedPollInterval, failedRetry).
 func veleroComingUp(conditions []metav1.Condition) bool {
 	cond := meta.FindStatusCondition(conditions, k4allv1alpha1.ConditionVeleroReady)
 	if cond == nil || cond.Status == metav1.ConditionTrue {
@@ -33,20 +35,50 @@ func veleroComingUp(conditions []metav1.Condition) bool {
 	}
 	switch cond.Reason {
 	case k4allv1alpha1.ReasonVeleroNotInRelease, k4allv1alpha1.ReasonVeleroNoStorageLocation,
-		k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable:
+		k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable, k4allv1alpha1.ReasonVeleroUninstallRefused,
+		k4allv1alpha1.ReasonVeleroUninstalling:
 		return false
 	}
 	return true
 }
 
+// veleroInstallStarts writes VeleroReady VeleroInstalling on the
+// ClusterConfig before the reconciler applies velero while it is not
+// installed (its first install, or again after a failure); name is the
+// component about to be applied, in state until then, for any other
+// nothing happens. The status is otherwise written at the end of the
+// reconcile, once Helm is done (seconds, or minutes while the chart's
+// upgradeCRDs Job pulls its image): a Velero turned on had no VeleroReady
+// until then. An upgrade of an installed velero keeps the condition as it
+// is.
+func (r *ReleaseReconciler) veleroInstallStarts(
+	ctx context.Context, config *k4allv1alpha1.ClusterConfig, name string, state k4allv1alpha1.ComponentState,
+) {
+	if name != hooks.VeleroComponent || state == k4allv1alpha1.ComponentStateInstalled ||
+		!engine.FeatureEnabled(engine.FeatureVelero, config.Spec) {
+		return
+	}
+	meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+		Type:               k4allv1alpha1.ConditionVeleroReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             k4allv1alpha1.ReasonVeleroInstalling,
+		Message:            fmt.Sprintf("%s is %s", hooks.VeleroComponent, k4allv1alpha1.ComponentStateInstalling),
+		ObservedGeneration: config.Generation,
+	})
+	r.patchClusterConfigStatus(ctx, config)
+}
+
 // veleroReadyCondition is the VeleroReady condition of the ClusterConfig:
-// the Velero of features.velero. false: Velero is off, and the
-// ClusterConfig has no VeleroReady.
+// the Velero of features.velero. false: Velero is off and not installed,
+// and the ClusterConfig has no VeleroReady.
 //
-// The reason is the first of: no velero in the release (NotInRelease),
-// velero not installed (VeleroInstalling), the server Deployment not
-// available (ServerUnavailable), the node agent on fewer nodes than it
-// should be (NodeAgentsNotReady, only when wanted), no BackupStorageLocation
+// The reason is the first of: velero's uninstall refused (UninstallRefused,
+// with the refusal: Velero still runs, whatever the feature says), Velero
+// off and its uninstall queued or failed (VeleroUninstalling); then, with
+// Velero on: no velero in the release (NotInRelease), velero not installed
+// (VeleroInstalling), the server Deployment not available
+// (ServerUnavailable), the node agent on fewer nodes than it should be
+// (NodeAgentsNotReady, only when wanted), no BackupStorageLocation
 // (NoStorageLocation: add one in Cellar), none Available
 // (StorageLocationsUnavailable); True with some locations not Available
 // (SomeStorageLocationsUnavailable) or all Available (Ready). The message
@@ -55,13 +87,21 @@ func veleroComingUp(conditions []metav1.Condition) bool {
 func (r *ReleaseReconciler) veleroReadyCondition(
 	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest,
 ) (metav1.Condition, bool) {
-	if !engine.FeatureEnabled(engine.FeatureVelero, config.Spec) {
-		return metav1.Condition{}, false
-	}
 	cond := metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, ObservedGeneration: config.Generation}
 	set := func(status metav1.ConditionStatus, reason, message string) (metav1.Condition, bool) {
 		cond.Status, cond.Reason, cond.Message = status, reason, message
 		return cond, true
+	}
+	st := rm.Status.Components[hooks.VeleroComponent]
+	switch on := engine.FeatureEnabled(engine.FeatureVelero, config.Spec); {
+	case strings.HasPrefix(st.Message, uninstallRefusedPrefix):
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroUninstallRefused,
+			fmt.Sprintf("%s stays installed: %s", hooks.VeleroComponent, st.Message))
+	case !on && (uninstallUnfinished(st) || strings.HasPrefix(st.Message, uninstallQueuedPrefix)):
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroUninstalling,
+			fmt.Sprintf("%s is being uninstalled: %s", hooks.VeleroComponent, st.Message))
+	case !on:
+		return metav1.Condition{}, false
 	}
 
 	spec, inRelease := rm.Spec.Components[hooks.VeleroComponent]
@@ -69,7 +109,7 @@ func (r *ReleaseReconciler) veleroReadyCondition(
 		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNotInRelease, fmt.Sprintf(
 			"ReleaseManifest %s has no %s component: this k4all release does not ship Velero", rm.Name, hooks.VeleroComponent))
 	}
-	if st := rm.Status.Components[hooks.VeleroComponent]; st.State != k4allv1alpha1.ComponentStateInstalled {
+	if st.State != k4allv1alpha1.ComponentStateInstalled {
 		message := fmt.Sprintf("%s is %s", hooks.VeleroComponent, orPending(st.State))
 		if st.Message != "" {
 			message += ": " + st.Message

@@ -11,11 +11,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 )
 
 // veleroConfigOn is a ClusterConfig with features.velero enabled.
@@ -310,9 +312,9 @@ func TestVeleroReady_CheckFailed(t *testing.T) {
 	expectVeleroReady(t, cond, set, metav1.ConditionUnknown, k4allv1alpha1.ReasonVeleroCheckFailed, "connection refused")
 }
 
-// The reconcile comes back soon while Velero comes up, and at the resync
-// while it waits on a person (no location, none Available, not in the
-// release) or is True.
+// The reconcile comes back soon while Velero comes up, and not for
+// VeleroReady while it waits on a person (no location, none Available, not
+// in the release), is True, or its uninstall is refused or under way.
 func TestVeleroComingUp(t *testing.T) {
 	for reason, want := range map[string]bool{
 		k4allv1alpha1.ReasonVeleroInstalling:                  true,
@@ -326,6 +328,12 @@ func TestVeleroComingUp(t *testing.T) {
 		conds := []metav1.Condition{{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionFalse, Reason: reason}}
 		if got := veleroComingUp(conds); got != want {
 			t.Errorf("%s: coming up %v, want %v", reason, got, want)
+		}
+	}
+	for _, reason := range []string{k4allv1alpha1.ReasonVeleroUninstallRefused, k4allv1alpha1.ReasonVeleroUninstalling} {
+		conds := []metav1.Condition{{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionFalse, Reason: reason}}
+		if veleroComingUp(conds) {
+			t.Errorf("%s: coming up, want not (the uninstall's own requeue comes back)", reason)
 		}
 	}
 	for _, reason := range []string{k4allv1alpha1.ReasonVeleroReady, k4allv1alpha1.ReasonVeleroSomeStorageLocationsUnavailable} {
@@ -372,5 +380,137 @@ func TestReconcile_VeleroReadyFollowsTheFeature(t *testing.T) {
 	cl.reconcile()
 	if cond := cl.condition(k4allv1alpha1.ConditionVeleroReady); cond != nil {
 		t.Errorf("Velero off: VeleroReady %s (%s), want it removed", cond.Status, cond.Reason)
+	}
+}
+
+// veleroConfigOff is a ClusterConfig with features.velero turned off.
+func veleroConfigOff() k4allv1alpha1.ClusterConfig {
+	config := veleroConfigOn(k4allv1alpha1.VeleroConfig{})
+	config.Spec.Features.Velero.Enabled = false
+	return config
+}
+
+// Velero turned off while it works: its uninstall is refused, and Velero
+// runs on. VeleroReady says so, with the refusal (it was removed, and only
+// the ReleaseManifest said why Velero still ran); also for velero set to
+// management Removed with the feature on. A queued or failed uninstall
+// says the uninstall is under way; once uninstalled, no VeleroReady.
+func TestVeleroReady_WhileTheUninstallIsRefused(t *testing.T) {
+	refusal := "uninstall refused: velero: Velero has work in progress (1 Backup: Backup velero/big-1 (InProgress)), " +
+		"and uninstalling velero now would leave it half done: wait for it to finish"
+	refused := veleroInRelease("velero", k4allv1alpha1.ComponentStateInstalled, refusal)
+	for name, config := range map[string]k4allv1alpha1.ClusterConfig{
+		"velero off":                   veleroConfigOff(),
+		"velero on, component Removed": veleroConfigOn(k4allv1alpha1.VeleroConfig{}),
+	} {
+		cond, set := veleroReady(t, config, refused, runningVelero("velero")...)
+		expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroUninstallRefused,
+			"velero stays installed: "+refusal)
+		if t.Failed() {
+			t.Fatalf("%s", name)
+		}
+	}
+
+	for _, st := range []k4allv1alpha1.ComponentStatus{
+		{State: k4allv1alpha1.ComponentStateInstalled, Message: "uninstall queued: waiting for cellar to be uninstalled first"},
+		{State: k4allv1alpha1.ComponentStateFailed, Message: "uninstall failed (feature gate disabled): uninstall: timed out"},
+	} {
+		cond, set := veleroReady(t, veleroConfigOff(), veleroInRelease("velero", st.State, st.Message))
+		expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroUninstalling,
+			"velero is being uninstalled: "+st.Message)
+	}
+
+	if cond, set := veleroReady(t, veleroConfigOff(),
+		veleroInRelease("velero", k4allv1alpha1.ComponentStateSkipped, skippedMessage)); set {
+		t.Errorf("Velero off and uninstalled: VeleroReady %s (%s), want none", cond.Status, cond.Reason)
+	}
+}
+
+// installProbe stands in for the velero hook: its PreInstall, which runs
+// before Helm, reads VeleroReady as the API server has it then.
+type installProbe struct {
+	hooks.BaseHook
+	c    client.Client
+	ran  bool
+	seen *metav1.Condition
+}
+
+func (p *installProbe) PreInstall(ctx context.Context, _ string, _ k4allv1alpha1.ComponentSpec,
+	_ k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
+	p.ran = true
+	cc := &k4allv1alpha1.ClusterConfig{}
+	if err := p.c.Get(ctx, types.NamespacedName{Name: "k4all-cluster-config"}, cc); err != nil {
+		return nil, err
+	}
+	p.seen = meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
+	return values, nil
+}
+
+// VeleroReady says VeleroInstalling while Helm installs Velero: before, it
+// was written at the end of the reconcile only, once the install was over,
+// and a Velero turned on had none meanwhile. Also when the install is
+// tried again after a failure; an upgrade of a running Velero leaves the
+// condition as it is until the end of the reconcile.
+func TestReconcile_VeleroReadySaysInstallingBeforeHelmRuns(t *testing.T) {
+	ready := &metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionTrue,
+		Reason: k4allv1alpha1.ReasonVeleroReady, Message: "Server available", LastTransitionTime: metav1.Now()}
+	failed := &metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionFalse,
+		Reason: k4allv1alpha1.ReasonVeleroInstalling, Message: "velero is Failed: timed out", LastTransitionTime: metav1.Now()}
+	for _, tc := range []struct {
+		name          string
+		status        k4allv1alpha1.ComponentStatus
+		before        *metav1.Condition
+		reason, about string
+	}{
+		{name: "first install", reason: k4allv1alpha1.ReasonVeleroInstalling, about: "velero is Installing"},
+		{
+			name: "again after a failure", before: failed,
+			status: k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateFailed, Message: "timed out"},
+			reason: k4allv1alpha1.ReasonVeleroInstalling, about: "velero is Installing",
+		},
+		{
+			name: "an upgrade of a running Velero", before: ready,
+			status: k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled, AppliedHash: "older"},
+			reason: k4allv1alpha1.ReasonVeleroReady, about: "Server available",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A type the engine does not know: Helm is never reached, and
+			// the apply fails at once, after PreInstall.
+			cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{
+				"velero": {Type: "unsupported", Version: "1", FeatureGate: "velero"},
+			}, map[string]k4allv1alpha1.ComponentStatus{"velero": tc.status})
+			ctx := context.Background()
+			cc := &k4allv1alpha1.ClusterConfig{}
+			if err := cl.c.Get(ctx, types.NamespacedName{Name: "k4all-cluster-config"}, cc); err != nil {
+				t.Fatal(err)
+			}
+			cc.Spec.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: true}
+			if err := cl.c.Update(ctx, cc); err != nil {
+				t.Fatal(err)
+			}
+			if tc.before != nil {
+				cc.Status.Conditions = []metav1.Condition{*tc.before}
+				if err := cl.c.Status().Update(ctx, cc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probe := &installProbe{c: cl.c}
+			cl.r.hookReg = hooks.NewRegistry(cl.c, logr.Discard())
+			cl.r.hookReg.Register("velero", probe)
+
+			cl.reconcile()
+
+			if !probe.ran {
+				t.Fatal("velero's PreInstall did not run")
+			}
+			if probe.seen == nil || probe.seen.Reason != tc.reason || probe.seen.Message != tc.about {
+				t.Errorf("VeleroReady while Helm would run: %+v, want %s (%s)", probe.seen, tc.reason, tc.about)
+			}
+			if after := cl.condition(k4allv1alpha1.ConditionVeleroReady); after == nil ||
+				after.Reason != k4allv1alpha1.ReasonVeleroInstalling || !strings.HasPrefix(after.Message, "velero is Failed") {
+				t.Errorf("VeleroReady after the failed apply: %+v, want VeleroInstalling (velero is Failed: ...)", after)
+			}
+		})
 	}
 }

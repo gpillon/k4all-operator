@@ -6,8 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -32,11 +35,23 @@ func veleroBackup(ns, name, phase string) *unstructured.Unstructured {
 	}}
 }
 
+// veleroReadyOn is the ClusterConfig's VeleroReady; nil when it has none.
+func veleroReadyOn(t *testing.T, c client.Client) *metav1.Condition {
+	t.Helper()
+	cc := &k4allv1alpha1.ClusterConfig{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "k4all-cluster-config"}, cc); err != nil {
+		t.Fatal(err)
+	}
+	return meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
+}
+
 // Velero turned off while a backup runs: velero refuses its uninstall, and
 // Cellar, of the same gate, stays with it (the refusal tells the admin to
-// look there). Once the backup is over, Cellar goes first, then Velero. The
-// guard looks in the namespace the release gives velero: a Backup in
-// another one (Velero never runs it) holds nothing.
+// look there); VeleroReady says Velero stays, and why, and the reconcile
+// comes back at the refusal's pace. Once the backup is over, Cellar goes
+// first, then Velero, and VeleroReady goes. The guard looks in the
+// namespace the release gives velero: a Backup in another one (Velero
+// never runs it) holds nothing.
 func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
 	group := veleroGroup()
 	velero := group["velero"]
@@ -49,10 +64,18 @@ func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
 	createAll(t, c, backup, veleroBackup(metav1.NamespaceDefault, "stray", "InProgress"))
 	deleted := recordDeletes(t, r)
 
-	reconcileProbe(t, r)
+	res := reconcileProbe(t, r)
 
 	if len(*deleted) > 0 {
 		t.Errorf("deleted %v while a backup runs, want nothing", *deleted)
+	}
+	cond := veleroReadyOn(t, c)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != k4allv1alpha1.ReasonVeleroUninstallRefused ||
+		!strings.HasPrefix(cond.Message, "velero stays installed: uninstall refused: velero: Velero has work in progress") {
+		t.Errorf("VeleroReady %+v, want False, UninstallRefused, with the refusal", cond)
+	}
+	if res.RequeueAfter != uninstallRefusedPollInterval {
+		t.Errorf("RequeueAfter %s while the uninstall is refused, want %s", res.RequeueAfter, uninstallRefusedPollInterval)
 	}
 	for _, name := range []string{"velero", "cellar"} {
 		st := componentStatus(t, c, name)
@@ -72,4 +95,7 @@ func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
 		t.Fatalf("deleted %v, want %v", *deleted, want)
 	}
 	assertGone(t, c, "cellar", "velero")
+	if cond := veleroReadyOn(t, c); cond != nil {
+		t.Errorf("Velero off and uninstalled: VeleroReady %s (%s), want none", cond.Status, cond.Reason)
+	}
 }
