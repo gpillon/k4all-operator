@@ -242,7 +242,8 @@ func (h *VeleroHook) seedConfigMaps(ctx context.Context, ns string) error {
 
 // veleroValues are the chart values spec.features.velero decides, on top of
 // the release's (lists replace the release's, so a list the hook changes is
-// written whole):
+// written whole; componentOverrides.velero adds to these lists, see
+// MergeOverride):
 //   - deployNodeAgent from nodeAgent, the node agent privileged (it reads
 //     the kubelet's pod directories on SELinux-enforcing nodes), and its
 //     extraArgs with the flags of its ConfigMaps;
@@ -268,16 +269,10 @@ func veleroValues(spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.Cluster
 
 	nodeAgent := nested(values, "nodeAgent")
 	nested(nodeAgent, "containerSecurityContext")["privileged"] = true
-	nodeAgent["extraArgs"] = withFlags(stringList(release, "nodeAgent", "extraArgs"), veleroNodeAgentFlags)
+	nodeAgent["extraArgs"] = mergeArgs(releaseList(release, "nodeAgent", "extraArgs"), stringsList(veleroNodeAgentFlags))
 
-	if inits, ok := release["initContainers"].([]interface{}); ok && !engine.FeatureEnabled(engine.FeatureVirt, config) {
-		kept := make([]interface{}, 0, len(inits))
-		for _, c := range inits {
-			if entryName(c) != kubevirtVeleroPlugin {
-				kept = append(kept, c)
-			}
-		}
-		values["initContainers"] = kept
+	if inits := veleroInitContainers(release, config); inits != nil && !engine.FeatureEnabled(engine.FeatureVirt, config) {
+		values["initContainers"] = inits
 	}
 
 	conf := nested(values, "configuration")
@@ -288,7 +283,7 @@ func veleroValues(spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.Cluster
 	if velero != nil && velero.Defaults != nil && velero.Defaults.BackupTTL != nil {
 		conf["defaultBackupTTL"] = velero.Defaults.BackupTTL.Duration.String()
 	}
-	conf["extraArgs"] = withFlags(stringList(release, "configuration", "extraArgs"), veleroServerFlags)
+	conf["extraArgs"] = mergeArgs(releaseList(release, "configuration", "extraArgs"), stringsList(veleroServerFlags))
 	repoConfig := nested(conf, "repositoryMaintenanceJob", "repositoryConfigData")
 	repoConfig["global"] = nil
 	repoConfig["repositories"] = nil
@@ -305,44 +300,6 @@ func releaseValues(spec k4allv1alpha1.ComponentSpec) (map[string]interface{}, er
 		return nil, fmt.Errorf("velero values: %w", err)
 	}
 	return values, nil
-}
-
-// stringList is the list of strings at path in values; none when there is
-// none.
-func stringList(values map[string]interface{}, path ...string) []string {
-	list, _, _ := unstructured.NestedSlice(values, path...)
-	out := make([]string, 0, len(list))
-	for _, v := range list {
-		if s, ok := v.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// flagName is the name of a --flag=value or --flag argument.
-func flagName(arg string) string {
-	name, _, _ := strings.Cut(arg, "=")
-	return name
-}
-
-// withFlags is args without the arguments of the flags of flags, then
-// flags: the hook's flags win, the release's other flags stay.
-func withFlags(args, flags []string) []interface{} {
-	names := make([]string, 0, len(flags))
-	for _, f := range flags {
-		names = append(names, flagName(f))
-	}
-	out := make([]interface{}, 0, len(args)+len(flags))
-	for _, a := range args {
-		if !slices.Contains(names, flagName(a)) {
-			out = append(out, a)
-		}
-	}
-	for _, f := range flags {
-		out = append(out, f)
-	}
-	return out
 }
 
 // veleroWork is a kind of Velero object that is work in progress until its
