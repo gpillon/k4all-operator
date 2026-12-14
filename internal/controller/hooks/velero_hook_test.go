@@ -662,8 +662,8 @@ func TestVeleroHook_GuardNamesWhatRuns(t *testing.T) {
 		"1 more",
 		// how to unblock the Backup that stays Deleting
 		"Backup velero/wa is Deleting: Velero deletes the data in the storage location, then the Backup. " +
-			"If it stays Deleting, Velero could not: read the errors of its DeleteBackupRequest " +
-			"(kubectl -n velero get deletebackuprequests -l velero.io/backup-name=wa -o yaml), fix the cause " +
+			"If it stays Deleting, Velero could not: read status.errors of the DeleteBackupRequest whose " +
+			"spec.backupName is wa (kubectl -n velero get deletebackuprequests -o yaml), fix the cause " +
 			"and delete the backup again in Cellar; if Velero cannot finish it, delete the Backup object " +
 			"(kubectl -n velero delete backup wa)",
 	} {
@@ -696,7 +696,7 @@ func TestVeleroHook_GuardNamesEveryDeletingBackup(t *testing.T) {
 	for _, want := range []string{
 		"2 more",
 		"Backups velero/old-1, velero/old-2 are Deleting",
-		"-l velero.io/backup-name=<name>",
+		"spec.backupName is <name>",
 		"kubectl -n velero delete backup <name>",
 	} {
 		if !strings.Contains(reason, want) {

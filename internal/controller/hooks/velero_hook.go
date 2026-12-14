@@ -402,10 +402,11 @@ func veleroWorkBlock(running []string, counts map[string]int, name string) strin
 // veleroDeletingHint says how to unblock Backups that stay Deleting, by
 // name (all of them, up to worksNamed): Velero ends a deletion that failed
 // and leaves the Backup Deleting, with the errors in its
-// DeleteBackupRequest (label velero.io/backup-name); a new delete tries
-// again. Deleting the Backup object unblocks the uninstall: its data stays
-// in the storage location (Velero lists it again from there in a final
-// phase).
+// DeleteBackupRequest (Processed, status.errors; spec.backupName names the
+// backup, where its label velero.io/backup-name is cut for names over 63
+// characters); a new delete tries again. Deleting the Backup object
+// unblocks the uninstall: its data stays in the storage location (Velero
+// lists it again from there in a final phase).
 func veleroDeletingHint(ns string, names []string) string {
 	subject, target := fmt.Sprintf("Backup %s/%s is", ns, names[0]), names[0]
 	if len(names) > 1 {
@@ -416,11 +417,11 @@ func veleroDeletingHint(ns string, names []string) string {
 		subject, target = "Backups "+strings.Join(firstNamed(qualified), ", ")+" are", "<name>"
 	}
 	return fmt.Sprintf("%s Deleting: Velero deletes the data in the storage location, then the Backup. "+
-		"If it stays Deleting, Velero could not: read the errors of its DeleteBackupRequest "+
-		"(kubectl -n %s get deletebackuprequests -l velero.io/backup-name=%s -o yaml), fix the cause "+
+		"If it stays Deleting, Velero could not: read status.errors of the DeleteBackupRequest whose "+
+		"spec.backupName is %s (kubectl -n %s get deletebackuprequests -o yaml), fix the cause "+
 		"and delete the backup again in Cellar; if Velero cannot finish it, delete the Backup object "+
 		"(kubectl -n %s delete backup %s), and what it left in the storage location stays there",
-		subject, ns, target, ns, target)
+		subject, target, ns, ns, target)
 }
 
 // firstNamed is names, the first worksNamed of them and how many more.
