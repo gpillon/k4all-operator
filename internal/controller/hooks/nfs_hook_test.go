@@ -536,6 +536,9 @@ func TestNFSHook_SeedsTheVolumeSnapshotClassOnce(t *testing.T) {
 	if policy, _, _ := unstructured.NestedString(vsc.Object, "deletionPolicy"); policy != reclaimDelete {
 		t.Errorf("deletionPolicy %q", policy)
 	}
+	if labels := vsc.GetLabels(); labels[veleroSnapshotClassLabel] != annotationTrue || labels[componentLabel] != NFSComponent {
+		t.Errorf("labels %v, want Velero's and the hook's component label", labels)
+	}
 
 	vsc.Object["deletionPolicy"] = reclaimRetain
 	if err := c.Update(context.Background(), vsc, client.FieldOwner("kubectl-edit")); err != nil {

@@ -25,6 +25,8 @@ import (
 //     CDI StorageProfile across the recreate (Sync, topolvm_storageprofile.go)
 //   - Hands the cluster's default StorageClass to the class
 //     spec.storage.defaultClass names, and back (default_class.go)
+//   - Creates TopoLVM's VolumeSnapshotClass once, labelled for Velero, when
+//     the snapshot API is served (Sync, topolvm_snapshot.go)
 //
 // Mirrors the logic from setup-topolvm.sh.
 type TopolvmHook struct {
