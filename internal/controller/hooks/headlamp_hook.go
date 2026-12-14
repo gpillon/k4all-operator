@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -260,39 +259,32 @@ const (
 
 var middlewareGVK = schema.GroupVersionKind{Group: "traefik.io", Version: "v1alpha1", Kind: "Middleware"}
 
-// ensureIngress publishes the dashboard on dashboard.<ingress IP>.nip.io,
-// the controller's dedicated IP or else the node's: through Traefik once the
-// cluster has Traefik's IngressClass (traefikClass), through NGINX before.
-// Without that IngressClass an existing Ingress keeps the class it has, and
-// a new one gets nginx.
+// ensureIngress publishes the dashboard on dashboard.<ingress domain>, where
+// readIngressEndpoint says k4all's ingress controller answers, the same
+// computation as the ClusterConfig's status.ingress (k4all ADR-0013):
+// through Traefik once the cluster has Traefik's IngressClass, through NGINX
+// before. Without that IngressClass an existing Ingress keeps the class it
+// has, and a new one gets nginx. Without an ingress IP it does nothing.
 // It manages that rule, the class and its own annotations, and drops the
 // nip.io rules of the workers' addresses (withDashboardRule); other rules,
 // the tls entries and other annotations on the Ingress are left as they are.
 func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, config k4allv1alpha1.ClusterConfigSpec) error {
-	traefikIngressClass, err := h.traefikClass(ctx)
+	endpoint, err := readIngressEndpoint(ctx, h.client, config)
+	if ingressIPUnknown(err) {
+		h.log.Error(err, "cannot detect cluster IP for headlamp ingress, skipping")
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	onTraefik := traefikIngressClass != ""
-	// The controller's dedicated IP, when it has one, is where it listens;
-	// else the node's own ports, on the node nodeInternalIP chooses.
-	ip := dashboardDedicatedIP(config, onTraefik)
-	var elsewhere []string
-	if ip == "" {
-		nodes, err := readIngressNodes(ctx, h.client)
-		if err != nil {
-			h.log.Error(err, "cannot detect cluster IP for headlamp ingress, skipping")
-			return nil
-		}
-		ip, elsewhere = nodes.ip, nodes.elsewhere
-	}
+	onTraefik := endpoint.onTraefik
 	redirect := false
 	if onTraefik {
 		if redirect, err = h.redirectMiddlewareExists(ctx); err != nil {
 			return err
 		}
 	}
-	host := fmt.Sprintf("dashboard.%s.nip.io", ip)
+	host := "dashboard." + endpoint.domain()
 
 	ing := &networkingv1.Ingress{}
 	err = h.client.Get(ctx, types.NamespacedName{Name: headlampReleaseName, Namespace: namespace}, ing)
@@ -314,12 +306,13 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 		ing.Annotations = map[string]string{}
 	}
 
-	className := nginxClass
-	if !create && ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName != "" {
+	// k4all's class, as status.ingress has it; before Traefik's
+	// IngressClass an existing Ingress keeps the class it has.
+	className := endpoint.className
+	if !onTraefik && !create && ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName != "" {
 		className = *ing.Spec.IngressClassName
 	}
 	if onTraefik {
-		className = traefikIngressClass
 		for key := range ing.Annotations {
 			if strings.HasPrefix(key, nginxAnnotationPrefix) {
 				delete(ing.Annotations, key)
@@ -337,7 +330,7 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 			"ingress", namespace+"/"+headlampReleaseName, "class", className)
 	}
 	ing.Spec.IngressClassName = &className
-	ing.Spec.Rules = withDashboardRule(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host, nipHosts(elsewhere))
+	ing.Spec.Rules = withDashboardRule(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host, nipHosts(endpoint.elsewhere))
 	ing.Annotations[DashboardHostAnnotation] = host
 
 	if create {
@@ -347,29 +340,19 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 	return h.client.Update(ctx, ing)
 }
 
-// dashboardDedicatedIP is the ingress controller's dedicated IP, where the
-// dashboard is published when it has one: Traefik's once the cluster has
-// Traefik's IngressClass (onTraefik), NGINX's before. "" without one.
-func dashboardDedicatedIP(config k4allv1alpha1.ClusterConfigSpec, onTraefik bool) string {
-	if onTraefik {
-		return traefikConfig(config.Ingress).DedicatedIP
-	}
-	return config.Ingress.NginxSettings().DedicatedIP
-}
-
 // ClusterInputs implements ClusterInputs: without a dedicated IP, the
-// dashboard's host is dashboard.<address>.nip.io of the node chosen
+// dashboard's host is dashboard.<ingress domain> of the node chosen
 // (nodeInternalIP), so Headlamp is applied again, and its Ingress moved
 // (PostInstall), when that address changes. A cluster where operator v0.7.0
 // published a worker's address gets the control plane's at the upgrade
 // (#103).
 func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec) (string, error) {
-	class, err := h.traefikClass(ctx)
+	class, err := traefikClass(ctx, h.client)
 	if err != nil {
 		return "", err
 	}
-	if dashboardDedicatedIP(config, class != "") != "" {
+	if ingressDedicatedIP(config, class != "") != "" {
 		return "", nil
 	}
 	return ingressNodeInputs(ctx, h.client)
@@ -379,7 +362,7 @@ func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compon
 func nipHosts(ips []string) []string {
 	out := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		out = append(out, fmt.Sprintf("dashboard.%s.nip.io", ip))
+		out = append(out, "dashboard."+nipDomain(ip))
 	}
 	return out
 }
@@ -423,42 +406,6 @@ func withDashboardRule(rules []networkingv1.IngressRule, owned, host string, dea
 		out = append(out, rule)
 	}
 	return out
-}
-
-const (
-	// traefikController is the controller of Traefik's IngressClass.
-	traefikController = "traefik.io/ingress-controller"
-	// traefikClassName is the IngressClass the k4all Traefik chart creates.
-	traefikClassName = "traefik"
-	// nginxClass is the class of the dashboard before Traefik.
-	nginxClass = "nginx"
-)
-
-// traefikClass is the IngressClass Traefik serves: one whose controller is
-// Traefik's, traefik first, else the first by name; "" when the cluster has
-// none. It decides from the cluster, not from the ReleaseManifest: a cluster
-// restored from 1.x lists Traefik in its release while the 1.x controller
-// still serves, and has no such IngressClass. An Ingress of class traefik
-// would be served by nobody there (#65).
-func (h *HeadlampHook) traefikClass(ctx context.Context) (string, error) {
-	classes := &networkingv1.IngressClassList{}
-	if err := h.client.List(ctx, classes); err != nil {
-		return "", fmt.Errorf("list IngressClasses: %w", err)
-	}
-	var names []string
-	for _, c := range classes.Items {
-		if c.Spec.Controller == traefikController && c.DeletionTimestamp == nil {
-			names = append(names, c.Name)
-		}
-	}
-	if len(names) == 0 {
-		return "", nil
-	}
-	if slices.Contains(names, traefikClassName) {
-		return traefikClassName, nil
-	}
-	sort.Strings(names)
-	return names[0], nil
 }
 
 // redirectMiddlewareExists: Traefik drops a router whose middleware is

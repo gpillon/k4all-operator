@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -90,9 +91,7 @@ func dashboard(t *testing.T, config k4allv1alpha1.ClusterConfigSpec, objs ...cli
 // objs and returns the dashboard Ingress.
 func dashboardOn(t *testing.T, nodes []client.Object, config k4allv1alpha1.ClusterConfigSpec, objs ...client.Object) *networkingv1.Ingress {
 	t.Helper()
-	s := operatorscheme.New()
-	s.AddKnownTypeWithName(middlewareGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(middlewareGVK.GroupVersion().WithKind("MiddlewareList"), &unstructured.UnstructuredList{})
+	s := dashboardScheme()
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(append(objs, nodes...)...).Build()
 
 	hook := hooks.NewRegistry(c, logr.Discard()).Get("headlamp")
@@ -104,6 +103,15 @@ func dashboardOn(t *testing.T, nodes []client.Object, config k4allv1alpha1.Clust
 		t.Fatal(err)
 	}
 	return ing
+}
+
+// dashboardScheme is the operator's scheme with Traefik's Middleware, which
+// the headlamp hook looks up.
+func dashboardScheme() *runtime.Scheme {
+	s := operatorscheme.New()
+	s.AddKnownTypeWithName(middlewareGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(middlewareGVK.GroupVersion().WithKind("MiddlewareList"), &unstructured.UnstructuredList{})
+	return s
 }
 
 func traefikOn(ip string) k4allv1alpha1.ClusterConfigSpec {

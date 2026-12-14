@@ -1330,6 +1330,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	} else {
 		config.Status.Features.NFS = nfs
 	}
+	if ingress, err := hooks.ReadIngressStatus(ctx, r.Client, config.Spec); err != nil {
+		r.Log.Error(err, "cannot read the ingress IP: status.ingress kept as it was")
+	} else {
+		config.Status.Ingress = ingress
+	}
 	if config.Spec.Features.Virt.Enabled {
 		config.Status.Features.VirtReady = isComponentInstalled(rm, "kubevirt")
 	}

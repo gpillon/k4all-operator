@@ -652,6 +652,32 @@ type ClusterConfigStatus struct {
 	// sets something.
 	// +optional
 	Nodes *NodesStatus `json:"nodes,omitempty"`
+	// Where k4all's ingress controller answers, and how routes on it are
+	// named: the ingress IP, the ingress domain and k4all's IngressClass
+	// (k4all ADR-0013). Consoles name a default route <name>.<domain>.
+	// Absent when there is no ingress IP: no dedicated IP and no node to
+	// choose.
+	// +optional
+	Ingress *IngressStatus `json:"ingress,omitempty"`
+}
+
+// IngressStatus is where k4all's ingress controller answers (k4all
+// ADR-0013). The operator computes it as it names the dashboard host,
+// dashboard.<domain>, so the two always agree.
+type IngressStatus struct {
+	// The ingress IP: the controller's dedicated IP, or else the InternalIP
+	// of the node the operator chooses: a control plane, the bootstrap node
+	// first (any node on a cluster with no control-plane label).
+	// +optional
+	IP string `json:"ip,omitempty"`
+	// The ingress domain: routes are named <name>.<domain>. Today always
+	// <ip>.nip.io.
+	// +optional
+	Domain string `json:"domain,omitempty"`
+	// The IngressClass of k4all's ingress controller: Traefik's, or nginx
+	// on a cluster that has no IngressClass of Traefik yet.
+	// +optional
+	ClassName string `json:"className,omitempty"`
 }
 
 // ClusterConfig condition types, besides Reconciled and Degraded.

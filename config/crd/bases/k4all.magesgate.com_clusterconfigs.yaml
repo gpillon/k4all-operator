@@ -1086,6 +1086,31 @@ spec:
                   virtReady:
                     type: boolean
                 type: object
+              ingress:
+                description: |-
+                  Where k4all's ingress controller answers, and how routes on it are
+                  named: the ingress IP, the ingress domain and k4all's IngressClass
+                  (k4all ADR-0013). Consoles name a default route <name>.<domain>.
+                  Absent when there is no ingress IP: no dedicated IP and no node to
+                  choose.
+                properties:
+                  className:
+                    description: |-
+                      The IngressClass of k4all's ingress controller: Traefik's, or nginx
+                      on a cluster that has no IngressClass of Traefik yet.
+                    type: string
+                  domain:
+                    description: |-
+                      The ingress domain: routes are named <name>.<domain>. Today always
+                      <ip>.nip.io.
+                    type: string
+                  ip:
+                    description: |-
+                      The ingress IP: the controller's dedicated IP, or else the InternalIP
+                      of the node the operator chooses: a control plane, the bootstrap node
+                      first (any node on a cluster with no control-plane label).
+                    type: string
+                type: object
               lastReconcileTime:
                 description: Last time the config was reconciled
                 format: date-time
