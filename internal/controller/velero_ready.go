@@ -137,7 +137,15 @@ func veleroServer(state hooks.VeleroState) (string, bool) {
 	if available {
 		return "server available", true
 	}
-	return joinNonEmpty(about+" not available", message), false
+	return joinNonEmpty(about+" not available", clause(message)), false
+}
+
+// clause is a message of another controller as a part of the condition's
+// message, whose parts are joined by "; ": without its final full stop
+// (the Deployment controller's "Deployment does not have minimum
+// availability." would read "availability.; node agents ...").
+func clause(message string) string {
+	return strings.TrimSuffix(strings.TrimSpace(message), ".")
 }
 
 // deploymentAvailable is the Available condition of a Deployment: whether it
@@ -191,6 +199,7 @@ func veleroLocations(state hooks.VeleroState) (string, int) {
 			continue
 		}
 		message, _, _ := unstructured.NestedString(bsl.Object, "status", "message")
+		message = clause(message)
 		if r := []rune(message); len(r) > veleroLocationMessage {
 			message = string(r[:veleroLocationMessage]) + "…"
 		}

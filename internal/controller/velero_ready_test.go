@@ -191,9 +191,14 @@ func TestVeleroReady_ServerUnavailable(t *testing.T) {
 	cond, set = veleroReady(t, config, veleroInstalled(),
 		veleroServerDeployment("velero", metav1.ConditionFalse, "Deployment does not have minimum availability."),
 		veleroNodeAgent("velero", 2, 2))
+	// The Deployment's message loses its full stop inside the "; " list
+	// (seen on kind: "availability.; node agents").
 	expectVeleroReady(t, cond, set, metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroServerUnavailable,
-		"Server (Deployment velero/velero) not available: Deployment does not have minimum availability.",
-		"node agents ready on 2 of 2 nodes")
+		"Server (Deployment velero/velero) not available: Deployment does not have minimum availability; "+
+			"node agents ready on 2 of 2 nodes")
+	if strings.Contains(cond.Message, ".;") {
+		t.Errorf("message %q has a full stop before a semicolon", cond.Message)
+	}
 }
 
 // The node agent must be ready on every node it is scheduled on, and on one
@@ -252,7 +257,7 @@ func TestVeleroReady_NoStorageLocationYet(t *testing.T) {
 func TestVeleroReady_StorageLocations(t *testing.T) {
 	config := veleroConfigOn(k4allv1alpha1.VeleroConfig{})
 	unavailable := storageLocation("velero", "minio", "Unavailable",
-		"BackupStorageLocation \"minio\" is unavailable: rpc error: AccessDenied", false)
+		"BackupStorageLocation \"minio\" is unavailable: rpc error: AccessDenied.", false) // its full stop goes
 	validating := storageLocation("velero", "rgw", "", "", false)
 	available := storageLocation("velero", "default", "Available", "", true)
 	elsewhere := storageLocation("other", "stray", "Unavailable", "", false)
