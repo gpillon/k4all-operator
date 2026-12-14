@@ -38,14 +38,15 @@ var releaseConditionTypes = []string{
 // copyReleaseStatus copies onto latest, the ClusterConfig status as the API
 // server has it, what the ReleaseReconciler owns of own, its copy of the
 // status after a reconcile: observedGeneration, activeCNI, features,
-// lastReconcileTime, and each of releaseConditionTypes (set as own has it,
-// removed when own has none). status.nodes and the other condition types
-// stay as latest has them: own was read at the start of the reconcile, and
-// another controller may have written them since.
+// ingress, lastReconcileTime, and each of releaseConditionTypes (set as own
+// has it, removed when own has none). status.nodes and the other condition
+// types stay as latest has them: own was read at the start of the reconcile,
+// and another controller may have written them since.
 func copyReleaseStatus(own k4allv1alpha1.ClusterConfigStatus, latest *k4allv1alpha1.ClusterConfigStatus) {
 	latest.ObservedGeneration = own.ObservedGeneration
 	latest.ActiveCNI = own.ActiveCNI
 	latest.Features = own.Features
+	latest.Ingress = own.Ingress
 	latest.LastReconcileTime = own.LastReconcileTime
 	for _, conditionType := range releaseConditionTypes {
 		if cond := meta.FindStatusCondition(own.Conditions, conditionType); cond != nil {

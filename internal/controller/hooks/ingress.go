@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -130,4 +132,110 @@ func ingressNodeInputs(ctx context.Context, c client.Reader) (string, error) {
 		return "", err
 	}
 	return "ingress-node-ip=" + ip, nil
+}
+
+const (
+	// traefikController is the controller of Traefik's IngressClass.
+	traefikController = "traefik.io/ingress-controller"
+	// traefikClassName is the IngressClass the k4all Traefik chart creates.
+	traefikClassName = "traefik"
+	// nginxClass is k4all's IngressClass before Traefik.
+	nginxClass = "nginx"
+)
+
+// traefikClass is the IngressClass Traefik serves: one whose controller is
+// Traefik's, traefik first, else the first by name; "" when the cluster has
+// none. It decides from the cluster, not from the ReleaseManifest: a cluster
+// restored from 1.x lists Traefik in its release while the 1.x controller
+// still serves, and has no such IngressClass. An Ingress of class traefik
+// would be served by nobody there (#65).
+func traefikClass(ctx context.Context, c client.Reader) (string, error) {
+	classes := &networkingv1.IngressClassList{}
+	if err := c.List(ctx, classes); err != nil {
+		return "", fmt.Errorf("list IngressClasses: %w", err)
+	}
+	var names []string
+	for _, ic := range classes.Items {
+		if ic.Spec.Controller == traefikController && ic.DeletionTimestamp == nil {
+			names = append(names, ic.Name)
+		}
+	}
+	if len(names) == 0 {
+		return "", nil
+	}
+	if slices.Contains(names, traefikClassName) {
+		return traefikClassName, nil
+	}
+	sort.Strings(names)
+	return names[0], nil
+}
+
+// ingressEndpoint is where k4all's ingress controller answers, and how
+// routes on it are named (k4all ADR-0013).
+type ingressEndpoint struct {
+	// ip is the ingress IP.
+	ip string
+	// className is k4all's IngressClass: Traefik's when the cluster has one
+	// (onTraefik), else nginx.
+	className string
+	onTraefik bool
+	// elsewhere are the InternalIPs of the nodes the controller does not
+	// run on (ingressNodes), when it has no dedicated IP.
+	elsewhere []string
+}
+
+// errIngressIP wraps why the ingress IP is not known when the controller has
+// no dedicated IP: no node to choose (errNoIngressNode), or the nodes could
+// not be listed.
+var errIngressIP = errors.New("cannot detect the ingress IP")
+
+// domain is the ingress domain: <ip>.nip.io.
+func (e ingressEndpoint) domain() string {
+	return e.ip + ".nip.io"
+}
+
+// ingressIPUnknown: err is readIngressEndpoint's for an ingress IP it could
+// not find (errIngressIP).
+func ingressIPUnknown(err error) bool {
+	return errors.Is(err, errIngressIP)
+}
+
+// readIngressEndpoint is where k4all's ingress controller answers: Traefik
+// once the cluster has Traefik's IngressClass (traefikClass), NGINX before;
+// on the controller's dedicated IP, else on the node chooseIngressNode
+// picks. The error wraps errIngressIP when the ingress IP is not known, and
+// errNoIngressNode too when there is no node to choose.
+func readIngressEndpoint(ctx context.Context, c client.Reader, config k4allv1alpha1.ClusterConfigSpec) (ingressEndpoint, error) {
+	class, err := traefikClass(ctx, c)
+	if err != nil {
+		return ingressEndpoint{}, err
+	}
+	ep := ingressEndpoint{className: class, onTraefik: class != ""}
+	if !ep.onTraefik {
+		ep.className = nginxClass
+	}
+	if ep.ip = dashboardDedicatedIP(config, ep.onTraefik); ep.ip != "" {
+		return ep, nil
+	}
+	nodes, err := readIngressNodes(ctx, c)
+	if err != nil {
+		return ingressEndpoint{}, fmt.Errorf("%w: %w", errIngressIP, err)
+	}
+	ep.ip, ep.elsewhere = nodes.ip, nodes.elsewhere
+	return ep, nil
+}
+
+// ReadIngressStatus is the ClusterConfig's status.ingress (k4all ADR-0013):
+// the ingress IP, the ingress domain and k4all's IngressClass, computed as
+// the dashboard host is (dashboard.<domain>). Nil when there is no ingress
+// IP: no dedicated IP, and no node to choose.
+func ReadIngressStatus(ctx context.Context, c client.Reader, config k4allv1alpha1.ClusterConfigSpec) (*k4allv1alpha1.IngressStatus, error) {
+	ep, err := readIngressEndpoint(ctx, c, config)
+	switch {
+	case errors.Is(err, errNoIngressNode):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+	return &k4allv1alpha1.IngressStatus{IP: ep.ip, Domain: ep.domain(), ClassName: ep.className}, nil
 }
