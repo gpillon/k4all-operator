@@ -475,13 +475,13 @@ func (h *NFSHook) UninstallBlocked(ctx context.Context, name string) (string, er
 	return "", nil
 }
 
-// listAll lists every object of a kind from the API server; none when the
-// kind is not served.
-func listAll(ctx context.Context, c client.Client, apiVersion, kind string) ([]unstructured.Unstructured, error) {
+// listAll lists every object of a kind from the API server (or those opts
+// select: a namespace); none when the kind is not served.
+func listAll(ctx context.Context, c client.Client, apiVersion, kind string, opts ...client.ListOption) ([]unstructured.Unstructured, error) {
 	list := &unstructured.UnstructuredList{}
 	list.SetAPIVersion(apiVersion)
 	list.SetKind(kind + "List")
-	if err := c.List(ctx, list); err != nil {
+	if err := c.List(ctx, list, opts...); err != nil {
 		if kindNotServed(err) {
 			return nil, nil
 		}

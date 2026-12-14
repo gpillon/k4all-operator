@@ -550,8 +550,11 @@ func setPhase(t *testing.T, c client.Client, u *unstructured.Unstructured, phase
 }
 
 // The uninstall of velero waits while Velero works: a Backup or a Restore
-// not in a final phase, or a data mover or file copy that runs; it is let
-// through once they end. Without Velero's CRDs nothing holds it.
+// not in a final phase, or a data mover or file copy that runs, in the
+// component's namespace; it is let through once they end. Velero ignores
+// the objects of every other namespace: a Backup made there by mistake
+// stays New forever, and holds nothing. Without Velero's CRDs nothing holds
+// it.
 func TestVeleroHook_GuardsTheUninstallWhileVeleroWorks(t *testing.T) {
 	ctx := context.Background()
 	plain, _ := envtestClient(t)
@@ -561,23 +564,29 @@ func TestVeleroHook_GuardsTheUninstallWhileVeleroWorks(t *testing.T) {
 
 	c := withVeleroCRDs(t)
 	h := NewVeleroHook(c, logr.Discard())
-	ns := envtestNamespace("velero")
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatal(err)
+	ns, elsewhere := envtestNamespace("velero"), envtestNamespace("app")
+	for _, name := range []string{ns, elsewhere} {
+		if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	spec := k4allv1alpha1.ComponentSpec{Namespace: ns}
 	done := []*unstructured.Unstructured{
 		veleroObject(veleroAPIVersion, "Backup", ns, "done", "Completed", nil),
 		veleroObject(veleroAPIVersion, "Backup", ns, "partly", "PartiallyFailed", nil),
 		veleroObject(veleroAPIVersion, "Backup", ns, "invalid", "FailedValidation", nil),
 		veleroObject(veleroAPIVersion, "Restore", ns, "restored", "Completed", nil),
+		veleroObject(veleroAPIVersion, "Backup", elsewhere, "stray", "", nil),
+		veleroObject(veleroAPIVersion, "Restore", elsewhere, "stray", "InProgress", nil),
 	}
 	for _, u := range done {
 		if err := c.Create(ctx, u); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if reason, err := h.UninstallBlocked(ctx, VeleroComponent); err != nil || reason != "" {
-		t.Fatalf("only finished backups and restores: refused (%q, %v), want it let through", reason, err)
+	if reason, err := h.UninstallBlockedFor(ctx, VeleroComponent, spec); err != nil || reason != "" {
+		t.Fatalf("only finished backups and restores, and strays in %s: refused (%q, %v), want it let through",
+			elsewhere, reason, err)
 	}
 
 	nightly := veleroObject(veleroAPIVersion, "Backup", ns, "nightly", "InProgress", nil)
@@ -591,7 +600,7 @@ func TestVeleroHook_GuardsTheUninstallWhileVeleroWorks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reason, err := h.UninstallBlocked(ctx, VeleroComponent)
+	reason, err := h.UninstallBlockedFor(ctx, VeleroComponent, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,16 +616,19 @@ func TestVeleroHook_GuardsTheUninstallWhileVeleroWorks(t *testing.T) {
 			t.Errorf("refusal %q\nlacks %q", reason, want)
 		}
 	}
-	for _, name := range []string{"done", "partly", "invalid", "restored"} {
+	for _, name := range []string{"done", "partly", "invalid", "restored", "stray"} {
 		if strings.Contains(reason, "/"+name+" ") {
-			t.Errorf("refusal %q names the finished %s", reason, name)
+			t.Errorf("refusal %q names the finished or stray %s", reason, name)
 		}
+	}
+	if strings.Contains(reason, "Deleting") {
+		t.Errorf("refusal %q speaks of a deletion, none runs", reason)
 	}
 
 	setPhase(t, c, nightly, "Completed")
 	setPhase(t, c, queued, "Failed")
 	setPhase(t, c, upload, "Canceled")
-	if reason, err := h.UninstallBlocked(ctx, VeleroComponent); err != nil || reason != "" {
+	if reason, err := h.UninstallBlockedFor(ctx, VeleroComponent, spec); err != nil || reason != "" {
 		t.Errorf("everything finished: refused (%q, %v), want it let through", reason, err)
 	}
 }
@@ -648,6 +660,12 @@ func TestVeleroHook_GuardNamesWhatRuns(t *testing.T) {
 		"Backup velero/wa (Deleting)",
 		"Backup velero/wc (SomethingNew)",
 		"1 more",
+		// how to unblock the Backup that stays Deleting
+		"Backup velero/wa is Deleting: Velero deletes the data in the storage location, then the Backup. " +
+			"If it stays Deleting, Velero could not: read the errors of its DeleteBackupRequest " +
+			"(kubectl -n velero get deletebackuprequests -l velero.io/backup-name=wa -o yaml), fix the cause " +
+			"and delete the backup again in Cellar; if Velero cannot finish it, delete the Backup object " +
+			"(kubectl -n velero delete backup wa)",
 	} {
 		if !strings.Contains(reason, want) {
 			t.Errorf("refusal %q\nlacks %q", reason, want)
@@ -656,6 +674,33 @@ func TestVeleroHook_GuardNamesWhatRuns(t *testing.T) {
 	for _, finished := range []string{"velero/wg", "velero/wh"} {
 		if strings.Contains(reason, finished) {
 			t.Errorf("refusal %q names the finished %s", reason, finished)
+		}
+	}
+}
+
+// Backups that stay Deleting are named in the way out, even when the list
+// of what runs counts them among "more"; the commands then take <name>.
+func TestVeleroHook_GuardNamesEveryDeletingBackup(t *testing.T) {
+	objs := make([]client.Object, 0, 7)
+	for i := range 5 {
+		objs = append(objs, veleroObject(veleroAPIVersion, "Restore", veleroNamespace, "r"+string(rune('a'+i)), "InProgress", nil))
+	}
+	objs = append(objs,
+		veleroObject(veleroAPIVersion, "Backup", veleroNamespace, "old-1", "Deleting", nil),
+		veleroObject(veleroAPIVersion, "Backup", veleroNamespace, "old-2", "Deleting", nil))
+	c := fake.NewClientBuilder().WithObjects(objs...).Build()
+	reason, err := NewVeleroHook(c, logr.Discard()).UninstallBlocked(context.Background(), VeleroComponent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"2 more",
+		"Backups velero/old-1, velero/old-2 are Deleting",
+		"-l velero.io/backup-name=<name>",
+		"kubectl -n velero delete backup <name>",
+	} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("refusal %q\nlacks %q", reason, want)
 		}
 	}
 }

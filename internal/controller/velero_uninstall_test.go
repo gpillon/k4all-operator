@@ -21,20 +21,32 @@ func veleroGroup() map[string]k4allv1alpha1.ComponentSpec {
 	}
 }
 
-// Velero turned off while a backup runs: velero refuses its uninstall, and
-// Cellar, of the same gate, stays with it (the refusal tells the admin to
-// look there). Once the backup is over, Cellar goes first, then Velero.
-func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
-	c, r := groupsOnEnvtest(t, veleroGroup())
-	withTestCRD(t, c, "velero.io_backups.yaml", "backups.velero.io")
-	backup := &unstructured.Unstructured{Object: map[string]interface{}{
+// veleroBackup is a Backup in ns, in phase.
+func veleroBackup(ns, name, phase string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "velero.io/v1",
 		"kind":       "Backup",
-		"metadata":   map[string]interface{}{"name": "nightly", "namespace": metav1.NamespaceDefault},
+		"metadata":   map[string]interface{}{"name": name, "namespace": ns},
 		"spec":       map[string]interface{}{},
-		"status":     map[string]interface{}{"phase": "InProgress"},
+		"status":     map[string]interface{}{"phase": phase},
 	}}
-	createAll(t, c, backup)
+}
+
+// Velero turned off while a backup runs: velero refuses its uninstall, and
+// Cellar, of the same gate, stays with it (the refusal tells the admin to
+// look there). Once the backup is over, Cellar goes first, then Velero. The
+// guard looks in the namespace the release gives velero: a Backup in
+// another one (Velero never runs it) holds nothing.
+func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
+	group := veleroGroup()
+	velero := group["velero"]
+	velero.Namespace = "velero-guard"
+	group["velero"] = velero
+	c, r := groupsOnEnvtest(t, group)
+	withTestCRD(t, c, "velero.io_backups.yaml", "backups.velero.io")
+	ensureNamespace(t, c, velero.Namespace)
+	backup := veleroBackup(velero.Namespace, "nightly", "InProgress")
+	createAll(t, c, backup, veleroBackup(metav1.NamespaceDefault, "stray", "InProgress"))
 	deleted := recordDeletes(t, r)
 
 	reconcileProbe(t, r)
@@ -45,7 +57,7 @@ func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
 	for _, name := range []string{"velero", "cellar"} {
 		st := componentStatus(t, c, name)
 		if st.State != k4allv1alpha1.ComponentStateInstalled ||
-			!strings.HasPrefix(st.Message, "uninstall refused: velero: Velero has work in progress (1 Backup: Backup default/nightly (InProgress))") {
+			!strings.HasPrefix(st.Message, "uninstall refused: velero: Velero has work in progress (1 Backup: Backup velero-guard/nightly (InProgress))") {
 			t.Errorf("%s: %s (%s), want Installed, refused by velero", name, st.State, st.Message)
 		}
 	}

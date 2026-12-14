@@ -995,7 +995,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
 			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling) {
 			if !uninstallStarted(prevStatus) {
-				if reason := r.uninstallRefusal(ctx, name); reason != "" {
+				if reason := r.uninstallRefusal(ctx, name, spec); reason != "" {
 					log.Info("removal refused by the component's hook", "name", name, "reason", reason)
 					rm.Status.Components[name] = refusedUninstall(prevStatus, reason)
 					allOK = false
@@ -1091,13 +1091,20 @@ const uninstallRefusedReason = "UninstallRefused"
 
 // uninstallRefusal is why the component's hook, when it is an
 // UninstallGuard, refuses to let the component be uninstalled now; empty
-// when it lets it, or has no say. A hook that cannot tell refuses.
-func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string) string {
+// when it lets it, or has no say. A hook that cannot tell refuses. spec is
+// the component in the release, for a SpecUninstallGuard.
+func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) string {
 	guard, ok := r.hookReg.Get(name).(hooks.UninstallGuard)
 	if !ok {
 		return ""
 	}
-	reason, err := guard.UninstallBlocked(ctx, name)
+	var reason string
+	var err error
+	if specGuard, withSpec := guard.(hooks.SpecUninstallGuard); withSpec {
+		reason, err = specGuard.UninstallBlockedFor(ctx, name, spec)
+	} else {
+		reason, err = guard.UninstallBlocked(ctx, name)
+	}
 	if err != nil {
 		return fmt.Sprintf("cannot tell whether %s may be uninstalled: %v", name, err)
 	}

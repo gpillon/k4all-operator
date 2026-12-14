@@ -34,8 +34,9 @@ const (
 	// VeleroComponent is the component of Velero's Helm chart, gate velero.
 	VeleroComponent = "velero"
 	// veleroNamespace is where the k4all release installs Velero, and the
-	// namespace of a velero component that names none. The uninstall guard,
-	// which gets no spec, lists every namespace.
+	// namespace of a velero component that names none. Velero works on the
+	// objects of its namespace only: the uninstall guard and VeleroReady
+	// read that one.
 	veleroNamespace = "velero"
 
 	// VeleroServerDeployment is the server's Deployment in chart 12.2.5
@@ -326,18 +327,34 @@ var veleroWorks = []veleroWork{
 // counted.
 const worksNamed = 5
 
-// UninstallBlocked refuses the uninstall of velero while Velero has work in
-// progress: a Backup or a Restore not in a final phase (queued, running,
-// being deleted), or a DataUpload, DataDownload, PodVolumeBackup or
-// PodVolumeRestore that moves data. Uninstalled then, it would leave them
-// half done, with partial data in the storage location. Velero's CRDs (the
-// chart keeps them) and its objects are not looked at when the cluster does
-// not serve them.
+// veleroBackupDeleting is the phase of a Backup Velero deletes: its data in
+// the storage location first, then the object. When that fails, the
+// Backup stays in it, and the DeleteBackupRequest says why (velero
+// v1.19.0, backup_deletion_controller.go).
+const veleroBackupDeleting = "Deleting"
+
+// UninstallBlocked is UninstallBlockedFor a velero component that names no
+// namespace.
 func (h *VeleroHook) UninstallBlocked(ctx context.Context, name string) (string, error) {
-	var running []string
+	return h.UninstallBlockedFor(ctx, name, k4allv1alpha1.ComponentSpec{})
+}
+
+// UninstallBlockedFor refuses the uninstall of velero while Velero has work
+// in progress in its namespace (spec's, velero when it names none; Velero
+// ignores the objects of every other namespace, which would never end): a
+// Backup or a Restore not in a final phase (queued, running, being
+// deleted), or a DataUpload, DataDownload, PodVolumeBackup or
+// PodVolumeRestore that moves data. Uninstalled then, it would leave them
+// half done, with partial data in the storage location. A Backup stuck
+// Deleting holds it too: the refusal says how to unblock it. Velero's CRDs
+// (the chart keeps them) and its objects are not looked at when the
+// cluster does not serve them.
+func (h *VeleroHook) UninstallBlockedFor(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) (string, error) {
+	ns := veleroNamespaceOf(spec)
+	var running, deleting []string
 	counts := map[string]int{}
 	for _, w := range veleroWorks {
-		items, err := listAll(ctx, h.client, w.apiVersion, w.kind)
+		items, err := listAll(ctx, h.client, w.apiVersion, w.kind, client.InNamespace(ns))
 		if err != nil {
 			return "", err
 		}
@@ -350,21 +367,24 @@ func (h *VeleroHook) UninstallBlocked(ctx context.Context, name string) (string,
 			if phase == "" {
 				phase = "New"
 			}
+			if w.kind == "Backup" && phase == veleroBackupDeleting {
+				deleting = append(deleting, items[i].GetName())
+			}
 			running = append(running, fmt.Sprintf("%s %s/%s (%s)", w.kind, items[i].GetNamespace(), items[i].GetName(), phase))
 		}
 	}
 	if len(running) == 0 {
 		return "", nil
 	}
-	return veleroWorkBlock(running, counts, name), nil
+	reason := veleroWorkBlock(running, counts, name)
+	if len(deleting) > 0 {
+		reason += ". " + veleroDeletingHint(ns, deleting)
+	}
+	return reason, nil
 }
 
 // veleroWorkBlock is the refusal: what runs, and what to do.
 func veleroWorkBlock(running []string, counts map[string]int, name string) string {
-	named := running
-	if len(named) > worksNamed {
-		named = append(named[:worksNamed:worksNamed], fmt.Sprintf("%d more", len(running)-worksNamed))
-	}
 	kinds := make([]string, 0, len(counts))
 	for kind := range counts {
 		kinds = append(kinds, kind)
@@ -376,5 +396,37 @@ func veleroWorkBlock(running []string, counts map[string]int, name string) strin
 	}
 	return fmt.Sprintf("Velero has work in progress (%s: %s), and uninstalling %s now would leave it half done: "+
 		"wait for it to finish, or delete those backups and restores in Cellar, and pause the schedules in Cellar "+
-		"so that no new backup starts", strings.Join(parts, ", "), strings.Join(named, ", "), name)
+		"so that no new backup starts", strings.Join(parts, ", "), strings.Join(firstNamed(running), ", "), name)
+}
+
+// veleroDeletingHint says how to unblock Backups that stay Deleting, by
+// name (all of them, up to worksNamed): Velero ends a deletion that failed
+// and leaves the Backup Deleting, with the errors in its
+// DeleteBackupRequest (label velero.io/backup-name); a new delete tries
+// again. Deleting the Backup object unblocks the uninstall: its data stays
+// in the storage location (Velero lists it again from there in a final
+// phase).
+func veleroDeletingHint(ns string, names []string) string {
+	subject, target := fmt.Sprintf("Backup %s/%s is", ns, names[0]), names[0]
+	if len(names) > 1 {
+		qualified := make([]string, 0, len(names))
+		for _, n := range names {
+			qualified = append(qualified, ns+"/"+n)
+		}
+		subject, target = "Backups "+strings.Join(firstNamed(qualified), ", ")+" are", "<name>"
+	}
+	return fmt.Sprintf("%s Deleting: Velero deletes the data in the storage location, then the Backup. "+
+		"If it stays Deleting, Velero could not: read the errors of its DeleteBackupRequest "+
+		"(kubectl -n %s get deletebackuprequests -l velero.io/backup-name=%s -o yaml), fix the cause "+
+		"and delete the backup again in Cellar; if Velero cannot finish it, delete the Backup object "+
+		"(kubectl -n %s delete backup %s), and what it left in the storage location stays there",
+		subject, ns, target, ns, target)
+}
+
+// firstNamed is names, the first worksNamed of them and how many more.
+func firstNamed(names []string) []string {
+	if len(names) <= worksNamed {
+		return names
+	}
+	return append(names[:worksNamed:worksNamed], fmt.Sprintf("%d more", len(names)-worksNamed))
 }
