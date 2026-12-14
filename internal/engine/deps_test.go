@@ -216,34 +216,81 @@ func TestFeatureEnabled_NFSFollowsTheClusterConfig(t *testing.T) {
 	}
 }
 
-// The CSI snapshot controller serves the three features (D13, D18): KubeVirt
+// Velero is on only with features.velero.enabled: a cluster without the
+// velero field, or with it off, runs no Velero and no Cellar, whatever its
+// defaults say. Both components are of the gate velero.
+func TestFeatureEnabled_VeleroFollowsTheClusterConfig(t *testing.T) {
+	everythingElse := k4allv1alpha1.FeaturesConfig{
+		Virt: k4allv1alpha1.VirtConfig{Enabled: true},
+		Rook: &k4allv1alpha1.RookConfig{Enabled: true},
+		NFS:  &k4allv1alpha1.NFSConfig{Enabled: true},
+	}
+	components := map[string]k4allv1alpha1.ComponentSpec{
+		"velero": {Type: k4allv1alpha1.ComponentTypeHelm, Version: "12.2.5", FeatureGate: FeatureVelero},
+		"cellar": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.1.0", FeatureGate: FeatureVelero,
+			DependsOn: []string{"velero"}},
+	}
+	off := false
+	defaults := &k4allv1alpha1.VeleroDefaults{VolumeMethod: k4allv1alpha1.VeleroVolumeMethodSnapshot}
+	for _, tc := range []struct {
+		name   string
+		velero *k4allv1alpha1.VeleroConfig
+		want   bool
+	}{
+		{"no velero field", nil, false},
+		{"velero: {}", &k4allv1alpha1.VeleroConfig{}, false},
+		{"defaults, enabled false", &k4allv1alpha1.VeleroConfig{Defaults: defaults}, false},
+		{"enabled true", &k4allv1alpha1.VeleroConfig{Enabled: true}, true},
+		{"enabled true, no node agent", &k4allv1alpha1.VeleroConfig{Enabled: true, NodeAgent: &off, Defaults: defaults}, true},
+	} {
+		features := everythingElse
+		features.Velero = tc.velero
+		config := k4allv1alpha1.ClusterConfigSpec{Features: features}
+		if got := FeatureEnabled(FeatureVelero, config); got != tc.want {
+			t.Errorf("%s: velero on %v, want %v", tc.name, got, tc.want)
+		}
+		active := FilterActiveComponents(components, config)
+		for name := range components {
+			if _, got := active[name]; got != tc.want {
+				t.Errorf("%s: %s active %v, want %v", tc.name, name, got, tc.want)
+			}
+		}
+	}
+}
+
+// The CSI snapshot controller serves the four features (D13, D18): KubeVirt
 // and Hangar snapshot VM disks, ceph-rbd and nfs have a VolumeSnapshotClass,
-// and csi-driver-nfs's csi-snapshotter needs the API. It is on with any of
-// them, off with none.
-func TestFeatureEnabled_SnapshotsWithVirtRookOrNFS(t *testing.T) {
+// csi-driver-nfs's csi-snapshotter needs the API, and Velero backs volumes
+// up from CSI snapshots. It is on with any of them, off with none.
+func TestFeatureEnabled_SnapshotsWithVirtRookNFSOrVelero(t *testing.T) {
 	rookOn := &k4allv1alpha1.RookConfig{Enabled: true}
 	nfsOn := &k4allv1alpha1.NFSConfig{Enabled: true}
+	veleroOn := &k4allv1alpha1.VeleroConfig{Enabled: true}
 	for _, tc := range []struct {
-		name string
-		virt bool
-		rook *k4allv1alpha1.RookConfig
-		nfs  *k4allv1alpha1.NFSConfig
-		want bool
+		name   string
+		virt   bool
+		rook   *k4allv1alpha1.RookConfig
+		nfs    *k4allv1alpha1.NFSConfig
+		velero *k4allv1alpha1.VeleroConfig
+		want   bool
 	}{
-		{"none", false, nil, nil, false},
-		{"rook field off", false, &k4allv1alpha1.RookConfig{}, nil, false},
+		{"none", false, nil, nil, nil, false},
+		{"rook field off", false, &k4allv1alpha1.RookConfig{}, nil, nil, false},
 		{"nfs field off, with classes", false, nil,
-			&k4allv1alpha1.NFSConfig{Classes: []k4allv1alpha1.NFSClass{{Name: "nas"}}}, false},
-		{"virt", true, nil, nil, true},
-		{"rook", false, rookOn, nil, true},
-		{"nfs", false, nil, nfsOn, true},
-		{"virt and rook", true, rookOn, nil, true},
-		{"all three", true, rookOn, nfsOn, true},
+			&k4allv1alpha1.NFSConfig{Classes: []k4allv1alpha1.NFSClass{{Name: "nas"}}}, nil, false},
+		{"velero field off", false, nil, nil, &k4allv1alpha1.VeleroConfig{}, false},
+		{"virt", true, nil, nil, nil, true},
+		{"rook", false, rookOn, nil, nil, true},
+		{"nfs", false, nil, nfsOn, nil, true},
+		{"velero", false, nil, nil, veleroOn, true},
+		{"virt and rook", true, rookOn, nil, nil, true},
+		{"all four", true, rookOn, nfsOn, veleroOn, true},
 	} {
 		config := k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{
-			Virt: k4allv1alpha1.VirtConfig{Enabled: tc.virt},
-			Rook: tc.rook,
-			NFS:  tc.nfs,
+			Virt:   k4allv1alpha1.VirtConfig{Enabled: tc.virt},
+			Rook:   tc.rook,
+			NFS:    tc.nfs,
+			Velero: tc.velero,
 		}}
 		if got := FeatureEnabled(FeatureSnapshots, config); got != tc.want {
 			t.Errorf("%s: snapshots on %v, want %v", tc.name, got, tc.want)

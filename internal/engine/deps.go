@@ -127,11 +127,15 @@ const (
 	// features.nfs.enabled. An operator before v0.7.0 does not know it and
 	// installs nothing.
 	FeatureNFS = "nfs"
-	// FeatureSnapshots is on with virt, rook or nfs: the CSI snapshot
-	// controller serves them all (KubeVirt and Hangar snapshot VM disks,
-	// ceph-rbd and nfs have a VolumeSnapshotClass, and csi-driver-nfs's
-	// csi-snapshotter needs the API). It has no ClusterConfig switch of its
-	// own.
+	// FeatureVelero is Velero and its Cellar console:
+	// features.velero.enabled. An operator before the one that knows it
+	// installs nothing.
+	FeatureVelero = "velero"
+	// FeatureSnapshots is on with virt, rook, nfs or velero: the CSI
+	// snapshot controller serves them all (KubeVirt and Hangar snapshot VM
+	// disks, ceph-rbd and nfs have a VolumeSnapshotClass, csi-driver-nfs's
+	// csi-snapshotter needs the API, and Velero backs volumes up from CSI
+	// snapshots, TopoLVM's too). It has no ClusterConfig switch of its own.
 	FeatureSnapshots = "snapshots"
 	// FeatureVirtMetadata is the metadata service of VMs: virt, plus
 	// features.virt.metadata.enabled. An operator before v0.6.0 does not
@@ -153,8 +157,10 @@ func FeatureEnabled(gate string, config k4allv1alpha1.ClusterConfigSpec) bool {
 		return rookEnabled(config)
 	case FeatureNFS:
 		return nfsEnabled(config)
+	case FeatureVelero:
+		return veleroEnabled(config)
 	case FeatureSnapshots:
-		return config.Features.Virt.Enabled || rookEnabled(config) || nfsEnabled(config)
+		return config.Features.Virt.Enabled || rookEnabled(config) || nfsEnabled(config) || veleroEnabled(config)
 	case FeatureVirtMetadata:
 		md := config.Features.Virt.Metadata
 		return config.Features.Virt.Enabled && md != nil && md.Enabled
@@ -184,6 +190,12 @@ func rookEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 // A cluster without the field (every cluster before k4all v2.7.2) runs none.
 func nfsEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 	return config.Features.NFS != nil && config.Features.NFS.Enabled
+}
+
+// veleroEnabled says whether k4all runs Velero: features.velero.enabled.
+// A cluster without the field runs none.
+func veleroEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
+	return config.Features.Velero != nil && config.Features.Velero.Enabled
 }
 
 // The components of Hangar's two bundles in hangar-system: its privileged
