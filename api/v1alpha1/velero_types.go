@@ -118,12 +118,15 @@ const ConditionVeleroReady = "VeleroReady"
 // Reasons of the VeleroReady condition. The first that applies wins, in this
 // order; the message says what is missing and what to do.
 const (
-	// ReasonVeleroCheckFailed (Unknown): the operator could not read
-	// Velero's objects; the message has the error.
-	ReasonVeleroCheckFailed = "CheckFailed"
+	// ReasonVeleroNotInRelease (False): the cluster's release
+	// (ReleaseManifest) has no velero component: it does not ship Velero.
+	ReasonVeleroNotInRelease = "NotInRelease"
 	// ReasonVeleroInstalling (False): the velero component is not installed
 	// yet, or its install failed; the message has the component's state.
 	ReasonVeleroInstalling = "VeleroInstalling"
+	// ReasonVeleroCheckFailed (Unknown): the operator could not read
+	// Velero's objects; the message has the error.
+	ReasonVeleroCheckFailed = "CheckFailed"
 	// ReasonVeleroServerUnavailable (False): the Velero server Deployment
 	// is missing or not available.
 	ReasonVeleroServerUnavailable = "ServerUnavailable"

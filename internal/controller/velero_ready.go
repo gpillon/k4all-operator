@@ -1,0 +1,210 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/engine"
+)
+
+// veleroReadyPollInterval is how soon a reconcile comes back while Velero
+// comes up (veleroComingUp): nothing watches its Deployment, DaemonSet or
+// storage locations, so VeleroReady would otherwise lag behind them until
+// the periodic resync.
+const veleroReadyPollInterval = 30 * time.Second
+
+// veleroComingUp tells whether conditions have VeleroReady not True for a
+// reason the cluster moves past on its own: Velero installing, its server
+// or node agents starting, a failed check. Not while it waits on a person
+// (no storage location, none Available): the resync is enough there.
+func veleroComingUp(conditions []metav1.Condition) bool {
+	cond := meta.FindStatusCondition(conditions, k4allv1alpha1.ConditionVeleroReady)
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return false
+	}
+	switch cond.Reason {
+	case k4allv1alpha1.ReasonVeleroNotInRelease, k4allv1alpha1.ReasonVeleroNoStorageLocation,
+		k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable:
+		return false
+	}
+	return true
+}
+
+// veleroReadyCondition is the VeleroReady condition of the ClusterConfig:
+// the Velero of features.velero. false: Velero is off, and the
+// ClusterConfig has no VeleroReady.
+//
+// The reason is the first of: no velero in the release (NotInRelease),
+// velero not installed (VeleroInstalling), the server Deployment not
+// available (ServerUnavailable), the node agent on fewer nodes than it
+// should be (NodeAgentsNotReady, only when wanted), no BackupStorageLocation
+// (NoStorageLocation: add one in Cellar), none Available
+// (StorageLocationsUnavailable); True with some locations not Available
+// (SomeStorageLocationsUnavailable) or all Available (Ready). The message
+// says what is missing first, then the server, the node agents and the
+// locations, with Velero's own message for each location not Available.
+func (r *ReleaseReconciler) veleroReadyCondition(
+	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest,
+) (metav1.Condition, bool) {
+	if !engine.FeatureEnabled(engine.FeatureVelero, config.Spec) {
+		return metav1.Condition{}, false
+	}
+	cond := metav1.Condition{Type: k4allv1alpha1.ConditionVeleroReady, ObservedGeneration: config.Generation}
+	set := func(status metav1.ConditionStatus, reason, message string) (metav1.Condition, bool) {
+		cond.Status, cond.Reason, cond.Message = status, reason, message
+		return cond, true
+	}
+
+	spec, inRelease := rm.Spec.Components[hooks.VeleroComponent]
+	if !inRelease {
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNotInRelease, fmt.Sprintf(
+			"ReleaseManifest %s has no %s component: this k4all release does not ship Velero", rm.Name, hooks.VeleroComponent))
+	}
+	if st := rm.Status.Components[hooks.VeleroComponent]; st.State != k4allv1alpha1.ComponentStateInstalled {
+		message := fmt.Sprintf("%s is %s", hooks.VeleroComponent, orPending(st.State))
+		if st.Message != "" {
+			message += ": " + st.Message
+		}
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroInstalling, message)
+	}
+	ns := hooks.VeleroNamespace(spec.Namespace)
+	state, err := hooks.ReadVelero(ctx, r.Client, ns)
+	if err != nil {
+		return set(metav1.ConditionUnknown, k4allv1alpha1.ReasonVeleroCheckFailed, err.Error())
+	}
+
+	server, serverUp := veleroServer(state)
+	parts := []string{server}
+	agentsUp := true
+	if config.Spec.Features.Velero.NodeAgentWanted() {
+		var agents string
+		agents, agentsUp = veleroNodeAgents(state)
+		parts = append(parts, agents)
+	}
+	total := len(state.StorageLocations)
+	locations, available := veleroLocations(state)
+	if total > 0 {
+		parts = append(parts, locations)
+	}
+	details := sentence(strings.Join(parts, "; "))
+
+	switch {
+	case !serverUp:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroServerUnavailable, details)
+	case !agentsUp:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNodeAgentsNotReady, details)
+	case total == 0:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroNoStorageLocation,
+			"No storage location yet: add one in Cellar. "+details)
+	case available == 0:
+		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonVeleroStorageLocationsUnavailable,
+			"No storage location is Available: check their bucket and credentials in Cellar. "+details)
+	case available < total:
+		return set(metav1.ConditionTrue, k4allv1alpha1.ReasonVeleroSomeStorageLocationsUnavailable, details)
+	}
+	return set(metav1.ConditionTrue, k4allv1alpha1.ReasonVeleroReady, details)
+}
+
+// sentence is s with its first letter in capitals.
+func sentence(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// veleroLocationMessage is how much of Velero's message on a storage
+// location the condition keeps: an S3 error can run to pages.
+const veleroLocationMessage = 300
+
+// veleroServer says how the server Deployment is, and whether it is
+// available (its Available condition True).
+func veleroServer(state hooks.VeleroState) (string, bool) {
+	about := fmt.Sprintf("server (Deployment %s/%s)", state.Namespace, hooks.VeleroServerDeployment)
+	if state.Server == nil {
+		return "no " + about, false
+	}
+	available, message := deploymentAvailable(state.Server)
+	if available {
+		return "server available", true
+	}
+	return joinNonEmpty(about+" not available", message), false
+}
+
+// deploymentAvailable is the Available condition of a Deployment: whether it
+// is True, and its message.
+func deploymentAvailable(d *unstructured.Unstructured) (bool, string) {
+	conditions, _, _ := unstructured.NestedSlice(d.Object, "status", "conditions")
+	for _, c := range conditions {
+		m, _ := c.(map[string]interface{})
+		if m["type"] != "Available" {
+			continue
+		}
+		message, _ := m["message"].(string)
+		return m["status"] == string(metav1.ConditionTrue), message
+	}
+	return false, "no Available condition yet"
+}
+
+// veleroNodeAgents says on how many of its nodes the node agent is ready,
+// and whether it is on all of them (and on one at least).
+func veleroNodeAgents(state hooks.VeleroState) (string, bool) {
+	if state.NodeAgent == nil {
+		return fmt.Sprintf("no node agent (DaemonSet %s/%s)", state.Namespace, hooks.VeleroNodeAgentDaemonSet), false
+	}
+	desired, _, _ := unstructured.NestedInt64(state.NodeAgent.Object, "status", "desiredNumberScheduled")
+	ready, _, _ := unstructured.NestedInt64(state.NodeAgent.Object, "status", "numberReady")
+	return fmt.Sprintf("node agents ready on %d of %d nodes", ready, desired), desired > 0 && ready >= desired
+}
+
+// veleroLocations says how many storage locations are Available, and why
+// each other one is not (Velero's message), by name; and the count
+// Available. It says so when none is the default, which a backup that
+// names none needs.
+func veleroLocations(state hooks.VeleroState) (string, int) {
+	total := len(state.StorageLocations)
+	if total == 0 {
+		return "no storage location", 0
+	}
+	available := 0
+	hasDefault := false
+	var problems []string
+	locations := append([]unstructured.Unstructured(nil), state.StorageLocations...)
+	sort.Slice(locations, func(i, j int) bool { return locations[i].GetName() < locations[j].GetName() })
+	for i := range locations {
+		bsl := &locations[i]
+		if isDefault, _, _ := unstructured.NestedBool(bsl.Object, "spec", "default"); isDefault {
+			hasDefault = true
+		}
+		phase, _, _ := unstructured.NestedString(bsl.Object, "status", "phase")
+		if phase == "Available" {
+			available++
+			continue
+		}
+		message, _, _ := unstructured.NestedString(bsl.Object, "status", "message")
+		if r := []rune(message); len(r) > veleroLocationMessage {
+			message = string(r[:veleroLocationMessage]) + "…"
+		}
+		if phase == "" {
+			phase = "not validated yet"
+		}
+		problems = append(problems, joinNonEmpty(bsl.GetName()+": "+phase, message))
+	}
+	out := fmt.Sprintf("storage locations Available: %d of %d", available, total)
+	if len(problems) > 0 {
+		out += " (" + strings.Join(problems, "; ") + ")"
+	}
+	if !hasDefault {
+		out += "; none is the default: a backup must name its location"
+	}
+	return out, available
+}

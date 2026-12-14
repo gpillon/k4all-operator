@@ -304,6 +304,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if rookComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, rookReadyPollInterval)
 	}
+	if veleroComingUp(config.Status.Conditions) {
+		requeue = sooner(requeue, veleroReadyPollInterval)
+	}
 	requeue = sooner(requeue, failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }
@@ -1350,6 +1353,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMetadataService)
+	}
+	if cond, ok := r.veleroReadyCondition(ctx, config, rm); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
 	}
 
 	r.patchClusterConfigStatus(ctx, config)
