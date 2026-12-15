@@ -265,3 +265,48 @@ func TestNormalizeHelmValues_LeavesItsInputAlone(t *testing.T) {
 		t.Errorf("list[0] = %#v, want the map[string]string it was", list[0])
 	}
 }
+
+// selectorTemplate renders the chart's nodeSelector when it has one, as
+// Velero's chart does for its server.
+const selectorTemplate = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: selector
+data:
+  image: {{ .Values.image | quote }}
+  {{- with .Values.nodeSelector }}
+  nodeSelector: {{ toJson . | quote }}
+  {{- end }}
+`
+
+// Each upgrade hands Helm the operator's values whole (no ReuseValues): a
+// value the last apply set and this one does not is gone from the release,
+// with no null to clear it (the velero hook's amd64 nodeSelector on a
+// cluster that turned arm64-only).
+func TestHelmInstallOrUpgrade_AValueNoLongerSetIsGone(t *testing.T) {
+	h := helmWith(t)
+	cfg := testConfig(t, h)
+	spec := k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeHelm, Namespace: "probe", Version: "1.0.0"}
+	ch := &chart.Chart{
+		Metadata:  &chart.Metadata{APIVersion: chart.APIVersionV2, Name: "selector", Version: "1.0.0"},
+		Templates: []*chart.File{{Name: "templates/selector.yaml", Data: []byte(selectorTemplate)}},
+	}
+	for i, step := range []struct {
+		values   map[string]interface{}
+		selector bool
+	}{
+		{map[string]interface{}{"image": "velero", "nodeSelector": map[string]interface{}{"kubernetes.io/arch": "amd64"}}, true},
+		{map[string]interface{}{"image": "velero"}, false},
+	} {
+		if err := h.installOrUpgrade(context.Background(), cfg, "selector", spec, ch, step.values, false); err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		rel, err := cfg.Releases.Last("selector")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(rel.Manifest, "kubernetes.io/arch"); got != step.selector {
+			t.Errorf("revision %d renders the amd64 selector %v, want %v:\n%s", rel.Version, got, step.selector, rel.Manifest)
+		}
+	}
+}
