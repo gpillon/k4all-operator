@@ -272,9 +272,9 @@ func TestVeleroHook_NoOverrideChangesNothing(t *testing.T) {
 // componentOverrides.velero's nodeSelector merges with the hook's amd64
 // selector (maps merge), on the server and the CRD upgrade Job, never on
 // the node agent; on the same key the override wins, and an admin who pins
-// the server to arm64 with virt on keeps the KubeVirt plugin there, by
-// their choice. Without the hook's selector (virt off, or no amd64 node)
-// the override's stands alone.
+// the server to arm64, or unpins it (nodeSelector: null), with virt on
+// keeps the KubeVirt plugin, by their choice. Without the hook's selector
+// (virt off, or no amd64 node) the override's stands alone.
 func TestVeleroHook_AnOverrideNodeSelectorMergesWithTheHooks(t *testing.T) {
 	spec := veleroRelease(t)
 	withPlugin := []string{"velero-plugin-for-aws", kubevirtVeleroPlugin}
@@ -298,6 +298,10 @@ func TestVeleroHook_AnOverrideNodeSelectorMergesWithTheHooks(t *testing.T) {
 			name: "the same key: the override's", virt: true,
 			override: veleroOverride(t, `{"nodeSelector":{"kubernetes.io/arch":"arm64"}}`),
 			selector: map[string]string{corev1.LabelArchStable: "arm64"}, inits: withPlugin,
+		},
+		{
+			name: "a null nodeSelector: no pin", virt: true, override: veleroOverride(t, `{"nodeSelector":null}`),
+			inits: withPlugin,
 		},
 		{
 			name: "virt off", override: veleroOverride(t, `{"nodeSelector":{"disktype":"ssd"}}`),

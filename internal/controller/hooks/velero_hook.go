@@ -353,14 +353,21 @@ func (h *VeleroHook) seedConfigMaps(ctx context.Context, ns string) error {
 //
 // The chart (12.2.5) puts nodeSelector on the server's Deployment and on
 // its CRD upgrade Job (velero-upgrade-crds, a pre-install and pre-upgrade
-// Helm hook, whose velero image runs anywhere), not on the node agent
-// (nodeAgent.nodeSelector): that one runs on every node. On a mixed cluster
-// whose only amd64 nodes are tainted or unschedulable, both stay Pending,
-// and the apply fails when Helm's wait on the Job times out (10 minutes);
-// it is tried again. componentOverrides.velero's nodeSelector merges with
-// the hook's, and the override's value wins on the same key: an admin who
-// pins the server to arm64 with virt on gets the plugin's exec format
-// error, by their choice.
+// Helm hook; its velero/velero image is multi-arch and needs no pin), not
+// on the node agent (nodeAgent.nodeSelector): that one runs on every node.
+// The chart's CRD cleanup Job takes it too, but the release turns it off
+// (cleanUpCRDs: false). On a mixed cluster whose only amd64 nodes are
+// tainted or unschedulable at an apply, the Job stays Pending and Helm,
+// which runs it before the release's objects, gives up after its 10-minute
+// wait: a first install creates no server, an upgrade leaves the server as
+// it was, and the apply fails and is tried again. When the amd64 nodes go
+// unschedulable after the apply, the server pod stays Pending once it has
+// to move. componentOverrides.velero's nodeSelector merges with the
+// hook's, and the override's value wins on the same key; nodeSelector:
+// null drops the pin (a null kubernetes.io/arch alone does not: Helm keeps
+// a null its chart's defaults lack, and renders the key with it). An
+// admin who pins the server to arm64, or drops the pin, with virt on gets
+// the plugin's exec format error on arm64, by their choice.
 //
 // Every apply gives Helm these values whole (no ReuseValues): an apply
 // without the amd64 selector renders none, and the nodeSelector needs no

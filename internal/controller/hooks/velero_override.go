@@ -39,7 +39,9 @@ var veleroArgLists = [][]string{
 //     amd64 node), no kubevirt-velero-plugin, whoever names it.
 //
 // The override's nodeSelector merges with the hook's (maps merge), its
-// value winning on the same key (veleroValues).
+// value winning on the same key; nodeSelector: null drops the hook's pin
+// (veleroValues). The KubeVirt plugin stays either way, by the admin's
+// choice.
 //
 // An empty list in the override empties the list, as with Helm: the
 // ConfigMap flags, or the plugins, are then gone. A null keeps the hook's
