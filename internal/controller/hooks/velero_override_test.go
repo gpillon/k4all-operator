@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -28,12 +29,21 @@ func veleroOverride(t *testing.T, values string, helmArgs ...string) k4allv1alph
 }
 
 // overriddenValues are the hook's values with the override layered by the
-// hook, as the reconciler hands them to the engine.
+// hook, as the reconciler hands them to the engine, on a cluster with an
+// amd64 node.
 func overriddenValues(t *testing.T, config k4allv1alpha1.ClusterConfigSpec,
 	override k4allv1alpha1.ComponentOverride) map[string]interface{} {
 	t.Helper()
+	return overriddenValuesOn(t, config, true, override)
+}
+
+// overriddenValuesOn are overriddenValues, amd64Node as PreInstall found it.
+func overriddenValuesOn(t *testing.T, config k4allv1alpha1.ClusterConfigSpec, amd64Node bool,
+	override k4allv1alpha1.ComponentOverride) map[string]interface{} {
+	t.Helper()
 	spec := veleroRelease(t)
-	out, err := NewVeleroHook(nil, logr.Discard()).MergeOverride(spec, config, nil, hookValues(t, spec, config), override)
+	out, err := NewVeleroHook(nil, logr.Discard()).MergeOverride(spec, config, nil,
+		hookValuesOn(t, spec, config, amd64Node), override)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,14 +187,16 @@ const (
 // The plugins merge by name, as Headlamp's: an override adds its plugin to
 // the release's, with virt or without; a copy of a release plugin at
 // another tag gives way to the release's (k4all pins them), one from
-// another repository (a mirror) replaces it; without virt there is no
-// KubeVirt plugin, even in a copy of the release's list; an empty list
-// empties it, a null keeps the release's.
+// another repository (a mirror) replaces it; without virt, or with no
+// amd64 node, there is no KubeVirt plugin, even in a copy of the release's
+// list or from a mirror; an empty list empties it, a null keeps the
+// release's.
 func TestVeleroHook_AnOverrideAddsItsPluginToTheRelease(t *testing.T) {
 	gcp := pluginEntry("velero-plugin-for-gcp", "velero/velero-plugin-for-gcp:v1.13.0")
 	for _, tc := range []struct {
 		name     string
 		virt     bool
+		noAMD64  bool
 		override string
 		want     [][2]string
 	}{
@@ -213,10 +225,19 @@ func TestVeleroHook_AnOverrideAddsItsPluginToTheRelease(t *testing.T) {
 			name: "null, virt off", override: `{"initContainers":null}`,
 			want: [][2]string{{"velero-plugin-for-aws", awsPlugin}},
 		},
+		{
+			name: "the KubeVirt plugin from a mirror, virt on, no amd64 node", virt: true, noAMD64: true,
+			override: initContainersJSON(t, gcp, pluginEntry(kubevirtVeleroPlugin, "mirror.example.com/kubevirt/kubevirt-velero-plugin:v0.9.1")),
+			want:     [][2]string{{"velero-plugin-for-aws", awsPlugin}, {"velero-plugin-for-gcp", "velero/velero-plugin-for-gcp:v1.13.0"}},
+		},
+		{
+			name: "null, virt on, no amd64 node", virt: true, noAMD64: true, override: `{"initContainers":null}`,
+			want: [][2]string{{"velero-plugin-for-aws", awsPlugin}},
+		},
 		{name: "an empty list", virt: true, override: `{"initContainers":[]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			values := overriddenValues(t, veleroOn(tc.virt, k4allv1alpha1.VeleroConfig{}), veleroOverride(t, tc.override))
+			values := overriddenValuesOn(t, veleroOn(tc.virt, k4allv1alpha1.VeleroConfig{}), !tc.noAMD64, veleroOverride(t, tc.override))
 			if got := pluginImages(t, values); !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("initContainers %v, want %v", got, tc.want)
 			}
@@ -232,16 +253,73 @@ func TestVeleroHook_AnOverrideAddsItsPluginToTheRelease(t *testing.T) {
 }
 
 // Without an override the hook's values go through unchanged: with virt on
-// the release's plugin list applies as it is (no initContainers in the
-// values).
+// and an amd64 node the release's plugin list applies as it is (no
+// initContainers in the values); with no amd64 node the KubeVirt plugin
+// stays out.
 func TestVeleroHook_NoOverrideChangesNothing(t *testing.T) {
 	for _, virt := range []bool{false, true} {
-		config := veleroOn(virt, k4allv1alpha1.VeleroConfig{})
-		spec := veleroRelease(t)
-		want := hookValues(t, spec, config)
-		if got := overriddenValues(t, config, k4allv1alpha1.ComponentOverride{}); !reflect.DeepEqual(got, want) {
-			t.Errorf("virt %v: values\n%v\nwant the hook's\n%v", virt, got, want)
+		for _, amd64 := range []bool{false, true} {
+			config := veleroOn(virt, k4allv1alpha1.VeleroConfig{})
+			spec := veleroRelease(t)
+			want := hookValuesOn(t, spec, config, amd64)
+			if got := overriddenValuesOn(t, config, amd64, k4allv1alpha1.ComponentOverride{}); !reflect.DeepEqual(got, want) {
+				t.Errorf("virt %v, amd64 node %v: values\n%v\nwant the hook's\n%v", virt, amd64, got, want)
+			}
 		}
+	}
+}
+
+// componentOverrides.velero's nodeSelector merges with the hook's amd64
+// selector (maps merge), on the server and the CRD upgrade Job, never on
+// the node agent; on the same key the override wins, and an admin who pins
+// the server to arm64, or unpins it (nodeSelector: null), with virt on
+// keeps the KubeVirt plugin, by their choice. Without the hook's selector
+// (virt off, or no amd64 node) the override's stands alone.
+func TestVeleroHook_AnOverrideNodeSelectorMergesWithTheHooks(t *testing.T) {
+	spec := veleroRelease(t)
+	withPlugin := []string{"velero-plugin-for-aws", kubevirtVeleroPlugin}
+	for _, tc := range []struct {
+		name     string
+		virt     bool
+		noAMD64  bool
+		override k4allv1alpha1.ComponentOverride
+		selector map[string]string
+		inits    []string
+	}{
+		{
+			name: "another key", virt: true, override: veleroOverride(t, `{"nodeSelector":{"disktype":"ssd"}}`),
+			selector: map[string]string{corev1.LabelArchStable: "amd64", "disktype": "ssd"}, inits: withPlugin,
+		},
+		{
+			name: "another key, by helmArgs", virt: true, override: veleroOverride(t, "", "nodeSelector.disktype=ssd"),
+			selector: map[string]string{corev1.LabelArchStable: "amd64", "disktype": "ssd"}, inits: withPlugin,
+		},
+		{
+			name: "the same key: the override's", virt: true,
+			override: veleroOverride(t, `{"nodeSelector":{"kubernetes.io/arch":"arm64"}}`),
+			selector: map[string]string{corev1.LabelArchStable: "arm64"}, inits: withPlugin,
+		},
+		{
+			name: "a null nodeSelector: no pin", virt: true, override: veleroOverride(t, `{"nodeSelector":null}`),
+			inits: withPlugin,
+		},
+		{
+			name: "virt off", override: veleroOverride(t, `{"nodeSelector":{"disktype":"ssd"}}`),
+			selector: map[string]string{"disktype": "ssd"}, inits: []string{"velero-plugin-for-aws"},
+		},
+		{
+			name: "virt on, no amd64 node", virt: true, noAMD64: true, override: veleroOverride(t, `{"nodeSelector":{"disktype":"ssd"}}`),
+			selector: map[string]string{"disktype": "ssd"}, inits: []string{"velero-plugin-for-aws"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := overriddenValuesOn(t, veleroOn(tc.virt, k4allv1alpha1.VeleroConfig{}), !tc.noAMD64, tc.override)
+			objects := renderVelero(t, helmVeleroValues(t, spec, values))
+			expectScheduling(t, objects, tc.selector)
+			if got := initContainerNames(objects["Deployment/"+VeleroServerDeployment]); !slices.Equal(got, tc.inits) {
+				t.Errorf("server initContainers %v, want %v", got, tc.inits)
+			}
+		})
 	}
 }
 

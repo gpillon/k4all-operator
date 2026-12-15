@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,7 +247,8 @@ func TestChartSchemas_HeadlampTakesTheMergedPluginLists(t *testing.T) {
 
 // The velero values of every ClusterConfig the hook knows, on the release's
 // (testdata/release), pass chart 12.2.5's schema as Helm checks it: on the
-// chart's own values with them on top. The check is live: a storage
+// chart's own values with them on top, with an amd64 node (the server's
+// nodeSelector with virt) and without. The check is live: a storage
 // location without its provider and bucket is refused.
 func TestChartSchemas_VeleroTakesTheHooksValues(t *testing.T) {
 	spec := veleroRelease(t)
@@ -259,9 +261,11 @@ func TestChartSchemas_VeleroTakesTheHooksValues(t *testing.T) {
 		"file copy, TTL": veleroOn(true, k4allv1alpha1.VeleroConfig{Defaults: &k4allv1alpha1.VeleroDefaults{VolumeMethod: k4allv1alpha1.VeleroVolumeMethodFileCopy, BackupTTL: week}}),
 		"snapshots, TTL": veleroOn(false, k4allv1alpha1.VeleroConfig{Defaults: &k4allv1alpha1.VeleroDefaults{VolumeMethod: k4allv1alpha1.VeleroVolumeMethodSnapshot, BackupTTL: week}}),
 	} {
-		t.Run(name, func(t *testing.T) {
-			renderVelero(t, helmVeleroValues(t, spec, hookValues(t, spec, config)))
-		})
+		for _, amd64 := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, amd64 node %v", name, amd64), func(t *testing.T) {
+				renderVelero(t, helmVeleroValues(t, spec, hookValuesOn(t, spec, config, amd64)))
+			})
+		}
 	}
 
 	values := helmVeleroValues(t, spec, hookValues(t, spec, veleroOn(false, k4allv1alpha1.VeleroConfig{})))
