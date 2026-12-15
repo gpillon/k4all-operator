@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -34,20 +35,25 @@ var veleroArgLists = [][]string{
 //     the versions of its plugins: an override entry that runs the image
 //     repository of the release's entry with its name is a copy of it, and
 //     the release's stays (another repository, a mirror, replaces it).
-//     Without virt, no kubevirt-velero-plugin, whoever names it.
+//     Where PreInstall dropped kubevirt-velero-plugin (virt off, or no
+//     amd64 node), no kubevirt-velero-plugin, whoever names it.
+//
+// The override's nodeSelector merges with the hook's (maps merge), its
+// value winning on the same key (veleroValues).
 //
 // An empty list in the override empties the list, as with Helm: the
 // ConfigMap flags, or the plugins, are then gone. A null keeps the hook's
 // list. The lists are merged as they stand once the override's values and
 // helmArgs are applied, so a helmArgs that sets one of them adds to it too.
-func (h *VeleroHook) MergeOverride(spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+func (h *VeleroHook) MergeOverride(spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec,
 	_ HeldFeatures, values map[string]interface{}, override k4allv1alpha1.ComponentOverride) (map[string]interface{}, error) {
 	release, err := releaseValues(spec)
 	if err != nil {
 		return nil, err
 	}
-	// The hook's lists, as PreInstall made them: a helmArgs changes values
-	// in place.
+	// The hook's lists and choice, as PreInstall made them: a helmArgs
+	// changes values in place.
+	pluginRuns := serverPinnedToAMD64(values)
 	hookArgs := make([][]interface{}, len(veleroArgLists))
 	for i, path := range veleroArgLists {
 		list, _, _ := unstructured.NestedFieldNoCopy(values, path...)
@@ -70,12 +76,12 @@ func (h *VeleroHook) MergeOverride(spec k4allv1alpha1.ComponentSpec, config k4al
 		}
 	}
 
-	base := veleroInitContainers(release, config)
+	base := veleroInitContainers(release, pluginRuns)
 	now, present := out["initContainers"]
 	switch inits, isList := now.([]interface{}); {
 	case isList && len(inits) == 0: // as with Helm: no plugins
 	case isList:
-		out["initContainers"] = withoutVirtPlugin(mergeByKey(base, inits, "name", true), config)
+		out["initContainers"] = withoutVirtPlugin(mergeByKey(base, inits, "name", true), pluginRuns)
 	case present && base != nil: // null
 		out["initContainers"] = base
 	}
@@ -88,20 +94,30 @@ func (h *VeleroHook) HeldFeaturesUsed(HeldFeatures) HeldFeatures {
 	return nil
 }
 
+// serverPinnedToAMD64 tells whether PreInstall's values pin Velero's server
+// to amd64: veleroValues does so exactly when the server loads
+// kubevirt-velero-plugin (kubevirtPluginRuns). MergeOverride, which reads
+// no node, takes that choice from there.
+func serverPinnedToAMD64(values map[string]interface{}) bool {
+	arch, _, _ := unstructured.NestedString(values, "nodeSelector", corev1.LabelArchStable)
+	return arch == kubevirtPluginArch
+}
+
 // veleroInitContainers are the release's initContainers (the plugins), the
-// KubeVirt plugin left out unless virt is on; nil when the release has none.
-func veleroInitContainers(release map[string]interface{}, config k4allv1alpha1.ClusterConfigSpec) []interface{} {
+// KubeVirt plugin left out unless pluginRuns; nil when the release has
+// none.
+func veleroInitContainers(release map[string]interface{}, pluginRuns bool) []interface{} {
 	inits, ok := release["initContainers"].([]interface{})
 	if !ok {
 		return nil
 	}
-	return withoutVirtPlugin(inits, config)
+	return withoutVirtPlugin(inits, pluginRuns)
 }
 
-// withoutVirtPlugin is inits without kubevirt-velero-plugin unless virt is
-// on.
-func withoutVirtPlugin(inits []interface{}, config k4allv1alpha1.ClusterConfigSpec) []interface{} {
-	if engine.FeatureEnabled(engine.FeatureVirt, config) {
+// withoutVirtPlugin is inits without kubevirt-velero-plugin unless
+// pluginRuns.
+func withoutVirtPlugin(inits []interface{}, pluginRuns bool) []interface{} {
+	if pluginRuns {
 		return inits
 	}
 	kept := make([]interface{}, 0, len(inits))

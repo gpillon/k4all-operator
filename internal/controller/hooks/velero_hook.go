@@ -24,6 +24,7 @@ import (
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create
 // +kubebuilder:rbac:groups=velero.io,resources=backups;restores;podvolumebackups;podvolumerestores;datauploads;datadownloads;backupstoragelocations,verbs=list
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=list;watch
 
 // Velero, the backup tool, and Cellar, its console (fcos-k8s
 // ai/velero/spec.md §3): k4all installs Velero's chart with the values the
@@ -51,8 +52,15 @@ const (
 	veleroStorageLocationKind = "BackupStorageLocation"
 
 	// kubevirtVeleroPlugin is the initContainer of the release that adds
-	// kubevirt-velero-plugin to Velero: kept only with virtualization on.
+	// kubevirt-velero-plugin to Velero: kept only where it can run
+	// (kubevirtPluginRuns).
 	kubevirtVeleroPlugin = "kubevirt-velero-plugin"
+	// kubevirtPluginArch is the one architecture kubevirt-velero-plugin
+	// runs on: quay.io/kubevirt/kubevirt-velero-plugin:v0.9.1 is a single
+	// amd64 image, no multi-arch index. An initContainer runs on the
+	// server's node, and on an arm64 node it fails with an exec format
+	// error, and the server with it.
+	kubevirtPluginArch = "amd64"
 
 	// podSecurityPrivileged: the node agent mounts the kubelet's pod
 	// directories from the host, runs privileged, and starts the data mover
@@ -132,8 +140,9 @@ var veleroSeeds = []veleroSeed{
 
 // VeleroHook installs Velero for the velero component: the namespace with
 // the PodSecurity level its pods need, the ConfigMaps Velero reads, and the
-// chart values from spec.features.velero. It refuses Velero's uninstall
-// while a backup or a restore runs.
+// chart values from spec.features.velero and, for the KubeVirt plugin, the
+// nodes' architectures. It refuses Velero's uninstall while a backup or a
+// restore runs.
 type VeleroHook struct {
 	BaseHook
 	client client.Client
@@ -149,11 +158,22 @@ func veleroNamespaceOf(spec k4allv1alpha1.ComponentSpec) string {
 	return VeleroNamespace(spec.Namespace)
 }
 
-// PreInstall makes the namespace (PodSecurity privileged), then the
-// ConfigMaps Velero needs at start, before Helm starts its pods, and
-// returns the values of spec.features.velero (veleroValues).
+// PreInstall reads the Nodes when virtualization is on (amd64Node), makes
+// the namespace (PodSecurity privileged), then the ConfigMaps Velero needs
+// at start, before Helm starts its pods, and returns the values of
+// spec.features.velero (veleroValues). When it cannot tell whether an
+// amd64 node is there it fails, and the reconcile tries again: it never
+// drops the KubeVirt plugin on a guess.
+//
+// The Nodes are read at each apply only: an amd64 node joining a cluster
+// that had none brings the plugin back at the next apply of velero (a
+// change of the ClusterConfig or of the ReleaseManifest), not before.
 func (h *VeleroHook) PreInstall(ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
+	amd64, err := h.amd64Node(ctx, config)
+	if err != nil {
+		return nil, err
+	}
 	ns := veleroNamespaceOf(spec)
 	if err := h.ensureNamespace(ctx, ns); err != nil {
 		return nil, err
@@ -161,7 +181,67 @@ func (h *VeleroHook) PreInstall(ctx context.Context, _ string, spec k4allv1alpha
 	if err := h.seedConfigMaps(ctx, ns); err != nil {
 		return nil, err
 	}
-	return veleroValues(spec, config, values)
+	return veleroValues(spec, config, amd64, values)
+}
+
+// amd64Node tells, with virtualization on, whether the cluster has an
+// amd64 node (amd64NodeIn), where kubevirt-velero-plugin can run. With
+// virtualization off it reads nothing and says false: the plugin goes
+// anyway.
+func (h *VeleroHook) amd64Node(ctx context.Context, config k4allv1alpha1.ClusterConfigSpec) (bool, error) {
+	if !engine.FeatureEnabled(engine.FeatureVirt, config) {
+		return false, nil
+	}
+	nodes := &corev1.NodeList{}
+	if err := h.client.List(ctx, nodes); err != nil {
+		return false, fmt.Errorf("list the nodes, to tell whether %s (%s only) can run: %w",
+			kubevirtVeleroPlugin, kubevirtPluginArch, err)
+	}
+	amd64, err := amd64NodeIn(nodes.Items)
+	if err != nil {
+		return false, err
+	}
+	if !amd64 {
+		h.log.Info("no amd64 node: Velero runs without the KubeVirt plugin, which has no other build, "+
+			"and backs up no VM", "plugin", kubevirtVeleroPlugin, "nodes", len(nodes.Items))
+	}
+	return amd64, nil
+}
+
+// amd64NodeIn tells whether one of nodes is amd64 (label
+// kubernetes.io/arch, which the kubelet sets), counting every node: Ready
+// or not, schedulable or not. It fails instead of saying no when it cannot
+// tell: no node at all, or no amd64 node and one without the label. A
+// wrong no would drop the KubeVirt plugin on a cluster with amd64 nodes,
+// and its VM backups would then look fine and not be.
+func amd64NodeIn(nodes []corev1.Node) (bool, error) {
+	if len(nodes) == 0 {
+		return false, fmt.Errorf("the cluster has no node: cannot tell whether %s (%s only) can run", kubevirtVeleroPlugin,
+			kubevirtPluginArch)
+	}
+	var unlabelled []string
+	for _, node := range nodes {
+		switch node.Labels[corev1.LabelArchStable] {
+		case kubevirtPluginArch:
+			return true, nil
+		case "":
+			unlabelled = append(unlabelled, node.Name)
+		}
+	}
+	if len(unlabelled) > 0 {
+		sort.Strings(unlabelled)
+		return false, fmt.Errorf("no node is labelled %s=%s, and %s without that label (%s): "+
+			"cannot tell whether %s can run", corev1.LabelArchStable, kubevirtPluginArch,
+			plural(len(unlabelled), "node"), strings.Join(firstNamed(unlabelled), ", "), kubevirtVeleroPlugin)
+	}
+	return false, nil
+}
+
+// kubevirtPluginRuns tells whether Velero's server loads
+// kubevirt-velero-plugin: with virtualization on, on a cluster with an
+// amd64 node to run it.
+func kubevirtPluginRuns(config k4allv1alpha1.ClusterConfigSpec, amd64Node bool) bool {
+	return engine.FeatureEnabled(engine.FeatureVirt, config) && amd64Node
 }
 
 // Sync creates again a seeded ConfigMap that was deleted: without it the
@@ -254,7 +334,7 @@ func (h *VeleroHook) seedConfigMaps(ctx context.Context, ns string) error {
 //   - deployNodeAgent from nodeAgent, the node agent privileged (it reads
 //     the kubelet's pod directories on SELinux-enforcing nodes), and its
 //     extraArgs with the flags of its ConfigMaps;
-//   - initContainers without kubevirt-velero-plugin unless virt is on;
+//   - initContainers and nodeSelector for kubevirt-velero-plugin, below;
 //   - the server's defaults: defaultSnapshotMoveData (SnapshotAndCopy),
 //     defaultVolumesToFsBackup (FileCopy), defaultBackupTTL (removed when
 //     absent: Velero's 30 days);
@@ -262,7 +342,31 @@ func (h *VeleroHook) seedConfigMaps(ctx context.Context, ns string) error {
 //     chart's own velero-repo-maintenance ConfigMap turned off (its global
 //     and repositories removed): k4all seeds that ConfigMap instead, and
 //     Helm would put back what Cellar changes in it.
-func veleroValues(spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+//
+// kubevirt-velero-plugin, an amd64-only image, goes where it can run
+// (kubevirtPluginRuns; amd64Node: PreInstall found an amd64 node). With
+// virt off: initContainers without it, no nodeSelector. With virt on and an
+// amd64 node: the release's initContainers with it, and nodeSelector
+// kubernetes.io/arch: amd64, so that the server runs where the plugin can.
+// With virt on and no amd64 node: as with virt off; such a cluster has no
+// VM backups.
+//
+// The chart (12.2.5) puts nodeSelector on the server's Deployment and on
+// its CRD upgrade Job (velero-upgrade-crds, a pre-install and pre-upgrade
+// Helm hook, whose velero image runs anywhere), not on the node agent
+// (nodeAgent.nodeSelector): that one runs on every node. On a mixed cluster
+// whose only amd64 nodes are tainted or unschedulable, both stay Pending,
+// and the apply fails when Helm's wait on the Job times out (10 minutes);
+// it is tried again. componentOverrides.velero's nodeSelector merges with
+// the hook's, and the override's value wins on the same key: an admin who
+// pins the server to arm64 with virt on gets the plugin's exec format
+// error, by their choice.
+//
+// Every apply gives Helm these values whole (no ReuseValues): an apply
+// without the amd64 selector renders none, and the nodeSelector needs no
+// null. No ValuesRevisioner either: v0.7.3, the first release with the
+// velero hook, has the selector already.
+func veleroValues(spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, amd64Node bool,
 	values map[string]interface{}) (map[string]interface{}, error) {
 	release, err := releaseValues(spec)
 	if err != nil {
@@ -278,8 +382,12 @@ func veleroValues(spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.Cluster
 	nested(nodeAgent, "containerSecurityContext")["privileged"] = true
 	nodeAgent["extraArgs"] = mergeArgs(releaseList(release, "nodeAgent", "extraArgs"), stringsList(veleroNodeAgentFlags))
 
-	if inits := veleroInitContainers(release, config); inits != nil && !engine.FeatureEnabled(engine.FeatureVirt, config) {
+	pluginRuns := kubevirtPluginRuns(config, amd64Node)
+	if inits := veleroInitContainers(release, pluginRuns); inits != nil && !pluginRuns {
 		values["initContainers"] = inits
+	}
+	if pluginRuns {
+		nested(values, "nodeSelector")[corev1.LabelArchStable] = kubevirtPluginArch
 	}
 
 	conf := nested(values, "configuration")

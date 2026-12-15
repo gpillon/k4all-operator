@@ -3,18 +3,25 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
 	helmengine "helm.sh/helm/v3/pkg/engine"
+	kubefake "helm.sh/helm/v3/pkg/kube/fake"
+	"helm.sh/helm/v3/pkg/storage"
+	"helm.sh/helm/v3/pkg/storage/driver"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
@@ -63,9 +71,17 @@ func veleroOn(virt bool, velero k4allv1alpha1.VeleroConfig) k4allv1alpha1.Cluste
 	}}
 }
 
+// hookValues are the hook's values on a cluster with an amd64 node.
 func hookValues(t *testing.T, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) map[string]interface{} {
 	t.Helper()
-	values, err := veleroValues(spec, config, map[string]interface{}{})
+	return hookValuesOn(t, spec, config, true)
+}
+
+// hookValuesOn are the hook's values, amd64Node as PreInstall found it.
+func hookValuesOn(t *testing.T, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	amd64Node bool) map[string]interface{} {
+	t.Helper()
+	values, err := veleroValues(spec, config, amd64Node, map[string]interface{}{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,22 +139,28 @@ func renderVelero(t *testing.T, values map[string]interface{}) map[string]*unstr
 	}
 	objects := map[string]*unstructured.Unstructured{}
 	for file, content := range out {
-		if !strings.HasSuffix(file, ".yaml") {
-			continue
-		}
-		for _, doc := range strings.Split(content, "\n---") {
-			obj := map[string]interface{}{}
-			if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
-				t.Fatalf("%s: %v\n%s", file, err, doc)
-			}
-			if len(obj) == 0 {
-				continue
-			}
-			u := &unstructured.Unstructured{Object: obj}
-			objects[u.GetKind()+"/"+u.GetName()] = u
+		if strings.HasSuffix(file, ".yaml") {
+			addObjects(t, objects, file, content)
 		}
 	}
 	return objects
+}
+
+// addObjects adds the objects of content, YAML documents, to objects by
+// kind/name.
+func addObjects(t *testing.T, objects map[string]*unstructured.Unstructured, file, content string) {
+	t.Helper()
+	for _, doc := range strings.Split(content, "\n---") {
+		obj := map[string]interface{}{}
+		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
+			t.Fatalf("%s: %v\n%s", file, err, doc)
+		}
+		if len(obj) == 0 {
+			continue
+		}
+		u := &unstructured.Unstructured{Object: obj}
+		objects[u.GetKind()+"/"+u.GetName()] = u
+	}
 }
 
 // containerOf is the first container of a rendered Deployment or DaemonSet.
@@ -735,5 +757,286 @@ func TestVeleroHook_SeedsAreTheSeedManagers(t *testing.T) {
 	ns := getObject(t, c, "v1", "Namespace", "", spec.Namespace)
 	if got := managers(ns); !slices.Contains(got, ownedFieldManager) {
 		t.Errorf("namespace managers %v, want %s for its PodSecurity labels", got, ownedFieldManager)
+	}
+}
+
+// archNode is a Node labelled kubernetes.io/arch=arch, unlabelled when
+// arch is "".
+func archNode(name, arch string) *corev1.Node {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if arch != "" {
+		node.Labels = map[string]string{corev1.LabelArchStable: arch}
+	}
+	return node
+}
+
+// Every node counts, Ready or not, schedulable or not. When the hook
+// cannot tell (no node, or no amd64 node and one without the arch label),
+// it fails instead of saying no: a wrong no drops the KubeVirt plugin on a
+// cluster that can run it.
+func TestAMD64NodeIn(t *testing.T) {
+	cordoned := archNode("x1", "amd64")
+	cordoned.Spec.Unschedulable = true
+	cordoned.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "db", Effect: corev1.TaintEffectNoSchedule}}
+	cordoned.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	for _, tc := range []struct {
+		name  string
+		nodes []*corev1.Node
+		want  bool
+		err   string
+	}{
+		{name: "amd64 only", nodes: []*corev1.Node{archNode("x1", "amd64"), archNode("x2", "amd64")}, want: true},
+		{name: "mixed", nodes: []*corev1.Node{archNode("a1", "arm64"), archNode("x1", "amd64")}, want: true},
+		{name: "arm64 only", nodes: []*corev1.Node{archNode("a1", "arm64"), archNode("a2", "arm64")}},
+		{name: "no node", err: "the cluster has no node"},
+		{
+			name:  "unlabelled, no amd64",
+			nodes: []*corev1.Node{archNode("a1", "arm64"), archNode("u2", ""), archNode("u1", "")},
+			err:   "no node is labelled kubernetes.io/arch=amd64, and 2 nodes without that label (u1, u2)",
+		},
+		{name: "unlabelled only", nodes: []*corev1.Node{archNode("u1", "")}, err: "1 node without that label (u1)"},
+		{name: "unlabelled and amd64", nodes: []*corev1.Node{archNode("u1", ""), archNode("x1", "amd64")}, want: true},
+		{name: "the amd64 node cordoned, tainted, NotReady", nodes: []*corev1.Node{archNode("a1", "arm64"), cordoned}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := make([]corev1.Node, 0, len(tc.nodes))
+			for _, n := range tc.nodes {
+				nodes = append(nodes, *n)
+			}
+			got, err := amd64NodeIn(nodes)
+			switch {
+			case tc.err != "":
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Errorf("err = %v, want one with %q", err, tc.err)
+				}
+			case err != nil:
+				t.Errorf("err = %v", err)
+			case got != tc.want:
+				t.Errorf("amd64 node %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// veleroApplied is what an apply of velero renders on a cluster with c's
+// objects: PreInstall, then MergeOverride with override, as the
+// reconciler's componentValues runs them, on the release's values, through
+// the chart. log gets the hook's log.
+func veleroApplied(t *testing.T, c client.Client, log logr.Logger, config k4allv1alpha1.ClusterConfigSpec,
+	override k4allv1alpha1.ComponentOverride) (map[string]*unstructured.Unstructured, error) {
+	t.Helper()
+	values, err := veleroAppliedValues(t, c, log, config, override)
+	if err != nil {
+		return nil, err
+	}
+	return renderVelero(t, helmVeleroValues(t, veleroRelease(t), values)), nil
+}
+
+func veleroAppliedValues(t *testing.T, c client.Client, log logr.Logger, config k4allv1alpha1.ClusterConfigSpec,
+	override k4allv1alpha1.ComponentOverride) (map[string]interface{}, error) {
+	t.Helper()
+	spec := veleroRelease(t)
+	h := NewVeleroHook(c, log)
+	values, err := h.PreInstall(context.Background(), VeleroComponent, spec, config, map[string]interface{}{})
+	if err != nil {
+		return nil, err
+	}
+	return h.MergeOverride(spec, config, nil, values, override)
+}
+
+// nodeSelectorOf is the pod nodeSelector of a rendered Deployment,
+// DaemonSet or Job; nil when it has none.
+func nodeSelectorOf(t *testing.T, obj *unstructured.Unstructured) map[string]string {
+	t.Helper()
+	if obj == nil {
+		t.Fatal("no such object rendered")
+	}
+	selector, _, err := unstructured.NestedStringMap(obj.Object, "spec", "template", "spec", "nodeSelector")
+	if err != nil {
+		t.Fatalf("%s %s: %v", obj.GetKind(), obj.GetName(), err)
+	}
+	return selector
+}
+
+// veleroUpgradeCRDsJob is chart 12.2.5's CRD upgrade Job, a pre-install
+// and pre-upgrade Helm hook: it takes the server's nodeSelector.
+const veleroUpgradeCRDsJob = "Job/velero-upgrade-crds"
+
+// expectScheduling checks where the rendered pods may run: the server and
+// the CRD upgrade Job on server (nil: anywhere), the node agent on every
+// node.
+func expectScheduling(t *testing.T, objects map[string]*unstructured.Unstructured, server map[string]string) {
+	t.Helper()
+	if got := nodeSelectorOf(t, objects["Deployment/"+VeleroServerDeployment]); !reflect.DeepEqual(got, server) {
+		t.Errorf("server nodeSelector %v, want %v", got, server)
+	}
+	if got := nodeSelectorOf(t, objects[veleroUpgradeCRDsJob]); !reflect.DeepEqual(got, server) {
+		t.Errorf("CRD upgrade Job nodeSelector %v, want the server's %v", got, server)
+	}
+	if got := nodeSelectorOf(t, objects["DaemonSet/"+VeleroNodeAgentDaemonSet]); got != nil {
+		t.Errorf("node agent nodeSelector %v, want none: it runs on every node", got)
+	}
+}
+
+var amd64Only = map[string]string{corev1.LabelArchStable: "amd64"}
+
+// kubevirt-velero-plugin v0.9.1 is an amd64 image only. With virt on, the
+// server loads it and runs on amd64 when the cluster has an amd64 node; it
+// goes without, as with virt off, when no node is amd64 (said at info
+// level). The node agent runs everywhere. Without virt the nodes are not
+// read.
+func TestVeleroHook_TheServerFollowsTheNodes(t *testing.T) {
+	withPlugin := []string{"velero-plugin-for-aws", kubevirtVeleroPlugin}
+	withoutPlugin := []string{"velero-plugin-for-aws"}
+	for _, tc := range []struct {
+		name     string
+		virt     bool
+		nodes    []client.Object
+		inits    []string
+		selector map[string]string
+		logged   bool
+	}{
+		{name: "virt off, no node read", inits: withoutPlugin},
+		{name: "virt off, amd64", nodes: []client.Object{archNode("x1", "amd64")}, inits: withoutPlugin},
+		{
+			name: "virt on, amd64 only", virt: true, nodes: []client.Object{archNode("x1", "amd64"), archNode("x2", "amd64")},
+			inits: withPlugin, selector: amd64Only,
+		},
+		{
+			name: "virt on, mixed", virt: true, nodes: []client.Object{archNode("a1", "arm64"), archNode("x1", "amd64")},
+			inits: withPlugin, selector: amd64Only,
+		},
+		{
+			name: "virt on, arm64 only", virt: true, nodes: []client.Object{archNode("a1", "arm64"), archNode("a2", "arm64")},
+			inits: withoutPlugin, logged: true,
+		},
+		{
+			name: "virt on, unlabelled and amd64", virt: true, nodes: []client.Object{archNode("u1", ""), archNode("x1", "amd64")},
+			inits: withPlugin, selector: amd64Only,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, lines := logLines()
+			c := fake.NewClientBuilder().WithObjects(tc.nodes...).Build()
+			objects, err := veleroApplied(t, c, log, veleroOn(tc.virt, k4allv1alpha1.VeleroConfig{}),
+				k4allv1alpha1.ComponentOverride{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := initContainerNames(objects["Deployment/"+VeleroServerDeployment]); !slices.Equal(got, tc.inits) {
+				t.Errorf("server initContainers %v, want %v", got, tc.inits)
+			}
+			expectScheduling(t, objects, tc.selector)
+			logged := slices.ContainsFunc(*lines, func(l string) bool { return strings.Contains(l, "no amd64 node") })
+			if logged != tc.logged {
+				t.Errorf("logged the plugin's drop %v, want %v: %v", logged, tc.logged, *lines)
+			}
+		})
+	}
+}
+
+// With virt on, PreInstall fails when it cannot tell whether an amd64 node
+// is there, before it writes anything: the reconcile tries again. It never
+// takes "cannot tell" for "no amd64 node", which would drop the plugin.
+func TestVeleroHook_PreInstallFailsWhenItCannotTellTheNodes(t *testing.T) {
+	listFails := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+		opts ...client.ListOption) error {
+		if _, ok := list.(*corev1.NodeList); ok {
+			return errors.New("the API server is away")
+		}
+		return c.List(ctx, list, opts...)
+	}}
+	for _, tc := range []struct {
+		name  string
+		nodes []client.Object
+		funcs *interceptor.Funcs
+		err   string
+	}{
+		{name: "no node", err: "the cluster has no node"},
+		{
+			name: "the list fails", nodes: []client.Object{archNode("x1", "amd64")}, funcs: &listFails,
+			err: "list the nodes, to tell whether kubevirt-velero-plugin (amd64 only) can run: the API server is away",
+		},
+		{
+			name: "unlabelled, no amd64", nodes: []client.Object{archNode("a1", "arm64"), archNode("u1", "")},
+			err: "and 1 node without that label (u1): cannot tell whether kubevirt-velero-plugin can run",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := fake.NewClientBuilder().WithObjects(tc.nodes...)
+			if tc.funcs != nil {
+				builder = builder.WithInterceptorFuncs(*tc.funcs)
+			}
+			c := builder.Build()
+			values, err := veleroAppliedValues(t, c, logr.Discard(), veleroOn(true, k4allv1alpha1.VeleroConfig{}),
+				k4allv1alpha1.ComponentOverride{})
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("err = %v, want one with %q (values %v)", err, tc.err, values)
+			}
+			if err := c.Get(context.Background(), client.ObjectKey{Name: veleroNamespace}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
+				t.Errorf("namespace %s: %v, want none made before the nodes are read", veleroNamespace, err)
+			}
+		})
+	}
+}
+
+// A mixed cluster that turns arm64-only: the next apply's values have no
+// amd64 selector and no KubeVirt plugin, and Helm's upgrade, as the engine
+// runs it (installOrUpgrade: the values whole, no ReuseValues), keeps
+// nothing of the earlier ones: the selector is gone from the Deployment
+// and the Job.
+func TestVeleroHook_AnArm64OnlyApplyDropsTheSelector(t *testing.T) {
+	ctx := context.Background()
+	spec := veleroRelease(t)
+	config := veleroOn(true, k4allv1alpha1.VeleroConfig{})
+	cfg := &action.Configuration{
+		Releases: storage.Init(driver.NewMemory()), KubeClient: &kubefake.PrintingKubeClient{Out: io.Discard},
+		Capabilities: chartutil.DefaultCapabilities, Log: func(string, ...interface{}) {},
+	}
+	c := fake.NewClientBuilder().WithObjects(archNode("a1", "arm64"), archNode("x1", "amd64")).Build()
+
+	for i, step := range []struct {
+		inits    []string
+		selector map[string]string
+	}{
+		{[]string{"velero-plugin-for-aws", kubevirtVeleroPlugin}, amd64Only},
+		{[]string{"velero-plugin-for-aws"}, nil},
+	} {
+		if i == 1 {
+			if err := c.Delete(ctx, archNode("x1", "amd64")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		values, err := veleroAppliedValues(t, c, logr.Discard(), config, k4allv1alpha1.ComponentOverride{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		helmValues := helmVeleroValues(t, spec, values)
+		if i == 0 {
+			install := action.NewInstall(cfg)
+			install.ReleaseName, install.Namespace = VeleroComponent, veleroNamespace
+			_, err = install.RunWithContext(ctx, veleroChart(t), helmValues)
+		} else {
+			upgrade := action.NewUpgrade(cfg)
+			upgrade.Namespace, upgrade.MaxHistory = veleroNamespace, 3
+			_, err = upgrade.RunWithContext(ctx, VeleroComponent, veleroChart(t), helmValues)
+		}
+		if err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+
+		rel, err := cfg.Releases.Last(VeleroComponent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects := map[string]*unstructured.Unstructured{}
+		addObjects(t, objects, "manifest", rel.Manifest)
+		for _, hook := range rel.Hooks {
+			addObjects(t, objects, hook.Path, hook.Manifest)
+		}
+		if got := initContainerNames(objects["Deployment/"+VeleroServerDeployment]); !slices.Equal(got, step.inits) {
+			t.Errorf("revision %d: server initContainers %v, want %v", rel.Version, got, step.inits)
+		}
+		expectScheduling(t, objects, step.selector)
 	}
 }

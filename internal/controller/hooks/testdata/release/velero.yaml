@@ -1,11 +1,13 @@
 # The velero and cellar components as the k4all release carries them
 # (fcos-k8s ai/velero/spec.md §3.3, D6): chart vmware-tanzu/velero 12.2.5
 # with the v1.19.0 image until chart 13.0.0, the S3 plugin always and the
-# KubeVirt plugin (the hook drops it without virt), no location, schedule
-# or credentials in the values (Cellar makes them), CSI snapshots on,
-# metrics without a ServiceMonitor, modest resources. The values the
-# ClusterConfig decides (node agent, defaults, ConfigMap flags) are the
-# velero hook's. Cellar's roles come from its GitHub Release.
+# KubeVirt plugin (amd64 only: the hook drops it without virt or without an
+# amd64 node, and pins the server to amd64 where it keeps it), no
+# location, schedule or credentials in the values (Cellar makes them), CSI
+# snapshots on, metrics without a ServiceMonitor, modest resources. The
+# values the ClusterConfig and the nodes decide (node agent, defaults,
+# ConfigMap flags, the KubeVirt plugin) are the velero hook's. Cellar's
+# roles come from its GitHub Release.
 apiVersion: k4all.magesgate.com/v1alpha1
 kind: ReleaseManifest
 metadata:
