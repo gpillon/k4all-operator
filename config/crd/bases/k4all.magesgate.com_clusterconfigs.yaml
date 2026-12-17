@@ -119,6 +119,18 @@ spec:
                       enabled:
                         type: boolean
                     type: object
+                  cloister:
+                    description: |-
+                      Hosted Kubernetes clusters, with the Cloister console. Optional:
+                      absent or not enabled, k4all installs no Cloister.
+                    properties:
+                      enabled:
+                        description: |-
+                          Install Cloister, its engine and its console. Turning it off does not
+                          remove Cloister while a hosted cluster exists. Its CRDs stay, with the
+                          objects of its admins: settings, node providers, physical machines.
+                        type: boolean
+                    type: object
                   nfs:
                     description: |-
                       StorageClasses on external NFS servers, with csi-driver-nfs.

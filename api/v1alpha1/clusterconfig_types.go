@@ -319,6 +319,10 @@ type FeaturesConfig struct {
 	// enabled, k4all installs no Velero.
 	// +optional
 	Velero *VeleroConfig `json:"velero,omitempty"` // a pointer, as rook: a Go client must not add velero: {}
+	// Hosted Kubernetes clusters, with the Cloister console. Optional:
+	// absent or not enabled, k4all installs no Cloister.
+	// +optional
+	Cloister *CloisterConfig `json:"cloister,omitempty"` // a pointer, as rook: a Go client must not add cloister: {}
 }
 
 type VirtConfig struct {
@@ -585,6 +589,18 @@ type RookDevice struct {
 	// A device path: /dev/<vg>/<lv>, /dev/disk/by-id/<id> or /dev/<name>.
 	// +kubebuilder:validation:Pattern=`^/dev/[A-Za-z0-9._/:+-]+$`
 	Name string `json:"name"`
+}
+
+// CloisterConfig installs Cloister, which runs Kubernetes clusters inside
+// this one, with its engine (Cluster API and Kamaji) and its console
+// (feature gate cloister). Not the CloisterConfig of cloister.magesgate.com,
+// Cloister's own settings, which are Cloister's.
+type CloisterConfig struct {
+	// Install Cloister, its engine and its console. Turning it off does not
+	// remove Cloister while a hosted cluster exists. Its CRDs stay, with the
+	// objects of its admins: settings, node providers, physical machines.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 type ArgoCDConfig struct {

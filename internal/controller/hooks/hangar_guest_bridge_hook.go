@@ -92,7 +92,7 @@ func (h *HangarGuestBridgeHook) Remove(ctx context.Context, spec k4allv1alpha1.C
 	if err != nil {
 		return fmt.Errorf("read the guest bridge's manifest: %w", err)
 	}
-	if err := h.deleteAPIServices(ctx, objects); err != nil {
+	if err := deleteAPIServices(ctx, h.client, objects, "the guest bridge"); err != nil {
 		return err
 	}
 	var namespaces, bridgeNamespaces []string
@@ -137,15 +137,16 @@ func (h *HangarGuestBridgeHook) Remove(ctx context.Context, spec k4allv1alpha1.C
 	return nil
 }
 
-// deleteAPIServices deletes the APIServices of objects and fails while one
-// is still there: discovery must never point at a Service that is going away.
-func (h *HangarGuestBridgeHook) deleteAPIServices(ctx context.Context, objects []unstructured.Unstructured) error {
+// deleteAPIServices deletes the APIServices of objects, the manifest of what
+// is removed, and fails while one is still there: discovery must never point
+// at a Service that is going away.
+func deleteAPIServices(ctx context.Context, c client.Client, objects []unstructured.Unstructured, removed string) error {
 	for i := range objects {
 		obj := &objects[i]
 		if obj.GroupVersionKind().GroupKind() != apiServiceGVK.GroupKind() {
 			continue
 		}
-		err := h.client.Delete(ctx, obj)
+		err := c.Delete(ctx, obj)
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			continue
 		}
@@ -154,13 +155,13 @@ func (h *HangarGuestBridgeHook) deleteAPIServices(ctx context.Context, objects [
 		}
 		live := &unstructured.Unstructured{}
 		live.SetGroupVersionKind(obj.GroupVersionKind())
-		switch err := h.client.Get(ctx, client.ObjectKeyFromObject(obj), live); {
+		switch err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); {
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return fmt.Errorf("read APIService %s: %w", obj.GetName(), err)
 		default:
-			return fmt.Errorf("APIService %s is still being deleted (finalizers %v): the guest bridge's other objects go once it is gone",
-				obj.GetName(), live.GetFinalizers())
+			return fmt.Errorf("APIService %s is still being deleted (finalizers %v): %s's other objects go once it is gone",
+				obj.GetName(), live.GetFinalizers(), removed)
 		}
 	}
 	return nil

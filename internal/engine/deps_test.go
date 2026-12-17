@@ -258,6 +258,49 @@ func TestFeatureEnabled_VeleroFollowsTheClusterConfig(t *testing.T) {
 	}
 }
 
+// Cloister is on only with features.cloister.enabled: a cluster without the
+// cloister field, or with it off, runs neither Cloister nor its engine. It
+// brings nothing else: the snapshot controller follows its own gate.
+func TestFeatureEnabled_CloisterFollowsTheClusterConfig(t *testing.T) {
+	everythingElse := k4allv1alpha1.FeaturesConfig{
+		Virt:   k4allv1alpha1.VirtConfig{Enabled: true},
+		Velero: &k4allv1alpha1.VeleroConfig{Enabled: true},
+	}
+	components := map[string]k4allv1alpha1.ComponentSpec{
+		"cloister-engine": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.1.0", FeatureGate: FeatureCloister,
+			DependsOn: []string{"cert-manager"}},
+		"cloister": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.1.0", FeatureGate: FeatureCloister,
+			DependsOn: []string{"cloister-engine"}},
+	}
+	for _, tc := range []struct {
+		name     string
+		cloister *k4allv1alpha1.CloisterConfig
+		want     bool
+	}{
+		{"no cloister field", nil, false},
+		{"cloister: {}", &k4allv1alpha1.CloisterConfig{}, false},
+		{"enabled true", &k4allv1alpha1.CloisterConfig{Enabled: true}, true},
+	} {
+		features := everythingElse
+		features.Cloister = tc.cloister
+		config := k4allv1alpha1.ClusterConfigSpec{Features: features}
+		if got := FeatureEnabled(FeatureCloister, config); got != tc.want {
+			t.Errorf("%s: cloister on %v, want %v", tc.name, got, tc.want)
+		}
+		active := FilterActiveComponents(components, config)
+		for name := range components {
+			if _, got := active[name]; got != tc.want {
+				t.Errorf("%s: %s active %v, want %v", tc.name, name, got, tc.want)
+			}
+		}
+	}
+	alone := k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{
+		Cloister: &k4allv1alpha1.CloisterConfig{Enabled: true}}}
+	if FeatureEnabled(FeatureSnapshots, alone) {
+		t.Error("cloister alone turns the snapshot controller on")
+	}
+}
+
 // The CSI snapshot controller serves the four features (D13, D18): KubeVirt
 // and Hangar snapshot VM disks, ceph-rbd and nfs have a VolumeSnapshotClass,
 // csi-driver-nfs's csi-snapshotter needs the API, and Velero backs volumes

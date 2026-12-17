@@ -34,10 +34,11 @@ func pluginEntries(name, image string) (initContainer, volume, mount map[string]
 }
 
 const (
-	k4allPluginImage  = "ghcr.io/gpillon/k4all-headlamp-plugin:0.2.0"
-	hangarPluginImage = "ghcr.io/kalik1/hangar-headlamp-plugin:0.1.0"
-	cairnPluginImage  = "ghcr.io/kalik1/cairn-headlamp-plugin:0.1.0"
-	cellarPluginImage = "ghcr.io/kalik1/cellar-headlamp-plugin:0.1.0"
+	k4allPluginImage    = "ghcr.io/gpillon/k4all-headlamp-plugin:0.2.0"
+	hangarPluginImage   = "ghcr.io/kalik1/hangar-headlamp-plugin:0.1.0"
+	cairnPluginImage    = "ghcr.io/kalik1/cairn-headlamp-plugin:0.1.0"
+	cellarPluginImage   = "ghcr.io/kalik1/cellar-headlamp-plugin:0.1.0"
+	cloisterPluginImage = "ghcr.io/kalik1/cloister-headlamp-plugin:0.1.0"
 )
 
 // pluginValues are Helm values with the plugins, given as name=image pairs.
@@ -192,6 +193,29 @@ func TestHeadlampPlugins_CellarWithVelero(t *testing.T) {
 	veleroOff.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: false}
 	expectPlugins(t, helmValues(t, r, release, veleroOff, "velero"), "k4all-plugin", "hangar-plugin", "cellar-plugin")
 	expectPlugins(t, helmValues(t, r, release, veleroOff), "k4all-plugin", "hangar-plugin")
+	expectPlugins(t, helmValues(t, r, release, k4allv1alpha1.ClusterConfigSpec{}), "k4all-plugin")
+}
+
+// Cloister's console: Headlamp loads it with features.cloister enabled,
+// keeps it while the uninstall is held (a hosted cluster exists: it is
+// deleted there), and drops it once Cloister is off and gone.
+func TestHeadlampPlugins_CloisterWithItsFeature(t *testing.T) {
+	r := newValuesReconciler()
+	release := k4allv1alpha1.ComponentSpec{
+		Type: k4allv1alpha1.ComponentTypeHelm, Version: "0.46.0", Namespace: "headlamp",
+		Values: rawValues(t, pluginValues(t,
+			"k4all-plugin", k4allPluginImage,
+			"cellar-plugin", cellarPluginImage,
+			"cloister-plugin", cloisterPluginImage)),
+	}
+	on := k4allv1alpha1.ClusterConfigSpec{}
+	on.Features.Cloister = &k4allv1alpha1.CloisterConfig{Enabled: true}
+	expectPlugins(t, helmValues(t, r, release, on), "k4all-plugin", "cloister-plugin")
+
+	off := k4allv1alpha1.ClusterConfigSpec{}
+	off.Features.Cloister = &k4allv1alpha1.CloisterConfig{Enabled: false}
+	expectPlugins(t, helmValues(t, r, release, off, "cloister"), "k4all-plugin", "cloister-plugin")
+	expectPlugins(t, helmValues(t, r, release, off), "k4all-plugin")
 	expectPlugins(t, helmValues(t, r, release, k4allv1alpha1.ClusterConfigSpec{}), "k4all-plugin")
 }
 

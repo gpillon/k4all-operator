@@ -131,6 +131,10 @@ const (
 	// features.velero.enabled. An operator before the one that knows it
 	// installs nothing.
 	FeatureVelero = "velero"
+	// FeatureCloister is Cloister, its engine (Cluster API and Kamaji) and
+	// its console: features.cloister.enabled. An operator before the one
+	// that knows it installs nothing.
+	FeatureCloister = "cloister"
 	// FeatureSnapshots is on with virt, rook, nfs or velero: the CSI
 	// snapshot controller serves them all (KubeVirt and Hangar snapshot VM
 	// disks, ceph-rbd and nfs have a VolumeSnapshotClass, csi-driver-nfs's
@@ -159,6 +163,8 @@ func FeatureEnabled(gate string, config k4allv1alpha1.ClusterConfigSpec) bool {
 		return nfsEnabled(config)
 	case FeatureVelero:
 		return veleroEnabled(config)
+	case FeatureCloister:
+		return cloisterEnabled(config)
 	case FeatureSnapshots:
 		return config.Features.Virt.Enabled || rookEnabled(config) || nfsEnabled(config) || veleroEnabled(config)
 	case FeatureVirtMetadata:
@@ -196,6 +202,12 @@ func nfsEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 // A cluster without the field runs none.
 func veleroEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 	return config.Features.Velero != nil && config.Features.Velero.Enabled
+}
+
+// cloisterEnabled says whether k4all runs Cloister:
+// features.cloister.enabled. A cluster without the field runs none.
+func cloisterEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
+	return config.Features.Cloister != nil && config.Features.Cloister.Enabled
 }
 
 // The components of Hangar's two bundles in hangar-system: its privileged
