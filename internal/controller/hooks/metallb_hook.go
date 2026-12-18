@@ -74,7 +74,7 @@ func (h *MetalLBHook) deletePool(ctx context.Context) error {
 		obj := &unstructured.Unstructured{}
 		obj.SetAPIVersion("metallb.io/v1beta1")
 		obj.SetKind(kind)
-		obj.SetNamespace("metallb-system")
+		obj.SetNamespace(metalLBNamespace)
 		obj.SetName("k4all-ingress-pool")
 		if kind == "L2Advertisement" {
 			obj.SetName("k4all-l2adv")
@@ -131,7 +131,7 @@ func (h *MetalLBHook) ensureIPAddressPool(ctx context.Context, ips []string) err
 			"kind":       "IPAddressPool",
 			"metadata": map[string]interface{}{
 				"name":      "k4all-ingress-pool",
-				"namespace": "metallb-system",
+				"namespace": metalLBNamespace,
 			},
 			"spec": map[string]interface{}{
 				"addresses":  addresses,
@@ -150,7 +150,7 @@ func (h *MetalLBHook) ensureL2Advertisement(ctx context.Context) error {
 			"kind":       "L2Advertisement",
 			"metadata": map[string]interface{}{
 				"name":      "k4all-l2adv",
-				"namespace": "metallb-system",
+				"namespace": metalLBNamespace,
 			},
 			"spec": map[string]interface{}{
 				"ipAddressPools": []interface{}{

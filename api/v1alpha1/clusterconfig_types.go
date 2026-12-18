@@ -262,6 +262,23 @@ type NetworkingConfig struct {
 	// Firewalld settings
 	// +optional
 	Firewalld FirewalldConfig `json:"firewalld,omitempty"`
+	// How LoadBalancer addresses are announced on the local network.
+	// +optional
+	LoadBalancer *LoadBalancerConfig `json:"loadBalancer,omitempty"` // a pointer: a Go client must not add loadBalancer: {}
+}
+
+// LoadBalancerConfig holds how MetalLB announces LoadBalancer addresses.
+type LoadBalancerConfig struct {
+	// Let MetalLB announce from control-plane nodes. kubeadm labels them
+	// node.kubernetes.io/exclude-from-external-load-balancers, and MetalLB
+	// announces nothing from a node with that label: on a cluster of control
+	// planes only, no LoadBalancer address (a dedicated ingress IP included)
+	// answers from the network. Left out, k4all decides from the nodes: on
+	// when no node outside the control plane can run pods, off when one can.
+	// The node label is not changed. MetalLB only: Cilium's L2 announcements
+	// are not concerned.
+	// +optional
+	AnnounceFromControlPlane *bool `json:"announceFromControlPlane,omitempty"`
 }
 
 type CNIConfig struct {
