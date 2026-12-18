@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -82,13 +84,15 @@ func uploadTransportRef(ns string) string {
 //     annotation that names it: how Traefik reaches the proxy, whichever
 //     Ingress routes to it, so they come first;
 //   - the Ingress cdi-uploadproxy, unless the admin chose another way
-//     (uploadRouteTakenBy): then the hook removes its own.
+//     (uploadRouteTakenBy): then the hook removes its own. It takes over
+//     the one k4all 1.x wrote (legacyUploadIngress).
 //
 // It does nothing while the cluster has no Traefik IngressClass (a new
-// cluster before Traefik, one restored from 1.x) or no ingress IP, and waits
-// (Waiting) while CDI has not created the Service yet or Traefik's
-// ServersTransport kind is not served. It never changes an Ingress, a
-// ServersTransport or an annotation it did not write.
+// cluster before Traefik, one restored from 1.x whose ingress-nginx still
+// serves) or no ingress IP, and waits (Waiting) while CDI has not created the
+// Service yet or Traefik's ServersTransport kind is not served. It never
+// changes an Ingress, a ServersTransport or an annotation it did not write,
+// but 1.x's Ingress.
 func (h *CDIHook) syncUploadRoute(ctx context.Context, ns string, config k4allv1alpha1.ClusterConfigSpec) error {
 	endpoint, err := readIngressEndpoint(ctx, h.client, config)
 	if ingressIPUnknown(err) {
@@ -192,11 +196,37 @@ func ownUploadIngress(ing *networkingv1.Ingress) bool {
 	return ing.Name == cdiUploadProxy && ing.Labels[managedByLabel] == managedByOperator
 }
 
+// legacyUploadIngress tells whether ing is, unchanged in what matters, the
+// Ingress k4all 1.x applied for the upload proxy (cdi-ingress-routes.yaml,
+// its hosts set by setup-feature-virt.sh), kept by clusters restored from
+// 1.x: named cdi-uploadproxy, not the operator's, of class nginx with
+// ssl-passthrough, and routing only to the proxy's Service. k4all wrote it,
+// so on Traefik the operator takes it over, as the kubevirt-manager hook
+// removes the Ingress 1.x wrote for it (#53): passed through, it hands the
+// browser CDI's own certificate, renewed every day, on the host of 1.x's
+// ingress IP. One the admin changed is the admin's.
+func legacyUploadIngress(ing *networkingv1.Ingress) bool {
+	return ing.Name == cdiUploadProxy && ing.Labels[managedByLabel] != managedByOperator &&
+		ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName == nginxClass &&
+		sslPassthrough(ing) && uploadProxyHost(ing) != "" && otherIngressBackend(ing, cdiUploadProxy) == ""
+}
+
+// sslPassthrough tells whether ing asks NGINX to pass TLS through.
+func sslPassthrough(ing *networkingv1.Ingress) bool {
+	on, err := strconv.ParseBool(ing.Annotations[nginxAnnotationPrefix+"ssl-passthrough"])
+	return err == nil && on
+}
+
+// writesUploadIngress tells whether the operator writes ing: its own, or
+// 1.x's, which it takes over.
+func writesUploadIngress(ing *networkingv1.Ingress) bool {
+	return ownUploadIngress(ing) || legacyUploadIngress(ing)
+}
+
 // uploadRouteTakenBy says why the operator must not publish the upload
 // proxy, "" when it may: the CDIConfig names the proxy's address
-// (uploadProxyURLOverride), or another Ingress in ns already gives CDI one,
-// such as the one k4all 1.x applied (cdi-ingress-routes.yaml, kept on
-// clusters restored from 1.x).
+// (uploadProxyURLOverride), or another Ingress in ns, the admin's, already
+// gives CDI one.
 func (h *CDIHook) uploadRouteTakenBy(ctx context.Context, ns string) (string, error) {
 	cfg, found, err := getOperatorCR(ctx, h.client, cdiConfigGVK.GroupVersion().String(), cdiConfigGVK.Kind, cdiConfigKey)
 	if err != nil {
@@ -213,7 +243,7 @@ func (h *CDIHook) uploadRouteTakenBy(ctx context.Context, ns string) (string, er
 	}
 	for i := range list.Items {
 		ing := &list.Items[i]
-		if ownUploadIngress(ing) || ing.DeletionTimestamp != nil {
+		if writesUploadIngress(ing) || ing.DeletionTimestamp != nil {
 			continue
 		}
 		if host := uploadProxyHost(ing); host != "" {
@@ -251,7 +281,9 @@ func uploadProxyHost(ing *networkingv1.Ingress) string {
 // proxy's Service, of class className, on Traefik's HTTPS entry point only.
 // The operator owns its rules and its class; labels, annotations and TLS
 // entries others add (cert-manager's, for a certificate of the admin's) are
-// kept. An Ingress of that name the operator did not write is left alone.
+// kept. 1.x's Ingress is taken over: labelled as the operator's, its NGINX
+// annotations and its rules dropped. Another Ingress of that name is left
+// alone.
 func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className string) error {
 	pathType := networkingv1.PathTypePrefix
 	rules := []networkingv1.IngressRule{{
@@ -290,10 +322,25 @@ func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className s
 	if err != nil {
 		return fmt.Errorf("get Ingress %s/%s: %w", ns, cdiUploadProxy, err)
 	}
-	if !ownUploadIngress(ing) {
+	if !writesUploadIngress(ing) {
 		return nil
 	}
-	changed := ing.Spec.IngressClassName == nil || *ing.Spec.IngressClassName != className ||
+	changed := false
+	if legacyUploadIngress(ing) {
+		h.log.Info("taking over the Ingress k4all 1.x wrote for CDI's upload proxy", "ingress", ns+"/"+cdiUploadProxy,
+			"hosts", ingressHosts(ing))
+		if ing.Labels == nil {
+			ing.Labels = map[string]string{}
+		}
+		ing.Labels[managedByLabel] = managedByOperator
+		for key := range ing.Annotations {
+			if strings.HasPrefix(key, nginxAnnotationPrefix) {
+				delete(ing.Annotations, key)
+			}
+		}
+		changed = true
+	}
+	changed = changed || ing.Spec.IngressClassName == nil || *ing.Spec.IngressClassName != className ||
 		ing.Spec.DefaultBackend != nil || !equality.Semantic.DeepEqual(ing.Spec.Rules, rules)
 	for k, v := range annotations {
 		changed = changed || ing.Annotations[k] != v
@@ -312,9 +359,9 @@ func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className s
 	return h.client.Update(ctx, ing)
 }
 
-// removeUploadIngress deletes the Ingress the operator wrote for the upload
-// proxy, because of why: the admin's choice (uploadRouteTakenBy), or CDI
-// uninstalled.
+// removeUploadIngress deletes the Ingress the operator writes for the upload
+// proxy (writesUploadIngress), because of why: the admin's choice
+// (uploadRouteTakenBy), or CDI uninstalled.
 func (h *CDIHook) removeUploadIngress(ctx context.Context, ns, why string) error {
 	ing := &networkingv1.Ingress{}
 	err := h.client.Get(ctx, types.NamespacedName{Namespace: ns, Name: cdiUploadProxy}, ing)
@@ -324,7 +371,7 @@ func (h *CDIHook) removeUploadIngress(ctx context.Context, ns, why string) error
 	if err != nil {
 		return fmt.Errorf("get Ingress %s/%s: %w", ns, cdiUploadProxy, err)
 	}
-	if !ownUploadIngress(ing) {
+	if !writesUploadIngress(ing) {
 		return nil
 	}
 	h.log.Info("removing k4all's Ingress of CDI's upload proxy", "ingress", ns+"/"+cdiUploadProxy, "why", why)
@@ -358,4 +405,13 @@ func (h *CDIHook) removeUploadRoute(ctx context.Context, ns string) error {
 		return fmt.Errorf("delete ServersTransport %s/%s: %w", ns, cdiUploadProxy, err)
 	}
 	return nil
+}
+
+// ingressHosts are the hosts of ing's rules.
+func ingressHosts(ing *networkingv1.Ingress) []string {
+	hosts := make([]string, 0, len(ing.Spec.Rules))
+	for _, rule := range ing.Spec.Rules {
+		hosts = append(hosts, rule.Host)
+	}
+	return hosts
 }

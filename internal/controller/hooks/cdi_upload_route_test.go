@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,18 +293,60 @@ func TestCDISync_StepsBackForUploadProxyURLOverride(t *testing.T) {
 }
 
 // A cluster restored from k4all 1.x keeps the Ingress 1.x applied, under the
-// same name: the operator never changes it, and publishes nothing besides.
-func TestCDISync_LeavesTheIngressOf1x(t *testing.T) {
-	legacy := legacyUploadIngress()
-	c := uploadCluster(t, legacy)
+// same name: passed through, it hands the browser CDI's own certificate, on
+// 1.x's host. k4all wrote it: on Traefik the operator takes it over.
+func TestCDISync_TakesOverTheIngressOf1x(t *testing.T) {
+	c := uploadCluster(t, legacyUploadIngress())
 	before, _ := getUploadIngress(t, c)
 
 	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
 
+	expectPublished(t, c, uploadHost)
 	after, _ := getUploadIngress(t, c)
+	if after.UID != before.UID {
+		t.Error("the 1.x Ingress was made again, not taken over")
+	}
+	for key := range after.Annotations {
+		if strings.HasPrefix(key, "nginx.ingress.kubernetes.io/") {
+			t.Errorf("NGINX annotation %s kept", key)
+		}
+	}
+}
+
+// A 1.x Ingress the admin changed (here: no passthrough any more) is
+// theirs: left as it is, and it gives CDI its address.
+func TestCDISync_LeavesA1xIngressTheAdminChanged(t *testing.T) {
+	changed := legacyUploadIngress()
+	delete(changed.Annotations, "nginx.ingress.kubernetes.io/ssl-passthrough")
+	c := uploadCluster(t, changed)
+	before, _ := getUploadIngress(t, c)
+
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+
+	expectIngressUnchanged(t, c, before)
+}
+
+// Before Traefik's IngressClass, ingress-nginx still serves the 1.x
+// Ingress: it stays.
+func TestCDISync_KeepsTheIngressOf1xBeforeTraefik(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(uploadScheme()).
+		WithObjects(uploadProxyService(), cdiConfig(""), legacyUploadIngress()).Build()
+	before, _ := getUploadIngress(t, c)
+
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+
+	expectIngressUnchanged(t, c, before)
+}
+
+func expectIngressUnchanged(t *testing.T, c client.Client, before *networkingv1.Ingress) {
+	t.Helper()
+	after, ok := getUploadIngress(t, c)
+	if !ok {
+		t.Fatal("the Ingress was deleted")
+	}
 	if after.ResourceVersion != before.ResourceVersion || !reflect.DeepEqual(after.Spec, before.Spec) ||
 		!reflect.DeepEqual(after.Annotations, before.Annotations) || !reflect.DeepEqual(after.Labels, before.Labels) {
-		t.Errorf("the 1.x Ingress changed:\nbefore %+v\nafter  %+v", before, after)
+		t.Errorf("the Ingress changed:\nbefore %+v\nafter  %+v", before, after)
 	}
 }
 
@@ -487,15 +530,25 @@ func TestCDICleanup_RemovesOnlyTheOperatorsRoute(t *testing.T) {
 	}
 }
 
-func TestCDICleanup_KeepsTheIngressOf1x(t *testing.T) {
+// The 1.x Ingress is k4all's, and goes with CDI; one the admin changed stays.
+func TestCDICleanup_RemovesTheIngressOf1xNotTheAdminsChange(t *testing.T) {
 	c := uploadCluster(t, legacyUploadIngress())
 	hook := hooks.NewRegistry(c, logr.Discard()).Get("cdi")
-
 	if err := hook.Cleanup(context.Background(), "cdi", traefikOn(uploadIngressIP)); err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := getUploadIngress(t, c); ok {
+		t.Error("the 1.x Ingress is still there")
+	}
 
+	changed := legacyUploadIngress()
+	changed.Spec.Rules[1].HTTP.Paths[0].Backend.Service.Name = "other"
+	c = uploadCluster(t, changed)
+	hook = hooks.NewRegistry(c, logr.Discard()).Get("cdi")
+	if err := hook.Cleanup(context.Background(), "cdi", traefikOn(uploadIngressIP)); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := getUploadIngress(t, c); !ok {
-		t.Error("the 1.x Ingress was deleted")
+		t.Error("the admin's changed 1.x Ingress was deleted")
 	}
 }
