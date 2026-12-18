@@ -138,7 +138,7 @@ func TestCDIHook_ACRWithoutAnObservedVersionCannotTell(t *testing.T) {
 	cdi.SetAPIVersion("cdi.kubevirt.io/v1beta1")
 	cdi.SetKind("CDI")
 	cdi.SetName("cdi")
-	h := NewCDIHook(fake.NewClientBuilder().WithObjects(cdi).Build())
+	h := NewCDIHook(fake.NewClientBuilder().WithObjects(cdi).Build(), logr.Discard())
 
 	_, _, err := h.RunningVersion(context.Background())
 

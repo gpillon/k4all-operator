@@ -419,7 +419,7 @@ func releaseValues(spec k4allv1alpha1.ComponentSpec) (map[string]interface{}, er
 		return values, nil
 	}
 	if err := json.Unmarshal(spec.Values.Raw, &values); err != nil {
-		return nil, fmt.Errorf("velero values: %w", err)
+		return nil, fmt.Errorf("release values: %w", err)
 	}
 	return values, nil
 }
