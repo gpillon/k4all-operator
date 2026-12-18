@@ -204,7 +204,7 @@ func ownUploadIngress(ing *networkingv1.Ingress) bool {
 // so on Traefik the operator takes it over, as the kubevirt-manager hook
 // removes the Ingress 1.x wrote for it (#53): passed through, it hands the
 // browser CDI's own certificate, renewed every day, on the host of 1.x's
-// ingress IP. One the admin changed is the admin's.
+// ingress IP. One the admin changed, its class included, is the admin's.
 func legacyUploadIngress(ing *networkingv1.Ingress) bool {
 	return ing.Name == cdiUploadProxy && ing.Labels[managedByLabel] != managedByOperator &&
 		ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName == nginxClass &&
@@ -218,7 +218,7 @@ func sslPassthrough(ing *networkingv1.Ingress) bool {
 }
 
 // writesUploadIngress tells whether the operator writes ing: its own, or
-// 1.x's, which it takes over.
+// 1.x's, which it takes over. It deletes only its own (removeUploadIngress).
 func writesUploadIngress(ing *networkingv1.Ingress) bool {
 	return ownUploadIngress(ing) || legacyUploadIngress(ing)
 }
@@ -279,14 +279,16 @@ func uploadProxyHost(ing *networkingv1.Ingress) string {
 
 // ensureUploadIngress writes the Ingress cdi-uploadproxy in ns: host to the
 // proxy's Service, of class className, on Traefik's HTTPS entry point only.
-// The operator owns its rules and its class; labels, annotations and TLS
-// entries others add (cert-manager's, for a certificate of the admin's) are
-// kept. 1.x's Ingress is taken over: labelled as the operator's, its NGINX
-// annotations and its rules dropped. Another Ingress of that name is left
-// alone.
+// The operator owns its class and its first rule, the one CDI takes the
+// proxy's address from; rules after it on other hosts, labels, annotations
+// and TLS entries others add (cert-manager's, for a certificate of the
+// admin's) are kept. 1.x's Ingress is taken over: labelled as the
+// operator's, its NGINX annotations and its rules on <ip>.nip.io hosts
+// dropped, its other rules (the node's FQDN) kept after the operator's.
+// Another Ingress of that name is left alone.
 func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className string) error {
 	pathType := networkingv1.PathTypePrefix
-	rules := []networkingv1.IngressRule{{
+	own := []networkingv1.IngressRule{{
 		Host: host,
 		IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
 			Paths: []networkingv1.HTTPIngressPath{{
@@ -314,7 +316,7 @@ func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className s
 				Labels:      map[string]string{managedByLabel: managedByOperator},
 				Annotations: annotations,
 			},
-			Spec: networkingv1.IngressSpec{IngressClassName: &className, Rules: rules},
+			Spec: networkingv1.IngressSpec{IngressClassName: &className, Rules: own},
 		}
 		h.log.Info("publishing CDI's upload proxy", "ingress", ns+"/"+cdiUploadProxy, "host", host, "class", className)
 		return h.client.Create(ctx, ing)
@@ -326,6 +328,7 @@ func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className s
 		return nil
 	}
 	changed := false
+	var others []networkingv1.IngressRule
 	if legacyUploadIngress(ing) {
 		h.log.Info("taking over the Ingress k4all 1.x wrote for CDI's upload proxy", "ingress", ns+"/"+cdiUploadProxy,
 			"hosts", ingressHosts(ing))
@@ -334,11 +337,24 @@ func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className s
 		}
 		ing.Labels[managedByLabel] = managedByOperator
 		for key := range ing.Annotations {
-			if strings.HasPrefix(key, nginxAnnotationPrefix) {
+			if strings.HasPrefix(key, nginxAnnotationPrefix) || key == lastAppliedAnnotation {
 				delete(ing.Annotations, key)
 			}
 		}
+		for _, rule := range ing.Spec.Rules {
+			if !strings.HasSuffix(rule.Host, nipSuffix) {
+				others = append(others, rule)
+			}
+		}
 		changed = true
+	} else if len(ing.Spec.Rules) > 1 {
+		others = ing.Spec.Rules[1:]
+	}
+	rules := own
+	for _, rule := range others {
+		if rule.Host != host {
+			rules = append(rules, rule)
+		}
 	}
 	changed = changed || ing.Spec.IngressClassName == nil || *ing.Spec.IngressClassName != className ||
 		ing.Spec.DefaultBackend != nil || !equality.Semantic.DeepEqual(ing.Spec.Rules, rules)
@@ -359,9 +375,10 @@ func (h *CDIHook) ensureUploadIngress(ctx context.Context, ns, host, className s
 	return h.client.Update(ctx, ing)
 }
 
-// removeUploadIngress deletes the Ingress the operator writes for the upload
-// proxy (writesUploadIngress), because of why: the admin's choice
-// (uploadRouteTakenBy), or CDI uninstalled.
+// removeUploadIngress deletes the Ingress the operator wrote for the upload
+// proxy, because of why: the admin's choice (uploadRouteTakenBy), or CDI
+// uninstalled. Only its own: 1.x's, not taken over yet, may be the route the
+// admin's uploadProxyURLOverride names, and goes with CDI's namespace.
 func (h *CDIHook) removeUploadIngress(ctx context.Context, ns, why string) error {
 	ing := &networkingv1.Ingress{}
 	err := h.client.Get(ctx, types.NamespacedName{Namespace: ns, Name: cdiUploadProxy}, ing)
@@ -371,7 +388,7 @@ func (h *CDIHook) removeUploadIngress(ctx context.Context, ns, why string) error
 	if err != nil {
 		return fmt.Errorf("get Ingress %s/%s: %w", ns, cdiUploadProxy, err)
 	}
-	if !writesUploadIngress(ing) {
+	if !ownUploadIngress(ing) {
 		return nil
 	}
 	h.log.Info("removing k4all's Ingress of CDI's upload proxy", "ingress", ns+"/"+cdiUploadProxy, "why", why)
@@ -406,6 +423,14 @@ func (h *CDIHook) removeUploadRoute(ctx context.Context, ns string) error {
 	}
 	return nil
 }
+
+// lastAppliedAnnotation is where kubectl apply keeps what it applied: on
+// 1.x's Ingress, 1.x's manifest, which the operator's version no longer is.
+const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
+// nipSuffix ends the hosts of an ingress domain (nipDomain), today's or an
+// older ingress IP's.
+const nipSuffix = ".nip.io"
 
 // ingressHosts are the hosts of ing's rules.
 func ingressHosts(ing *networkingv1.Ingress) []string {

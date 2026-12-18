@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,8 @@ const (
 	uploadHost          = "cdi-uploadproxy." + uploadIngressIP + ".nip.io"
 	uploadTransportRef  = "cdi-cdi-uploadproxy@kubernetescrd"
 	transportAnnotation = "traefik.ingress.kubernetes.io/service.serverstransport"
+	// adminUploadIngress names an Ingress of the admin's to the proxy.
+	adminUploadIngress = "upload"
 )
 
 var (
@@ -89,14 +92,28 @@ func legacyUploadIngress() *networkingv1.Ingress {
 	}
 	return &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "cdi", Name: "cdi-uploadproxy", Annotations: map[string]string{
-			"nginx.ingress.kubernetes.io/backend-protocol": "HTTPS",
-			"nginx.ingress.kubernetes.io/ssl-passthrough":  "true",
-			"nginx.ingress.kubernetes.io/proxy-body-size":  "0",
+			"nginx.ingress.kubernetes.io/backend-protocol":     "HTTPS",
+			"nginx.ingress.kubernetes.io/ssl-passthrough":      "true",
+			"nginx.ingress.kubernetes.io/proxy-body-size":      "0",
+			"kubectl.kubernetes.io/last-applied-configuration": `{"kind":"Ingress"}`,
 		}},
 		Spec: networkingv1.IngressSpec{IngressClassName: &class, Rules: []networkingv1.IngressRule{
 			rule("cdi-uploadproxy.192.168.6.10.nip.io"), rule("cdi-uploadproxy.k4all.example.com"),
 		}},
 	}
+}
+
+// movedUploadIngress is 1.x's Ingress moved to class traefik by hand, as on
+// a restored cluster moved off ingress-nginx before k4all had Traefik
+// (#53): a marker, the redirect Middleware, the NGINX annotations kept.
+func movedUploadIngress() *networkingv1.Ingress {
+	ing := legacyUploadIngress()
+	ing.Annotations["k4all.magesgate.com/migrated-from-class"] = *ing.Spec.IngressClassName
+	class := "traefik"
+	ing.Spec.IngressClassName = &class
+	redirect := redirectMiddleware()
+	ing.Annotations[middlewareAnnotation] = redirect.GetNamespace() + "-" + redirect.GetName() + "@kubernetescrd"
+	return ing
 }
 
 // uploadCluster is a fake cluster on Traefik with a dedicated ingress IP,
@@ -163,7 +180,16 @@ func uploadServiceAnnotation(t *testing.T, c client.Client) string {
 
 // expectPublished checks the route the hook writes: the Ingress on host,
 // the ServersTransport, and the Service naming it.
-func expectPublished(t *testing.T, c client.Client, host string) {
+// hostsOf are the hosts of ing's rules, in order.
+func hostsOf(ing *networkingv1.Ingress) []string {
+	hosts := make([]string, 0, len(ing.Spec.Rules))
+	for _, rule := range ing.Spec.Rules {
+		hosts = append(hosts, rule.Host)
+	}
+	return hosts
+}
+
+func expectPublished(t *testing.T, c client.Client, host string, others ...string) {
 	t.Helper()
 	ing, ok := getUploadIngress(t, c)
 	if !ok {
@@ -181,8 +207,8 @@ func expectPublished(t *testing.T, c client.Client, host string) {
 	if got := ing.Annotations["traefik.ingress.kubernetes.io/router.tls"]; got != "true" {
 		t.Errorf("router.tls = %q, want true", got)
 	}
-	if len(ing.Spec.Rules) != 1 || ing.Spec.Rules[0].Host != host {
-		t.Fatalf("rules = %+v, want one for %s", ing.Spec.Rules, host)
+	if got, want := hostsOf(ing), append([]string{host}, others...); !slices.Equal(got, want) {
+		t.Fatalf("rules on %v, want on %v", got, want)
 	}
 	paths := ing.Spec.Rules[0].HTTP.Paths
 	if len(paths) != 1 || paths[0].Path != "/" || paths[0].Backend.Service == nil ||
@@ -226,6 +252,33 @@ func TestCDISync_WritesNothingWhenInPlace(t *testing.T) {
 		t.Errorf("written again: Ingress %s -> %s, ServersTransport %s -> %s",
 			ing.ResourceVersion, again.ResourceVersion, st.GetResourceVersion(), stAgain.GetResourceVersion())
 	}
+}
+
+// Rules others add after the operator's, on other hosts, are theirs: kept,
+// and nothing is written. One on the operator's host goes.
+func TestCDISync_KeepsTheRulesOthersAdd(t *testing.T) {
+	c := uploadCluster(t)
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+	ing, _ := getUploadIngress(t, c)
+	added := *ing.Spec.Rules[0].DeepCopy()
+	added.Host = "uploads.k4all.example.com"
+	ing.Spec.Rules = append(ing.Spec.Rules, added)
+	if err := c.Update(context.Background(), ing); err != nil {
+		t.Fatal(err)
+	}
+	ing, _ = getUploadIngress(t, c)
+
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+
+	expectIngressUnchanged(t, c, ing)
+
+	twice := *ing.Spec.Rules[0].DeepCopy()
+	ing.Spec.Rules = append(ing.Spec.Rules, twice)
+	if err := c.Update(context.Background(), ing); err != nil {
+		t.Fatal(err)
+	}
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+	expectPublished(t, c, uploadHost, "uploads.k4all.example.com")
 }
 
 // The host follows the ingress domain (k4all ADR-0013), as the dashboard's.
@@ -301,15 +354,65 @@ func TestCDISync_TakesOverTheIngressOf1x(t *testing.T) {
 
 	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
 
-	expectPublished(t, c, uploadHost)
+	// 1.x's rule on its old ingress IP goes, the one on the node's FQDN
+	// stays, after the operator's.
+	expectPublished(t, c, uploadHost, "cdi-uploadproxy.k4all.example.com")
 	after, _ := getUploadIngress(t, c)
 	if after.UID != before.UID {
 		t.Error("the 1.x Ingress was made again, not taken over")
 	}
 	for key := range after.Annotations {
-		if strings.HasPrefix(key, "nginx.ingress.kubernetes.io/") {
-			t.Errorf("NGINX annotation %s kept", key)
+		if strings.HasPrefix(key, "nginx.ingress.kubernetes.io/") || key == "kubectl.kubernetes.io/last-applied-configuration" {
+			t.Errorf("annotation %s of 1.x kept", key)
 		}
+	}
+
+	// Taken over, it is the operator's: the next Sync keeps the FQDN rule
+	// and writes nothing.
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+	again, _ := getUploadIngress(t, c)
+	if again.ResourceVersion != after.ResourceVersion {
+		t.Errorf("written again: %s -> %s, rules on %v", after.ResourceVersion, again.ResourceVersion, hostsOf(again))
+	}
+}
+
+// 1.x's Ingress moved to class traefik by hand was changed, so it is the
+// admin's: left as it is, and it gives CDI its address. The Service's
+// annotation lets Traefik reach the proxy for it too.
+func TestCDISync_LeavesThe1xIngressMovedToTraefik(t *testing.T) {
+	c := uploadCluster(t, movedUploadIngress())
+	before, _ := getUploadIngress(t, c)
+
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+
+	expectIngressUnchanged(t, c, before)
+	if got := uploadServiceAnnotation(t, c); got != uploadTransportRef {
+		t.Errorf("Service %s = %q, want %q", transportAnnotation, got, uploadTransportRef)
+	}
+}
+
+// When the admin chose another way (uploadProxyURLOverride, which may name
+// one of 1.x's hosts, or an Ingress of their own), 1.x's Ingress stays as it
+// is: the operator deletes only what it wrote.
+func TestCDISync_KeepsTheIngressOf1xWhenTheAdminChose(t *testing.T) {
+	for name, extra := range map[string][]client.Object{
+		"uploadProxyURLOverride": nil,
+		"the admin's Ingress":    {func() client.Object { i := legacyUploadIngress(); i.Name = adminUploadIngress; return i }()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := append([]client.Object{traefikIngressClass("traefik"), uploadProxyService(), legacyUploadIngress()}, extra...)
+			if extra == nil {
+				objs = append(objs, cdiConfig("cdi-uploadproxy.k4all.example.com"))
+			} else {
+				objs = append(objs, cdiConfig(""))
+			}
+			c := fake.NewClientBuilder().WithScheme(uploadScheme()).WithObjects(objs...).Build()
+			before, _ := getUploadIngress(t, c)
+
+			mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+
+			expectIngressUnchanged(t, c, before)
+		})
 	}
 }
 
@@ -356,7 +459,7 @@ func TestCDISync_StepsBackForAnotherIngress(t *testing.T) {
 	c := uploadCluster(t)
 	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
 	admins := legacyUploadIngress()
-	admins.Name = "upload"
+	admins.Name = adminUploadIngress
 	if err := c.Create(context.Background(), admins); err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +470,7 @@ func TestCDISync_StepsBackForAnotherIngress(t *testing.T) {
 		t.Error("the operator's Ingress is still there beside the admin's")
 	}
 	kept := &networkingv1.Ingress{}
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "cdi", Name: "upload"}, kept); err != nil {
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "cdi", Name: adminUploadIngress}, kept); err != nil {
 		t.Fatalf("the admin's Ingress: %v", err)
 	}
 
@@ -509,7 +612,7 @@ func TestCDICleanup_RemovesOnlyTheOperatorsRoute(t *testing.T) {
 	c := uploadCluster(t)
 	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
 	admins := legacyUploadIngress()
-	admins.Name = "upload"
+	admins.Name = adminUploadIngress
 	if err := c.Create(context.Background(), admins); err != nil {
 		t.Fatal(err)
 	}
@@ -525,30 +628,22 @@ func TestCDICleanup_RemovesOnlyTheOperatorsRoute(t *testing.T) {
 	if _, ok := getUploadTransport(t, c); ok {
 		t.Error("the operator's ServersTransport is still there")
 	}
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "cdi", Name: "upload"}, &networkingv1.Ingress{}); err != nil {
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "cdi", Name: adminUploadIngress}, &networkingv1.Ingress{}); err != nil {
 		t.Errorf("the admin's Ingress: %v", err)
 	}
 }
 
-// The 1.x Ingress is k4all's, and goes with CDI; one the admin changed stays.
-func TestCDICleanup_RemovesTheIngressOf1xNotTheAdminsChange(t *testing.T) {
+// Cleanup deletes only what the operator wrote: 1.x's Ingress, never taken
+// over (no Traefik), goes with CDI's namespace.
+func TestCDICleanup_KeepsTheIngressOf1x(t *testing.T) {
 	c := uploadCluster(t, legacyUploadIngress())
 	hook := hooks.NewRegistry(c, logr.Discard()).Get("cdi")
+
 	if err := hook.Cleanup(context.Background(), "cdi", traefikOn(uploadIngressIP)); err != nil {
 		t.Fatal(err)
-	}
-	if _, ok := getUploadIngress(t, c); ok {
-		t.Error("the 1.x Ingress is still there")
 	}
 
-	changed := legacyUploadIngress()
-	changed.Spec.Rules[1].HTTP.Paths[0].Backend.Service.Name = "other"
-	c = uploadCluster(t, changed)
-	hook = hooks.NewRegistry(c, logr.Discard()).Get("cdi")
-	if err := hook.Cleanup(context.Background(), "cdi", traefikOn(uploadIngressIP)); err != nil {
-		t.Fatal(err)
-	}
 	if _, ok := getUploadIngress(t, c); !ok {
-		t.Error("the admin's changed 1.x Ingress was deleted")
+		t.Error("the 1.x Ingress was deleted")
 	}
 }
