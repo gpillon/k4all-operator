@@ -266,7 +266,7 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 		hooks: make(map[string]Hook),
 	}
 	r.hooks["kubevirt"] = NewVirtHook(c, log.WithName("hook-virt"))
-	r.hooks["cdi"] = NewCDIHook(c)
+	r.hooks["cdi"] = NewCDIHook(c, log.WithName("hook-cdi"))
 	cilium := NewCiliumHook(c, log.WithName("hook-cilium"))
 	cilium.recorder = o.recorder
 	r.hooks["cilium"] = cilium

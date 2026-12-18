@@ -239,7 +239,7 @@ func TestVirtHook_VMStateStorageClass(t *testing.T) {
 // ManifestMutator, with the ClusterConfig at hand.
 func TestObjectMutator(t *testing.T) {
 	config := virtConfig(&k4allv1alpha1.KubeVirtSettings{FeatureGates: []string{"Sidecar"}})
-	if m := ObjectMutator(NewCDIHook(nil), config); m != nil {
+	if m := ObjectMutator(NewCDIHook(nil, logr.Discard()), config); m != nil {
 		t.Errorf("CDIHook: ObjectMutator = %v, want nil", m)
 	}
 	if m := ObjectMutator(nil, config); m != nil {
