@@ -18,6 +18,10 @@ import (
 	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
+// kindNamespace is the kind of the Namespaces a component's manifest
+// creates: its removal keeps or deletes them on its own.
+const kindNamespace = "Namespace"
+
 // HangarNodeAgentHook removes Hangar's node agent (features.virt.hangar.
 // nodeAgent false, or virt off) without the namespace it shares with
 // Hangar: the ConfigMap hangar-passthrough there is Hangar's (the PCI
@@ -62,7 +66,7 @@ func (h *HangarNodeAgentHook) Remove(ctx context.Context, spec k4allv1alpha1.Com
 	var errs []error
 	for i := len(objects) - 1; i >= 0; i-- {
 		obj := &objects[i]
-		if obj.GetKind() == "Namespace" {
+		if obj.GetKind() == kindNamespace {
 			namespaces = append(namespaces, obj.GetName())
 			continue
 		}

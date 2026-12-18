@@ -100,7 +100,7 @@ func (h *HangarGuestBridgeHook) Remove(ctx context.Context, spec k4allv1alpha1.C
 	for i := len(objects) - 1; i >= 0; i-- {
 		obj := &objects[i]
 		switch obj.GetKind() {
-		case "Namespace":
+		case kindNamespace:
 			namespaces = append(namespaces, obj.GetName())
 			continue
 		case apiServiceGVK.Kind:

@@ -151,7 +151,7 @@ func (h *CloisterHook) Remove(ctx context.Context, spec k4allv1alpha1.ComponentS
 			continue // deleted first
 		case "CustomResourceDefinition":
 			continue
-		case "Namespace":
+		case kindNamespace:
 			kept, err := h.objects(ctx, cloisterNamespacedKinds, obj.GetName())
 			if err != nil {
 				errs = append(errs, fmt.Errorf("cannot tell whether namespace %s may go: %w", obj.GetName(), err))
