@@ -185,6 +185,20 @@ rules:
   - get
   - list
 - apiGroups:
+  - cloister.magesgate.com
+  resources:
+  - bootmedia
+  - hostedclusters
+  - hosts
+  verbs:
+  - list
+- apiGroups:
+  - cluster.x-k8s.io
+  resources:
+  - clusters
+  verbs:
+  - list
+- apiGroups:
   - coordination.k8s.io
   resources:
   - leases
@@ -241,6 +255,12 @@ rules:
   - releasemanifests/finalizers
   verbs:
   - update
+- apiGroups:
+  - kamaji.clastix.io
+  resources:
+  - tenantcontrolplanes
+  verbs:
+  - list
 - apiGroups:
   - kubevirt.io
   resources:

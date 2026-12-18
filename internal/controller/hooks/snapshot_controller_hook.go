@@ -26,10 +26,10 @@ func NewSnapshotControllerHook(c client.Client, log logr.Logger) *SnapshotContro
 	return &SnapshotControllerHook{client: c, log: log}
 }
 
-// snapshotKind is a kind of object that holds a snapshot of volumes, with
-// the API versions to list it in, the newest first: an older cluster may
-// serve only an older one.
-type snapshotKind struct {
+// servedKind is a kind of object an uninstall guard looks for, with the API
+// versions to list it in, the newest first: an older cluster may serve only
+// an older one.
+type servedKind struct {
 	kind     string
 	group    string
 	versions []string
@@ -39,7 +39,7 @@ type snapshotKind struct {
 // removes: a VolumeSnapshot (and the PVC it is taken from, while it is
 // taken) or a VolumeGroupSnapshot left without it can neither be deleted
 // nor restored.
-var snapshotKinds = []snapshotKind{
+var snapshotKinds = []servedKind{
 	{kind: "VolumeSnapshot", group: "snapshot.storage.k8s.io", versions: []string{"v1"}},
 	{kind: "VolumeGroupSnapshot", group: "groupsnapshot.storage.k8s.io", versions: []string{"v1", "v1beta2", "v1beta1"}},
 }
@@ -76,7 +76,7 @@ func (h *SnapshotControllerHook) UninstallBlocked(ctx context.Context, name stri
 
 // listServed lists the objects of kind in the first of its versions the
 // cluster serves; none when it serves none.
-func listServed(ctx context.Context, c client.Client, kind snapshotKind) ([]unstructured.Unstructured, error) {
+func listServed(ctx context.Context, c client.Client, kind servedKind) ([]unstructured.Unstructured, error) {
 	for _, version := range kind.versions {
 		list := &unstructured.UnstructuredList{}
 		list.SetAPIVersion(kind.group + "/" + version)

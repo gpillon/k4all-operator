@@ -1,0 +1,99 @@
+# The CRDs the cloister hook reads, cut down to their names, scopes and
+# served versions, for envtest: Cloister v0.1.0's (cloister-cluster.yaml)
+# HostedCluster, Host and BootMedia, and its engine's (cloister-engine.yaml)
+# Cluster of Cluster API v1.14 and TenantControlPlane of Kamaji. The real
+# ones are 250 KB. Cluster API converts Cluster with a webhook; here no
+# version differs, so it needs none. Every field is kept as it comes.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hostedclusters.cloister.magesgate.com
+spec:
+  group: cloister.magesgate.com
+  names: {kind: HostedCluster, listKind: HostedClusterList, plural: hostedclusters, singular: hostedcluster}
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hosts.cloister.magesgate.com
+spec:
+  group: cloister.magesgate.com
+  names: {kind: Host, listKind: HostList, plural: hosts, singular: host}
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: bootmedia.cloister.magesgate.com
+spec:
+  group: cloister.magesgate.com
+  names: {kind: BootMedia, listKind: BootMediaList, plural: bootmedia, singular: bootmedia}
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusters.cluster.x-k8s.io
+  annotations:
+    api-approved.kubernetes.io: "https://github.com/kubernetes-sigs/cluster-api, a test copy"
+spec:
+  group: cluster.x-k8s.io
+  names: {kind: Cluster, listKind: ClusterList, plural: clusters, singular: cluster}
+  scope: Namespaced
+  versions:
+    - name: v1beta1
+      served: true
+      storage: false
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+    - name: v1beta2
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: tenantcontrolplanes.kamaji.clastix.io
+spec:
+  group: kamaji.clastix.io
+  names: {kind: TenantControlPlane, listKind: TenantControlPlaneList, plural: tenantcontrolplanes, singular: tenantcontrolplane}
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true

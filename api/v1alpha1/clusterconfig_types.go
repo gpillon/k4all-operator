@@ -262,6 +262,23 @@ type NetworkingConfig struct {
 	// Firewalld settings
 	// +optional
 	Firewalld FirewalldConfig `json:"firewalld,omitempty"`
+	// How LoadBalancer addresses are announced on the local network.
+	// +optional
+	LoadBalancer *LoadBalancerConfig `json:"loadBalancer,omitempty"` // a pointer: a Go client must not add loadBalancer: {}
+}
+
+// LoadBalancerConfig holds how MetalLB announces LoadBalancer addresses.
+type LoadBalancerConfig struct {
+	// Let MetalLB announce from control-plane nodes. kubeadm labels them
+	// node.kubernetes.io/exclude-from-external-load-balancers, and MetalLB
+	// announces nothing from a node with that label: on a cluster of control
+	// planes only, no LoadBalancer address (a dedicated ingress IP included)
+	// answers from the network. Left out, k4all decides from the nodes: on
+	// when no node outside the control plane can run pods, off when one can.
+	// The node label is not changed. MetalLB only: Cilium's L2 announcements
+	// are not concerned.
+	// +optional
+	AnnounceFromControlPlane *bool `json:"announceFromControlPlane,omitempty"`
 }
 
 type CNIConfig struct {
@@ -319,6 +336,15 @@ type FeaturesConfig struct {
 	// enabled, k4all installs no Velero.
 	// +optional
 	Velero *VeleroConfig `json:"velero,omitempty"` // a pointer, as rook: a Go client must not add velero: {}
+	// Hosted Kubernetes clusters, with the Cloister console. Optional:
+	// absent or not enabled, k4all installs no Cloister.
+	// +optional
+	Cloister *CloisterConfig `json:"cloister,omitempty"` // a pointer, as rook: a Go client must not add cloister: {}
+	// The Galleria application store in Headlamp. Optional: absent or not
+	// enabled, Headlamp has no Galleria. It has no component of its own:
+	// its hub and OLM are installed from Galleria, when asked.
+	// +optional
+	Galleria *GalleriaConfig `json:"galleria,omitempty"` // a pointer, as rook: a Go client must not add galleria: {}
 }
 
 type VirtConfig struct {
@@ -587,7 +613,26 @@ type RookDevice struct {
 	Name string `json:"name"`
 }
 
+// CloisterConfig installs Cloister, which runs Kubernetes clusters inside
+// this one, with its engine (Cluster API and Kamaji) and its console
+// (feature gate cloister). Not the CloisterConfig of cloister.magesgate.com,
+// Cloister's own settings, which are Cloister's.
+type CloisterConfig struct {
+	// Install Cloister, its engine and its console. Turning it off does not
+	// remove Cloister while a hosted cluster exists. Its CRDs stay, with the
+	// objects of its admins: settings, node providers, physical machines.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+}
+
 type ArgoCDConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+}
+
+type GalleriaConfig struct {
+	// Load Galleria's plugin in Headlamp. Turning it off removes the plugin
+	// only: what was installed with Galleria, its hub and OLM stay.
+	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 }
 

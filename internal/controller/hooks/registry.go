@@ -297,6 +297,8 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	}
 	r.hooks[NFSComponent] = nfs
 	r.hooks[VeleroComponent] = NewVeleroHook(c, log.WithName("hook-velero"))
+	r.hooks[CloisterEngineComponent] = NewCloisterEngineHook(c, log.WithName("hook-cloister-engine"))
+	r.hooks[CloisterComponent] = NewCloisterHook(c, log.WithName("hook-cloister"))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
 	r.hooks[MetadataComponent] = md
