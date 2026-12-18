@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -21,8 +22,43 @@ func NewTraefikHook(c client.Client, log logr.Logger) *TraefikHook {
 	return &TraefikHook{client: c, log: log}
 }
 
-func (h *TraefikHook) PreInstall(ctx context.Context, _ string, _ k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
+// traefikValuesRevision changes whenever PreInstall's values change for the
+// same ClusterConfig. 1: the websecure read timeout (websecureReadTimeout,
+// k4all-operator #138).
+const traefikValuesRevision = "1"
+
+// ValuesRevision implements ValuesRevisioner: every cluster applies Traefik
+// again once after the operator upgrade (traefikValuesRevision).
+func (h *TraefikHook) ValuesRevision() string { return traefikValuesRevision }
+
+// websecureReadTimeoutPath is where Traefik's chart takes how long the HTTPS
+// entry point may take to read a request, body included.
+var websecureReadTimeoutPath = []string{"ports", "websecure", "transport", "respondingTimeouts", "readTimeout"}
+
+// websecureReadTimeout sets that read timeout to 0, no limit, in values,
+// the hook's, unless release, the component's values in the ReleaseManifest,
+// sets it: the engine layers the hook's values on the release's, so the
+// hook leaves the key out for the release's to stay. componentOverrides,
+// layered last, win over both. Traefik v3's 60 s default (v2 had none) cuts
+// any upload longer than that with a 504: an ISO sent to CDI's upload proxy
+// from a browser (syncUploadRoute), a large object to a Ceph object store.
+// Traefik has no separate limit for the headers, so they have none either,
+// as in Traefik v2.
+func websecureReadTimeout(values, release map[string]interface{}) {
+	if _, set, _ := unstructured.NestedFieldNoCopy(release, websecureReadTimeoutPath...); set {
+		return
+	}
+	last := len(websecureReadTimeoutPath) - 1
+	nested(values, websecureReadTimeoutPath[:last]...)[websecureReadTimeoutPath[last]] = 0
+}
+
+func (h *TraefikHook) PreInstall(ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
 	cfg := traefikConfig(config.Ingress)
+	release, err := releaseValues(spec)
+	if err != nil {
+		return nil, err
+	}
+	websecureReadTimeout(values, release)
 
 	service := nested(values, "service")
 	nested(service, "labels")["k4all-ingress"] = "traefik"

@@ -90,9 +90,7 @@ func TestComponentValues_TraefikWithoutHostPorts(t *testing.T) {
 	expectValue(t, got, "LoadBalancer", "service", "spec", "type")
 	expectValue(t, got, nodeIP, "service", "spec", "loadBalancerIP")
 	expectValue(t, got, []interface{}{nodeIP}, "service", "spec", "externalIPs")
-	if v, ok := valueAt(got, "ports"); ok {
-		t.Errorf("ports = %v, want no host ports", v)
-	}
+	expectNoHostPorts(t, got)
 	if v, ok := valueAt(got, "service", "spec", "loadBalancerClass"); ok {
 		t.Errorf("loadBalancerClass = %v, want none", v)
 	}
@@ -115,9 +113,7 @@ func TestComponentValues_TraefikDedicatedIPOnKubeVIP(t *testing.T) {
 	expectValue(t, got, "LoadBalancer", "service", "spec", "type")
 	expectValue(t, got, "198.51.100.201", "service", "spec", "loadBalancerIP")
 	expectValue(t, got, "kube-vip.io/kube-vip-class", "service", "spec", "loadBalancerClass")
-	if v, ok := valueAt(got, "ports"); ok {
-		t.Errorf("ports = %v, want no host ports", v)
-	}
+	expectNoHostPorts(t, got)
 }
 
 // Without a dedicated IP there is no address for kube-vip to announce: a
@@ -220,5 +216,80 @@ func TestReconcile_TheIngressNodeAppliesTraefikAndHeadlampAgain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// traefikValuesWith is traefikValues with the release's values for Traefik
+// and the ClusterConfig's componentOverrides.traefik, each when not "".
+func traefikValuesWith(t *testing.T, release, override string) map[string]interface{} {
+	t.Helper()
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "k4all"},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: nodeIP},
+		}},
+	}
+	r := &ReleaseReconciler{
+		hookReg: hooks.NewRegistry(fake.NewClientBuilder().WithObjects(node).Build(), logr.Discard()),
+	}
+	spec := k4allv1alpha1.ComponentSpec{}
+	if release != "" {
+		spec.Values = overrideValues(t, release)
+	}
+	config := k4allv1alpha1.ClusterConfigSpec{
+		Ingress: k4allv1alpha1.IngressConfig{Traefik: &k4allv1alpha1.TraefikIngressConfig{IsDefault: true}},
+	}
+	if override != "" {
+		config.ComponentOverrides = map[string]k4allv1alpha1.ComponentOverride{
+			"traefik": {Values: overrideValues(t, override)},
+		}
+	}
+	got, err := r.componentValues(context.Background(), "traefik", spec, config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return normalize(t, got)
+}
+
+// #138: Traefik v3 reads a request for at most 60 s on an entry point, so an
+// upload to CDI's upload proxy that takes longer (an ISO from a browser)
+// got a 504. The HTTPS entry point has no read limit, unless the release or
+// the admin sets one. componentValues is what the engine layers on the
+// release's values: the release's own timeout stays when it leaves it out.
+func TestComponentValues_TraefikReadsUploadsWithoutATimeLimit(t *testing.T) {
+	timeout := []string{"ports", "websecure", "transport", "respondingTimeouts", "readTimeout"}
+
+	expectValue(t, traefikValuesWith(t, "", ""), float64(0), timeout...)
+
+	release := `{"ports":{"websecure":{"transport":{"respondingTimeouts":{"readTimeout":"30m"}}}}}`
+	if v, ok := valueAt(traefikValuesWith(t, release, ""), timeout...); ok {
+		t.Errorf("%v = %v over the release's 30m, want it left out", timeout, v)
+	}
+
+	override := `{"ports":{"websecure":{"transport":{"respondingTimeouts":{"readTimeout":"2h"}}}}}`
+	expectValue(t, traefikValuesWith(t, release, override), "2h", timeout...)
+	expectValue(t, traefikValuesWith(t, "", override), "2h", timeout...)
+	// The plain HTTP entry point keeps Traefik's default.
+	if v, ok := valueAt(traefikValuesWith(t, "", ""), "ports", "web", "transport"); ok {
+		t.Errorf("ports.web.transport = %v, want unset", v)
+	}
+}
+
+// The read limit is a value no ClusterConfig change brings: a values
+// revision makes every cluster apply Traefik once after the operator upgrade.
+func TestTraefikHook_HasAValuesRevision(t *testing.T) {
+	rev, ok := hooks.NewRegistry(nil, logr.Discard()).Get("traefik").(hooks.ValuesRevisioner)
+	if !ok || rev.ValuesRevision() == "" {
+		t.Fatal("the traefik hook has no values revision")
+	}
+}
+
+// expectNoHostPorts checks that Traefik does not take the node's ports.
+func expectNoHostPorts(t *testing.T, values map[string]interface{}) {
+	t.Helper()
+	for _, port := range []string{"web", "websecure"} {
+		if v, ok := valueAt(values, "ports", port, "hostPort"); ok {
+			t.Errorf("ports.%s.hostPort = %v, want no host ports", port, v)
+		}
 	}
 }
