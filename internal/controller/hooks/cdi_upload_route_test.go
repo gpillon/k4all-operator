@@ -522,6 +522,23 @@ func TestCDISync_NothingBeforeTraefikThenTheRoute(t *testing.T) {
 	expectPublished(t, c, uploadHost)
 }
 
+// When Traefik goes (its IngressClass removed), the operator's Ingress goes
+// too: nothing serves it, and CDI would give its host to clients.
+func TestCDISync_RemovesItsIngressWhenTraefikGoes(t *testing.T) {
+	c := uploadCluster(t)
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+	expectPublished(t, c, uploadHost)
+
+	if err := c.Delete(context.Background(), traefikIngressClass("traefik")); err != nil {
+		t.Fatal(err)
+	}
+	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
+
+	if _, ok := getUploadIngress(t, c); ok {
+		t.Error("the operator's Ingress is still there without Traefik")
+	}
+}
+
 // Without an ingress IP (no dedicated IP, no node) there is no host to name.
 func TestCDISync_NothingWithoutAnIngressIP(t *testing.T) {
 	c := uploadCluster(t)

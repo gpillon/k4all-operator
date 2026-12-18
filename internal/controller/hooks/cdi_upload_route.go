@@ -87,13 +87,23 @@ func uploadTransportRef(ns string) string {
 //     (uploadRouteTakenBy): then the hook removes its own. It takes over
 //     the one k4all 1.x wrote (legacyUploadIngress).
 //
-// It does nothing while the cluster has no Traefik IngressClass (a new
-// cluster before Traefik, one restored from 1.x whose ingress-nginx still
-// serves) or no ingress IP, and waits (Waiting) while CDI has not created the
-// Service yet or Traefik's ServersTransport kind is not served. It never
-// changes an Ingress, a ServersTransport or an annotation it did not write,
-// but 1.x's Ingress.
+// Without a Traefik IngressClass (a new cluster before Traefik, one restored
+// from 1.x whose ingress-nginx still serves, one whose Traefik was removed)
+// it only removes its own Ingress, which nothing serves, so CDI does not give
+// its host to clients. Without an ingress IP it does nothing: there is no
+// host to name, and its Ingress stays. It waits (Waiting) while CDI has not
+// created the Service yet or Traefik's ServersTransport kind is not served.
+// It never changes an Ingress, a ServersTransport or an annotation it did
+// not write, but 1.x's Ingress.
 func (h *CDIHook) syncUploadRoute(ctx context.Context, ns string, config k4allv1alpha1.ClusterConfigSpec) error {
+	class, err := traefikClass(ctx, h.client)
+	if err != nil {
+		return err
+	}
+	if class == "" {
+		h.log.V(1).Info("no Traefik IngressClass: CDI's upload proxy is not published")
+		return h.removeUploadIngress(ctx, ns, "no Traefik IngressClass")
+	}
 	endpoint, err := readIngressEndpoint(ctx, h.client, config)
 	if ingressIPUnknown(err) {
 		h.log.V(1).Info("no ingress IP: CDI's upload proxy is not published", "reason", err.Error())
@@ -101,10 +111,6 @@ func (h *CDIHook) syncUploadRoute(ctx context.Context, ns string, config k4allv1
 	}
 	if err != nil {
 		return err
-	}
-	if !endpoint.onTraefik {
-		h.log.V(1).Info("no Traefik IngressClass: CDI's upload proxy is not published")
-		return nil
 	}
 
 	svc := &corev1.Service{}
