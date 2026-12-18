@@ -35,21 +35,26 @@ func (h *TraefikHook) ValuesRevision() string { return traefikValuesRevision }
 // entry point may take to read a request, body included.
 var websecureReadTimeoutPath = []string{"ports", "websecure", "transport", "respondingTimeouts", "readTimeout"}
 
-// websecureReadTimeout sets that read timeout to 0, no limit, in values,
-// the hook's, unless release, the component's values in the ReleaseManifest,
-// sets it: the engine layers the hook's values on the release's, so the
-// hook leaves the key out for the release's to stay. componentOverrides,
-// layered last, win over both. Traefik v3's 60 s default (v2 had none) cuts
-// any upload longer than that with a 504: an ISO sent to CDI's upload proxy
-// from a browser (syncUploadRoute), a large object to a Ceph object store.
-// Traefik has no separate limit for the headers, so they have none either,
-// as in Traefik v2.
+// websecureReadTimeoutValue is that read timeout: as long as Hangar waits
+// for a browser upload to CDI (12 h). Traefik v3's 60 s default (v2 had no
+// limit) cut any upload longer than that with a 504: an ISO sent to CDI's
+// upload proxy (syncUploadRoute), a large object to a Ceph object store.
+// Traefik has no separate limit for the headers: they get the same 12 h,
+// which bounds a stuck connection but is no defence against a client that
+// sends its headers slowly on purpose.
+const websecureReadTimeoutValue = "12h"
+
+// websecureReadTimeout sets that read timeout in values, the hook's, unless
+// release, the component's values in the ReleaseManifest, sets it: the
+// engine layers the hook's values on the release's, so the hook leaves the
+// key out for the release's to stay. componentOverrides, layered last, win
+// over both.
 func websecureReadTimeout(values, release map[string]interface{}) {
 	if _, set, _ := unstructured.NestedFieldNoCopy(release, websecureReadTimeoutPath...); set {
 		return
 	}
 	last := len(websecureReadTimeoutPath) - 1
-	nested(values, websecureReadTimeoutPath[:last]...)[websecureReadTimeoutPath[last]] = 0
+	nested(values, websecureReadTimeoutPath[:last]...)[websecureReadTimeoutPath[last]] = websecureReadTimeoutValue
 }
 
 func (h *TraefikHook) PreInstall(ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {

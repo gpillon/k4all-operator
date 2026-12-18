@@ -253,13 +253,14 @@ func traefikValuesWith(t *testing.T, release, override string) map[string]interf
 
 // #138: Traefik v3 reads a request for at most 60 s on an entry point, so an
 // upload to CDI's upload proxy that takes longer (an ISO from a browser)
-// got a 504. The HTTPS entry point has no read limit, unless the release or
-// the admin sets one. componentValues is what the engine layers on the
-// release's values: the release's own timeout stays when it leaves it out.
-func TestComponentValues_TraefikReadsUploadsWithoutATimeLimit(t *testing.T) {
+// got a 504. The HTTPS entry point reads for up to 12 h, as long as Hangar
+// waits for an upload, unless the release or the admin sets a limit.
+// componentValues is what the engine layers on the release's values: the
+// release's own timeout stays when it leaves it out.
+func TestComponentValues_TraefikReadsLongUploads(t *testing.T) {
 	timeout := []string{"ports", "websecure", "transport", "respondingTimeouts", "readTimeout"}
 
-	expectValue(t, traefikValuesWith(t, "", ""), float64(0), timeout...)
+	expectValue(t, traefikValuesWith(t, "", ""), "12h", timeout...)
 
 	release := `{"ports":{"websecure":{"transport":{"respondingTimeouts":{"readTimeout":"30m"}}}}}`
 	if v, ok := valueAt(traefikValuesWith(t, release, ""), timeout...); ok {
