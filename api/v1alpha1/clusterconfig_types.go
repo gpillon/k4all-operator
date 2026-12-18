@@ -323,6 +323,11 @@ type FeaturesConfig struct {
 	// absent or not enabled, k4all installs no Cloister.
 	// +optional
 	Cloister *CloisterConfig `json:"cloister,omitempty"` // a pointer, as rook: a Go client must not add cloister: {}
+	// The Galleria application store in Headlamp. Optional: absent or not
+	// enabled, Headlamp has no Galleria. It has no component of its own:
+	// its hub and OLM are installed from Galleria, when asked.
+	// +optional
+	Galleria *GalleriaConfig `json:"galleria,omitempty"` // a pointer, as rook: a Go client must not add galleria: {}
 }
 
 type VirtConfig struct {
@@ -604,6 +609,13 @@ type CloisterConfig struct {
 }
 
 type ArgoCDConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+}
+
+type GalleriaConfig struct {
+	// Load Galleria's plugin in Headlamp. Turning it off removes the plugin
+	// only: what was installed with Galleria, its hub and OLM stay.
+	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 }
 

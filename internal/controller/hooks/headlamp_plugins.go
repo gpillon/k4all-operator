@@ -18,12 +18,14 @@ var pluginLists = []string{"initContainers", "volumes", "volumeMounts"}
 // featurePlugins are the plugins Headlamp gets only with their feature on,
 // or held (its components still installed): Hangar is the console of
 // KubeVirt, Cairn the console of Rook, Cellar the console of Velero,
-// Cloister the console of the hosted clusters.
+// Cloister the console of the hosted clusters. Galleria, the application
+// store, has a feature of its own and no component: it is never held.
 var featurePlugins = map[string]string{
 	"hangar-plugin":   engine.FeatureVirt,
 	"cairn-plugin":    engine.FeatureRook,
 	"cellar-plugin":   engine.FeatureVelero,
 	"cloister-plugin": engine.FeatureCloister,
+	"galleria-plugin": engine.FeatureGalleria,
 }
 
 // MergeOverride gives Headlamp the plugins of the release whose feature is

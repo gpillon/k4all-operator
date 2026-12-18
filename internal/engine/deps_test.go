@@ -431,3 +431,18 @@ func TestFeatureEnabled_FollowsTheClusterConfig(t *testing.T) {
 		t.Error("an unknown gate is on")
 	}
 }
+
+func TestFeatureEnabled_Galleria(t *testing.T) {
+	var c k4allv1alpha1.ClusterConfigSpec
+	if FeatureEnabled(FeatureGalleria, c) {
+		t.Error("galleria is on without features.galleria")
+	}
+	c.Features.Galleria = &k4allv1alpha1.GalleriaConfig{}
+	if FeatureEnabled(FeatureGalleria, c) {
+		t.Error("galleria is on with enabled: false")
+	}
+	c.Features.Galleria.Enabled = true
+	if !FeatureEnabled(FeatureGalleria, c) || FeatureEnabled(FeatureSnapshots, c) {
+		t.Error("features.galleria.enabled turns on galleria, and nothing else")
+	}
+}

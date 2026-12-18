@@ -131,6 +131,18 @@ spec:
                           objects of its admins: settings, node providers, physical machines.
                         type: boolean
                     type: object
+                  galleria:
+                    description: |-
+                      The Galleria application store in Headlamp. Optional: absent or not
+                      enabled, Headlamp has no Galleria. It has no component of its own:
+                      its hub and OLM are installed from Galleria, when asked.
+                    properties:
+                      enabled:
+                        description: |-
+                          Load Galleria's plugin in Headlamp. Turning it off removes the plugin
+                          only: what was installed with Galleria, its hub and OLM stay.
+                        type: boolean
+                    type: object
                   nfs:
                     description: |-
                       StorageClasses on external NFS servers, with csi-driver-nfs.

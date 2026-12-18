@@ -135,6 +135,11 @@ const (
 	// its console: features.cloister.enabled. An operator before the one
 	// that knows it installs nothing.
 	FeatureCloister = "cloister"
+	// FeatureGalleria is the Galleria application store in Headlamp:
+	// features.galleria.enabled. It gates no component, only Headlamp's
+	// galleria-plugin entries. An operator before the one that knows it
+	// gives them to Headlamp on every cluster.
+	FeatureGalleria = "galleria"
 	// FeatureSnapshots is on with virt, rook, nfs or velero: the CSI
 	// snapshot controller serves them all (KubeVirt and Hangar snapshot VM
 	// disks, ceph-rbd and nfs have a VolumeSnapshotClass, csi-driver-nfs's
@@ -165,6 +170,8 @@ func FeatureEnabled(gate string, config k4allv1alpha1.ClusterConfigSpec) bool {
 		return veleroEnabled(config)
 	case FeatureCloister:
 		return cloisterEnabled(config)
+	case FeatureGalleria:
+		return config.Features.Galleria != nil && config.Features.Galleria.Enabled
 	case FeatureSnapshots:
 		return config.Features.Virt.Enabled || rookEnabled(config) || nfsEnabled(config) || veleroEnabled(config)
 	case FeatureVirtMetadata:

@@ -39,6 +39,7 @@ const (
 	cairnPluginImage    = "ghcr.io/kalik1/cairn-headlamp-plugin:0.1.0"
 	cellarPluginImage   = "ghcr.io/kalik1/cellar-headlamp-plugin:0.1.0"
 	cloisterPluginImage = "ghcr.io/kalik1/cloister-headlamp-plugin:0.1.0"
+	galleriaPluginImage = "ghcr.io/kalik1/galleria-headlamp-plugin:0.1.0"
 )
 
 // pluginValues are Helm values with the plugins, given as name=image pairs.
@@ -217,6 +218,36 @@ func TestHeadlampPlugins_CloisterWithItsFeature(t *testing.T) {
 	expectPlugins(t, helmValues(t, r, release, off, "cloister"), "k4all-plugin", "cloister-plugin")
 	expectPlugins(t, helmValues(t, r, release, off), "k4all-plugin")
 	expectPlugins(t, helmValues(t, r, release, k4allv1alpha1.ClusterConfigSpec{}), "k4all-plugin")
+}
+
+// Galleria, the application store, comes with features.galleria and with
+// nothing else: it has no component, so turning it off drops it at once,
+// and no other feature brings it. An override that adds it by hand keeps
+// it, as for any plugin.
+func TestHeadlampPlugins_GalleriaWithItsFeature(t *testing.T) {
+	r := newValuesReconciler()
+	release := k4allv1alpha1.ComponentSpec{
+		Type: k4allv1alpha1.ComponentTypeHelm, Version: "0.46.0", Namespace: "headlamp",
+		Values: rawValues(t, pluginValues(t,
+			"k4all-plugin", k4allPluginImage,
+			"galleria-plugin", galleriaPluginImage)),
+	}
+	on := k4allv1alpha1.ClusterConfigSpec{}
+	on.Features.Galleria = &k4allv1alpha1.GalleriaConfig{Enabled: true}
+	expectPlugins(t, helmValues(t, r, release, on), "k4all-plugin", "galleria-plugin")
+
+	off := virtOn()
+	off.Features.Galleria = &k4allv1alpha1.GalleriaConfig{Enabled: false}
+	expectPlugins(t, helmValues(t, r, release, off), "k4all-plugin")
+	expectPlugins(t, helmValues(t, r, release, k4allv1alpha1.ClusterConfigSpec{}), "k4all-plugin")
+
+	init, volume, mount := pluginEntries("galleria-plugin", galleriaPluginImage)
+	byHand := withHeadlampOverride(t, k4allv1alpha1.ClusterConfigSpec{}, map[string]interface{}{
+		"initContainers": []interface{}{init},
+		"volumes":        []interface{}{volume},
+		"volumeMounts":   []interface{}{mount},
+	})
+	expectPlugins(t, helmValues(t, r, release, byHand), "k4all-plugin", "galleria-plugin")
 }
 
 // The v2.7.0 VM round (F6): Rook turned off with a CephCluster is refused,
