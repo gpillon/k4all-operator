@@ -41,6 +41,10 @@ type NodeConfigStatus struct {
 	// Node role (bootstrap, control, worker)
 	// +optional
 	NodeType string `json:"nodeType,omitempty"`
+	// The node's network, from nmstate's NodeNetworkState. Absent while
+	// nmstate has not reported it.
+	// +optional
+	Network *NodeNetworkStatus `json:"network,omitempty"`
 }
 
 type AvailableInterface struct {

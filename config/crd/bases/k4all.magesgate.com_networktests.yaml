@@ -1,0 +1,235 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: networktests.k4all.magesgate.com
+spec:
+  group: k4all.magesgate.com
+  names:
+    kind: NetworkTest
+    listKind: NetworkTestList
+    plural: networktests
+    shortNames:
+    - ntest
+    singular: networktest
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.network
+      name: Network
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: NetworkTest is one connectivity test between the nodes.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: NetworkTestSpec is one run of a connectivity test. It cannot
+              change.
+            properties:
+              mtu:
+                description: Also check that packets of this MTU pass whole (a jumbo
+                  frame path).
+                format: int32
+                maximum: 9216
+                minimum: 576
+                type: integer
+              network:
+                description: |-
+                  Test a ClusterNetwork. With node addresses on it, the nodes ping
+                  each other from those. Without, each node gets a temporary port on
+                  the network's bridge and VLAN for the time of the test.
+                maxLength: 63
+                type: string
+              nodes:
+                description: |-
+                  The nodes that take part. Absent: every node the network or the
+                  bridge is on.
+                items:
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
+              probe:
+                description: |-
+                  Test a VLAN that is not configured: each node gets a temporary
+                  interface for the time of the test, and nothing stays.
+                properties:
+                  addresses:
+                    description: |-
+                      Temporary addresses, per node, in place of the link-local ones the
+                      test picks. Needed to reach targets.
+                    items:
+                      description: NetworkNodeAddress is one node's address on a network.
+                      properties:
+                        address:
+                          description: address/prefix.
+                          maxLength: 43
+                          minLength: 1
+                          type: string
+                        node:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - address
+                      - node
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  bridge:
+                    description: On a NetworkBridge (a temporary internal port).
+                    maxLength: 15
+                    type: string
+                  interface:
+                    description: |-
+                      On a NIC or a bond that is no bridge's port, by name (a temporary
+                      VLAN interface).
+                    maxLength: 15
+                    type: string
+                  vlan:
+                    description: 'The VLAN. Absent: untagged (bridge only).'
+                    format: int32
+                    maximum: 4094
+                    minimum: 1
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: bridge or interface, one of them
+                  rule: has(self.bridge) != has(self.interface)
+              targets:
+                description: |-
+                  More addresses every node pings: the gateway, a NAS, a switch.
+                  They answer only from a node address in their subnet.
+                items:
+                  type: string
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: set
+            type: object
+            x-kubernetes-validations:
+            - message: 'a test cannot change: make a new one'
+              rule: self == oldSelf
+            - message: network or probe, one of them
+              rule: has(self.network) != has(self.probe)
+          status:
+            description: NetworkTestStatus is the result of a test.
+            properties:
+              completionTime:
+                format: date-time
+                type: string
+              message:
+                type: string
+              nodes:
+                description: The address each node tested from.
+                items:
+                  description: NetworkTestNode is one node of a test.
+                  properties:
+                    address:
+                      type: string
+                    interface:
+                      description: The interface and the address the node tested from.
+                      type: string
+                    message:
+                      description: Why the node could not take part.
+                      type: string
+                    name:
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              phase:
+                description: Pending, Running, Succeeded, Failed or Error.
+                type: string
+              results:
+                description: 'One entry per probe: a node to another node, or to a
+                  target.'
+                items:
+                  description: NetworkTestResult is one probe.
+                  properties:
+                    address:
+                      description: The address pinged.
+                      type: string
+                    from:
+                      description: The node that pinged.
+                      type: string
+                    kind:
+                      description: node or target.
+                      enum:
+                      - node
+                      - target
+                      type: string
+                    lossPercent:
+                      description: Packets lost, in percent.
+                      format: int32
+                      type: integer
+                    mac:
+                      description: |-
+                        The peer's MAC address, when it answered ARP: it tells an address
+                        conflict, and a peer that is on the VLAN but drops pings.
+                      type: string
+                    message:
+                      type: string
+                    mtuOK:
+                      description: 'Whether packets of spec.mtu passed whole. Absent:
+                        not asked.'
+                      type: boolean
+                    reachable:
+                      type: boolean
+                    rtt:
+                      description: The average round trip, as text (0.412 ms).
+                      type: string
+                    to:
+                      description: The node, or the target address, it pinged.
+                      type: string
+                  required:
+                  - from
+                  - kind
+                  - reachable
+                  - to
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              startTime:
+                format: date-time
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

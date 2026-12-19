@@ -71,6 +71,122 @@ spec:
                   - name
                   type: object
                 type: array
+              network:
+                description: |-
+                  The node's network, from nmstate's NodeNetworkState. Absent while
+                  nmstate has not reported it.
+                properties:
+                  defaultGateway:
+                    description: The gateway of the default route.
+                    type: string
+                  defaultRouteInterface:
+                    description: The interface of the default route.
+                    type: string
+                  dnsServers:
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  interfaces:
+                    description: |-
+                      The NICs, bonds, VLAN interfaces, OVS bridges and their internal
+                      ports. The CNI's own interfaces are left out.
+                    items:
+                      description: NodeInterface is one interface of a node.
+                      properties:
+                        addresses:
+                          description: Addresses, as address/prefix; IPv6 link-local
+                            ones left out.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        baseInterface:
+                          description: The interface a vlan interface is on.
+                          type: string
+                        bondMode:
+                          description: The bond mode.
+                          type: string
+                        bridge:
+                          description: |-
+                            The NetworkBridge the interface belongs to (the bridge itself, its
+                            uplink, its bond).
+                          type: string
+                        controller:
+                          description: The bond or the bridge the interface is a port
+                            of.
+                          type: string
+                        dhcp:
+                          description: Addresses come from DHCP.
+                          type: boolean
+                        mac:
+                          type: string
+                        management:
+                          description: |-
+                            The node reaches the cluster through it: it carries the node's
+                            InternalIP, or the default route. Changing it can cut the node off.
+                          type: boolean
+                        mtu:
+                          format: int32
+                          type: integer
+                        name:
+                          type: string
+                        neighbor:
+                          description: The switch port at the other end, when LLDP
+                            tells.
+                          properties:
+                            portDescription:
+                              type: string
+                            portID:
+                              type: string
+                            systemName:
+                              type: string
+                            vlans:
+                              description: The VLANs the switch port announces.
+                              items:
+                                format: int32
+                                type: integer
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          type: object
+                        network:
+                          description: The ClusterNetwork whose node interface this
+                            is.
+                          type: string
+                        ports:
+                          description: The ports of a bond or of a bridge.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        speedMbps:
+                          description: Link speed in Mb/s; 0 when the link is down
+                            or the NIC does not say.
+                          format: int32
+                          type: integer
+                        state:
+                          description: up or down.
+                          type: string
+                        type:
+                          description: ethernet, bond, vlan, ovs-bridge, ovs-interface
+                            or linux-bridge.
+                          type: string
+                        vlan:
+                          description: 'The VLAN id: of a vlan interface, or the access
+                            tag of an OVS port.'
+                          format: int32
+                          type: integer
+                      required:
+                      - name
+                      - type
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  observedAt:
+                    description: When the inventory was read.
+                    format: date-time
+                    type: string
+                type: object
               networkInterface:
                 description: Current network interface status
                 properties:
