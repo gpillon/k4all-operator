@@ -262,6 +262,8 @@ func (s *networkState) uplinkPorts(br map[string]interface{}) []string {
 
 // bridge plans a NetworkBridge on the node: what its status says there,
 // and what goes into the NNCP (nil when nothing does).
+//
+//nolint:gocyclo // one decision table, read top to bottom
 func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridgeOnNode, *bridgeIntent) {
 	s := r.state
 	existing := s.iface(b.Name, nmstateOVSBridge)
@@ -342,7 +344,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	switch {
 	case existing != nil && addressed(internal):
 		source = b.Name
-		if !(len(current) == 0 && intent.Port == "") && (len(current) != 1 || current[0] != intent.Port) {
+		if (len(current) != 0 || intent.Port != "") && (len(current) != 1 || current[0] != intent.Port) {
 			return failedBridge("the bridge carries the node's addresses, so its uplink (%s) cannot change: delete the "+
 				"bridge, which gives the addresses back to the uplink, then make it again", strings.Join(current, ", "))
 		}
@@ -508,6 +510,8 @@ func ipOff() map[string]interface{} { return map[string]interface{}{"enabled": f
 
 // render writes the plan's desiredState, what it removes and what the NNCP
 // remembers, from the intent and the node's state.
+//
+//nolint:gocyclo // one decision table, read top to bottom
 func (r *nodeRender) render(p *nodePlan) {
 	s := r.state
 	var ifaces, routes []interface{}
@@ -533,7 +537,7 @@ func (r *nodeRender) render(p *nodePlan) {
 		ports[port.Bridge] = append(ports[port.Bridge], port)
 	}
 	portEntries := func(bridge string) []interface{} {
-		var out []interface{}
+		out := make([]interface{}, 0, len(ports[bridge]))
 		for _, port := range ports[bridge] {
 			entry := map[string]interface{}{"name": port.Name}
 			if port.VLAN > 0 {

@@ -40,7 +40,7 @@ func newTestLab(t *testing.T, nodes ...string) *testLab {
 			}
 			return lab.logs[pod.Spec.NodeName], nil
 		}}}
-	var made []client.Object
+	made := make([]client.Object, 0, len(nodes))
 	for _, name := range nodes {
 		node := labNode(name, false)
 		if err := lab.c.Create(ctx, node); err != nil {
@@ -116,6 +116,8 @@ func bridgeProbe(name string, targets ...string) *k4allv1alpha1.NetworkTest {
 // A test from its creation to its result: a privileged pod per node on
 // the host's network, the results from the pods' logs into the status, a
 // summary in words, and the pods deleted.
+//
+//nolint:gocyclo // one scenario, step by step
 func TestNetworkTest_RunsAndReports(t *testing.T) {
 	lab := newTestLab(t, "nt-a", "nt-b")
 	ctx := context.Background()
@@ -135,7 +137,7 @@ func TestNetworkTest_RunsAndReports(t *testing.T) {
 	}
 	var pod corev1.Pod
 	for _, p := range pods {
-		if p.Spec.NodeName == "nt-a" {
+		if p.Spec.NodeName == labNodeA {
 			pod = p
 		}
 	}
@@ -163,7 +165,7 @@ func TestNetworkTest_RunsAndReports(t *testing.T) {
 	lab.logs["nt-b"] = report("nt-b", "nt-a", false)
 	// Nodes other tests left in the API server take part and never report.
 	for _, n := range lab.get("probe7").Status.Nodes {
-		if n.Name != "nt-a" && n.Name != "nt-b" {
+		if n.Name != labNodeA && n.Name != "nt-b" {
 			lab.logs[n.Name] = runnerResultMarker + fmt.Sprintf(`{"node":"%s","error":"the node has no OVS bridge brlab","results":[]}`, n.Name)
 		}
 	}
@@ -174,7 +176,7 @@ func TestNetworkTest_RunsAndReports(t *testing.T) {
 		!strings.Contains(test.Status.Message, "192.168.7.1 does not answer") {
 		t.Errorf("the result: %s %q", test.Status.Phase, test.Status.Message)
 	}
-	if len(test.Status.Results) != 4 || test.Status.Results[0].From != "nt-a" || test.Status.Results[0].RTT != "0.4 ms" {
+	if len(test.Status.Results) != 4 || test.Status.Results[0].From != labNodeA || test.Status.Results[0].RTT != "0.4 ms" {
 		t.Errorf("results = %+v", test.Status.Results)
 	}
 	if left := lab.pods("probe7"); len(left) != 0 {

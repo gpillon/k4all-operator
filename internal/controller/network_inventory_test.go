@@ -67,11 +67,11 @@ func TestNodeNetworkInventory(t *testing.T) {
 	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))}
 	got := nodeNetworkInventory(inventoryState(), node, bridges, networks)
 
-	if got.DefaultRouteInterface != "br0" || got.DefaultGateway != "192.0.2.1" || !reflect.DeepEqual(got.DNSServers, []string{"192.0.2.53"}) {
+	if got.DefaultRouteInterface != labBridge || got.DefaultGateway != "192.0.2.1" || !reflect.DeepEqual(got.DNSServers, []string{"192.0.2.53"}) {
 		t.Errorf("routes and DNS: %+v", got)
 	}
 	byKey := map[string]k4allv1alpha1.NodeInterface{}
-	var keys []string
+	keys := make([]string, 0, len(got.Interfaces))
 	for _, i := range got.Interfaces {
 		byKey[ifaceKey(i.Type, i.Name)] = i
 		keys = append(keys, ifaceKey(i.Type, i.Name))

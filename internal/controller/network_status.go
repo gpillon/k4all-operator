@@ -362,6 +362,8 @@ func networkNodePhases(nodes []k4allv1alpha1.NetworkNodeStatus) map[string][2]st
 // writeStatuses writes the status of every bridge and network, runs their
 // confirmations, and lets go of those that are deleted and gone. It
 // returns how soon to look again (a confirmation's deadline).
+//
+//nolint:gocyclo // one decision table, read top to bottom
 func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (time.Duration, error) {
 	var requeue time.Duration
 	sooner := func(d time.Duration) {
@@ -392,7 +394,7 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 			}
 		}
 		r.nodeEvents(b, bridgeNodePhases(before.Nodes), bridgeNodePhases(status.Nodes))
-		r.event(b, d.reason == "Reverted", d.reason, d.note)
+		r.event(b, d.reason == confirmationReverted, d.reason, d.note)
 		switch {
 		case d.revert:
 			var spec k4allv1alpha1.NetworkBridgeSpec
@@ -440,7 +442,7 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 			}
 		}
 		r.nodeEvents(n, networkNodePhases(before.Nodes), networkNodePhases(status.Nodes))
-		r.event(n, d.reason == "Reverted", d.reason, d.note)
+		r.event(n, d.reason == confirmationReverted, d.reason, d.note)
 		switch {
 		case d.revert:
 			var spec k4allv1alpha1.ClusterNetworkSpec

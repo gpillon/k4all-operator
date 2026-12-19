@@ -103,7 +103,7 @@ func (l *networkLab) wipe(list client.ObjectList) {
 	if err := l.c.List(ctx, list); err != nil {
 		return
 	}
-	items, _ := metaExtractList(list)
+	items := metaExtractList(list)
 	for _, obj := range items {
 		obj.SetFinalizers(nil)
 		_ = l.c.Update(ctx, obj)
@@ -111,7 +111,7 @@ func (l *networkLab) wipe(list client.ObjectList) {
 	}
 }
 
-func metaExtractList(list client.ObjectList) ([]client.Object, error) {
+func metaExtractList(list client.ObjectList) []client.Object {
 	var out []client.Object
 	switch l := list.(type) {
 	case *k4allv1alpha1.ClusterNetworkList:
@@ -127,7 +127,7 @@ func metaExtractList(list client.ObjectList) ([]client.Object, error) {
 			out = append(out, &l.Items[i])
 		}
 	}
-	return out, nil
+	return out
 }
 
 func labNode(name string, controlPlane bool) *corev1.Node {
@@ -260,7 +260,7 @@ func TestNetwork_RolloutOneNodeAtATime(t *testing.T) {
 		t.Fatalf("first step: NNCP of the worker %v, of the control plane %v", lab.nncp("net-w1") != nil, lab.nncp("net-cp1") != nil)
 	}
 	nncp := lab.nncp("net-w1")
-	if nncp.GetLabels()[k4allv1alpha1.NetworkManagedByLabel] != "true" {
+	if nncp.GetLabels()[k4allv1alpha1.NetworkManagedByLabel] != labelTrue {
 		t.Errorf("NNCP labels = %v", nncp.GetLabels())
 	}
 	selector, _, _ := unstructured.NestedStringMap(nncp.Object, "spec", "nodeSelector")
@@ -499,7 +499,7 @@ func TestNetwork_NetworksAttachmentsAndFinalizers(t *testing.T) {
 	ifaces, _, _ := unstructured.NestedSlice(lab.nncp("net-w1").Object, "spec", "desiredState", "interfaces")
 	absent := 0
 	for _, i := range ifaces {
-		if i.(map[string]interface{})["state"] == "absent" {
+		if i.(map[string]interface{})["state"] == nmstateAbsent {
 			absent++
 		}
 	}

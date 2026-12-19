@@ -14,6 +14,14 @@ import (
 
 // The pieces of the plan's tests: bridges, networks and a node's network.
 
+// Names the tests' nodes use.
+const (
+	labBridge = "br0"
+	labNIC    = "ens18"
+	labZone   = "public"
+	labNodeA  = "nt-a"
+)
+
 func testBridge(name string, uplink *k4allv1alpha1.BridgeUplink) k4allv1alpha1.NetworkBridge {
 	return k4allv1alpha1.NetworkBridge{ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: k4allv1alpha1.NetworkBridgeSpec{Uplink: uplink}}
@@ -44,11 +52,8 @@ func staticAccess(pairs ...string) *k4allv1alpha1.NetworkNodeAccess {
 // plainNode is a node with the management NIC ens18 (static address, the
 // default route, a configured route and DNS) and two free NICs.
 func plainNode(extra ...interface{}) *networkState {
-	ifaces := []interface{}{
-		ethernet("ens18", static4("192.0.2.10"), off),
-		ethernet("ens19", off, off),
-		ethernet("ens20", off, off),
-	}
+	ifaces := make([]interface{}, 0, 3+len(extra))
+	ifaces = append(ifaces, ethernet("ens18", static4("192.0.2.10"), off), ethernet("ens19", off, off), ethernet("ens20", off, off))
 	return &networkState{current: currentState(append(ifaces, extra...),
 		[]interface{}{defaultRoute("ens18", "192.0.2.1")},
 		[]interface{}{defaultRoute("ens18", "192.0.2.1")},
@@ -150,17 +155,17 @@ func TestPlan_DefaultRouteMovesTheNodeAddressToTheBridge(t *testing.T) {
 		t.Errorf("the uplink keeps addresses: %v", nic["ipv4"])
 	}
 	internal := desiredIface(t, p, "br0", "ovs-interface")
-	if internal["copy-mac-from"] != "ens18" || !reflect.DeepEqual(internal["ipv4"], ipConfig(ethernet("ens18", static4("192.0.2.10"), off), "ipv4")) {
+	if internal["copy-mac-from"] != labNIC || !reflect.DeepEqual(internal["ipv4"], ipConfig(ethernet("ens18", static4("192.0.2.10"), off), "ipv4")) {
 		t.Errorf("internal interface = %v", internal)
 	}
 	routes := p.desired["routes"].(map[string]interface{})["config"].([]interface{})
-	if len(routes) != 1 || routes[0].(map[string]interface{})["next-hop-interface"] != "br0" {
+	if len(routes) != 1 || routes[0].(map[string]interface{})["next-hop-interface"] != labBridge {
 		t.Errorf("routes = %v", routes)
 	}
 	if p.desired["dns-resolver"] == nil {
 		t.Error("the node's DNS is not kept")
 	}
-	if on := p.bridges["br0"]; !on.carries || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
+	if on := p.bridges[labBridge]; !on.carries || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
 		t.Errorf("bridge on node = %+v", on)
 	}
 }
@@ -172,7 +177,8 @@ func carryingNode(extra ...interface{}) *networkState {
 	nic["controller"] = "br0"
 	internal := ovsInternal("br0", "up", static4("192.0.2.10"))
 	internal["mac-address"] = "52:54:00:00:00:01"
-	ifaces := []interface{}{nic, ethernet("ens19", off, off), ovsBridgeIface("br0", "up", "ens18", "br0"), internal}
+	ifaces := make([]interface{}, 0, 4+len(extra))
+	ifaces = append(ifaces, nic, ethernet("ens19", off, off), ovsBridgeIface("br0", "up", "ens18", "br0"), internal)
 	return &networkState{current: currentState(append(ifaces, extra...),
 		[]interface{}{defaultRoute("br0", "192.0.2.1")},
 		[]interface{}{defaultRoute("br0", "192.0.2.1")},
@@ -196,7 +202,7 @@ func TestPlan_StableOnceTheBridgeCarriesTheAddress(t *testing.T) {
 	if _, has := after.desired["routes"]; has {
 		t.Errorf("routes are moved once: %v", after.desired["routes"])
 	}
-	if on := after.bridges["br0"]; on.phase != "" || !on.carries {
+	if on := after.bridges[labBridge]; on.phase != "" || !on.carries {
 		t.Errorf("bridge on node = %+v", on)
 	}
 }
@@ -210,12 +216,12 @@ func TestPlan_DeletedCarryingBridgeGivesTheAddressBack(t *testing.T) {
 		t.Errorf("the uplink does not get the addresses back: %v", nic["ipv4"])
 	}
 	for _, kind := range []string{"ovs-bridge", "ovs-interface"} {
-		if i := desiredIface(t, p, "br0", kind); i["state"] != "absent" {
+		if i := desiredIface(t, p, "br0", kind); i["state"] != nmstateAbsent {
 			t.Errorf("%s br0 = %v", kind, i)
 		}
 	}
 	routes := p.desired["routes"].(map[string]interface{})["config"].([]interface{})
-	if len(routes) != 1 || routes[0].(map[string]interface{})["next-hop-interface"] != "ens18" {
+	if len(routes) != 1 || routes[0].(map[string]interface{})["next-hop-interface"] != labNIC {
 		t.Errorf("routes = %v", routes)
 	}
 	if !p.intent.empty() {
@@ -234,7 +240,7 @@ func TestPlan_RemovesWhatItMade(t *testing.T) {
 	p := planOne(t, nil, nil, state, made...)
 	for _, key := range made {
 		kind, name := splitIfaceKey(key)
-		if i := desiredIface(t, p, name, kind); i["state"] != "absent" {
+		if i := desiredIface(t, p, name, kind); i["state"] != nmstateAbsent {
 			t.Errorf("%s = %v", key, i)
 		}
 	}
@@ -249,7 +255,7 @@ func TestPlan_RemovesWhatItMade(t *testing.T) {
 
 	// Only the network goes: the bridge keeps its uplink, without the port.
 	kept := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge("brlab", nics("ens19", "ens20"))}, nil, state, made...)
-	if i := desiredIface(t, kept, "stor7", "ovs-interface"); i["state"] != "absent" {
+	if i := desiredIface(t, kept, "stor7", "ovs-interface"); i["state"] != nmstateAbsent {
 		t.Errorf("stor7 = %v", i)
 	}
 	ports := desiredIface(t, kept, "brlab", "ovs-bridge")["bridge"].(map[string]interface{})["port"].([]interface{})

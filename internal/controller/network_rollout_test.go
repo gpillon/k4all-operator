@@ -18,7 +18,7 @@ func TestRolloutOrder(t *testing.T) {
 		{name: "boot", kind: "bootstrap"}, {name: "cp2", kind: "control"}, {name: "w2", kind: "worker"},
 		{name: "cp1", kind: "control"}, {name: "w1", kind: "worker"},
 	})
-	var names []string
+	names := make([]string, 0, len(got))
 	for _, n := range got {
 		names = append(names, n.name)
 	}

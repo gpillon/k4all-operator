@@ -96,7 +96,7 @@ func decideConfirmation(in confirmInput) confirmDecision {
 
 	revert := func() confirmDecision {
 		d.dropTimeout = true
-		d.reason = "Reverted"
+		d.reason = confirmationReverted
 		if in.everConfirmed {
 			d.revert = true
 			d.note = fmt.Sprintf("the change (generation %d) was not confirmed within %s: the spec was put back as last confirmed",

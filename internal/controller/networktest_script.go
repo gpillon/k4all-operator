@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -287,6 +288,9 @@ type testNodeReport struct {
 // parseTestReport reads a node's report into the test's results, with a
 // sentence for each probe that did not go well. mtu is the packet size
 // the test checked, 0 for none.
+// probeKindNode is the kind of a result between two nodes.
+const probeKindNode = "node"
+
 func parseTestReport(raw string, mtu int32) (testNodeReport, []k4allv1alpha1.NetworkTestResult, error) {
 	var report testNodeReport
 	if err := json.Unmarshal([]byte(raw), &report); err != nil {
@@ -298,7 +302,7 @@ func parseTestReport(raw string, mtu int32) (testNodeReport, []k4allv1alpha1.Net
 		out := k4allv1alpha1.NetworkTestResult{From: report.Node, To: r.To, Kind: r.Kind, Address: r.Address,
 			Reachable: r.Reachable, LossPercent: &loss, MAC: r.MAC}
 		if out.Kind != "target" {
-			out.Kind = "node"
+			out.Kind = probeKindNode
 		}
 		if r.RTT != "" {
 			out.RTT = r.RTT + " ms"
@@ -317,7 +321,7 @@ func parseTestReport(raw string, mtu int32) (testNodeReport, []k4allv1alpha1.Net
 		}
 		switch r.MTU {
 		case "true", "false":
-			ok := r.MTU == "true"
+			ok, _ := strconv.ParseBool(r.MTU)
 			out.MTUOK = &ok
 			if !ok {
 				notes = append(notes, fmt.Sprintf("packets of %d bytes do not pass whole", mtu))
@@ -363,10 +367,10 @@ func summarizeNetworkTest(what string, nodes []k4allv1alpha1.NetworkTestNode, re
 			continue
 		}
 		switch {
-		case r.Kind == "node" && !r.Reachable:
+		case r.Kind == probeKindNode && !r.Reachable:
 			bad[r.From], bad[r.To] = true, true
 			pairs = append(pairs, fmt.Sprintf("%s does not reach %s", r.From, r.To))
-		case r.Kind == "node":
+		case r.Kind == probeKindNode:
 			other = append(other, fmt.Sprintf("%s to %s: %s", r.From, r.To, r.Message))
 		case r.Reachable:
 			other = append(other, fmt.Sprintf("%s to %s: %s", r.From, r.To, r.Message))
@@ -438,6 +442,8 @@ type testPlan struct {
 // tested ClusterNetwork (nil with a probe, or when it does not exist),
 // nodes the cluster's node names, inventories each node's status.network
 // (nil when unknown). An error: the test cannot run at all.
+//
+//nolint:gocyclo // one decision table, read top to bottom
 func planNetworkTest(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.ClusterNetwork, nodes []string,
 	inventories map[string]*k4allv1alpha1.NodeNetworkStatus) (testPlan, error) {
 	plan := testPlan{}

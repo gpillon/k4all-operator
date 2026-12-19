@@ -184,6 +184,7 @@ func TestSummarizeNetworkTest(t *testing.T) {
 	}
 }
 
+//nolint:gocyclo // one scenario, step by step
 func TestPlanNetworkTest(t *testing.T) {
 	vlan := int32(7)
 	probe := func(p k4allv1alpha1.NetworkTestProbe, nodes ...string) *k4allv1alpha1.NetworkTest {

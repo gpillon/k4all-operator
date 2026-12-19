@@ -37,6 +37,8 @@ import (
 const (
 	// networkFinalizer keeps a bridge or a network until the nodes are rid
 	// of it.
+	// labelTrue is the value of a label that only marks.
+	labelTrue        = "true"
 	networkFinalizer = "network.k4all.magesgate.com/finalizer"
 	// networkHashAnnotation on a node's NNCP names what it was written for
 	// (nodeIntent.hash).
@@ -332,7 +334,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 			w.states[states[i].GetName()] = &networkState{current: current}
 		}
 	}
-	policies, err := list(nncpGVK, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: "true"})
+	policies, err := list(nncpGVK, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: labelTrue})
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +376,7 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 				if str(cond, "type") != kind || str(cond, "status") != string(metav1.ConditionTrue) {
 					continue
 				}
-				if kind == "Available" {
+				if kind == nncpAvailable {
 					return nncpAvailable, ""
 				}
 				return nncpFailing, nmstateFailure(str(cond, "message"))
@@ -481,8 +483,8 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		if labels == nil {
 			labels = map[string]string{}
 		}
-		labels[k4allv1alpha1.NetworkManagedByLabel] = "true"
-		labels["app.kubernetes.io/managed-by"] = "k4all-operator"
+		labels[k4allv1alpha1.NetworkManagedByLabel] = labelTrue
+		labels["app.kubernetes.io/managed-by"] = metadataFieldOwner
 		obj.SetLabels(labels)
 		annotations := obj.GetAnnotations()
 		if annotations == nil {
@@ -526,7 +528,7 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	out := map[string]attachmentsOf{}
 	existing := &unstructured.UnstructuredList{}
 	existing.SetGroupVersionKind(nadGVK.GroupVersion().WithKind(nadGVK.Kind + "List"))
-	err := r.reader().List(ctx, existing, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: "true"})
+	err := r.reader().List(ctx, existing, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: labelTrue})
 	served := true
 	if isNoMatchError(err) || apierrors.IsNotFound(err) {
 		served = false
@@ -625,7 +627,7 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	labels[k4allv1alpha1.NetworkManagedByLabel] = "true"
+	labels[k4allv1alpha1.NetworkManagedByLabel] = labelTrue
 	labels[networkNameLabel] = n.Name
 	nad.SetLabels(labels)
 	annotations := nad.GetAnnotations()
