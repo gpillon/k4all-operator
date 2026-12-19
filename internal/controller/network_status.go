@@ -115,16 +115,16 @@ func (v networkView) removalOn(node string) (phase, message string) {
 func (v networkView) bridgeRemoval(bridge, node string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
 	entry = k4allv1alpha1.BridgeNodeStatus{Name: node}
 	entry.Phase, entry.Message = v.removalOn(node)
+	// Until it is gone it may carry the node's addresses still: Cilium
+	// keeps it among its devices meanwhile.
+	if state := v.world.states[node]; state != nil {
+		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
+	}
 	if p := v.plan.nodes[node]; p != nil && slices.Contains(p.stuck, bridge) {
 		entry.Phase = k4allv1alpha1.NetworkPhaseFailed
 		entry.Message = "the bridge carries the node's addresses and has no single uplink to give them back to: " +
 			"it stays on the node until the addresses are moved by hand"
 		return entry, false
-	}
-	// Until it is gone it may carry the node's addresses still: Cilium
-	// keeps it among its devices meanwhile.
-	if state := v.world.states[node]; state != nil {
-		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
 	}
 	return entry, entry.Phase == k4allv1alpha1.NetworkPhaseApplying && !v.decision.nodes[node].ended
 }

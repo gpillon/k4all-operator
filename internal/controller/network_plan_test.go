@@ -174,14 +174,13 @@ func TestPlan_DefaultRouteMovesTheNodeAddressToTheBridge(t *testing.T) {
 
 // carryingNode is plainNode after br0 took ens18: the addresses are on the
 // bridge's internal interface, the default route goes through it.
-func carryingNode(extra ...interface{}) *networkState {
+func carryingNode() *networkState {
 	nic := ethernet("ens18", off, off)
 	nic["controller"] = "br0"
 	internal := ovsInternal("br0", "up", static4("192.0.2.10"))
 	internal["mac-address"] = "52:54:00:00:00:01"
-	ifaces := make([]interface{}, 0, 4+len(extra))
-	ifaces = append(ifaces, nic, ethernet("ens19", off, off), ovsBridgeIface("br0", "up", "ens18", "br0"), internal)
-	return &networkState{current: currentState(append(ifaces, extra...),
+	ifaces := []interface{}{nic, ethernet("ens19", off, off), ovsBridgeIface("br0", "up", "ens18", "br0"), internal}
+	return &networkState{current: currentState(ifaces,
 		[]interface{}{defaultRoute("br0", "192.0.2.1")},
 		[]interface{}{defaultRoute("br0", "192.0.2.1")},
 		map[string]interface{}{"server": []interface{}{"192.0.2.53"}})}

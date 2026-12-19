@@ -704,6 +704,18 @@ func TestNetworkStatus_LeavingCarryingBridgeStillCarries(t *testing.T) {
 		t.Errorf("while it goes: %+v, moving %v", entry, moving)
 	}
 
+	// A bridge with no single uplink to give the addresses back to stays,
+	// and still carries them.
+	stuck := carryingNode()
+	ifaces := stuck.current["interfaces"].([]interface{})
+	ifaces[0], ifaces[2] = ethernet(labNIC, off, off), ovsBridgeIface(labBridge, "up", labBridge)
+	node.state = stuck
+	v.world.states["n1"], v.plan = node.state, planNetwork([]k4allv1alpha1.NetworkBridge{b}, nil, []planNode{node})
+	if entry, moving = v.bridgeOn(labBridge, "n1"); entry.Phase != k4allv1alpha1.NetworkPhaseFailed || !entry.CarriesNodeAddress || moving ||
+		!strings.Contains(entry.Message, "no single uplink") {
+		t.Errorf("stuck: %+v, moving %v", entry, moving)
+	}
+
 	node.state = plainNode()
 	v.world.states["n1"], v.plan = node.state, planNetwork([]k4allv1alpha1.NetworkBridge{b}, nil, []planNode{node})
 	if entry, moving = v.bridgeOn(labBridge, "n1"); entry.Phase != k4allv1alpha1.NetworkPhaseSkipped || entry.CarriesNodeAddress || moving {
