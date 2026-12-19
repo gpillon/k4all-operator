@@ -384,7 +384,7 @@ func (s *readiness) appliesTheWindow() {
 	Expect(hop.cordoned).To(BeTrue())
 	Expect(hop.podsLeft).To(BeEmpty(), "pods left on %s at its hop", s.first)
 	Expect(hop.unscheduled).To(ContainElement(readinessNamespace + "/pg-1"))
-	Expect(s.track.path(s.first)).To(containInOrder("Pending/WaitingForApproval", "Pending/Remediating", "Draining/"))
+	s.expectPath(s.first, "Pending/WaitingForApproval", "Pending/Remediating", "Draining/")
 }
 
 func (s *readiness) restoresTheWindow() {
@@ -407,7 +407,7 @@ func (s *readiness) restoresTheWindow() {
 	s.expectEvent("RemediationRestored", cuRef, "node "+s.first+", hop "+approvalsRelease+": "+cnpgMaintenanceWindow)
 
 	By("starting " + s.second + " only once the window is back")
-	Expect(s.track.path(s.first)).To(containInOrder("Upgrading/", "Done/Restoring", "Done/"))
+	s.expectPath(s.first, "Upgrading/", "Done/Restoring", "Done/")
 	Expect(s.track.violations()).To(BeEmpty())
 }
 
@@ -463,7 +463,8 @@ func (s *readiness) expectScaledThenBack(release string, by k4allv1alpha1.Remedi
 		Should(Equal("1"))
 	s.expectClean(webRef)
 	s.expectEvent("RemediationRestored", webRef, pdbScaleUp+" on Deployment "+refName(webRef))
-	Expect(s.track.record(rec)).To(containInOrder("Applied", "Restoring"))
+	Eventually(func() []string { return s.track.record(rec) }, time.Minute, trackInterval).
+		Should(containInOrder("Applied", "Restoring"))
 }
 
 // succeeds checks the end of an upgrade to release: every node there,
@@ -551,9 +552,9 @@ func (s *readiness) appliesAuto() {
 	}, 10*time.Minute, pollInterval).Should(Succeed())
 	Expect(s.window()).NotTo(HaveKeyWithValue("inProgress", true))
 	s.expectClean(pgRef)
-	path := s.track.path(s.first)
-	Expect(path).NotTo(ContainElement(HaveSuffix("/WaitingForApproval")), "%s waited for an approval", s.first)
-	Expect(path).To(containInOrder("Pending/Remediating", "Draining/", "Upgrading/", "Done/Restoring", "Done/"))
+	s.expectPath(s.first, "Pending/Remediating", "Draining/", "Upgrading/", "Done/Restoring", "Done/")
+	Expect(s.track.path(s.first)).NotTo(ContainElement(HaveSuffix("/WaitingForApproval")),
+		"%s waited for an approval", s.first)
 }
 
 func (s *readiness) ignoresOldApprovals() {
@@ -844,8 +845,7 @@ func (s *readiness) appliesTheOtherFix() {
 	}, 10*time.Minute, pollInterval).Should(Succeed())
 	s.expectClean(webPDBRef)
 	Expect(jsonField(webPDBRef, "{.spec.minAvailable}")).To(Equal("1"))
-	Expect(s.track.path(s.second)).To(containInOrder("Pending/Remediating", "Pending/DrainBlocked", "Pending/Remediating",
-		"Draining/"))
+	s.expectPath(s.second, "Pending/Remediating", "Pending/DrainBlocked", "Pending/Remediating", "Draining/")
 }
 
 // gatedWebOn rolls web out again on node with the readiness gate, and sets
@@ -1008,6 +1008,15 @@ func (s *readiness) window() map[string]interface{} {
 	ExpectWithOffset(1, getJSON(&u.Object, "get", resources[pgRef.Kind], pgRef.Name, "-n", pgRef.Namespace)).To(Succeed())
 	w, _, _ := unstructured.NestedMap(u.Object, "spec", "nodeMaintenanceWindow")
 	return w
+}
+
+// expectPath waits until the tracker has seen node go through want, in that
+// order. A spec checks the path right after its own wait on the
+// ClusterUpgrade, and the tracker reads the ClusterUpgrade only every
+// trackInterval: the last change may not be in the path yet.
+func (s *readiness) expectPath(node string, want ...string) {
+	EventuallyWithOffset(1, func() []string { return s.track.path(node) }, time.Minute, trackInterval).
+		Should(containInOrder(want...))
 }
 
 // hopOf waits for the fake agent to start node's hop to release.
