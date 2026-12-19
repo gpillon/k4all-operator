@@ -76,6 +76,9 @@ func carryingBridges(bridges []k4allv1alpha1.NetworkBridge) []string {
 // bridgeDevices reads the NetworkBridges that carry a node's address;
 // none on a cluster that does not serve the kind.
 func (h *CiliumHook) bridgeDevices(ctx context.Context) ([]string, error) {
+	if h.client == nil {
+		return nil, nil // a hook without a cluster: nothing to read
+	}
 	list := &k4allv1alpha1.NetworkBridgeList{}
 	if err := h.client.List(ctx, list); err != nil {
 		// A client that does not know the kind stands for such a cluster.
