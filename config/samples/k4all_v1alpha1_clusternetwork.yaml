@@ -23,3 +23,21 @@ spec:
     enabled: true
     namespaces:
     - default
+---
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterNetwork
+metadata:
+  labels:
+    app.kubernetes.io/name: k4all-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: vlan20
+spec:
+  description: A workload network, for VMs and pods
+  bridge: brlab
+  vlan: 20
+  roles:
+  - workload
+  cidr: 192.168.20.0/24
+  gateway: 192.168.20.1
+  workloadAccess:
+    enabled: true

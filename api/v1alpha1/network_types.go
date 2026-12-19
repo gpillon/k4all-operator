@@ -35,7 +35,8 @@ import (
 // The operator turns bridges and networks into one nmstate
 // NodeNetworkConfigurationPolicy per node, applied one node at a time, and
 // into NetworkAttachmentDefinitions. Other consumers (Cairn for Ceph's
-// networks, Hangar for VM networks) read ClusterNetwork and its roles.
+// networks, Hangar for the workload networks its VMs attach to) read
+// ClusterNetwork and its roles.
 
 // Annotations of a NetworkBridge or a ClusterNetwork.
 const (
@@ -71,7 +72,8 @@ const (
 
 // Known roles of a ClusterNetwork. A consumer looks for the role it needs.
 const (
-	NetworkRoleVM                 = "vm"
+	// NetworkRoleWorkload is a workload network: VMs and pods attach to it.
+	NetworkRoleWorkload           = "workload"
 	NetworkRoleStorage            = "storage"
 	NetworkRoleStorageReplication = "storage-replication"
 	NetworkRoleMigration          = "migration"
@@ -269,9 +271,10 @@ type ClusterNetworkSpec struct {
 	// +kubebuilder:validation:Minimum=576
 	// +kubebuilder:validation:Maximum=9216
 	MTU *int32 `json:"mtu,omitempty"`
-	// What the network is for: vm, storage, storage-replication,
-	// migration, backup, or a name of your own. Consoles look a network
-	// up by its role.
+	// What the network is for: workload (a workload network, which VMs
+	// and pods attach to), storage, storage-replication, migration,
+	// backup, or a name of your own. Consoles look a network up by its
+	// role.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8

@@ -134,9 +134,10 @@ spec:
                     == 0
               roles:
                 description: |-
-                  What the network is for: vm, storage, storage-replication,
-                  migration, backup, or a name of your own. Consoles look a network
-                  up by its role.
+                  What the network is for: workload (a workload network, which VMs
+                  and pods attach to), storage, storage-replication, migration,
+                  backup, or a name of your own. Consoles look a network up by its
+                  role.
                 items:
                   maxLength: 63
                   pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
