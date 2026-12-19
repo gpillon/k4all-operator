@@ -48,8 +48,11 @@ const (
 	networkMadeAnnotation = "network.k4all.magesgate.com/made"
 	// networkAppliedAnnotation on a node's NNCP is the nodeIntent nmstate
 	// last applied there (JSON): what the node really has when a later
-	// change fails.
+	// change fails, in nmstate or in the plan.
 	networkAppliedAnnotation = "network.k4all.magesgate.com/applied"
+	// networkIntentAnnotation on a node's NNCP is the nodeIntent it was
+	// written for (JSON): once nmstate applied it, it is the applied one.
+	networkIntentAnnotation = "network.k4all.magesgate.com/intent"
 	// networkNameLabel on a NetworkAttachmentDefinition names its
 	// ClusterNetwork.
 	networkNameLabel = "network.k4all.magesgate.com/network"
@@ -192,6 +195,9 @@ type nodeNNCP struct {
 	made           []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
+	// written is what the NNCP was written for; nil when it does not say
+	// (an NNCP of an older operator).
+	written *nodeIntent
 }
 
 // networkWorld is the cluster as one reconcile reads it.
@@ -219,34 +225,13 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err := r.addFinalizers(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	// A network being deleted is gone from the plan at once; a bridge
-	// being deleted stays while networks that are not are on it.
-	var bridges []k4allv1alpha1.NetworkBridge
-	var networks []k4allv1alpha1.ClusterNetwork
-	held := map[string][]string{}
-	for _, n := range w.networks {
-		if n.DeletionTimestamp.IsZero() {
-			held[n.Spec.Bridge] = append(held[n.Spec.Bridge], n.Name)
-			networks = append(networks, n)
-		}
-	}
-	for _, b := range w.bridges {
-		if b.DeletionTimestamp.IsZero() || len(held[b.Name]) > 0 {
-			bridges = append(bridges, b)
-		}
+	// What nmstate applied, before the plan: a bridge or a network whose
+	// plan fails stays on a node as it was applied there.
+	if err := r.recordApplied(ctx, w); err != nil {
+		return ctrl.Result{}, err
 	}
 
-	nodes := make([]planNode, 0, len(w.nodes))
-	for _, n := range w.nodes {
-		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
-		if nncp := w.nncps[n.Name]; nncp != nil {
-			pn.made = nncp.made
-		}
-		nodes = append(nodes, pn)
-	}
-	plan := planNetwork(bridges, networks, nodes)
-
+	plan, nodes, held := planWorld(w)
 	rollout := make([]rolloutNode, 0, len(nodes))
 	for _, n := range nodes {
 		p := plan.nodes[n.name]
@@ -291,6 +276,36 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// planWorld is the plan of the bridges and the networks that are wanted,
+// on the nodes as they are; held are the networks on each bridge. A
+// network being deleted is gone from the plan at once; a bridge being
+// deleted stays while networks that are not are on it.
+func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, held map[string][]string) {
+	var bridges []k4allv1alpha1.NetworkBridge
+	var networks []k4allv1alpha1.ClusterNetwork
+	held = map[string][]string{}
+	for _, n := range w.networks {
+		if n.DeletionTimestamp.IsZero() {
+			held[n.Spec.Bridge] = append(held[n.Spec.Bridge], n.Name)
+			networks = append(networks, n)
+		}
+	}
+	for _, b := range w.bridges {
+		if b.DeletionTimestamp.IsZero() || len(held[b.Name]) > 0 {
+			bridges = append(bridges, b)
+		}
+	}
+	nodes = make([]planNode, 0, len(w.nodes))
+	for _, n := range w.nodes {
+		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
+		if nncp := w.nncps[n.Name]; nncp != nil {
+			pn.made, pn.applied = nncp.made, nncp.applied
+		}
+		nodes = append(nodes, pn)
+	}
+	return planNetwork(bridges, networks, nodes), nodes, held
 }
 
 // read reads the bridges, the networks, the nodes and what nmstate says of
@@ -351,6 +366,12 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation]}
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMadeAnnotation]), &nncp.made)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
+			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
+				written := nodeIntent{}
+				if json.Unmarshal([]byte(raw), &written) == nil {
+					nncp.written = &written
+				}
+			}
 			nncp.state, nncp.message = enactmentState(policy, enactments, node.Name)
 			w.nncps[node.Name] = nncp
 		}
@@ -438,7 +459,7 @@ func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) 
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing
-// left to say, records what nmstate applied, and writes one node's NNCP.
+// left to say, and writes one node's NNCP.
 func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan networkPlan, d rolloutDecision) error {
 	log := logf.FromContext(ctx)
 	for _, node := range d.remove {
@@ -448,21 +469,6 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		}
 		log.Info("deleted a node's network NNCP: nothing of k4all is left on the node", "node", node)
 		delete(w.nncps, node)
-	}
-	// What nmstate applied is remembered on the NNCP: a later change that
-	// fails leaves the node with exactly that.
-	for node, nncp := range w.nncps {
-		p := plan.nodes[node]
-		if p == nil || nncp.state != nncpAvailable || nncp.hash != p.hash || nncp.applied.hash() == p.hash {
-			continue
-		}
-		raw, _ := json.Marshal(p.intent)
-		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
-			"annotations": map[string]interface{}{networkAppliedAnnotation: string(raw)}}})
-		if err := r.Patch(ctx, nncp.obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
-			return fmt.Errorf("record what the NNCP %s applied: %w", nncp.obj.GetName(), err)
-		}
-		nncp.applied = p.intent
 	}
 	if d.apply == "" {
 		return nil
@@ -475,6 +481,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		}
 	}
 	made, _ := json.Marshal(p.made)
+	intent, _ := json.Marshal(p.intent)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(nncpGVK)
 	obj.SetName(networkNNCPName(d.apply))
@@ -492,6 +499,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		}
 		annotations[networkHashAnnotation] = p.hash
 		annotations[networkMadeAnnotation] = string(made)
+		annotations[networkIntentAnnotation] = string(intent)
 		obj.SetAnnotations(annotations)
 		return unstructured.SetNestedMap(obj.Object, map[string]interface{}{
 			"nodeSelector": map[string]interface{}{corev1.LabelHostname: hostname},
@@ -507,7 +515,29 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	if old := w.nncps[d.apply]; old != nil {
 		applied = old.applied
 	}
-	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied}
+	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, written: &p.intent}
+	return nil
+}
+
+// recordApplied remembers on each node's NNCP what nmstate applied there:
+// the intent the NNCP was written for, once nmstate says it is Available.
+// It does not depend on the plan: a change made while nmstate works, and
+// that the operator cannot plan, still finds the node's bridges in it.
+func (r *NetworkReconciler) recordApplied(ctx context.Context, w *networkWorld) error {
+	for _, node := range sortedKeys(w.nncps) {
+		nncp := w.nncps[node]
+		if nncp.state != nncpAvailable || nncp.written == nil || nncp.written.hash() != nncp.hash ||
+			nncp.applied.hash() == nncp.hash {
+			continue
+		}
+		raw, _ := json.Marshal(nncp.written)
+		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
+			"annotations": map[string]interface{}{networkAppliedAnnotation: string(raw)}}})
+		if err := r.Patch(ctx, nncp.obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			return fmt.Errorf("record what the NNCP %s applied: %w", nncp.obj.GetName(), err)
+		}
+		nncp.applied = *nncp.written
+	}
 	return nil
 }
 
@@ -540,10 +570,18 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		mtus[b.Name] = b.Spec.MTU
 	}
 	wanted := map[string]bool{}
+	// A network that fails as a whole keeps its attachments as they are: a
+	// spec the operator cannot plan changes nothing, and the VMs and pods
+	// on the network keep it.
+	failed := map[string]bool{}
 	for i := range w.networks {
 		n := &w.networks[i]
 		access := n.Spec.WorkloadAccess
-		if !n.DeletionTimestamp.IsZero() || access == nil || !access.Enabled || plan.networkErrors[n.Name] != "" {
+		if n.DeletionTimestamp.IsZero() && plan.networkErrors[n.Name] != "" {
+			failed[n.Name] = true
+			continue
+		}
+		if !n.DeletionTimestamp.IsZero() || access == nil || !access.Enabled {
 			continue
 		}
 		res := attachmentsOf{}
@@ -578,10 +616,16 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	}
 	for i := range existing.Items {
 		nad := &existing.Items[i]
+		network := nad.GetLabels()[networkNameLabel]
+		if failed[network] {
+			res := out[network]
+			res.refs = append(res.refs, k4allv1alpha1.NetworkAttachmentRef{Namespace: nad.GetNamespace(), Name: nad.GetName()})
+			out[network] = res
+			continue
+		}
 		if wanted[nad.GetNamespace()+"/"+nad.GetName()] {
 			continue
 		}
-		network := nad.GetLabels()[networkNameLabel]
 		res := out[network]
 		res.left++
 		out[network] = res

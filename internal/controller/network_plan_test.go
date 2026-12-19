@@ -22,6 +22,8 @@ const (
 	labNIC    = "ens18"
 	labZone   = "public"
 	labNodeA  = "nt-a"
+	labBond   = "bond-brlab"
+	labBrlab  = "brlab"
 )
 
 func testBridge(name string, uplink *k4allv1alpha1.BridgeUplink) k4allv1alpha1.NetworkBridge {
@@ -93,7 +95,7 @@ func TestPlan_BondBridgeAndTaggedPort(t *testing.T) {
 		[]k4allv1alpha1.ClusterNetwork{testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))},
 		plainNode())
 
-	bond := desiredIface(t, p, "bond-brlab", "bond")
+	bond := desiredIface(t, p, labBond, "bond")
 	want := map[string]interface{}{"mode": "active-backup", "options": map[string]interface{}{"miimon": int64(100)},
 		"port": []interface{}{"ens19", "ens20"}}
 	if !reflect.DeepEqual(bond["link-aggregation"], want) {
@@ -103,7 +105,7 @@ func TestPlan_BondBridgeAndTaggedPort(t *testing.T) {
 	wantBridge := map[string]interface{}{
 		"options": map[string]interface{}{"stp": false},
 		"port": []interface{}{
-			map[string]interface{}{"name": "bond-brlab"},
+			map[string]interface{}{"name": labBond},
 			map[string]interface{}{"name": "stor7", "vlan": map[string]interface{}{"mode": "access", "tag": int64(7)}},
 		}}
 	if !reflect.DeepEqual(br["bridge"], wantBridge) {
@@ -122,7 +124,7 @@ func TestPlan_BondBridgeAndTaggedPort(t *testing.T) {
 	if !reflect.DeepEqual(p.made, wantMade) {
 		t.Errorf("made = %v, want %v", p.made, wantMade)
 	}
-	if on := p.bridges["brlab"]; on.phase != "" || on.bond != "bond-brlab" || on.carries ||
+	if on := p.bridges["brlab"]; on.phase != "" || on.bond != labBond || on.carries ||
 		!reflect.DeepEqual(on.uplink, []string{"ens19", "ens20"}) {
 		t.Errorf("bridge on node = %+v", on)
 	}
@@ -233,9 +235,9 @@ func TestPlan_DeletedCarryingBridgeGivesTheAddressBack(t *testing.T) {
 // What k4all made and no longer wants is removed, while the node has it;
 // once it is gone the NNCP has nothing left to say.
 func TestPlan_RemovesWhatItMade(t *testing.T) {
-	bond := map[string]interface{}{"name": "bond-brlab", "type": "bond", "state": "up",
+	bond := map[string]interface{}{"name": labBond, "type": "bond", "state": "up",
 		"link-aggregation": map[string]interface{}{"port": []interface{}{"ens19", "ens20"}}}
-	state := plainNode(bond, ovsBridgeIface("brlab", "up", "bond-brlab", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+	state := plainNode(bond, ovsBridgeIface("brlab", "up", labBond, "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
 	made := []string{"bond/bond-brlab", "ovs-bridge/brlab", "ovs-interface/stor7"}
 
 	p := planOne(t, nil, nil, state, made...)
@@ -260,7 +262,7 @@ func TestPlan_RemovesWhatItMade(t *testing.T) {
 		t.Errorf("stor7 = %v", i)
 	}
 	ports := desiredIface(t, kept, "brlab", "ovs-bridge")["bridge"].(map[string]interface{})["port"].([]interface{})
-	if !reflect.DeepEqual(ports, []interface{}{map[string]interface{}{"name": "bond-brlab"}}) {
+	if !reflect.DeepEqual(ports, []interface{}{map[string]interface{}{"name": labBond}}) {
 		t.Errorf("ports = %v", ports)
 	}
 	if on := kept.bridges["brlab"]; on.phase != "" {
@@ -546,10 +548,10 @@ func TestPlan_NodeSelector(t *testing.T) {
 // bond and the networks' interfaces on it are removed there, as for a
 // deleted bridge, and the other nodes keep theirs untouched.
 func TestPlan_NodeLeavesTheSelection(t *testing.T) {
-	bond := map[string]interface{}{"name": "bond-brlab", "type": "bond", "state": "up",
+	bond := map[string]interface{}{"name": labBond, "type": "bond", "state": "up",
 		"link-aggregation": map[string]interface{}{"port": []interface{}{"ens19", "ens20"}}}
 	has := func() *networkState {
-		return plainNode(bond, ovsBridgeIface("brlab", "up", "bond-brlab", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+		return plainNode(bond, ovsBridgeIface("brlab", "up", labBond, "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
 	}
 	made := []string{"bond/bond-brlab", "ovs-bridge/brlab", "ovs-interface/stor7"}
 	nodes := []planNode{
@@ -560,6 +562,10 @@ func TestPlan_NodeLeavesTheSelection(t *testing.T) {
 	network := testNetwork("stor7", "brlab", 7, &k4allv1alpha1.NetworkNodeAccess{Mode: "DHCP"})
 	both := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes)
 
+	// What nmstate applied there: a valid selector removes it all the same.
+	for i := range nodes {
+		nodes[i].applied = both.nodes[nodes[i].name].intent
+	}
 	b.Spec.NodeSelector = hostnameIn("n1")
 	plan := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes)
 	if kept := plan.nodes["n1"]; kept.hash != both.nodes["n1"].hash || kept.bridges["brlab"].phase != "" {
@@ -584,5 +590,271 @@ func TestPlan_NodeLeavesTheSelection(t *testing.T) {
 	gone := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes).nodes["n2"]
 	if gone.desired != nil || len(gone.made) != 0 || gone.bridges["brlab"].phase != k4allv1alpha1.NetworkPhaseSkipped {
 		t.Errorf("n2 once clean: desired %v, made %v, bridge %+v", gone.desired, gone.made, gone.bridges["brlab"])
+	}
+}
+
+// keptNote is what a node's message adds when a spec the operator cannot
+// plan leaves the node as it is.
+const keptNote = "the node keeps its current configuration"
+
+// unchanged fails the test unless after leaves the node as before does: the
+// same hash (the NNCP is not written again), the same desiredState, nothing
+// removed.
+func unchanged(t *testing.T, before, after *nodePlan) {
+	t.Helper()
+	if after.hash != before.hash || !reflect.DeepEqual(after.desired, before.desired) || len(after.removing) != 0 ||
+		!reflect.DeepEqual(after.made, before.made) {
+		raw, _ := json.MarshalIndent(after.desired, "", " ")
+		t.Errorf("the node changes: hash %s -> %s, removing %v, made %v -> %v, desiredState:\n%s",
+			before.hash, after.hash, after.removing, before.made, after.made, raw)
+	}
+}
+
+// appliedNode is n1 once nmstate applied the plan of bridges and networks
+// on plainNode: it reports state, and its NNCP remembers what it made and
+// what was applied.
+func appliedNode(t *testing.T, bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork,
+	state *networkState) planNode {
+	t.Helper()
+	first := planOne(t, bridges, networks, plainNode())
+	return planNode{name: "n1", kind: "worker", state: state, made: first.made, applied: first.intent,
+		labels: map[string]string{"kubernetes.io/hostname": "n1"}}
+}
+
+func planOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, node planNode) *nodePlan {
+	return planNetwork(bridges, networks, []planNode{node}).nodes[node.name]
+}
+
+// A spec the operator cannot plan changes nothing on a node that has the
+// bridge: not the bridge, not the networks' interfaces on it. The status
+// says why, and that the node keeps what it has. Only a deletion, or a
+// valid nodeSelector that leaves the node out, removes them.
+//
+//nolint:gocyclo // one table, and the removals that still happen
+func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
+	bond := map[string]interface{}{"name": labBond, "type": "bond", "state": "up",
+		"link-aggregation": map[string]interface{}{"port": []interface{}{"ens19", "ens20"}}}
+	has := plainNode(bond, ovsBridgeIface("brlab", "up", labBond, "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+	good := testBridge("brlab", nics("ens19", "ens20"))
+	stor := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
+	node := appliedNode(t, []k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, has)
+	healthy := planOf([]k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, node)
+	if healthy.desired == nil || len(healthy.removing) != 0 || healthy.bridges["brlab"].phase != "" || !healthy.networks["stor7"].port {
+		t.Fatalf("the healthy plan: %+v", healthy)
+	}
+
+	bridgeWith := func(edit func(b *k4allv1alpha1.NetworkBridge)) []k4allv1alpha1.NetworkBridge {
+		b := testBridge("brlab", nics("ens19", "ens20"))
+		edit(&b)
+		return []k4allv1alpha1.NetworkBridge{b}
+	}
+	networkWith := func(edit func(n *k4allv1alpha1.ClusterNetwork)) []k4allv1alpha1.ClusterNetwork {
+		n := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
+		edit(&n)
+		return []k4allv1alpha1.ClusterNetwork{n}
+	}
+	mtu := int32(9000)
+	bridgeCases := []struct {
+		name    string
+		bridges []k4allv1alpha1.NetworkBridge
+		want    string
+	}{
+		{name: "an uplink NIC the node does not have",
+			bridges: bridgeWith(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens19", "ens99") }),
+			want:    "the node has no interface named ens99"},
+		{name: "the typo comes with an MTU, which is not applied either",
+			bridges: bridgeWith(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink, b.Spec.MTU = nics("ens99"), &mtu }),
+			want:    "the node has no interface named ens99"},
+		{name: "the node's own uplink names a NIC it does not have",
+			bridges: bridgeWith(func(b *k4allv1alpha1.NetworkBridge) {
+				b.Spec.Nodes = []k4allv1alpha1.BridgeNodeUplink{{Name: "n1", Uplink: *nics("ens98")}}
+			}),
+			want: "the node has no interface named ens98"},
+		{name: "a nodeSelector that is not valid",
+			bridges: bridgeWith(func(b *k4allv1alpha1.NetworkBridge) {
+				b.Spec.NodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "kubernetes.io/hostname", Operator: "Bogus", Values: []string{"n1"}}}}
+			}),
+			want: "the nodeSelector is not valid"},
+	}
+	for _, tt := range bridgeCases {
+		t.Run(tt.name, func(t *testing.T) {
+			p := planOf(tt.bridges, []k4allv1alpha1.ClusterNetwork{stor}, node)
+			unchanged(t, healthy, p)
+			on := p.bridges["brlab"]
+			if on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, tt.want) || !strings.HasSuffix(on.message, "; "+keptNote) ||
+				on.bond != labBond || !reflect.DeepEqual(on.uplink, []string{"ens19", "ens20"}) {
+				t.Errorf("the bridge on the node: %+v", on)
+			}
+			if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhasePending ||
+				!strings.Contains(net.message, "waits for the bridge brlab on this node: "+on.message) || !net.port {
+				t.Errorf("the network on the node: %+v", net)
+			}
+		})
+	}
+
+	networkCases := []struct {
+		name     string
+		networks []k4allv1alpha1.ClusterNetwork
+		want     string
+	}{
+		{name: "the node's address is not one",
+			networks: networkWith(func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.NodeAccess = staticAccess("n1", "192.168.77.10") }),
+			want:     "is not an address with its prefix length"},
+		{name: "the node's address is outside the new subnet",
+			networks: networkWith(func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.CIDR = "192.168.78.0/24" }),
+			want:     "is outside the subnet 192.168.78.0/24"},
+		{name: "the subnet is not one",
+			networks: networkWith(func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.CIDR = "192.168.77.0" }),
+			want:     "is not a subnet"},
+	}
+	for _, tt := range networkCases {
+		t.Run(tt.name, func(t *testing.T) {
+			p := planOf([]k4allv1alpha1.NetworkBridge{good}, tt.networks, node)
+			unchanged(t, healthy, p)
+			if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(net.message, tt.want) ||
+				!strings.HasSuffix(net.message, "; "+keptNote) || !net.port {
+				t.Errorf("the network on the node: %+v", net)
+			}
+		})
+	}
+
+	t.Run("a deleted network's interface goes, the failed bridge stays", func(t *testing.T) {
+		p := planOf(bridgeWith(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens99") }), nil, node)
+		if !reflect.DeepEqual(p.removing, []string{"ovs-interface/stor7"}) {
+			t.Errorf("removing %v, want the network's interface alone", p.removing)
+		}
+		br := desiredIface(t, p, "brlab", "ovs-bridge")
+		if br["state"] != nmstateUp || !reflect.DeepEqual(br["bridge"].(map[string]interface{})["port"],
+			[]interface{}{map[string]interface{}{"name": labBond}}) {
+			t.Errorf("the bridge = %v", br)
+		}
+		if desiredIface(t, p, labBond, "bond")["state"] != nmstateUp {
+			t.Error("the bond of the failed bridge is not kept")
+		}
+	})
+	t.Run("a deleted bridge goes", func(t *testing.T) {
+		p := planOf(nil, nil, node)
+		if !reflect.DeepEqual(p.removing, node.made) || !p.intent.empty() {
+			t.Errorf("removing %v, intent %+v", p.removing, p.intent)
+		}
+	})
+	t.Run("a node out of a valid nodeSelector loses it", func(t *testing.T) {
+		p := planOf(bridgeWith(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.NodeSelector = hostnameIn("n2") }),
+			[]k4allv1alpha1.ClusterNetwork{stor}, node)
+		if !reflect.DeepEqual(p.removing, node.made) || !p.intent.empty() {
+			t.Errorf("removing %v, intent %+v", p.removing, p.intent)
+		}
+	})
+	t.Run("a node no longer in the network's addresses loses its interface", func(t *testing.T) {
+		p := planOf([]k4allv1alpha1.NetworkBridge{good},
+			networkWith(func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.NodeAccess = staticAccess("n2", "192.168.77.12/24") }), node)
+		if !reflect.DeepEqual(p.removing, []string{"ovs-interface/stor7"}) {
+			t.Errorf("removing %v", p.removing)
+		}
+	})
+	t.Run("a bridge never applied that fails renders nothing", func(t *testing.T) {
+		p := planOne(t, bridgeWith(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens99") }),
+			[]k4allv1alpha1.ClusterNetwork{stor}, plainNode())
+		if p.desired != nil || len(p.made) != 0 || strings.Contains(p.bridges["brlab"].message, keptNote) {
+			t.Errorf("desired %v, made %v, bridge %+v", p.desired, p.made, p.bridges["brlab"])
+		}
+	})
+}
+
+// A bridge that carries the node's addresses and fails its plan keeps them,
+// with its uplink, and still says it carries them: Cilium keeps it among
+// its devices.
+func TestPlan_UnplannableChangeOfACarryingBridge(t *testing.T) {
+	good := testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	node := appliedNode(t, []k4allv1alpha1.NetworkBridge{good}, nil, carryingNode())
+	healthy := planOf([]k4allv1alpha1.NetworkBridge{good}, nil, node)
+	for _, tt := range []struct {
+		name string
+		edit func(b *k4allv1alpha1.NetworkBridge)
+		want string
+	}{
+		{name: "another uplink", edit: func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens19") },
+			want: "the bridge carries the node's addresses, so its uplink (ens18) cannot change"},
+		{name: "an uplink NIC the node does not have", edit: func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens99") },
+			want: "the node has no interface named ens99"},
+		{name: "a nodeSelector that is not valid", edit: func(b *k4allv1alpha1.NetworkBridge) { b.Spec.NodeSelector = hostnameIn() },
+			want: "the nodeSelector is not valid"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := good
+			b.Spec.Uplink = &k4allv1alpha1.BridgeUplink{DefaultRoute: true}
+			tt.edit(&b)
+			p := planOf([]k4allv1alpha1.NetworkBridge{b}, nil, node)
+			unchanged(t, healthy, p)
+			on := p.bridges[labBridge]
+			if on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, tt.want) || !strings.HasSuffix(on.message, "; "+keptNote) ||
+				!on.carries || !reflect.DeepEqual(on.uplink, []string{labNIC}) {
+				t.Errorf("the bridge on the node: %+v", on)
+			}
+			internal := desiredIface(t, p, labBridge, "ovs-interface")
+			if internal["state"] != nmstateUp || internal["ipv4"].(map[string]interface{})["enabled"] != true {
+				t.Errorf("the node's addresses: %v", internal)
+			}
+			v := networkView{world: &networkWorld{nmstate: true, states: map[string]*networkState{"n1": node.state}},
+				plan:     planNetwork([]k4allv1alpha1.NetworkBridge{b}, nil, []planNode{node}),
+				decision: rolloutDecision{nodes: map[string]rolloutStep{"n1": {step: rolloutDone}}}}
+			if entry, moving := v.bridgeOn(labBridge, "n1"); entry.Phase != k4allv1alpha1.NetworkPhaseFailed || !entry.CarriesNodeAddress || moving {
+				t.Errorf("the status on the node: %+v, moving %v", entry, moving)
+			}
+		})
+	}
+}
+
+// A bridge the node had before k4all, with a network's interface on it:
+// a nodeSelector that is not valid leaves the interface where it is.
+func TestPlan_UnplannableChangeOfAnAdoptedBridge(t *testing.T) {
+	uplink := ethernet("ens19", off, off)
+	uplink["controller"] = "brold"
+	state := plainNode(ovsBridgeIface("brold", "up", "ens19", "brold", "mig"), ovsInternal("brold", "up", static4("192.0.2.20")),
+		ovsInternal("mig", "up", static4("10.9.0.1")))
+	state.current["interfaces"].([]interface{})[1] = uplink
+	good := testBridge("brold", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	mig := testNetwork("mig", "brold", 9, staticAccess("n1", "10.9.0.1/24"))
+	first := planOne(t, []k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{mig}, state)
+	node := planNode{name: "n1", kind: "worker", state: state, made: first.made, applied: first.intent}
+	healthy := planOf([]k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{mig}, node)
+
+	b := good
+	b.Spec.NodeSelector = hostnameIn()
+	p := planOf([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{mig}, node)
+	unchanged(t, healthy, p)
+	if on := p.bridges["brold"]; on.phase != k4allv1alpha1.NetworkPhaseFailed || !on.carries || !strings.HasSuffix(on.message, "; "+keptNote) {
+		t.Errorf("the bridge on the node: %+v", on)
+	}
+}
+
+// The NICs a node's bridge has stay its own while its plan fails, even
+// before nmstate reports them as its ports: an older bridge that wants one
+// fails, and does not take it.
+func TestPlan_KeptBridgeKeepsItsNICs(t *testing.T) {
+	old := metav1.NewTime(time.Unix(100, 0))
+	young := metav1.NewTime(time.Unix(200, 0))
+	mine := testBridge("brx", nics("ens19"))
+	mine.CreationTimestamp = young
+	node := appliedNode(t, []k4allv1alpha1.NetworkBridge{mine}, nil, plainNode())
+	healthy := planOf([]k4allv1alpha1.NetworkBridge{mine}, nil, node)
+
+	broken := mine
+	broken.Spec.Uplink = nics("ens99")
+	other := testBridge("bra", nics("ens19"))
+	other.CreationTimestamp = old
+	p := planOf([]k4allv1alpha1.NetworkBridge{broken, other}, nil, node)
+	unchanged(t, healthy, p)
+	if on := p.bridges["bra"]; on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, "ens19 is the uplink of the bridge brx already") {
+		t.Errorf("the older bridge: %+v", on)
+	}
+
+	// A bridge's own NICs are no conflict for it: the bridge of the default
+	// route, applied, while nmstate still reports the node as before.
+	carrying := []k4allv1alpha1.NetworkBridge{testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+	lag := planOf(carrying, nil, appliedNode(t, carrying, nil, plainNode()))
+	if on := lag.bridges[labBridge]; on.phase != "" || lag.hash != planOne(t, carrying, nil, plainNode()).hash {
+		t.Errorf("the bridge of the default route, applied: %+v", on)
 	}
 }

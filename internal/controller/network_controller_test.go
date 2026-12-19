@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -276,7 +277,7 @@ func TestNetwork_RolloutOneNodeAtATime(t *testing.T) {
 	}
 	got := lab.bridge("brlab")
 	if got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || bridgeNode(got, "net-w1").Phase != k4allv1alpha1.NetworkPhaseApplying ||
-		bridgeNode(got, "net-cp1").Phase != k4allv1alpha1.NetworkPhasePending || bridgeNode(got, "net-w1").Bond != "bond-brlab" {
+		bridgeNode(got, "net-cp1").Phase != k4allv1alpha1.NetworkPhasePending || bridgeNode(got, "net-w1").Bond != labBond {
 		t.Errorf("status while the worker applies: %+v", got.Status)
 	}
 	if len(got.Finalizers) != 1 {
@@ -547,12 +548,12 @@ func TestNetwork_WithoutNmstate(t *testing.T) {
 	}
 }
 
-// bridgedNode is plainNode once nmstate made the bridge on ens19, with
-// the interface port of a network on it at address.
-func bridgedNode(bridge, port, address string) *networkState {
+// bridgedNode is plainNode once nmstate made the bridge brlab on ens19,
+// with the interface of the network stor on it at address.
+func bridgedNode(address string) *networkState {
 	nic := ethernet("ens19", off, off)
-	nic["controller"] = bridge
-	state := plainNode(ovsBridgeIface(bridge, "up", "ens19", port), ovsInternal(port, "up", static4(address)))
+	nic["controller"] = labBrlab
+	state := plainNode(ovsBridgeIface(labBrlab, "up", "ens19", "stor"), ovsInternal("stor", "up", static4(address)))
 	state.current["interfaces"].([]interface{})[1] = nic
 	return state
 }
@@ -596,10 +597,10 @@ func TestNetwork_NodeLeavesTheSelection(t *testing.T) {
 
 	lab.reconcile()
 	lab.enacts("net-w1", "Available", "")
-	lab.reports("net-w1", bridgedNode("brlab", "stor", "192.168.77.11"))
+	lab.reports("net-w1", bridgedNode("192.168.77.11"))
 	lab.reconcile()
 	lab.enacts("net-w2", "Available", "")
-	lab.reports("net-w2", bridgedNode("brlab", "stor", "192.168.77.12"))
+	lab.reports("net-w2", bridgedNode("192.168.77.12"))
 	lab.reconcile()
 	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || bridgeNode(got, "net-w2").Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Fatalf("before: %+v", got.Status)
@@ -720,5 +721,310 @@ func TestNetworkStatus_LeavingCarryingBridgeStillCarries(t *testing.T) {
 	v.world.states["n1"], v.plan = node.state, planNetwork([]k4allv1alpha1.NetworkBridge{b}, nil, []planNode{node})
 	if entry, moving = v.bridgeOn(labBridge, "n1"); entry.Phase != k4allv1alpha1.NetworkPhaseSkipped || entry.CarriesNodeAddress || moving {
 		t.Errorf("once gone: %+v, moving %v", entry, moving)
+	}
+}
+
+// generations are the generations of the nodes' NNCPs: an NNCP written
+// again has a new one.
+func (l *networkLab) generations(nodes ...string) map[string]int64 {
+	l.t.Helper()
+	out := map[string]int64{}
+	for _, node := range nodes {
+		if nncp := l.nncp(node); nncp != nil {
+			out[node] = nncp.GetGeneration()
+		}
+	}
+	return out
+}
+
+// untouched fails the test when a node's NNCP was written again, deleted,
+// or removes anything.
+func (l *networkLab) untouched(step string, before map[string]int64) {
+	l.t.Helper()
+	for node, generation := range before {
+		nncp := l.nncp(node)
+		switch {
+		case nncp == nil:
+			l.t.Errorf("%s: the NNCP of %s was deleted", step, node)
+		case nncp.GetGeneration() != generation:
+			l.t.Errorf("%s: the NNCP of %s was written again: it removes %v", step, node, absentIn(nncp))
+		case len(absentIn(nncp)) > 0:
+			l.t.Errorf("%s: the NNCP of %s removes %v", step, node, absentIn(nncp))
+		}
+	}
+}
+
+func (l *networkLab) update(obj client.Object) {
+	l.t.Helper()
+	if err := l.c.Update(context.Background(), obj); err != nil {
+		l.t.Fatalf("update %s: %v", obj.GetName(), err)
+	}
+}
+
+// bridgeOnly is plainNode once nmstate made the bridge brlab on ens19,
+// alone.
+func bridgeOnly() *networkState {
+	nic := ethernet("ens19", off, off)
+	nic["controller"] = labBrlab
+	state := plainNode(ovsBridgeIface(labBrlab, "up", "ens19"))
+	state.current["interfaces"].([]interface{})[1] = nic
+	return state
+}
+
+// A change of a bridge or of a network that the operator cannot plan (a
+// NIC the node does not have, a nodeSelector that is not valid, an address
+// that is none) changes nothing on the nodes that have them: their NNCPs
+// are not written again, and the status says why and that the nodes keep
+// what they have. Fixed, everything is Ready again, still without a write.
+//
+//nolint:gocyclo // one scenario, step by step
+func TestNetwork_UnplannableChangeChangesNothing(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	n := testNetwork("stor", "brlab", 7, staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12/24"))
+	lab.create(&n)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgedNode("192.168.77.11"))
+	lab.reconcile()
+	lab.enacts("net-w2", "Available", "")
+	lab.reports("net-w2", bridgedNode("192.168.77.12"))
+	lab.reconcile()
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Fatalf("before: %+v", got.Status)
+	}
+	before := lab.generations("net-w1", "net-w2")
+
+	// A typo in the uplink.
+	got := lab.bridge("brlab")
+	got.Spec.Uplink = nics("ens91")
+	lab.update(got)
+	lab.reconcile()
+	lab.untouched("an uplink NIC no node has", before)
+	got = lab.bridge("brlab")
+	for _, node := range []string{"net-w1", "net-w2"} {
+		if s := bridgeNode(got, node); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+			s.Message != "the node has no interface named ens91; "+keptNote || !slices.Equal(s.Uplink, []string{"ens19"}) {
+			t.Errorf("the bridge on %s: %+v", node, s)
+		}
+		if s := networkNode(lab.network("stor"), node); s.Phase != k4allv1alpha1.NetworkPhasePending ||
+			!strings.Contains(s.Message, "waits for the bridge brlab on this node: the node has no interface named ens91; "+keptNote) {
+			t.Errorf("the network on %s: %+v", node, s)
+		}
+	}
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+
+	// A nodeSelector that is not valid.
+	got.Spec.Uplink = nics("ens19")
+	got.Spec.NodeSelector = hostnameIn()
+	lab.update(got)
+	lab.reconcile()
+	lab.untouched("a nodeSelector that is not valid", before)
+	got = lab.bridge("brlab")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || !strings.HasPrefix(got.Status.Message, "the nodeSelector is not valid: ") ||
+		!strings.HasSuffix(got.Status.Message, "; the nodes keep their current configuration") {
+		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+
+	// The selector fixed, an address that is none for one node.
+	got.Spec.NodeSelector = nil
+	lab.update(got)
+	net := lab.network("stor")
+	net.Spec.NodeAccess = staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12")
+	lab.update(net)
+	lab.reconcile()
+	lab.untouched("an address that is none", before)
+	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(s.Message, "is not an address with its prefix length") || !strings.HasSuffix(s.Message, "; "+keptNote) ||
+		s.Address != "192.168.77.12/24" {
+		t.Errorf("the network on net-w2: %+v", s)
+	}
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("the bridge, fixed: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+
+	// A subnet that is none: the whole network fails.
+	net = lab.network("stor")
+	net.Spec.NodeAccess = staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12/24")
+	net.Spec.CIDR = "192.168.77.0"
+	lab.update(net)
+	lab.reconcile()
+	lab.untouched("a subnet that is none", before)
+	if got := lab.network("stor"); got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(got.Status.Message, "is not a subnet") || !strings.HasSuffix(got.Status.Message, "; the nodes keep their current configuration") {
+		t.Errorf("the network: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+
+	// All fixed: Ready again, and still nothing written.
+	net = lab.network("stor")
+	net.Spec.CIDR = ""
+	lab.update(net)
+	lab.reconcile()
+	lab.untouched("all fixed", before)
+	if got, net := lab.bridge("brlab"), lab.network("stor"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady ||
+		net.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("fixed: bridge %s %q, network %s %q", got.Status.Phase, got.Status.Message, net.Status.Phase, net.Status.Message)
+	}
+}
+
+// A bridge whose first apply is still running when an edit the operator
+// cannot plan comes: once nmstate made it, it stays.
+func TestNetwork_UnplannableEditWhileTheFirstApplyRuns(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Fatal("no NNCP")
+	}
+
+	got := lab.bridge("brlab")
+	got.Spec.Uplink = nics("ens91")
+	lab.update(got)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgeOnly())
+	before := lab.generations("net-w1")
+	lab.reconcile()
+	lab.reconcile()
+	lab.untouched("after the first apply", before)
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		s.Message != "the node has no interface named ens91; "+keptNote {
+		t.Errorf("the bridge on the node: %+v", s)
+	}
+}
+
+// An edit the operator cannot plan, made with a confirm timeout and not
+// confirmed, is put back at the deadline; the node never changed.
+func TestNetwork_UnplannableEditIsReverted(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgeOnly())
+	lab.reconcile()
+	before := lab.generations("net-w1")
+
+	got := lab.bridge("brlab")
+	got.Spec.Uplink = nics("ens91")
+	got.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "1m"
+	lab.update(got)
+	lab.reconcile()
+	got = lab.bridge("brlab")
+	if c := got.Status.Confirmation; got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || c == nil ||
+		c.State != confirmationWaiting || c.Deadline == nil {
+		t.Fatalf("the failed edit: %s, confirmation %+v", got.Status.Phase, c)
+	}
+	lab.untouched("the failed edit", before)
+
+	lab.now = lab.now.Add(2 * time.Minute)
+	lab.reconcile()
+	got = lab.bridge("brlab")
+	if got.Spec.Uplink == nil || !slices.Equal(got.Spec.Uplink.Interfaces, []string{"ens19"}) ||
+		got.Status.Confirmation == nil || got.Status.Confirmation.State != confirmationReverted {
+		t.Fatalf("after the deadline: uplink %+v, confirmation %+v", got.Spec.Uplink, got.Status.Confirmation)
+	}
+	lab.reconcile()
+	lab.untouched("after the revert", before)
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("after the revert: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+}
+
+// A network that fails as a whole keeps its NetworkAttachmentDefinitions:
+// the VMs and pods on it keep their network.
+func TestNetwork_FailedNetworkKeepsItsAttachments(t *testing.T) {
+	serveCRDs(t, "multus.yaml")
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	ctx := context.Background()
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	n := testNetwork("vms", "brlab", 9, nil)
+	n.Spec.WorkloadAccess = &k4allv1alpha1.NetworkWorkloadAccess{Enabled: true}
+	lab.create(&n)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgeOnly())
+	lab.reconcile()
+	nad := &unstructured.Unstructured{}
+	nad.SetGroupVersionKind(nadGVK)
+	key := types.NamespacedName{Namespace: "default", Name: "vms"}
+	if err := lab.c.Get(ctx, key, nad); err != nil {
+		t.Fatalf("the attachment: %v", err)
+	}
+	config, _, _ := unstructured.NestedString(nad.Object, "spec", "config")
+
+	got := lab.network("vms")
+	got.Spec.CIDR = "10.9.0.0"
+	lab.update(got)
+	lab.reconcile()
+	if got := lab.network("vms"); got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.HasSuffix(got.Status.Message, "; its attachments stay as they are") ||
+		len(got.Status.Attachments) != 1 || got.Status.Attachments[0].Name != "vms" {
+		t.Errorf("the network: %s, %q, attachments %+v", got.Status.Phase, got.Status.Message, got.Status.Attachments)
+	}
+	kept := &unstructured.Unstructured{}
+	kept.SetGroupVersionKind(nadGVK)
+	if err := lab.c.Get(ctx, key, kept); err != nil {
+		t.Fatalf("the attachment of the failed network: %v", err)
+	}
+	if now, _, _ := unstructured.NestedString(kept.Object, "spec", "config"); now != config {
+		t.Errorf("the attachment changed: %s -> %s", config, now)
+	}
+
+	// Deleted, the network takes its attachment with it.
+	if err := lab.c.Delete(ctx, lab.network("vms")); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if err := lab.c.Get(ctx, key, &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "k8s.cni.cncf.io/v1", "kind": "NetworkAttachmentDefinition"}}); !apierrors.IsNotFound(err) {
+		t.Errorf("the attachment of the deleted network: %v", err)
+	}
+}
+
+// An edit the operator cannot plan, after nmstate failed the change before
+// it on the node: the node's NNCP goes back to what the node has, and
+// removes nothing.
+func TestNetwork_UnplannableEditAfterAFailedApply(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	first, _, _ := unstructured.NestedMap(lab.nncp("net-w1").Object, "spec", "desiredState")
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgeOnly())
+	lab.reconcile()
+
+	got := lab.bridge("brlab")
+	mtu := int32(9000)
+	got.Spec.MTU = &mtu
+	lab.update(got)
+	lab.reconcile()
+	lab.enacts("net-w1", "Failing", "error reconciling: failed runnig probes after network changes: rolling back desired state configuration")
+	lab.reconcile()
+
+	got = lab.bridge("brlab")
+	got.Spec.Uplink = nics("ens91")
+	lab.update(got)
+	lab.reconcile()
+	nncp := lab.nncp("net-w1")
+	if desired, _, _ := unstructured.NestedMap(nncp.Object, "spec", "desiredState"); !equality.Semantic.DeepEqual(desired, first) ||
+		len(absentIn(nncp)) > 0 {
+		t.Errorf("the NNCP after the edit: %v, want the first apply's %v", desired, first)
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		s.Message != "the node has no interface named ens91; "+keptNote {
+		t.Errorf("the bridge on the node: %+v", s)
 	}
 }

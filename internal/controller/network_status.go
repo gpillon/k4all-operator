@@ -97,6 +97,17 @@ func (v networkView) remembered(node, key string) bool {
 	return nncp != nil && v.world.nmstate && slices.Contains(nncp.made, key)
 }
 
+// kept tells whether some node keeps what it has of a bridge or a network
+// whose plan failed.
+func (v networkView) kept(of func(p *nodePlan) bool) bool {
+	for _, p := range v.plan.nodes {
+		if of(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // removalOn is the status on a node of something being removed there.
 func (v networkView) removalOn(node string) (phase, message string) {
 	step := v.decision.nodes[node]
@@ -219,6 +230,9 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 		}
 	case v.plan.bridgeErrors[b.Name] != "":
 		status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, v.plan.bridgeErrors[b.Name]
+		if v.kept(func(p *nodePlan) bool { return p.bridges[b.Name].kept }) {
+			status.Message += keepsSeparator + nodesKeepNote
+		}
 	}
 	meta.SetStatusCondition(&status.Conditions, networkReadyCondition(status.Phase, status.Message, b.Generation))
 	return status, settled, gone
@@ -245,6 +259,13 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 	}
 	if why := v.plan.networkErrors[n.Name]; why != "" && !deleting {
 		status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, why
+		if v.kept(func(p *nodePlan) bool { return p.networks[n.Name].kept }) {
+			status.Message += keepsSeparator + nodesKeepNote
+		}
+		// Its attachments stay as they are too (reconcileAttachments).
+		if status.Attachments = attachments.refs; len(status.Attachments) > 0 {
+			status.Message += keepsSeparator + "its attachments stay as they are"
+		}
 		return finish()
 	}
 

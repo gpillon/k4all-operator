@@ -94,7 +94,8 @@ type NetworkBridgeSpec struct {
 	// matchExpressions entry {key: kubernetes.io/hostname, operator: In,
 	// values: [their hostname labels]}. Absent or empty: every node. A node
 	// that leaves the selection has the bridge removed. A selector that is
-	// not valid fails the bridge (phase Failed).
+	// not valid fails the bridge (phase Failed), and the nodes keep what
+	// they have of it, as any change the operator cannot plan.
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 	// The uplink of the bridge on every node, unless nodes says otherwise
