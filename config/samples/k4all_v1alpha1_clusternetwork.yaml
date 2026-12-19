@@ -1,0 +1,25 @@
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: ClusterNetwork
+metadata:
+  labels:
+    app.kubernetes.io/name: k4all-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: storage
+spec:
+  description: Ceph public network
+  bridge: brlab
+  vlan: 7
+  roles:
+  - storage
+  cidr: 192.168.7.0/24
+  nodeAccess:
+    mode: Static
+    addresses:
+    - node: node-1
+      address: 192.168.7.11/24
+    - node: node-2
+      address: 192.168.7.12/24
+  workloadAccess:
+    enabled: true
+    namespaces:
+    - default

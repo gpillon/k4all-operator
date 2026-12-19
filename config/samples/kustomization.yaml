@@ -4,4 +4,8 @@ resources:
 - k4all_v1alpha1_nodeconfig.yaml
 - k4all_v1alpha1_releasemanifest.yaml
 - k4all_v1alpha1_clusterupgrade.yaml
+- k4all_v1alpha1_networkbridge.yaml
+- k4all_v1alpha1_clusternetwork.yaml
+- k4all_v1alpha1_networktest.yaml
+- k4all_v1alpha1_firewallrule.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

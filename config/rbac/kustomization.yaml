@@ -34,6 +34,18 @@ resources:
 - clusterconfig_admin_role.yaml
 - clusterconfig_editor_role.yaml
 - clusterconfig_viewer_role.yaml
+- networkbridge_admin_role.yaml
+- networkbridge_editor_role.yaml
+- networkbridge_viewer_role.yaml
+- clusternetwork_admin_role.yaml
+- clusternetwork_editor_role.yaml
+- clusternetwork_viewer_role.yaml
+- networktest_admin_role.yaml
+- networktest_editor_role.yaml
+- networktest_viewer_role.yaml
+- firewallrule_admin_role.yaml
+- firewallrule_editor_role.yaml
+- firewallrule_viewer_role.yaml
 # Add the cluster-wide role and binding
 - cluster_role.yaml
 
