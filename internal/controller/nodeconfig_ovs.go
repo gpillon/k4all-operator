@@ -183,20 +183,27 @@ func ipConfig(nic map[string]interface{}, family string) map[string]interface{} 
 }
 
 // uplinkRoutes are the routes configured on the uplink (not those DHCP or
-// the kernel adds), moved to the bridge's internal interface.
+// the kernel adds), moved to the internal interface of ovs-bridge.
 func (s *networkState) uplinkRoutes(uplink string) []interface{} {
+	return s.movedRoutes(uplink, ovsBridgeName)
+}
+
+// movedRoutes are the routes configured on the interface from (not those
+// DHCP or the kernel adds), with to as their interface: what follows the
+// addresses when they move between an uplink and a bridge.
+func (s *networkState) movedRoutes(from, to string) []interface{} {
 	routes, _, _ := unstructured.NestedSlice(s.current, "routes", "config")
 	var out []interface{}
 	for _, r := range routes {
 		route, _ := r.(map[string]interface{})
-		if str(route, "next-hop-interface") != uplink {
+		if str(route, "next-hop-interface") != from {
 			continue
 		}
 		moved := make(map[string]interface{}, len(route))
 		for k, v := range route {
 			moved[k] = v
 		}
-		moved["next-hop-interface"] = ovsBridgeName
+		moved["next-hop-interface"] = to
 		out = append(out, moved)
 	}
 	return out
