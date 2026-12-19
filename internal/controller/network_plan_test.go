@@ -1,0 +1,448 @@
+package controller
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// The pieces of the plan's tests: bridges, networks and a node's network.
+
+func testBridge(name string, uplink *k4allv1alpha1.BridgeUplink) k4allv1alpha1.NetworkBridge {
+	return k4allv1alpha1.NetworkBridge{ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: k4allv1alpha1.NetworkBridgeSpec{Uplink: uplink}}
+}
+
+func nics(names ...string) *k4allv1alpha1.BridgeUplink {
+	return &k4allv1alpha1.BridgeUplink{Interfaces: names}
+}
+
+func testNetwork(name, bridge string, vlan int32, access *k4allv1alpha1.NetworkNodeAccess) k4allv1alpha1.ClusterNetwork {
+	n := k4allv1alpha1.ClusterNetwork{ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: k4allv1alpha1.ClusterNetworkSpec{Bridge: bridge, NodeAccess: access}}
+	if vlan > 0 {
+		n.Spec.VLAN = &vlan
+	}
+	return n
+}
+
+// staticAccess gives nodes their addresses: node, address, node, address.
+func staticAccess(pairs ...string) *k4allv1alpha1.NetworkNodeAccess {
+	a := &k4allv1alpha1.NetworkNodeAccess{Mode: "Static"}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		a.Addresses = append(a.Addresses, k4allv1alpha1.NetworkNodeAddress{Node: pairs[i], Address: pairs[i+1]})
+	}
+	return a
+}
+
+// plainNode is a node with the management NIC ens18 (static address, the
+// default route, a configured route and DNS) and two free NICs.
+func plainNode(extra ...interface{}) *networkState {
+	ifaces := []interface{}{
+		ethernet("ens18", static4("192.0.2.10"), off),
+		ethernet("ens19", off, off),
+		ethernet("ens20", off, off),
+	}
+	return &networkState{current: currentState(append(ifaces, extra...),
+		[]interface{}{defaultRoute("ens18", "192.0.2.1")},
+		[]interface{}{defaultRoute("ens18", "192.0.2.1")},
+		map[string]interface{}{"server": []interface{}{"192.0.2.53"}})}
+}
+
+func planOne(t *testing.T, bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork,
+	state *networkState, made ...string) *nodePlan {
+	t.Helper()
+	plan := planNetwork(bridges, networks, []planNode{{name: "n1", kind: "worker", state: state, made: made}})
+	return plan.nodes["n1"]
+}
+
+// desiredIface is the interface name of type kind in a desiredState.
+func desiredIface(t *testing.T, p *nodePlan, name, kind string) map[string]interface{} {
+	t.Helper()
+	list, _ := p.desired["interfaces"].([]interface{})
+	for _, i := range list {
+		iface := i.(map[string]interface{})
+		if iface["name"] == name && iface["type"] == kind {
+			return iface
+		}
+	}
+	raw, _ := json.MarshalIndent(p.desired, "", " ")
+	t.Fatalf("no %s %s in the desiredState:\n%s", kind, name, raw)
+	return nil
+}
+
+// The shape nmstate was seen to apply on a real node: a bond of two NICs
+// under an OVS bridge, and a network's internal port with its VLAN tag and
+// its static address.
+func TestPlan_BondBridgeAndTaggedPort(t *testing.T) {
+	p := planOne(t,
+		[]k4allv1alpha1.NetworkBridge{testBridge("brlab", nics("ens19", "ens20"))},
+		[]k4allv1alpha1.ClusterNetwork{testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))},
+		plainNode())
+
+	bond := desiredIface(t, p, "bond-brlab", "bond")
+	want := map[string]interface{}{"mode": "active-backup", "options": map[string]interface{}{"miimon": int64(100)},
+		"port": []interface{}{"ens19", "ens20"}}
+	if !reflect.DeepEqual(bond["link-aggregation"], want) {
+		t.Errorf("bond = %v, want %v", bond["link-aggregation"], want)
+	}
+	br := desiredIface(t, p, "brlab", "ovs-bridge")
+	wantBridge := map[string]interface{}{
+		"options": map[string]interface{}{"stp": false},
+		"port": []interface{}{
+			map[string]interface{}{"name": "bond-brlab"},
+			map[string]interface{}{"name": "stor7", "vlan": map[string]interface{}{"mode": "access", "tag": int64(7)}},
+		}}
+	if !reflect.DeepEqual(br["bridge"], wantBridge) {
+		t.Errorf("bridge = %v, want %v", br["bridge"], wantBridge)
+	}
+	port := desiredIface(t, p, "stor7", "ovs-interface")
+	wantV4 := map[string]interface{}{"enabled": true, "dhcp": false,
+		"address": []interface{}{map[string]interface{}{"ip": "192.168.77.10", "prefix-length": int64(24)}}}
+	if !reflect.DeepEqual(port["ipv4"], wantV4) || !reflect.DeepEqual(port["ipv6"], off) {
+		t.Errorf("port ip = %v / %v", port["ipv4"], port["ipv6"])
+	}
+	if _, has := p.desired["routes"]; has {
+		t.Errorf("a network gives no route: %v", p.desired["routes"])
+	}
+	wantMade := []string{"bond/bond-brlab", "ovs-bridge/brlab", "ovs-interface/stor7"}
+	if !reflect.DeepEqual(p.made, wantMade) {
+		t.Errorf("made = %v, want %v", p.made, wantMade)
+	}
+	if on := p.bridges["brlab"]; on.phase != "" || on.bond != "bond-brlab" || on.carries ||
+		!reflect.DeepEqual(on.uplink, []string{"ens19", "ens20"}) {
+		t.Errorf("bridge on node = %+v", on)
+	}
+}
+
+// A DHCP network gives the node an address and nothing else: no default
+// route, no DNS, no routes.
+func TestPlan_DHCPPortTakesNoRouteAndNoDNS(t *testing.T) {
+	p := planOne(t,
+		[]k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens19"))},
+		[]k4allv1alpha1.ClusterNetwork{testNetwork("lan", "br1", 0, &k4allv1alpha1.NetworkNodeAccess{Mode: "DHCP"})},
+		plainNode())
+	port := desiredIface(t, p, "lan", "ovs-interface")
+	want := map[string]interface{}{"enabled": true, "dhcp": true, "auto-dns": false, "auto-gateway": false, "auto-routes": false}
+	if !reflect.DeepEqual(port["ipv4"], want) {
+		t.Errorf("ipv4 = %v, want %v", port["ipv4"], want)
+	}
+	br := desiredIface(t, p, "br1", "ovs-bridge")
+	ports := br["bridge"].(map[string]interface{})["port"].([]interface{})
+	if !reflect.DeepEqual(ports[1], map[string]interface{}{"name": "lan"}) {
+		t.Errorf("an untagged port has no vlan: %v", ports[1])
+	}
+}
+
+// defaultRoute: the bridge takes the default route's NIC, and its internal
+// interface gets the NIC's MAC, addresses, routes and the node's DNS, as
+// features.ovsBridge does.
+func TestPlan_DefaultRouteMovesTheNodeAddressToTheBridge(t *testing.T) {
+	p := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge("br0", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}, nil, plainNode())
+	nic := desiredIface(t, p, "ens18", "ethernet")
+	if !reflect.DeepEqual(nic["ipv4"], off) {
+		t.Errorf("the uplink keeps addresses: %v", nic["ipv4"])
+	}
+	internal := desiredIface(t, p, "br0", "ovs-interface")
+	if internal["copy-mac-from"] != "ens18" || !reflect.DeepEqual(internal["ipv4"], ipConfig(ethernet("ens18", static4("192.0.2.10"), off), "ipv4")) {
+		t.Errorf("internal interface = %v", internal)
+	}
+	routes := p.desired["routes"].(map[string]interface{})["config"].([]interface{})
+	if len(routes) != 1 || routes[0].(map[string]interface{})["next-hop-interface"] != "br0" {
+		t.Errorf("routes = %v", routes)
+	}
+	if p.desired["dns-resolver"] == nil {
+		t.Error("the node's DNS is not kept")
+	}
+	if on := p.bridges["br0"]; !on.carries || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
+		t.Errorf("bridge on node = %+v", on)
+	}
+}
+
+// carryingNode is plainNode after br0 took ens18: the addresses are on the
+// bridge's internal interface, the default route goes through it.
+func carryingNode(extra ...interface{}) *networkState {
+	nic := ethernet("ens18", off, off)
+	nic["controller"] = "br0"
+	internal := ovsInternal("br0", "up", static4("192.0.2.10"))
+	internal["mac-address"] = "52:54:00:00:00:01"
+	ifaces := []interface{}{nic, ethernet("ens19", off, off), ovsBridgeIface("br0", "up", "ens18", "br0"), internal}
+	return &networkState{current: currentState(append(ifaces, extra...),
+		[]interface{}{defaultRoute("br0", "192.0.2.1")},
+		[]interface{}{defaultRoute("br0", "192.0.2.1")},
+		map[string]interface{}{"server": []interface{}{"192.0.2.53"}})}
+}
+
+// Once the bridge has the node's address, the plan is the same: the same
+// hash (nothing is applied again), the same uplink, and a later NNCP keeps
+// the addresses and the MAC where they are.
+func TestPlan_StableOnceTheBridgeCarriesTheAddress(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge("br0", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+	before := planOne(t, bridges, nil, plainNode())
+	after := planOne(t, bridges, nil, carryingNode(), before.made...)
+	if before.hash != after.hash {
+		t.Errorf("hash changed once applied: %s -> %s", before.hash, after.hash)
+	}
+	internal := desiredIface(t, after, "br0", "ovs-interface")
+	if internal["mac-address"] != "52:54:00:00:00:01" || internal["copy-mac-from"] != nil {
+		t.Errorf("internal interface = %v", internal)
+	}
+	if _, has := after.desired["routes"]; has {
+		t.Errorf("routes are moved once: %v", after.desired["routes"])
+	}
+	if on := after.bridges["br0"]; on.phase != "" || !on.carries {
+		t.Errorf("bridge on node = %+v", on)
+	}
+}
+
+// Deleting a bridge that carries the node's address gives the addressing
+// back to its uplink, in the same apply that removes the bridge.
+func TestPlan_DeletedCarryingBridgeGivesTheAddressBack(t *testing.T) {
+	p := planOne(t, nil, nil, carryingNode(), "ovs-bridge/br0", "ovs-interface/br0")
+	nic := desiredIface(t, p, "ens18", "ethernet")
+	if !reflect.DeepEqual(nic["ipv4"], ipConfig(ovsInternal("br0", "up", static4("192.0.2.10")), "ipv4")) {
+		t.Errorf("the uplink does not get the addresses back: %v", nic["ipv4"])
+	}
+	for _, kind := range []string{"ovs-bridge", "ovs-interface"} {
+		if i := desiredIface(t, p, "br0", kind); i["state"] != "absent" {
+			t.Errorf("%s br0 = %v", kind, i)
+		}
+	}
+	routes := p.desired["routes"].(map[string]interface{})["config"].([]interface{})
+	if len(routes) != 1 || routes[0].(map[string]interface{})["next-hop-interface"] != "ens18" {
+		t.Errorf("routes = %v", routes)
+	}
+	if !p.intent.empty() {
+		t.Errorf("intent = %+v", p.intent)
+	}
+}
+
+// What k4all made and no longer wants is removed, while the node has it;
+// once it is gone the NNCP has nothing left to say.
+func TestPlan_RemovesWhatItMade(t *testing.T) {
+	bond := map[string]interface{}{"name": "bond-brlab", "type": "bond", "state": "up",
+		"link-aggregation": map[string]interface{}{"port": []interface{}{"ens19", "ens20"}}}
+	state := plainNode(bond, ovsBridgeIface("brlab", "up", "bond-brlab", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+	made := []string{"bond/bond-brlab", "ovs-bridge/brlab", "ovs-interface/stor7"}
+
+	p := planOne(t, nil, nil, state, made...)
+	for _, key := range made {
+		kind, name := splitIfaceKey(key)
+		if i := desiredIface(t, p, name, kind); i["state"] != "absent" {
+			t.Errorf("%s = %v", key, i)
+		}
+	}
+	if !reflect.DeepEqual(p.made, made) {
+		t.Errorf("made = %v: forgotten before it is gone", p.made)
+	}
+
+	gone := planOne(t, nil, nil, plainNode(), made...)
+	if gone.desired != nil || len(gone.made) != 0 {
+		t.Errorf("desired = %v, made = %v", gone.desired, gone.made)
+	}
+
+	// Only the network goes: the bridge keeps its uplink, without the port.
+	kept := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge("brlab", nics("ens19", "ens20"))}, nil, state, made...)
+	if i := desiredIface(t, kept, "stor7", "ovs-interface"); i["state"] != "absent" {
+		t.Errorf("stor7 = %v", i)
+	}
+	ports := desiredIface(t, kept, "brlab", "ovs-bridge")["bridge"].(map[string]interface{})["port"].([]interface{})
+	if !reflect.DeepEqual(ports, []interface{}{map[string]interface{}{"name": "bond-brlab"}}) {
+		t.Errorf("ports = %v", ports)
+	}
+	if on := kept.bridges["brlab"]; on.phase != "" {
+		t.Errorf("the bond's NICs, ports of k4all's own bond, are refused: %+v", on)
+	}
+}
+
+// A bridge the node had before is adopted: nothing of it goes into the
+// NNCP, but a network's port joins the ports it has.
+func TestPlan_AdoptedBridge(t *testing.T) {
+	uplink := ethernet("ens19", off, off)
+	uplink["controller"] = "ovs-bridge"
+	state := plainNode(ovsBridgeIface("ovs-bridge", "up", "ens19", "ovs-bridge"), ovsInternal("ovs-bridge", "up", off))
+	state.current["interfaces"].([]interface{})[1] = uplink
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge("ovs-bridge", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+
+	p := planOne(t, bridges, nil, state)
+	if on := p.bridges["ovs-bridge"]; on.phase != k4allv1alpha1.NetworkPhaseAdopted || !reflect.DeepEqual(on.uplink, []string{"ens19"}) {
+		t.Errorf("bridge on node = %+v", on)
+	}
+	if p.desired != nil {
+		t.Errorf("an adopted bridge alone is in no NNCP: %v", p.desired)
+	}
+
+	p = planOne(t, bridges, []k4allv1alpha1.ClusterNetwork{
+		testNetwork("mig", "ovs-bridge", 9, staticAccess("n1", "10.9.0.1/24"))}, state)
+	br := desiredIface(t, p, "ovs-bridge", "ovs-bridge")
+	want := []interface{}{
+		map[string]interface{}{"name": "ens19"}, map[string]interface{}{"name": "ovs-bridge"},
+		map[string]interface{}{"name": "mig", "vlan": map[string]interface{}{"mode": "access", "tag": int64(9)}}}
+	if got := br["bridge"].(map[string]interface{})["port"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("ports = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(p.made, []string{"ovs-interface/mig"}) {
+		t.Errorf("made = %v: the adopted bridge is not k4all's to remove", p.made)
+	}
+}
+
+// What the CRD cannot check is said in words a non-expert understands.
+func TestPlan_Validation(t *testing.T) {
+	old := metav1.NewTime(time.Unix(100, 0))
+	young := metav1.NewTime(time.Unix(200, 0))
+	aged := func(b k4allv1alpha1.NetworkBridge, at metav1.Time) k4allv1alpha1.NetworkBridge {
+		b.CreationTimestamp = at
+		return b
+	}
+	agedNet := func(n k4allv1alpha1.ClusterNetwork, at metav1.Time) k4allv1alpha1.ClusterNetwork {
+		n.CreationTimestamp = at
+		return n
+	}
+	bonded := ethernet("ens21", off, off)
+	bonded["controller"] = "bond0"
+	withSubnet := func(n k4allv1alpha1.ClusterNetwork, cidr, gateway string) k4allv1alpha1.ClusterNetwork {
+		n.Spec.CIDR, n.Spec.Gateway = cidr, gateway
+		return n
+	}
+	br1 := testBridge("br1", nics("ens19"))
+
+	tests := []struct {
+		name     string
+		bridges  []k4allv1alpha1.NetworkBridge
+		networks []k4allv1alpha1.ClusterNetwork
+		state    *networkState
+		// object is the bridge or the network whose message is checked.
+		object string
+		want   string
+		phase  string
+	}{
+		{name: "interface not on the node", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens99"))},
+			object: "br1", want: "the node has no interface named ens99", phase: "Failed"},
+		{name: "interface already a port", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens21"))},
+			state: plainNode(bonded), object: "br1", want: "ens21 is a port of bond0 already", phase: "Failed"},
+		{name: "interface of a wrong type", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("virbr0"))},
+			state:  plainNode(map[string]interface{}{"name": "virbr0", "type": "linux-bridge", "state": "up"}),
+			object: "br1", want: "virbr0 is of type linux-bridge", phase: "Failed"},
+		{name: "two bridges want the same NIC: the older has it",
+			bridges: []k4allv1alpha1.NetworkBridge{aged(testBridge("brb", nics("ens19")), young), aged(testBridge("bra", nics("ens19")), old)},
+			object:  "brb", want: "ens19 is the uplink of the bridge bra already", phase: "Failed"},
+		{name: "the older of the two is fine",
+			bridges: []k4allv1alpha1.NetworkBridge{aged(testBridge("brb", nics("ens19")), young), aged(testBridge("bra", nics("ens19")), old)},
+			object:  "bra", phase: ""},
+		{name: "no default route", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})},
+			state:  &networkState{current: currentState([]interface{}{ethernet("ens18", off, off)}, nil, nil, nil)},
+			object: "br1", want: "the node has no default route", phase: "Failed"},
+		{name: "a name taken by another interface", bridges: []k4allv1alpha1.NetworkBridge{testBridge("ens20", nil)},
+			object: "ens20", want: "the node has an interface named ens20 already (ethernet)", phase: "Failed"},
+		{name: "two NICs of a bond with addresses",
+			bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens18", "ens22"))},
+			state:   plainNode(ethernet("ens22", static4("192.0.2.99"), off)),
+			object:  "br1", want: "only one interface of a bond can carry the node's addresses", phase: "Failed"},
+		{name: "unknown bridge", networks: []k4allv1alpha1.ClusterNetwork{testNetwork("net", "nope", 7, nil)},
+			object: "net", want: "the bridge nope does not exist", phase: "Failed"},
+		{name: "address outside the subnet", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{withSubnet(testNetwork("net", "br1", 7, staticAccess("n1", "192.168.8.11/24")), "192.168.7.0/24", "")},
+			object:   "net", want: "the address 192.168.8.11/24 is outside the subnet 192.168.7.0/24", phase: "Failed"},
+		{name: "an address that is none", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("net", "br1", 7, staticAccess("n1", "192.168.7.11"))},
+			object:   "net", want: "is not an address with its prefix length", phase: "Failed"},
+		{name: "duplicate address", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("net", "br1", 7, staticAccess("n1", "192.168.7.11/24", "n2", "192.168.7.11/24"))},
+			object:   "net", want: "the nodes n1 and n2 have the same address 192.168.7.11", phase: "Failed"},
+		{name: "node without an address", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("net", "br1", 7, staticAccess("n2", "192.168.7.12/24"))},
+			object:   "net", want: "no address for this node", phase: "Skipped"},
+		{name: "gateway outside the subnet", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{withSubnet(testNetwork("net", "br1", 7, nil), "192.168.7.0/24", "192.168.9.1")},
+			object:   "net", want: "the gateway 192.168.9.1 is outside the subnet 192.168.7.0/24", phase: "Failed"},
+		{name: "a subnet that is none", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{withSubnet(testNetwork("net", "br1", 7, nil), "192.168.7.0", "")},
+			object:   "net", want: "is not a subnet", phase: "Failed"},
+		{name: "VLAN used twice with node access: the older has it", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{
+				agedNet(testNetwork("second", "br1", 7, staticAccess("n1", "192.168.7.11/24")), young),
+				agedNet(testNetwork("first", "br1", 7, staticAccess("n1", "192.168.7.12/24")), old)},
+			object: "second", want: "the network first gives the nodes an address on VLAN 7 of the bridge br1 already", phase: "Failed"},
+		{name: "a network waits for a bridge that failed there", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens99"))},
+			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("net", "br1", 7, staticAccess("n1", "192.168.7.11/24"))},
+			object:   "net", want: "waits for the bridge br1 on this node: the node has no interface named ens99", phase: "Pending"},
+		{name: "a network named as a bridge", bridges: []k4allv1alpha1.NetworkBridge{br1},
+			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("br1", "br1", 7, staticAccess("n1", "192.168.7.11/24"))},
+			object:   "br1/net", want: "would be named br1, as the bridge br1", phase: "Failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := tt.state
+			if state == nil {
+				state = plainNode()
+			}
+			p := planOne(t, tt.bridges, tt.networks, state)
+			phase, message := "", ""
+			if name, isNet := strings.CutSuffix(tt.object, "/net"); isNet {
+				phase, message = p.networks[name].phase, p.networks[name].message
+			} else if on, ok := p.networks[tt.object]; ok {
+				phase, message = on.phase, on.message
+			} else {
+				phase, message = p.bridges[tt.object].phase, p.bridges[tt.object].message
+			}
+			if phase != tt.phase || !strings.Contains(message, tt.want) {
+				t.Errorf("phase %q, message %q; want %q with %q", phase, message, tt.phase, tt.want)
+			}
+		})
+	}
+}
+
+// A name too long for a Linux interface gets a shorter one, always the
+// same, that still tells the network.
+func TestNetworkInterfaceName(t *testing.T) {
+	if got := networkInterfaceName("storage"); got != "storage" {
+		t.Errorf("a short name changed: %q", got)
+	}
+	long := networkInterfaceName("storage-replication")
+	if len(long) > 15 || !strings.HasPrefix(long, "storage-r") || long != networkInterfaceName("storage-replication") {
+		t.Errorf("derived name %q", long)
+	}
+	if long == networkInterfaceName("storage-replicatiom") {
+		t.Error("two long names share an interface name")
+	}
+}
+
+// The bridge's MTU reaches its uplink and the networks' interfaces; a
+// network's own MTU wins. A nodes entry replaces the uplink on that node,
+// and a nodeSelector leaves the others out.
+func TestPlan_MTUNodeOverrideAndSelector(t *testing.T) {
+	mtu, own := int32(9000), int32(1500)
+	b := testBridge("br1", nics("ens19"))
+	b.Spec.MTU = &mtu
+	b.Spec.Nodes = []k4allv1alpha1.BridgeNodeUplink{{Name: "n1", Uplink: *nics("ens20")}}
+	jumbo := testNetwork("jumbo", "br1", 7, staticAccess("n1", "192.168.7.11/24"))
+	small := testNetwork("small", "br1", 8, staticAccess("n1", "192.168.8.11/24"))
+	small.Spec.MTU = &own
+	p := planOne(t, []k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{jumbo, small}, plainNode())
+	if desiredIface(t, p, "ens20", "ethernet")["mtu"] != int64(9000) {
+		t.Error("the node's own uplink, with the bridge's MTU, is not in the NNCP")
+	}
+	if desiredIface(t, p, "jumbo", "ovs-interface")["mtu"] != int64(9000) || desiredIface(t, p, "small", "ovs-interface")["mtu"] != int64(1500) {
+		t.Error("the networks' MTUs")
+	}
+
+	b.Spec.NodeSelector = map[string]string{"storage": "yes"}
+	p = planOne(t, []k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{jumbo}, plainNode())
+	if p.bridges["br1"].phase != k4allv1alpha1.NetworkPhaseSkipped || p.networks["jumbo"].phase != k4allv1alpha1.NetworkPhaseSkipped || p.desired != nil {
+		t.Errorf("a node outside the selector: %+v %+v", p.bridges["br1"], p.networks["jumbo"])
+	}
+}
+
+// Without a NodeNetworkState a node has no plan: everything waits there.
+func TestPlan_NodeWithoutNmstateWaits(t *testing.T) {
+	p := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens19"))}, nil, nil)
+	if p.waiting == "" || p.bridges["br1"].phase != k4allv1alpha1.NetworkPhasePending || p.desired != nil {
+		t.Errorf("plan = %+v", p)
+	}
+}

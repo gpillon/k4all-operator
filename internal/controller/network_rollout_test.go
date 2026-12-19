@@ -1,0 +1,195 @@
+package controller
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// The rollout takes workers first, then control planes, the bootstrap
+// node last; by name within each.
+func TestRolloutOrder(t *testing.T) {
+	got := rolloutOrder([]rolloutNode{
+		{name: "boot", kind: "bootstrap"}, {name: "cp2", kind: "control"}, {name: "w2", kind: "worker"},
+		{name: "cp1", kind: "control"}, {name: "w1", kind: "worker"},
+	})
+	var names []string
+	for _, n := range got {
+		names = append(names, n.name)
+	}
+	if want := []string{"w1", "w2", "cp1", "cp2", "boot"}; !reflect.DeepEqual(names, want) {
+		t.Errorf("order = %v, want %v", names, want)
+	}
+}
+
+func TestDecideRollout(t *testing.T) {
+	want := func(name, kind, nncpHash, nncp string) rolloutNode {
+		return rolloutNode{name: name, kind: kind, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncp: nncp, message: "boom"}
+	}
+	tests := []struct {
+		name   string
+		nodes  []rolloutNode
+		busy   string
+		apply  string
+		remove []string
+		steps  map[string]string
+		// pending is a text the step of the node "cp" carries.
+		pending string
+		ended   bool
+	}{
+		{name: "the first worker goes first, the others wait",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), want("w1", "worker", "", nncpNone)},
+			apply: "w1", steps: map[string]string{"w1": rolloutApplying, "cp": rolloutPending}, pending: "waits for node w1"},
+		{name: "a node in progress is waited for",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpAvailable), want("w1", "worker", "h2", nncpProgressing)},
+			steps: map[string]string{"w1": rolloutApplying, "cp": rolloutPending}, pending: "waits for node w1"},
+		{name: "done on the worker: the control plane is next",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpAvailable), want("w1", "worker", "h2", nncpAvailable)},
+			apply: "cp", steps: map[string]string{"w1": rolloutDone, "cp": rolloutApplying}},
+		{name: "the first failure stops the rollout, and its hash is not tried again",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpAvailable), want("w1", "worker", "h2", nncpFailing)},
+			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true},
+		{name: "a failed node is tried again once what it should have changed",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpAvailable), want("w1", "worker", "h1", nncpFailing)},
+			apply: "w1", steps: map[string]string{"w1": rolloutApplying, "cp": rolloutPending}},
+		{name: "a later node in progress holds an earlier one that needs a change",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpProgressing), want("w1", "worker", "h1", nncpAvailable)},
+			steps: map[string]string{"w1": rolloutPending, "cp": rolloutApplying}},
+		{name: "an upgrade holds the rollout",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), want("w1", "worker", "h2", nncpAvailable)},
+			busy:  "node cp runs the hop v2.8.0",
+			steps: map[string]string{"w1": rolloutDone, "cp": rolloutPending}, pending: "node cp runs the hop"},
+		{name: "a node nmstate has not reported is passed by",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), {name: "w1", kind: "worker", waiting: true}},
+			apply: "cp", steps: map[string]string{"w1": rolloutWaiting, "cp": rolloutApplying}},
+		{name: "an NNCP with nothing left to say goes",
+			nodes:  []rolloutNode{{name: "w1", kind: "worker", wantHash: "empty", nncpHash: "empty", nncp: nncpAvailable}, want("cp", "control", "h2", nncpAvailable)},
+			remove: []string{"w1"}, steps: map[string]string{"w1": rolloutDone, "cp": rolloutDone}},
+		{name: "everything done",
+			nodes: []rolloutNode{want("cp", "control", "h2", nncpAvailable), {name: "w1", kind: "worker", wantHash: "empty"}},
+			steps: map[string]string{"w1": rolloutDone, "cp": rolloutDone}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := decideRollout(tt.nodes, tt.busy)
+			if d.apply != tt.apply || !reflect.DeepEqual(d.remove, tt.remove) {
+				t.Errorf("apply %q remove %v, want %q %v", d.apply, d.remove, tt.apply, tt.remove)
+			}
+			for node, step := range tt.steps {
+				if d.nodes[node].step != step {
+					t.Errorf("node %s: step %q, want %q", node, d.nodes[node].step, step)
+				}
+			}
+			if !strings.Contains(d.nodes["cp"].message, tt.pending) || d.nodes["cp"].ended != tt.ended {
+				t.Errorf("cp: %+v, want message with %q, ended %v", d.nodes["cp"], tt.pending, tt.ended)
+			}
+			if d.nodes["w1"].step == rolloutFailed && d.nodes["w1"].message != "boom" {
+				t.Errorf("nmstate's message is lost: %+v", d.nodes["w1"])
+			}
+		})
+	}
+}
+
+// nmstate reports its whole log: the status keeps the start and the end.
+func TestNmstateFailure(t *testing.T) {
+	long := "error reconciling NodeNetworkConfigurationPolicy\n" + strings.Repeat("log line\n", 500) + "NmstateError: the cause"
+	got := nmstateFailure(long)
+	if len(got) > nmstateMessageMax || !strings.HasPrefix(got, "error reconciling") || !strings.HasSuffix(got, "NmstateError: the cause") {
+		t.Errorf("cut message (%d): %q", len(got), got)
+	}
+	if failedPhase("failed runnig probes after network changes: rolling back") != k4allv1alpha1.NetworkPhaseRolledBack ||
+		failedPhase("invalid desired state") != k4allv1alpha1.NetworkPhaseFailed {
+		t.Error("the phase of a failure")
+	}
+}
+
+func TestDecideConfirmation(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *metav1.Time { t := metav1.NewTime(now.Add(d)); return &t }
+	timeout := map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "2m"}
+	waiting := func(deadline *metav1.Time) *k4allv1alpha1.NetworkConfirmation {
+		return &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationWaiting, Deadline: deadline}
+	}
+	tests := []struct {
+		name string
+		in   confirmInput
+		// The decision.
+		state                               string
+		record, drop, revert, remove, timer bool
+		reason                              string
+	}{
+		{name: "no timeout: confirmed at once",
+			in: confirmInput{generation: 3, everConfirmed: true}, record: true},
+		{name: "no timeout, nothing changed",
+			in: confirmInput{generation: 3, everConfirmed: true, sameAsConfirmed: true}},
+		{name: "a timeout: waiting, no deadline while the change travels",
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true},
+			state: confirmationWaiting},
+		{name: "on the nodes: the deadline starts",
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(nil)},
+			state: confirmationWaiting, timer: true, reason: "WaitingForConfirmation"},
+		{name: "before the deadline: waiting",
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(at(time.Minute))},
+			state: confirmationWaiting, timer: true},
+		{name: "confirmed in time",
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(time.Minute)),
+				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "2m", k4allv1alpha1.NetworkConfirmedGenerationAnnotation: "3"}},
+			state: confirmationConfirmed, record: true, drop: true},
+		{name: "a confirmation of an older generation does not count",
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(time.Minute)),
+				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "2m", k4allv1alpha1.NetworkConfirmedGenerationAnnotation: "2"}},
+			state: confirmationWaiting, timer: true},
+		{name: "the deadline passed: the spec goes back",
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(at(-time.Second))},
+			state: confirmationReverted, drop: true, revert: true, reason: "Reverted"},
+		{name: "the deadline passed on an object never confirmed: it is deleted",
+			in:    confirmInput{generation: 3, annotations: timeout, settled: true, status: waiting(at(-time.Second))},
+			state: confirmationReverted, drop: true, remove: true, reason: "Reverted"},
+		{name: "a revert whose write was lost is done again",
+			in: confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true,
+				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverted}},
+			state: confirmationReverted, drop: true, revert: true},
+		{name: "after the revert the status still says so",
+			in: confirmInput{generation: 4, everConfirmed: true, sameAsConfirmed: true,
+				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverted}},
+			state: confirmationReverted},
+		{name: "a new change while waiting starts over",
+			in:    confirmInput{generation: 4, annotations: timeout, everConfirmed: true, status: waiting(at(time.Minute))},
+			state: confirmationWaiting},
+		{name: "a timeout left on an unchanged spec goes",
+			in: confirmInput{generation: 3, annotations: timeout, everConfirmed: true, sameAsConfirmed: true}, drop: true},
+		{name: "a timeout that is no duration: the change is kept",
+			in: confirmInput{generation: 3, everConfirmed: true, status: waiting(nil),
+				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "soon"}},
+			state: confirmationConfirmed, record: true, drop: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.in.now = now
+			d := decideConfirmation(tt.in)
+			state := ""
+			if d.status != nil {
+				state = d.status.State
+			}
+			if state != tt.state || d.record != tt.record || d.dropTimeout != tt.drop || d.revert != tt.revert ||
+				d.remove != tt.remove || (d.requeue > 0) != tt.timer || d.reason != tt.reason {
+				t.Errorf("decision = %+v (state %q)", d, state)
+			}
+			if tt.timer && d.status.Deadline == nil {
+				t.Error("waiting on the nodes without a deadline")
+			}
+		})
+	}
+
+	// The timeout is kept within its bounds.
+	d := decideConfirmation(confirmInput{generation: 1, settled: true, now: now,
+		annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "1s"}})
+	if d.requeue != confirmTimeoutMin {
+		t.Errorf("a 1s timeout waits %s", d.requeue)
+	}
+}
