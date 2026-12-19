@@ -71,6 +71,67 @@ spec:
                   - name
                   type: object
                 type: array
+              firewall:
+                description: |-
+                  The node's firewall as last read: whether firewalld runs, its active
+                  zones, and what the k4all policy opens.
+                properties:
+                  appliedHash:
+                    description: The hash of the k4all policy the node has; empty
+                      when it has none.
+                    type: string
+                  defaultZone:
+                    type: string
+                  k4allPorts:
+                    description: |-
+                      What the k4all policy opens, as text: 6789-6790/tcp from
+                      192.168.7.0/24.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  observedAt:
+                    description: When the firewall was read.
+                    format: date-time
+                    type: string
+                  running:
+                    description: 'firewalld is active on the node. False: every port
+                      is open.'
+                    type: boolean
+                  zones:
+                    description: The active zones.
+                    items:
+                      description: FirewallZoneStatus is an active zone of a node's
+                        firewall.
+                      properties:
+                        interfaces:
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        name:
+                          type: string
+                        ports:
+                          description: Open ports, as port/protocol.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        services:
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                required:
+                - running
+                type: object
               network:
                 description: |-
                   The node's network, from nmstate's NodeNetworkState. Absent while

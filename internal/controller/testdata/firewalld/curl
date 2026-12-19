@@ -1,0 +1,5 @@
+#!/bin/bash
+# The API server of the firewall script's test: down while
+# $FW_STATE/api-down is there.
+[ -e "$FW_STATE/api-down" ] && exit 7
+exit 0

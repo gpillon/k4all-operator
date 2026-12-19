@@ -45,6 +45,10 @@ type NodeConfigStatus struct {
 	// nmstate has not reported it.
 	// +optional
 	Network *NodeNetworkStatus `json:"network,omitempty"`
+	// The node's firewall as last read: whether firewalld runs, its active
+	// zones, and what the k4all policy opens.
+	// +optional
+	Firewall *NodeFirewallStatus `json:"firewall,omitempty"`
 }
 
 type AvailableInterface struct {
