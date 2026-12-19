@@ -63,7 +63,7 @@ type nodePlan struct {
 	removing []string
 	// stuck are the bridges that should go and cannot: they carry the
 	// node's addresses and have no single uplink to give them back to.
-	stuck []string
+	stuck    []string
 	bridges  map[string]bridgeOnNode
 	networks map[string]networkOnNode
 }
