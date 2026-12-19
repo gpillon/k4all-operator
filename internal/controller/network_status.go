@@ -187,6 +187,8 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 		if status.Phase == k4allv1alpha1.NetworkPhaseReady {
 			status.Phase = k4allv1alpha1.NetworkPhaseApplying
 		}
+	case v.plan.bridgeErrors[b.Name] != "":
+		status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, v.plan.bridgeErrors[b.Name]
 	}
 	meta.SetStatusCondition(&status.Conditions, networkReadyCondition(status.Phase, status.Message, b.Generation))
 	return status, settled, gone

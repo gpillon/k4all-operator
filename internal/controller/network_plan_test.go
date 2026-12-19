@@ -3,11 +3,13 @@ package controller
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -438,7 +440,7 @@ func TestPlan_MTUNodeOverrideAndSelector(t *testing.T) {
 		t.Error("the networks' MTUs")
 	}
 
-	b.Spec.NodeSelector = map[string]string{"storage": "yes"}
+	b.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"storage": "yes"}}
 	p = planOne(t, []k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{jumbo}, plainNode())
 	if p.bridges["br1"].phase != k4allv1alpha1.NetworkPhaseSkipped || p.networks["jumbo"].phase != k4allv1alpha1.NetworkPhaseSkipped || p.desired != nil {
 		t.Errorf("a node outside the selector: %+v %+v", p.bridges["br1"], p.networks["jumbo"])
@@ -450,5 +452,138 @@ func TestPlan_NodeWithoutNmstateWaits(t *testing.T) {
 	p := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens19"))}, nil, nil)
 	if p.waiting == "" || p.bridges["br1"].phase != k4allv1alpha1.NetworkPhasePending || p.desired != nil {
 		t.Errorf("plan = %+v", p)
+	}
+}
+
+// hostnameIn is the nodeSelector the console writes for chosen nodes.
+func hostnameIn(hosts ...string) *metav1.LabelSelector {
+	return &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+		{Key: "kubernetes.io/hostname", Operator: metav1.LabelSelectorOpIn, Values: hosts}}}
+}
+
+// An absent nodeSelector takes every node, as an empty one does; the
+// library's own nil means no node, and is not what the API says.
+func TestNodeSelectorOf(t *testing.T) {
+	for name, selector := range map[string]*metav1.LabelSelector{"absent": nil, "empty": {}} {
+		parsed, err := nodeSelectorOf(selector)
+		if err != nil || !parsed.Matches(labels.Set{"kubernetes.io/hostname": "any"}) || !parsed.Matches(labels.Set{}) {
+			t.Errorf("%s: %v, %v", name, parsed, err)
+		}
+	}
+	for name, selector := range map[string]*metav1.LabelSelector{
+		"unknown operator":   {MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "a", Operator: "Bogus", Values: []string{"x"}}}},
+		"In without values":  hostnameIn(),
+		"a key that is none": {MatchLabels: map[string]string{"not a key": "x"}},
+	} {
+		if _, err := nodeSelectorOf(selector); err == nil || !strings.HasPrefix(err.Error(), "the nodeSelector is not valid: ") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The nodeSelector picks the nodes of a bridge: chosen nodes by their
+// hostname label, or nodes by label; the others are Skipped, and so are
+// the networks on the bridge there. A selector that is not valid fails the
+// bridge on every node, and the plan says why.
+func TestPlan_NodeSelector(t *testing.T) {
+	nodes := []planNode{
+		{name: "n1", kind: "worker", state: plainNode(), labels: map[string]string{"kubernetes.io/hostname": "n1", "storage": "yes"}},
+		{name: "n2", kind: "worker", state: plainNode(), labels: map[string]string{"kubernetes.io/hostname": "n2"}},
+		{name: "n3", kind: "worker", state: plainNode(), labels: map[string]string{"kubernetes.io/hostname": "n3", "storage": "yes"}},
+	}
+	network := testNetwork("stor", "br1", 7, staticAccess("n1", "192.168.7.11/24", "n2", "192.168.7.12/24", "n3", "192.168.7.13/24"))
+	tests := []struct {
+		name     string
+		selector *metav1.LabelSelector
+		// on are the nodes that get the bridge; the others are Skipped.
+		on []string
+		// invalid: the bridge fails on every node with this message.
+		invalid string
+	}{
+		{name: "absent", selector: nil, on: []string{"n1", "n2", "n3"}},
+		{name: "empty", selector: &metav1.LabelSelector{}, on: []string{"n1", "n2", "n3"}},
+		{name: "chosen nodes", selector: hostnameIn("n1", "n3"), on: []string{"n1", "n3"}},
+		{name: "one chosen node", selector: hostnameIn("n2"), on: []string{"n2"}},
+		{name: "by label", selector: &metav1.LabelSelector{MatchLabels: map[string]string{"storage": "yes"}}, on: []string{"n1", "n3"}},
+		{name: "no node matches", selector: hostnameIn("gone"), on: nil},
+		{name: "unknown operator", invalid: "is not a valid label selector operator",
+			selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "kubernetes.io/hostname", Operator: "Bogus", Values: []string{"n1"}}}}},
+		{name: "In without values", selector: hostnameIn(), invalid: "values set can't be empty"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := testBridge("br1", nics("ens19"))
+			b.Spec.NodeSelector = tt.selector
+			plan := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes)
+			if why := plan.bridgeErrors["br1"]; (tt.invalid == "") != (why == "") || !strings.Contains(why, tt.invalid) ||
+				(why != "" && !strings.HasPrefix(why, "the nodeSelector is not valid: ")) {
+				t.Errorf("bridge error %q, want %q", why, tt.invalid)
+			}
+			for _, node := range nodes {
+				p := plan.nodes[node.name]
+				bridge, net := p.bridges["br1"], p.networks["stor"]
+				switch {
+				case tt.invalid != "":
+					if bridge.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(bridge.message, tt.invalid) ||
+						net.phase != k4allv1alpha1.NetworkPhasePending || p.desired != nil {
+						t.Errorf("%s: bridge %+v, network %+v, desired %v", node.name, bridge, net, p.desired)
+					}
+				case slices.Contains(tt.on, node.name):
+					if bridge.phase != "" || !net.port || p.intent.bridge("br1") == nil || p.intent.port("stor") == nil {
+						t.Errorf("%s is chosen: bridge %+v, network %+v, intent %+v", node.name, bridge, net, p.intent)
+					}
+				default:
+					if bridge.phase != k4allv1alpha1.NetworkPhaseSkipped || net.phase != k4allv1alpha1.NetworkPhaseSkipped || p.desired != nil {
+						t.Errorf("%s is not chosen: bridge %+v, network %+v, desired %v", node.name, bridge, net, p.desired)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A node that leaves the selection of a bridge it has: the bridge, its
+// bond and the networks' interfaces on it are removed there, as for a
+// deleted bridge, and the other nodes keep theirs untouched.
+func TestPlan_NodeLeavesTheSelection(t *testing.T) {
+	bond := map[string]interface{}{"name": "bond-brlab", "type": "bond", "state": "up",
+		"link-aggregation": map[string]interface{}{"port": []interface{}{"ens19", "ens20"}}}
+	has := func() *networkState {
+		return plainNode(bond, ovsBridgeIface("brlab", "up", "bond-brlab", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+	}
+	made := []string{"bond/bond-brlab", "ovs-bridge/brlab", "ovs-interface/stor7"}
+	nodes := []planNode{
+		{name: "n1", kind: "worker", state: has(), made: made, labels: map[string]string{"kubernetes.io/hostname": "n1"}},
+		{name: "n2", kind: "worker", state: has(), made: made, labels: map[string]string{"kubernetes.io/hostname": "n2"}},
+	}
+	b := testBridge("brlab", nics("ens19", "ens20"))
+	network := testNetwork("stor7", "brlab", 7, &k4allv1alpha1.NetworkNodeAccess{Mode: "DHCP"})
+	both := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes)
+
+	b.Spec.NodeSelector = hostnameIn("n1")
+	plan := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes)
+	if kept := plan.nodes["n1"]; kept.hash != both.nodes["n1"].hash || kept.bridges["brlab"].phase != "" {
+		t.Errorf("n1, still chosen, changed: hash %s -> %s, bridge %+v", both.nodes["n1"].hash, kept.hash, kept.bridges["brlab"])
+	}
+	left := plan.nodes["n2"]
+	if left.bridges["brlab"].phase != k4allv1alpha1.NetworkPhaseSkipped || left.networks["stor7"].phase != k4allv1alpha1.NetworkPhaseSkipped {
+		t.Errorf("n2: bridge %+v, network %+v", left.bridges["brlab"], left.networks["stor7"])
+	}
+	for _, key := range made {
+		kind, name := splitIfaceKey(key)
+		if i := desiredIface(t, left, name, kind); i["state"] != nmstateAbsent {
+			t.Errorf("n2 keeps %s: %v", key, i)
+		}
+	}
+	if !reflect.DeepEqual(left.removing, made) || !reflect.DeepEqual(left.made, made) || !left.intent.empty() {
+		t.Errorf("n2: removing %v, made %v, intent %+v", left.removing, left.made, left.intent)
+	}
+
+	// Once the node has none of it, its NNCP has nothing left to say.
+	nodes[1].state = plainNode()
+	gone := planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{network}, nodes).nodes["n2"]
+	if gone.desired != nil || len(gone.made) != 0 || gone.bridges["brlab"].phase != k4allv1alpha1.NetworkPhaseSkipped {
+		t.Errorf("n2 once clean: desired %v, made %v, bridge %+v", gone.desired, gone.made, gone.bridges["brlab"])
 	}
 }

@@ -7,6 +7,10 @@ metadata:
   name: ceph-mon
 spec:
   description: Ceph monitors, from the storage network
+  # The nodes with this label. Absent: every node.
+  nodeSelector:
+    matchLabels:
+      storage: "true"
   ports:
   - port: 3300
   - port: 6789

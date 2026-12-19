@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -224,7 +225,9 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 	ceph := fwRule("ceph", []k4allv1alpha1.FirewallPort{fwPort(6789, 6790, "TCP")})
 	ceph.Spec.Network = "fwstor"
 	web := fwRule("web", []k4allv1alpha1.FirewallPort{fwPort(8080, 0, "")})
-	web.Spec.NodeSelector = map[string]string{"kubernetes.io/hostname": "fw-a"}
+	// The shape the console writes for chosen nodes.
+	web.Spec.NodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+		{Key: corev1.LabelHostname, Operator: metav1.LabelSelectorOpIn, Values: []string{"fw-a"}}}}
 	for _, rule := range []*k4allv1alpha1.FirewallRule{ceph, web} {
 		if err := lab.c.Create(ctx, rule); err != nil {
 			t.Fatal(err)
@@ -286,8 +289,27 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 		t.Errorf("an unresolved rule changed a node: %v", lab.applies[applies:])
 	}
 
+	// So does a rule whose nodeSelector is not valid (In without values,
+	// which the CRD's schema lets through).
+	badSelector := fwRule("badsel", []k4allv1alpha1.FirewallPort{fwPort(9001, 0, "TCP")})
+	badSelector.Spec.NodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+		{Key: corev1.LabelHostname, Operator: metav1.LabelSelectorOpIn}}}
+	if err := lab.c.Create(ctx, badSelector); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	got = lab.rule("badsel")
+	ready := meta.FindStatusCondition(got.Status.Conditions, "Ready")
+	if got.Status.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(got.Status.Message, "the nodeSelector is not valid") ||
+		ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != k4allv1alpha1.FirewallPhaseFailed {
+		t.Errorf("badsel: %+v", got.Status)
+	}
+	if len(lab.applies) != applies {
+		t.Errorf("a rule with an invalid nodeSelector changed a node: %v", lab.applies[applies:])
+	}
+
 	// The rules go: the nodes' policies empty.
-	for _, name := range []string{"ceph", "web", "bad"} {
+	for _, name := range []string{"ceph", "web", "bad", "badsel"} {
 		if err := lab.c.Delete(ctx, lab.rule(name)); err != nil {
 			t.Fatal(err)
 		}

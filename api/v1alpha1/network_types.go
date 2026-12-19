@@ -63,7 +63,7 @@ const (
 	NetworkPhaseReady      = "Ready"
 	NetworkPhaseFailed     = "Failed"
 	NetworkPhaseRolledBack = "RolledBack"
-	// A node the object does not concern: outside the nodeSelector.
+	// A node the object does not concern: outside the bridge's nodeSelector.
 	NetworkPhaseSkipped = "Skipped"
 	// A bridge the node had already, which k4all did not make.
 	NetworkPhaseAdopted = "Adopted"
@@ -87,9 +87,14 @@ type NetworkBridgeSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	Description string `json:"description,omitempty"`
-	// The nodes that get the bridge, by label. Absent: every node.
+	// The nodes that get the bridge: a label selector over the Node
+	// objects. matchLabels picks nodes by label; chosen nodes are a
+	// matchExpressions entry {key: kubernetes.io/hostname, operator: In,
+	// values: [their hostname labels]}. Absent or empty: every node. A node
+	// that leaves the selection has the bridge removed. A selector that is
+	// not valid fails the bridge (phase Failed).
 	// +optional
-	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 	// The uplink of the bridge on every node, unless nodes says otherwise
 	// for one. Absent: a bridge with no uplink, a network inside each node.
 	// +optional

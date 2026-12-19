@@ -53,9 +53,13 @@ type FirewallRuleSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	Description string `json:"description,omitempty"`
-	// The nodes that get the opening, by label. Absent: every node.
+	// The nodes that get the opening: a label selector over the Node
+	// objects. matchLabels picks nodes by label; chosen nodes are a
+	// matchExpressions entry {key: kubernetes.io/hostname, operator: In,
+	// values: [their hostname labels]}. Absent or empty: every node. A
+	// selector that is not valid fails the rule, which then opens nothing.
 	// +optional
-	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 	// The ports that open.
 	// +listType=atomic
 	// +kubebuilder:validation:MinItems=1

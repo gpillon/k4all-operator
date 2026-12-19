@@ -9,7 +9,16 @@ metadata:
     # Not confirmed within five minutes, the change is taken back.
     network.k4all.magesgate.com/confirm-timeout: 5m
 spec:
-  description: Storage and VM networks, on two NICs of each node
+  description: Storage and VM networks, on two NICs of the chosen nodes
+  # The chosen nodes, by their kubernetes.io/hostname label. By label
+  # instead: matchLabels. Absent: every node.
+  nodeSelector:
+    matchExpressions:
+    - key: kubernetes.io/hostname
+      operator: In
+      values:
+      - node-1
+      - node-2
   uplink:
     interfaces:
     - ens19

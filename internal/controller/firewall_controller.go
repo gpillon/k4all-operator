@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -164,12 +165,19 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 		cidrs[n.Name] = n.Spec.CIDR
 	}
 
-	// What each rule opens, and what each node should have.
+	// What each rule opens, on which nodes, and what each node should
+	// have. A rule that is not valid opens nothing anywhere.
 	invalid := map[string]string{}
 	opens := map[string][]firewallEntry{}
+	selectors := map[string]labels.Selector{}
 	for i := range rules.Items {
 		rule := &rules.Items[i]
 		if !rule.DeletionTimestamp.IsZero() {
+			continue
+		}
+		selector, err := nodeSelectorOf(rule.Spec.NodeSelector)
+		if err != nil {
+			invalid[rule.Name] = err.Error()
 			continue
 		}
 		entries, why := firewallRuleEntries(rule, cidrs)
@@ -177,14 +185,14 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 			invalid[rule.Name] = why
 			continue
 		}
-		opens[rule.Name] = entries
+		opens[rule.Name], selectors[rule.Name] = entries, selector
 	}
 	wanted := map[string][]firewallEntry{}
 	for _, node := range nodes.Items {
 		var entries []firewallEntry
 		for i := range rules.Items {
-			if rule := &rules.Items[i]; selects(rule.Spec.NodeSelector, node.Labels) {
-				entries = append(entries, opens[rule.Name]...)
+			if selector, valid := selectors[rules.Items[i].Name]; valid && selector.Matches(labels.Set(node.Labels)) {
+				entries = append(entries, opens[rules.Items[i].Name]...)
 			}
 		}
 		wanted[node.Name] = firewallPolicy(entries)
@@ -200,7 +208,7 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 			continue
 		}
 		before := rule.Status.DeepCopy()
-		r.ruleStatus(rule, nodes.Items, invalid[rule.Name], opens[rule.Name], wanted, active)
+		r.ruleStatus(rule, nodes.Items, invalid[rule.Name], selectors[rule.Name], opens[rule.Name], wanted, active)
 		if equality.Semantic.DeepEqual(before, &rule.Status) {
 			continue
 		}
@@ -383,10 +391,11 @@ func (r *FirewallReconciler) writeNodeStatus(ctx context.Context, node string, r
 	return r.Status().Patch(ctx, nc, client.MergeFrom(base))
 }
 
-// ruleStatus sets a rule's status from what the nodes have. applying is
-// the node whose policy is being changed now.
+// ruleStatus sets a rule's status from what the nodes have. selector is
+// the rule's nodeSelector, nil when the rule is invalid; applying is the
+// node whose policy is being changed now.
 func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes []corev1.Node, invalid string,
-	entries []firewallEntry, wanted map[string][]firewallEntry, applying string) {
+	selector labels.Selector, entries []firewallEntry, wanted map[string][]firewallEntry, applying string) {
 	rule.Status.ObservedGeneration = rule.Generation
 	rule.Status.Nodes = nil
 	if invalid != "" {
@@ -400,7 +409,7 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 		entry := k4allv1alpha1.FirewallNodeStatus{Name: node.Name}
 		state := r.known[node.Name]
 		switch {
-		case !selects(rule.Spec.NodeSelector, node.Labels):
+		case !selector.Matches(labels.Set(node.Labels)):
 			entry.Phase = k4allv1alpha1.FirewallPhaseSkipped
 		case state == nil || state.at.IsZero():
 			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, "the node's firewall has not been read yet"

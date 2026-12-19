@@ -10,7 +10,9 @@ import (
 	"sort"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -42,6 +44,9 @@ type networkPlan struct {
 	nodes map[string]*nodePlan
 	// networkErrors says why a network is not rendered at all.
 	networkErrors map[string]string
+	// bridgeErrors says why a bridge is on no node: its nodeSelector is
+	// not valid.
+	bridgeErrors map[string]string
 }
 
 // nodePlan is the plan of one node.
@@ -155,21 +160,32 @@ func planNetwork(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1
 	byAge(networks, func(n *k4allv1alpha1.ClusterNetwork) (int64, string) { return n.CreationTimestamp.Unix(), n.Name })
 
 	checks := checkNetworks(bridges, networks)
-	plan := networkPlan{nodes: map[string]*nodePlan{}, networkErrors: map[string]string{}}
+	plan := networkPlan{nodes: map[string]*nodePlan{}, networkErrors: map[string]string{}, bridgeErrors: map[string]string{}}
 	for name, c := range checks {
 		if c.err != "" {
 			plan.networkErrors[name] = c.err
 		}
 	}
+	// Each bridge's nodeSelector, once; one that is not valid is in no
+	// selectors, and fails the bridge on every node.
+	selectors := map[string]labels.Selector{}
+	for _, b := range bridges {
+		selector, err := nodeSelectorOf(b.Spec.NodeSelector)
+		if err != nil {
+			plan.bridgeErrors[b.Name] = err.Error()
+			continue
+		}
+		selectors[b.Name] = selector
+	}
 	for _, node := range nodes {
-		plan.nodes[node.name] = planNode1(bridges, networks, checks, node)
+		plan.nodes[node.name] = planNode1(bridges, networks, checks, selectors, plan.bridgeErrors, node)
 	}
 	return plan
 }
 
 // planNode1 is the plan of one node.
-func planNode1(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork,
-	checks map[string]networkCheck, node planNode) *nodePlan {
+func planNode1(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, checks map[string]networkCheck,
+	selectors map[string]labels.Selector, bridgeErrors map[string]string, node planNode) *nodePlan {
 	p := &nodePlan{bridges: map[string]bridgeOnNode{}, networks: map[string]networkOnNode{}}
 	if node.state == nil {
 		p.waiting = "nmstate has not reported this node's network yet"
@@ -188,7 +204,15 @@ func planNode1(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.C
 
 	for i := range bridges {
 		b := &bridges[i]
-		if !selects(b.Spec.NodeSelector, node.labels) {
+		selector, valid := selectors[b.Name]
+		switch {
+		case !valid:
+			// As any bridge that fails on a node: what k4all made of it
+			// there is removed.
+			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: bridgeErrors[b.Name]}
+			continue
+		case !selector.Matches(labels.Set(node.labels)):
+			// Outside the selection: what k4all made of it there is removed.
 			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped}
 			continue
 		}
@@ -216,15 +240,19 @@ func planNode1(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.C
 	return p
 }
 
-// selects tells whether a nodeSelector takes a node; an empty one takes
-// every node.
-func selects(selector, labels map[string]string) bool {
-	for k, v := range selector {
-		if labels[k] != v {
-			return false
-		}
+// nodeSelectorOf is the nodeSelector of a bridge or of a firewall rule,
+// ready to match the nodes' labels: absent or empty, every node. Its error
+// says why the selector is not valid.
+func nodeSelectorOf(selector *metav1.LabelSelector) (labels.Selector, error) {
+	if selector == nil {
+		// LabelSelectorAsSelector takes nil for no node at all.
+		return labels.Everything(), nil
 	}
-	return true
+	parsed, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil {
+		return nil, fmt.Errorf("the nodeSelector is not valid: %w", err)
+	}
+	return parsed, nil
 }
 
 // nodeRender plans and renders one node.

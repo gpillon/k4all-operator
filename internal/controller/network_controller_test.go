@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -542,5 +543,54 @@ func TestNetwork_WithoutNmstate(t *testing.T) {
 	lab.reconcile()
 	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "brlab"}, &k4allv1alpha1.NetworkBridge{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the bridge is held on a cluster without nmstate: %v", err)
+	}
+}
+
+func networkNode(n *k4allv1alpha1.ClusterNetwork, node string) k4allv1alpha1.NetworkNodeStatus {
+	for _, s := range n.Status.Nodes {
+		if s.Name == node {
+			return s
+		}
+	}
+	return k4allv1alpha1.NetworkNodeStatus{}
+}
+
+// A nodeSelector that is not valid (the CRD's schema lets it through)
+// fails the bridge: its phase and its Ready condition say why, and its
+// networks wait for it. Fixed, the bridge goes to its nodes.
+func TestNetwork_InvalidNodeSelector(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	ctx := context.Background()
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	b.Spec.NodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+		{Key: corev1.LabelHostname, Operator: "Bogus", Values: []string{"net-w1"}}}}
+	lab.create(&b)
+	n := testNetwork("stor", "brlab", 7, staticAccess("net-w1", "192.168.77.11/24"))
+	lab.create(&n)
+
+	lab.reconcile()
+	got := lab.bridge("brlab")
+	ready := meta.FindStatusCondition(got.Status.Conditions, "Ready")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.HasPrefix(got.Status.Message, "the nodeSelector is not valid: ") || !strings.Contains(got.Status.Message, "Bogus") ||
+		ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != k4allv1alpha1.NetworkPhaseFailed || ready.Message != got.Status.Message {
+		t.Errorf("status = %+v", got.Status)
+	}
+	if s := networkNode(lab.network("stor"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending ||
+		!strings.Contains(s.Message, "the nodeSelector is not valid") {
+		t.Errorf("the network on the node: %+v", s)
+	}
+	if lab.nncp("net-w1") != nil {
+		t.Error("a bridge with an invalid nodeSelector reached a node")
+	}
+
+	got.Spec.NodeSelector = hostnameIn("net-w1")
+	if err := lab.c.Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || lab.nncp("net-w1") == nil {
+		t.Errorf("once fixed: %+v", got.Status)
 	}
 }
