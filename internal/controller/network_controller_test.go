@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -546,6 +547,28 @@ func TestNetwork_WithoutNmstate(t *testing.T) {
 	}
 }
 
+// bridgedNode is plainNode once nmstate made the bridge on ens19, with
+// the interface port of a network on it at address.
+func bridgedNode(bridge, port, address string) *networkState {
+	nic := ethernet("ens19", off, off)
+	nic["controller"] = bridge
+	state := plainNode(ovsBridgeIface(bridge, "up", "ens19", port), ovsInternal(port, "up", static4(address)))
+	state.current["interfaces"].([]interface{})[1] = nic
+	return state
+}
+
+// absentIn are the interfaces a node's NNCP removes, as kind/name.
+func absentIn(nncp *unstructured.Unstructured) []string {
+	ifaces, _, _ := unstructured.NestedSlice(nncp.Object, "spec", "desiredState", "interfaces")
+	var out []string
+	for _, i := range ifaces {
+		if iface := i.(map[string]interface{}); iface["state"] == nmstateAbsent {
+			out = append(out, ifaceKey(iface["type"].(string), iface["name"].(string)))
+		}
+	}
+	return out
+}
+
 func networkNode(n *k4allv1alpha1.ClusterNetwork, node string) k4allv1alpha1.NetworkNodeStatus {
 	for _, s := range n.Status.Nodes {
 		if s.Name == node {
@@ -553,6 +576,75 @@ func networkNode(n *k4allv1alpha1.ClusterNetwork, node string) k4allv1alpha1.Net
 		}
 	}
 	return k4allv1alpha1.NetworkNodeStatus{}
+}
+
+// A node that leaves a bridge's nodeSelector has the bridge and the
+// networks' interfaces on it removed, through its NNCP; the status says
+// so while they go, and Skipped once they are gone. The chosen node keeps
+// its NNCP untouched.
+//
+//nolint:gocyclo // one scenario, step by step
+func TestNetwork_NodeLeavesTheSelection(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	ctx := context.Background()
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	n := testNetwork("stor", "brlab", 7, staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12/24"))
+	lab.create(&n)
+
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgedNode("brlab", "stor", "192.168.77.11"))
+	lab.reconcile()
+	lab.enacts("net-w2", "Available", "")
+	lab.reports("net-w2", bridgedNode("brlab", "stor", "192.168.77.12"))
+	lab.reconcile()
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || bridgeNode(got, "net-w2").Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Fatalf("before: %+v", got.Status)
+	}
+
+	// The console keeps net-w1 only.
+	got := lab.bridge("brlab")
+	got.Spec.NodeSelector = hostnameIn("net-w1")
+	if err := lab.c.Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	w1Generation := lab.nncp("net-w1").GetGeneration()
+	lab.reconcile()
+	if absent := absentIn(lab.nncp("net-w2")); !slices.Contains(absent, "ovs-bridge/brlab") || !slices.Contains(absent, "ovs-interface/stor") {
+		t.Errorf("net-w2's NNCP removes %v, want the bridge and the network's interface", absent)
+	}
+	if lab.nncp("net-w1").GetGeneration() != w1Generation {
+		t.Error("net-w1, still chosen, got its NNCP written again")
+	}
+	got = lab.bridge("brlab")
+	w2 := bridgeNode(got, "net-w2")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || w2.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		!strings.Contains(w2.Message, "outside the nodeSelector: being removed") || bridgeNode(got, "net-w1").Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("while net-w2 loses the bridge: %+v", got.Status)
+	}
+	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		!strings.Contains(s.Message, "the bridge brlab is not on this node; its interface is being removed") {
+		t.Errorf("the network on net-w2 while it goes: %+v", s)
+	}
+
+	// nmstate removed them: Skipped, and the NNCP has nothing left to say.
+	lab.enacts("net-w2", "Available", "")
+	lab.reports("net-w2", plainNode())
+	lab.reconcile()
+	got = lab.bridge("brlab")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || bridgeNode(got, "net-w2").Phase != k4allv1alpha1.NetworkPhaseSkipped ||
+		got.Status.Message != "ready on 1 of 1 nodes" {
+		t.Errorf("once net-w2 has no bridge: %+v", got.Status)
+	}
+	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseSkipped {
+		t.Errorf("the network on net-w2 once gone: %+v", s)
+	}
+	if lab.nncp("net-w2") != nil {
+		t.Error("net-w2's NNCP stays with nothing left to say")
+	}
 }
 
 // A nodeSelector that is not valid (the CRD's schema lets it through)
@@ -592,5 +684,29 @@ func TestNetwork_InvalidNodeSelector(t *testing.T) {
 	lab.reconcile()
 	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || lab.nncp("net-w1") == nil {
 		t.Errorf("once fixed: %+v", got.Status)
+	}
+}
+
+// While a bridge that carries the node's address is removed from a node
+// that left its selection, its status still says it carries it: Cilium
+// keeps it among its devices until it is gone.
+func TestNetworkStatus_LeavingCarryingBridgeStillCarries(t *testing.T) {
+	b := testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	b.Spec.NodeSelector = hostnameIn("another")
+	node := planNode{name: "n1", kind: "worker", state: carryingNode(), made: []string{"ovs-bridge/br0", "ovs-interface/br0"},
+		labels: map[string]string{corev1.LabelHostname: "n1"}}
+	v := networkView{world: &networkWorld{nmstate: true, states: map[string]*networkState{"n1": node.state}},
+		plan:     planNetwork([]k4allv1alpha1.NetworkBridge{b}, nil, []planNode{node}),
+		decision: rolloutDecision{nodes: map[string]rolloutStep{"n1": {step: rolloutApplying}}}}
+	entry, moving := v.bridgeOn(labBridge, "n1")
+	if entry.Phase != k4allv1alpha1.NetworkPhaseApplying || !entry.CarriesNodeAddress || !moving ||
+		!strings.HasPrefix(entry.Message, "outside the nodeSelector: being removed") {
+		t.Errorf("while it goes: %+v, moving %v", entry, moving)
+	}
+
+	node.state = plainNode()
+	v.world.states["n1"], v.plan = node.state, planNetwork([]k4allv1alpha1.NetworkBridge{b}, nil, []planNode{node})
+	if entry, moving = v.bridgeOn(labBridge, "n1"); entry.Phase != k4allv1alpha1.NetworkPhaseSkipped || entry.CarriesNodeAddress || moving {
+		t.Errorf("once gone: %+v, moving %v", entry, moving)
 	}
 }

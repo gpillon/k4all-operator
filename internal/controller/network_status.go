@@ -67,6 +67,11 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 	entry = k4allv1alpha1.BridgeNodeStatus{Name: node, Phase: on.phase, Message: on.message,
 		Uplink: on.uplink, Bond: on.bond, CarriesNodeAddress: on.carries}
 	switch {
+	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSBridge, bridge)):
+		// The node left the nodeSelector, and still has the bridge.
+		entry, moving = v.bridgeRemoval(bridge, node)
+		entry.Message = "outside the nodeSelector: " + entry.Message
+		return entry, moving
 	case on.phase == k4allv1alpha1.NetworkPhasePending:
 		entry.Message = v.waitingMessage(on.message)
 		return entry, true
@@ -102,6 +107,37 @@ func (v networkView) removalOn(node string) (phase, message string) {
 		return k4allv1alpha1.NetworkPhaseApplying, "being removed: " + step.message
 	}
 	return k4allv1alpha1.NetworkPhaseApplying, "being removed"
+}
+
+// bridgeRemoval is the status on a node of a bridge being removed there:
+// it is deleted, or the node left its nodeSelector. moving: the removal
+// goes on.
+func (v networkView) bridgeRemoval(bridge, node string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
+	entry = k4allv1alpha1.BridgeNodeStatus{Name: node}
+	entry.Phase, entry.Message = v.removalOn(node)
+	if p := v.plan.nodes[node]; p != nil && slices.Contains(p.stuck, bridge) {
+		entry.Phase = k4allv1alpha1.NetworkPhaseFailed
+		entry.Message = "the bridge carries the node's addresses and has no single uplink to give them back to: " +
+			"it stays on the node until the addresses are moved by hand"
+		return entry, false
+	}
+	// Until it is gone it may carry the node's addresses still: Cilium
+	// keeps it among its devices meanwhile.
+	if state := v.world.states[node]; state != nil {
+		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
+	}
+	return entry, entry.Phase == k4allv1alpha1.NetworkPhaseApplying && !v.decision.nodes[node].ended
+}
+
+// portRemoval is the status on a node of a network's interface being
+// removed there while the network stays: why says why the node no longer
+// gets it. moving: the removal goes on.
+func (v networkView) portRemoval(node, why string) (phase, message string, moving bool) {
+	phase, message = v.removalOn(node)
+	if phase != k4allv1alpha1.NetworkPhaseApplying {
+		return phase, why + "; the removal of its interface failed: " + message, false
+	}
+	return phase, why + "; its interface is " + message, !v.decision.nodes[node].ended
 }
 
 // summary is the message of a bridge or of a network from its nodes': the
@@ -159,13 +195,7 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 				continue
 			}
 			left++
-			entry = k4allv1alpha1.BridgeNodeStatus{Name: node.Name}
-			entry.Phase, entry.Message = v.removalOn(node.Name)
-			if p := v.plan.nodes[node.Name]; p != nil && slices.Contains(p.stuck, b.Name) {
-				entry.Phase = k4allv1alpha1.NetworkPhaseFailed
-				entry.Message = "the bridge carries the node's addresses and has no single uplink to give them back to: " +
-					"it stays on the node until the addresses are moved by hand"
-			}
+			entry, _ = v.bridgeRemoval(b.Name, node.Name)
 		} else {
 			moving := false
 			entry, moving = v.bridgeOn(b.Name, node.Name)
@@ -196,6 +226,8 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 
 // networkStatus is a network's status but its confirmation; settled and
 // gone as bridgeStatus's.
+//
+//nolint:gocyclo // one decision table, read top to bottom
 func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4allv1alpha1.ClusterNetworkStatus, settled, gone bool) {
 	status = *n.Status.DeepCopy()
 	status.ObservedGeneration = n.Generation
@@ -235,6 +267,12 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 			if bridge := p.bridges[n.Spec.Bridge]; p.waiting != "" || bridge.phase == k4allv1alpha1.NetworkPhasePending {
 				settled = false
 			}
+		case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node.Name, ifaceKey(nmstateOVSInterface, name)):
+			// The node no longer gets the network's interface (it left the
+			// bridge's nodeSelector, or lost its address), and has it still.
+			moving := false
+			entry.Phase, entry.Message, moving = v.portRemoval(node.Name, on.message)
+			settled = settled && !moving
 		case on.phase != "":
 			entry.Phase, entry.Message = on.phase, on.message
 		case on.port:
