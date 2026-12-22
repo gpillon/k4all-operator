@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -228,6 +229,8 @@ type networkWorld struct {
 	nmstate bool
 	states  map[string]*networkState
 	nncps   map[string]*nodeNNCP
+	// orphans are the NNCPs of nodes that left the cluster.
+	orphans []*unstructured.Unstructured
 }
 
 // Reconcile moves the node network one step on.
@@ -236,6 +239,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	watching := r.watchLate(ctx)
 	w, err := r.read(ctx)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.removeOrphans(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
 	if len(w.bridges) == 0 && len(w.networks) == 0 && len(w.nncps) == 0 {
@@ -393,6 +399,12 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	}
 	for i := range policies {
 		policy := &policies[i]
+		if strings.HasPrefix(policy.GetName(), networkNNCPName("")) && !slices.ContainsFunc(w.nodes, func(n corev1.Node) bool {
+			return policy.GetName() == networkNNCPName(n.Name)
+		}) {
+			w.orphans = append(w.orphans, policy)
+			continue
+		}
 		for _, node := range w.nodes {
 			if policy.GetName() != networkNNCPName(node.Name) {
 				continue
@@ -415,6 +427,21 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 		}
 	}
 	return w, nil
+}
+
+// removeOrphans deletes the NNCPs of the nodes that left the cluster: a
+// node that joins again with the same name would get one at once, outside
+// the rollout's order. Deleting an NNCP changes nothing on a node; a node
+// that comes back with what k4all made shows it as Adopted.
+func (r *NetworkReconciler) removeOrphans(ctx context.Context, w *networkWorld) error {
+	for _, nncp := range w.orphans {
+		if err := r.Delete(ctx, nncp); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete the NNCP %s of a node that left the cluster: %w", nncp.GetName(), err)
+		}
+		logf.FromContext(ctx).Info("deleted the network NNCP of a node that left the cluster", "nncp", nncp.GetName())
+	}
+	w.orphans = nil
+	return nil
 }
 
 // enactmentState is how nmstate's apply of a node's NNCP went: its

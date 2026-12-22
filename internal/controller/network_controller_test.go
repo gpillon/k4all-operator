@@ -1186,3 +1186,48 @@ func TestNetwork_UnreportedWorkerHoldsTheControlPlane(t *testing.T) {
 		t.Errorf("the worker nmstate never reported: %+v", s)
 	}
 }
+
+// The NNCP of a node that left the cluster goes: a node that joins again
+// with its name gets its configuration through the rollout, in its turn,
+// not from an NNCP left behind. Also with no bridge and no network left.
+func TestNetwork_NNCPOfADeletedNodeGoes(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil || lab.nncp("net-w2") == nil {
+		t.Fatal("no NNCPs")
+	}
+	ctx := context.Background()
+	if err := lab.c.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "net-w1"}}); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if lab.nncp("net-w1") != nil {
+		t.Error("the NNCP of a deleted node stays")
+	}
+	if lab.nncp("net-w2") == nil {
+		t.Error("the NNCP of a node still there went")
+	}
+
+	// No bridge left, and the last node goes: its NNCP goes too.
+	got := lab.bridge("brlab")
+	got.Finalizers = nil
+	lab.update(got)
+	if err := lab.c.Delete(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.c.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "net-w2"}}); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if lab.nncp("net-w2") != nil {
+		t.Error("the NNCP of a deleted node stays when nothing else is left")
+	}
+}
