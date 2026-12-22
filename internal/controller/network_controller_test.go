@@ -78,6 +78,7 @@ func newNetworkLab(t *testing.T, nmstate bool, nodes ...*corev1.Node) *networkLa
 		if err := lab.c.Create(ctx, n); err != nil {
 			t.Fatalf("create node %s: %v", n.Name, err)
 		}
+		lab.setReady(n.Name, true)
 	}
 	t.Cleanup(func() {
 		lab.wipe(&k4allv1alpha1.ClusterNetworkList{})
@@ -139,6 +140,26 @@ func labNode(name string, controlPlane bool) *corev1.Node {
 		n.Labels["node-role.kubernetes.io/control-plane"] = ""
 	}
 	return n
+}
+
+// setReady plays the kubelet: the node's Ready condition, which changed at
+// the lab's now.
+func (l *networkLab) setReady(name string, ready bool) {
+	l.t.Helper()
+	ctx := context.Background()
+	node := &corev1.Node{}
+	if err := l.c.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
+		l.t.Fatalf("node %s: %v", name, err)
+	}
+	status := corev1.ConditionTrue
+	if !ready {
+		status = corev1.ConditionFalse
+	}
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status,
+		LastTransitionTime: metav1.NewTime(l.now)}}
+	if err := l.c.Status().Update(ctx, node); err != nil {
+		l.t.Fatalf("node %s status: %v", name, err)
+	}
 }
 
 func (l *networkLab) reconcile() time.Duration {
@@ -1026,5 +1047,142 @@ func TestNetwork_UnplannableEditAfterAFailedApply(t *testing.T) {
 	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
 		s.Message != "the node has no interface named ens91; "+keptNote {
 		t.Errorf("the bridge on the node: %+v", s)
+	}
+}
+
+// confirmTimeout is the annotation of a change to confirm within d.
+func confirmTimeout(d string) map[string]string {
+	return map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: d}
+}
+
+// A node that is not ready does not hold the others: the rollout passes it
+// by, the bridge settles on the other nodes and the confirm deadline
+// starts; once the node is back it gets the bridge.
+func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false), labNode("net-cp1", true))
+	for _, node := range []string{"net-w1", "net-w2", "net-cp1"} {
+		lab.reports(node, plainNode())
+	}
+	lab.setReady("net-w1", false)
+	b := testBridge("brlab", nics("ens19"))
+	b.Annotations = confirmTimeout("2m")
+	lab.create(&b)
+
+	lab.reconcile()
+	if lab.nncp("net-w1") != nil || lab.nncp("net-w2") == nil {
+		t.Fatalf("first step: NNCP of net-w1 %v, of net-w2 %v", lab.nncp("net-w1") != nil, lab.nncp("net-w2") != nil)
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Message != notReadyMessage {
+		t.Errorf("the bridge on the node that is not ready: %+v", s)
+	}
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	lab.enacts("net-cp1", "Available", "")
+	lab.reconcile()
+	got := lab.bridge("brlab")
+	if c := got.Status.Confirmation; c == nil || c.State != confirmationWaiting || c.Deadline == nil {
+		t.Fatalf("the bridge is on every node that is there, and the deadline did not start: %+v (%s)", c, got.Status.Message)
+	}
+	if got.Status.Phase != k4allv1alpha1.NetworkPhasePending || !strings.Contains(got.Status.Message, "net-w1") {
+		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+
+	lab.setReady("net-w1", true)
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Fatal("the node back did not get the bridge")
+	}
+}
+
+// A node that stops answering while nmstate applies its change stops the
+// rollout, as a failure does: the change may have cut it off. The bridge
+// settles there, the deadline starts, and a change nobody confirms goes.
+// An apply nmstate never finishes on a ready node stops it too.
+func TestNetwork_NodeLostDuringItsApplyStopsTheRollout(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-cp1", true))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-cp1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	b.Annotations = confirmTimeout("2m")
+	lab.create(&b)
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Fatal("no NNCP for the worker")
+	}
+
+	lab.setReady("net-w1", false)
+	lab.reconcile()
+	got := lab.bridge("brlab")
+	if s := bridgeNode(got, "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed || s.Message != lostMessage {
+		t.Errorf("the bridge on the lost node: %+v", s)
+	}
+	if lab.nncp("net-cp1") != nil {
+		t.Error("the rollout went on after a node was lost during its apply")
+	}
+	if c := got.Status.Confirmation; c == nil || c.Deadline == nil {
+		t.Fatalf("the rollout stopped and the deadline did not start: %+v", c)
+	}
+	lab.now = lab.now.Add(3 * time.Minute)
+	lab.reconcile()
+	lab.reconcile()
+	gone := &k4allv1alpha1.NetworkBridge{}
+	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "brlab"}, gone); err == nil && gone.DeletionTimestamp.IsZero() {
+		t.Error("the bridge nobody confirmed is not being deleted")
+	}
+}
+
+// nmstate does not finish an apply on a ready node: after
+// networkApplyTimeout the rollout stops there.
+func TestNetwork_ApplyNmstateDoesNotFinishStopsTheRollout(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-cp1", true))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-cp1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	lab.now = lab.now.Add(networkApplyTimeout - time.Minute)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseApplying {
+		t.Errorf("before the timeout: %+v", s)
+	}
+	lab.now = lab.now.Add(2 * time.Minute)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(s.Message, "nmstate has not finished applying this node's configuration in 10m0s") {
+		t.Errorf("after the timeout: %+v", s)
+	}
+	if lab.nncp("net-cp1") != nil {
+		t.Error("the rollout went on past an apply nmstate did not finish")
+	}
+	// nmstate answers at last: the rollout goes on.
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	if lab.nncp("net-cp1") == nil {
+		t.Error("the rollout did not go on once nmstate answered")
+	}
+}
+
+// The order holds while nmstate has not reported a worker: the control
+// plane waits for it, until nmstate had the time to report it.
+func TestNetwork_UnreportedWorkerHoldsTheControlPlane(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-cp1", true))
+	lab.reports("net-cp1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	if lab.nncp("net-cp1") != nil {
+		t.Fatal("the control plane went before a worker nmstate has not reported")
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-cp1"); s.Phase != k4allv1alpha1.NetworkPhasePending ||
+		!strings.Contains(s.Message, "waits for nmstate to report node net-w1") {
+		t.Errorf("the control plane: %+v", s)
+	}
+	lab.now = lab.now.Add(networkReportTimeout + time.Minute)
+	lab.reconcile()
+	if lab.nncp("net-cp1") == nil {
+		t.Fatal("a worker nmstate never reported holds the control plane for good")
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Message != unreportedMessage {
+		t.Errorf("the worker nmstate never reported: %+v", s)
 	}
 }

@@ -53,6 +53,9 @@ const (
 	// networkIntentAnnotation on a node's NNCP is the nodeIntent it was
 	// written for (JSON): once nmstate applied it, it is the applied one.
 	networkIntentAnnotation = "network.k4all.magesgate.com/intent"
+	// networkWrittenAtAnnotation on a node's NNCP is when the operator last
+	// wrote it (RFC 3339): how long nmstate has been at it.
+	networkWrittenAtAnnotation = "network.k4all.magesgate.com/written-at"
 	// networkNameLabel on a NetworkAttachmentDefinition names its
 	// ClusterNetwork.
 	networkNameLabel = "network.k4all.magesgate.com/network"
@@ -138,16 +141,29 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesRawSource(source.Channel(start, all)).
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.NetworkBridge{}), all)).
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.ClusterNetwork{}), all)).
-		// A Node's status changes all the time: its labels and annotations
-		// are what the rollout reads.
+		// A Node's status changes all the time: its labels, its annotations
+		// and whether it is ready are what the rollout reads.
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
-			predicate.Or(predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
+			predicate.Or(predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}, nodeReadyChanged))).
 		Build(r)
 	if err != nil {
 		return err
 	}
 	r.ctrl = c
 	return nil
+}
+
+// nodeReadyChanged passes the Node updates that change whether the node is
+// ready.
+var nodeReadyChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		was, ok1 := e.ObjectOld.(*corev1.Node)
+		is, ok2 := e.ObjectNew.(*corev1.Node)
+		return ok1 && ok2 && nodeReady(was) != nodeReady(is)
+	},
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
 }
 
 // watchLate starts the watches of the kinds of nmstate and of Multus that
@@ -198,6 +214,9 @@ type nodeNNCP struct {
 	// written is what the NNCP was written for; nil when it does not say
 	// (an NNCP of an older operator).
 	written *nodeIntent
+	// writtenAt is when the operator last wrote it; its creation when it
+	// does not say.
+	writtenAt time.Time
 }
 
 // networkWorld is the cluster as one reconcile reads it.
@@ -231,21 +250,12 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
-	plan, nodes, held := planWorld(w)
-	rollout := make([]rolloutNode, 0, len(nodes))
-	for _, n := range nodes {
-		p := plan.nodes[n.name]
-		rn := rolloutNode{name: n.name, kind: n.kind, waiting: p.waiting != "", wantHash: p.hash, wanted: p.desired != nil}
-		if nncp := w.nncps[n.name]; nncp != nil {
-			rn.nncp, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
-		}
-		rollout = append(rollout, rn)
-	}
+	plan, _, held := planWorld(w)
 	busy, err := r.nodesBusy(ctx, w.nodes)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	decision := decideRollout(rollout, busy)
+	decision := decideRollout(r.rolloutNodes(w, plan), busy)
 	if err := r.act(ctx, w, plan, decision); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -267,7 +277,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		requeue = nmstatePoll
 	}
 	for _, step := range decision.nodes {
-		if step.step == rolloutApplying && (requeue == 0 || requeue > networkApplyingPoll) {
+		// A node at work, or one nmstate has not reported: their timeouts
+		// are watched by the clock.
+		if (step.step == rolloutApplying || step.step == rolloutWaiting) && (requeue == 0 || requeue > networkApplyingPoll) {
 			requeue = networkApplyingPoll
 		}
 	}
@@ -276,6 +288,28 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// rolloutNodes are the nodes as the rollout sees them: their plan, their
+// NNCP, whether they are ready, and whether nmstate is late with them.
+func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []rolloutNode {
+	now := r.now()
+	out := make([]rolloutNode, 0, len(w.nodes))
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		p := plan.nodes[node.Name]
+		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
+			wantHash: p.hash, wanted: p.desired != nil}
+		if rn.waiting {
+			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
+		}
+		if nncp := w.nncps[node.Name]; nncp != nil {
+			rn.nncp, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
+		}
+		out = append(out, rn)
+	}
+	return out
 }
 
 // planWorld is the plan of the bridges and the networks that are wanted,
@@ -363,7 +397,11 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 			if policy.GetName() != networkNNCPName(node.Name) {
 				continue
 			}
-			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation]}
+			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation],
+				writtenAt: policy.GetCreationTimestamp().Time}
+			if at, err := time.Parse(time.RFC3339, policy.GetAnnotations()[networkWrittenAtAnnotation]); err == nil {
+				nncp.writtenAt = at
+			}
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMadeAnnotation]), &nncp.made)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
 			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
@@ -500,6 +538,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		annotations[networkHashAnnotation] = p.hash
 		annotations[networkMadeAnnotation] = string(made)
 		annotations[networkIntentAnnotation] = string(intent)
+		annotations[networkWrittenAtAnnotation] = r.now().UTC().Format(time.RFC3339)
 		obj.SetAnnotations(annotations)
 		return unstructured.SetNestedMap(obj.Object, map[string]interface{}{
 			"nodeSelector": map[string]interface{}{corev1.LabelHostname: hostname},
@@ -515,7 +554,8 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	if old := w.nncps[d.apply]; old != nil {
 		applied = old.applied
 	}
-	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, written: &p.intent}
+	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, written: &p.intent,
+		writtenAt: r.now()}
 	return nil
 }
 

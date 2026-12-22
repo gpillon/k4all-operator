@@ -29,7 +29,12 @@ func TestRolloutOrder(t *testing.T) {
 
 func TestDecideRollout(t *testing.T) {
 	want := func(name, kind, nncpHash, nncp string) rolloutNode {
-		return rolloutNode{name: name, kind: kind, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncp: nncp, message: "boom"}
+		return rolloutNode{name: name, kind: kind, ready: true, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncp: nncp, message: "boom"}
+	}
+	notReady := func(n rolloutNode) rolloutNode { n.ready = false; return n }
+	overdue := func(n rolloutNode) rolloutNode { n.overdue = true; return n }
+	unreported := func(name, kind string) rolloutNode {
+		return rolloutNode{name: name, kind: kind, ready: true, waiting: true}
 	}
 	tests := []struct {
 		name   string
@@ -41,6 +46,8 @@ func TestDecideRollout(t *testing.T) {
 		// pending is a text the step of the node "cp" carries.
 		pending string
 		ended   bool
+		// w1 is a text the step of the node "w1" carries.
+		w1 string
 	}{
 		{name: "the first worker goes first, the others wait",
 			nodes: []rolloutNode{want("cp", "control", "", nncpNone), want("w1", "worker", "", nncpNone)},
@@ -64,14 +71,46 @@ func TestDecideRollout(t *testing.T) {
 			nodes: []rolloutNode{want("cp", "control", "", nncpNone), want("w1", "worker", "h2", nncpAvailable)},
 			busy:  "node cp runs the hop v2.8.0",
 			steps: map[string]string{"w1": rolloutDone, "cp": rolloutPending}, pending: "node cp runs the hop"},
-		{name: "a node nmstate has not reported is passed by",
-			nodes: []rolloutNode{want("cp", "control", "", nncpNone), {name: "w1", kind: "worker", waiting: true}},
-			apply: "cp", steps: map[string]string{"w1": rolloutWaiting, "cp": rolloutApplying}},
+		// The order holds while nmstate has not reported a worker: the
+		// control planes, and the bootstrap node last, wait for it.
+		{name: "a worker nmstate has not reported holds the control planes",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), unreported("w1", "worker")},
+			steps: map[string]string{"w1": rolloutWaiting, "cp": rolloutPending}, pending: "waits for nmstate to report node w1"},
+		{name: "a worker nmstate never reported is passed by, in time",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), overdue(unreported("w1", "worker"))},
+			apply: "cp", steps: map[string]string{"w1": rolloutAbsent, "cp": rolloutApplying}, w1: "nmstate has not reported"},
+		{name: "a worker that is not ready, and that nmstate has not reported, is passed by",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(unreported("w1", "worker"))},
+			apply: "cp", steps: map[string]string{"w1": rolloutAbsent, "cp": rolloutApplying}, w1: "the node is not ready"},
+		// A node that is not ready does not hold the others: it gets its
+		// configuration once it is back.
+		{name: "a node that is not ready is passed by",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(want("w1", "worker", "h1", nncpAvailable))},
+			apply: "cp", steps: map[string]string{"w1": rolloutAbsent, "cp": rolloutApplying}, w1: "the node is not ready"},
+		{name: "a node that is not ready and has what it should is done",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(want("w1", "worker", "h2", nncpAvailable))},
+			apply: "cp", steps: map[string]string{"w1": rolloutDone, "cp": rolloutApplying}},
+		// A node that stops answering while nmstate applies its change: the
+		// change may have cut it off. The rollout stops there, as at a
+		// failure, so it settles and an unconfirmed change is undone.
+		{name: "a node lost during its apply stops the rollout",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpAvailable), notReady(want("w1", "worker", "h2", nncpProgressing))},
+			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true,
+			w1: "the node stopped answering while nmstate applied its configuration"},
+		{name: "an apply nmstate does not finish in time stops the rollout",
+			nodes: []rolloutNode{want("cp", "control", "h1", nncpAvailable), overdue(want("w1", "worker", "h2", nncpProgressing))},
+			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true,
+			w1: "nmstate has not finished"},
+		{name: "a node lost during its apply is not waited for as in progress",
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(want("w1", "worker", "h1", nncpProgressing))},
+			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true,
+			w1: "the node stopped answering"},
 		{name: "an NNCP with nothing left to say goes",
-			nodes:  []rolloutNode{{name: "w1", kind: "worker", wantHash: "empty", nncpHash: "empty", nncp: nncpAvailable}, want("cp", "control", "h2", nncpAvailable)},
+			nodes: []rolloutNode{{name: "w1", kind: "worker", ready: true, wantHash: "empty", nncpHash: "empty", nncp: nncpAvailable},
+				want("cp", "control", "h2", nncpAvailable)},
 			remove: []string{"w1"}, steps: map[string]string{"w1": rolloutDone, "cp": rolloutDone}},
 		{name: "everything done",
-			nodes: []rolloutNode{want("cp", "control", "h2", nncpAvailable), {name: "w1", kind: "worker", wantHash: "empty"}},
+			nodes: []rolloutNode{want("cp", "control", "h2", nncpAvailable), {name: "w1", kind: "worker", ready: true, wantHash: "empty"}},
 			steps: map[string]string{"w1": rolloutDone, "cp": rolloutDone}},
 	}
 	for _, tt := range tests {
@@ -88,7 +127,13 @@ func TestDecideRollout(t *testing.T) {
 			if !strings.Contains(d.nodes["cp"].message, tt.pending) || d.nodes["cp"].ended != tt.ended {
 				t.Errorf("cp: %+v, want message with %q, ended %v", d.nodes["cp"], tt.pending, tt.ended)
 			}
-			if d.nodes["w1"].step == rolloutFailed && d.nodes["w1"].message != "boom" {
+			if !strings.Contains(d.nodes["w1"].message, tt.w1) {
+				t.Errorf("w1: %+v, want message with %q", d.nodes["w1"], tt.w1)
+			}
+			if w1 := d.nodes["w1"]; w1.step == rolloutAbsent && !w1.ended {
+				t.Errorf("a node passed by keeps its objects moving: %+v", w1)
+			}
+			if tt.w1 == "" && d.nodes["w1"].step == rolloutFailed && d.nodes["w1"].message != "boom" {
 				t.Errorf("nmstate's message is lost: %+v", d.nodes["w1"])
 			}
 		})

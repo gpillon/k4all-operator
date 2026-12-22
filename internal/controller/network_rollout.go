@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -14,6 +17,17 @@ import (
 // nodes keep what they have, and the failed hash is not tried again until
 // the bridges or the networks change. nmstate puts a failed node back by
 // itself (its checkpoint).
+//
+// A node never holds the others for good:
+//   - a node that is not ready is passed by: it gets what it should once it
+//     is back, in its turn;
+//   - a node nmstate has not reported holds the nodes after it in the order,
+//     until nmstate had the time to report it (networkReportTimeout), then
+//     it is passed by;
+//   - a node that stops answering while nmstate applies its change, or whose
+//     apply nmstate does not finish in time (networkApplyTimeout), stops the
+//     rollout as a failure does: the change may have cut it off. The rollout
+//     settles there, and a change nobody confirms is undone.
 
 // The state of a node's NNCP, as its enactment says.
 const (
@@ -26,14 +40,31 @@ const (
 	nncpFailing     = "Failing"
 )
 
+// How long nmstate may take on a node before the rollout stops waiting for
+// it.
+const (
+	// networkApplyTimeout: an NNCP nmstate has not finished applying (or not
+	// started) after this long stops the rollout. Well above nmstate's own
+	// apply: its probes and its rollback take a few minutes at most.
+	networkApplyTimeout = 10 * time.Minute
+	// networkReportTimeout: a node that has been ready this long without a
+	// NodeNetworkState is passed by: nmstate does not run there.
+	networkReportTimeout = 10 * time.Minute
+)
+
 // rolloutNode is a node as the rollout sees it.
 type rolloutNode struct {
 	name string
 	// kind is worker, control or bootstrap.
 	kind string
-	// waiting: the node has no plan yet (nmstate has not reported it); the
-	// rollout passes it by.
+	// ready: the node's Ready condition is True.
+	ready bool
+	// waiting: the node has no plan yet (nmstate has not reported it); it
+	// holds the nodes after it until it is overdue.
 	waiting bool
+	// overdue: nmstate had the time to report a waiting node, or to finish
+	// the NNCP of the node, and did not.
+	overdue bool
 	// wantHash names what the node should have; wanted is false when its
 	// NNCP would say nothing: no interface to make, none left to remove.
 	wantHash string
@@ -53,10 +84,26 @@ const (
 	rolloutApplying = "Applying"
 	// rolloutPending: the node's turn has not come.
 	rolloutPending = "Pending"
-	// rolloutFailed: nmstate failed the node's NNCP, and put the node back.
+	// rolloutFailed: nmstate failed the node's NNCP, and put the node back;
+	// or the node stopped answering during its apply, or nmstate did not
+	// finish it in time.
 	rolloutFailed = "Failed"
 	// rolloutWaiting: the node has no plan yet.
 	rolloutWaiting = "Waiting"
+	// rolloutAbsent: the node needs a change and cannot take it now (not
+	// ready, or never reported by nmstate): the rollout goes on without it.
+	rolloutAbsent = "Absent"
+)
+
+// The messages of the nodes the rollout cannot wait for.
+const (
+	notReadyMessage   = "the node is not ready: it gets its configuration once it is back; the rollout goes on without it"
+	unreportedMessage = "nmstate has not reported this node's network: it gets its configuration once nmstate does; " +
+		"the rollout goes on without it"
+	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
+		"the rollout stopped here, and goes on once the node is back"
+	overdueMessage = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
+		"and goes on once nmstate answers"
 )
 
 // rolloutDecision is the rollout's next step.
@@ -76,8 +123,8 @@ type rolloutDecision struct {
 type rolloutStep struct {
 	step    string
 	message string
-	// ended: the node waits behind a failure. The rollout is over for it
-	// until the bridges or the networks change.
+	// ended: the rollout is over for the node until something changes: it
+	// waits behind a failure, or it is passed by (rolloutAbsent).
 	ended bool
 }
 
@@ -104,63 +151,130 @@ func rolloutOrder(nodes []rolloutNode) []rolloutNode {
 	return out
 }
 
+// rollout is one decision being made: the nodes taken in order, and what
+// the nodes taken so far mean for the next ones.
+type rollout struct {
+	d    rolloutDecision
+	busy string
+	// inProgress is the node nmstate works on, wherever it is in the order:
+	// never two nodes at once.
+	inProgress string
+	// stopped says why the nodes after the one that set it wait; failed:
+	// for good, until something changes (a failure).
+	stopped string
+	failed  bool
+}
+
 // decideRollout is the rollout's next step. busy, when not empty, says
 // what else changes a node now (an upgrade, a node-settings step): no NNCP
 // is written meanwhile.
 func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
-	d := rolloutDecision{nodes: map[string]rolloutStep{}}
+	ro := &rollout{d: rolloutDecision{nodes: map[string]rolloutStep{}}, busy: busy}
 	ordered := rolloutOrder(nodes)
-
-	// A node nmstate is working on is waited for, wherever it is in the
-	// order: never two nodes at once.
-	inProgress := ""
 	for _, n := range ordered {
-		if n.nncp == nncpProgressing {
-			inProgress = n.name
+		if n.nncp == nncpProgressing && n.ready && !n.overdue {
+			ro.inProgress = n.name
 			break
 		}
 	}
-	stopped := "" // why the nodes after this one wait
-	failed := false
 	for _, n := range ordered {
-		upToDate := n.nncpHash == n.wantHash && n.nncp != nncpNone
-		switch {
-		case n.waiting:
-			d.nodes[n.name] = rolloutStep{step: rolloutWaiting}
-		case n.nncp == nncpNone && !n.wanted:
-			d.nodes[n.name] = rolloutStep{step: rolloutDone}
-		case n.nncp == nncpProgressing:
-			d.nodes[n.name] = rolloutStep{step: rolloutApplying}
-			if stopped == "" {
-				stopped = fmt.Sprintf("waits for node %s", n.name)
-			}
-		case !n.wanted:
-			// Nothing to make and nothing left to remove: the NNCP goes.
-			d.nodes[n.name] = rolloutStep{step: rolloutDone}
-			d.remove = append(d.remove, n.name)
-		case upToDate && n.nncp == nncpAvailable:
-			d.nodes[n.name] = rolloutStep{step: rolloutDone}
-		case upToDate && n.nncp == nncpFailing:
-			d.nodes[n.name] = rolloutStep{step: rolloutFailed, message: n.message}
-			if stopped == "" {
-				stopped = fmt.Sprintf("the rollout stopped at node %s, where the change failed", n.name)
-				failed = true
-			}
-		case stopped != "":
-			d.nodes[n.name] = rolloutStep{step: rolloutPending, message: stopped, ended: failed}
-		case inProgress != "":
-			d.nodes[n.name] = rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", inProgress)}
-		case busy != "":
-			d.held = busy
-			d.nodes[n.name] = rolloutStep{step: rolloutPending, message: "waits: " + busy}
-			stopped = "waits: " + busy
-		default:
-			d.apply = n.name
-			d.nodes[n.name] = rolloutStep{step: rolloutApplying}
-			stopped = fmt.Sprintf("waits for node %s", n.name)
+		ro.d.nodes[n.name] = ro.take(n)
+	}
+	return ro.d
+}
+
+// take is the step of the next node in the order.
+func (ro *rollout) take(n rolloutNode) rolloutStep {
+	switch {
+	case n.waiting:
+		return ro.unreported(n)
+	case n.nncp == nncpNone && !n.wanted:
+		return rolloutStep{step: rolloutDone}
+	case n.nncp == nncpProgressing:
+		return ro.progressing(n)
+	case !n.wanted:
+		// Nothing to make and nothing left to remove: the NNCP goes.
+		ro.d.remove = append(ro.d.remove, n.name)
+		return rolloutStep{step: rolloutDone}
+	}
+	upToDate := n.nncpHash == n.wantHash && n.nncp != nncpNone
+	switch {
+	case upToDate && n.nncp == nncpAvailable:
+		return rolloutStep{step: rolloutDone}
+	case upToDate && n.nncp == nncpFailing:
+		return ro.fail(n, n.message, "where the change failed")
+	case !n.ready:
+		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}
+	}
+	return ro.turn(n)
+}
+
+// unreported is the step of a node nmstate has not reported: it holds the
+// nodes after it until nmstate had the time to report it, or while it is
+// ready.
+func (ro *rollout) unreported(n rolloutNode) rolloutStep {
+	switch {
+	case !n.ready:
+		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}
+	case n.overdue:
+		return rolloutStep{step: rolloutAbsent, message: unreportedMessage, ended: true}
+	}
+	ro.stop(fmt.Sprintf("waits for nmstate to report node %s", n.name), false)
+	return rolloutStep{step: rolloutWaiting}
+}
+
+// progressing is the step of a node whose NNCP nmstate has not finished.
+func (ro *rollout) progressing(n rolloutNode) rolloutStep {
+	switch {
+	case !n.ready:
+		return ro.fail(n, lostMessage, "which stopped answering during its apply")
+	case n.overdue:
+		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished")
+	}
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
+	return rolloutStep{step: rolloutApplying}
+}
+
+// fail is the step of a node where the rollout stops for good.
+func (ro *rollout) fail(n rolloutNode, message, where string) rolloutStep {
+	ro.stop(fmt.Sprintf("the rollout stopped at node %s, %s", n.name, where), true)
+	return rolloutStep{step: rolloutFailed, message: message}
+}
+
+// stop makes the nodes after this one wait, unless an earlier one does.
+func (ro *rollout) stop(why string, failed bool) {
+	if ro.stopped == "" {
+		ro.stopped, ro.failed = why, failed
+	}
+}
+
+// turn is the step of a ready node that needs a change: its turn, or why
+// it waits.
+func (ro *rollout) turn(n rolloutNode) rolloutStep {
+	switch {
+	case ro.stopped != "":
+		return rolloutStep{step: rolloutPending, message: ro.stopped, ended: ro.failed}
+	case ro.inProgress != "":
+		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress)}
+	case ro.busy != "":
+		ro.d.held = ro.busy
+		ro.stop("waits: "+ro.busy, false)
+		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy}
+	}
+	ro.d.apply = n.name
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
+	return rolloutStep{step: rolloutApplying}
+}
+
+// readySince is when a node last became ready, or when it registered when
+// it does not say.
+func readySince(n *corev1.Node) time.Time {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
 		}
 	}
-	return d
+	return n.CreationTimestamp.Time
 }
 
 // nmstateMessageMax is how much of nmstate's failure text a status keeps:

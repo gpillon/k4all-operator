@@ -60,6 +60,16 @@ func (v networkView) waitingMessage(message string) string {
 	return message
 }
 
+// pendingOn is the message of something that waits on a node, and whether
+// it is still moving: not on a node the rollout passed by (not ready, or
+// never reported by nmstate), whose objects can settle without it.
+func (v networkView) pendingOn(node, message string) (string, bool) {
+	if step := v.decision.nodes[node]; step.step == rolloutAbsent {
+		return step.message, false
+	}
+	return v.waitingMessage(message), true
+}
+
 // bridgeOn is the status of a bridge of the plan on a node.
 func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
 	p := v.plan.nodes[node]
@@ -73,8 +83,8 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 		entry.Message = "outside the nodeSelector: " + entry.Message
 		return entry, moving
 	case on.phase == k4allv1alpha1.NetworkPhasePending:
-		entry.Message = v.waitingMessage(on.message)
-		return entry, true
+		entry.Message, moving = v.pendingOn(node, on.message)
+		return entry, moving
 	case on.phase != "":
 		return entry, false
 	}
@@ -286,7 +296,9 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 			// It waits for its bridge there, or for nmstate.
 			entry.Phase, entry.Message = on.phase, v.waitingMessage(on.message)
 			if bridge := p.bridges[n.Spec.Bridge]; p.waiting != "" || bridge.phase == k4allv1alpha1.NetworkPhasePending {
-				settled = false
+				moving := false
+				entry.Message, moving = v.pendingOn(node.Name, on.message)
+				settled = settled && !moving
 			}
 		case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node.Name, ifaceKey(nmstateOVSInterface, name)):
 			// The node no longer gets the network's interface (it left the
