@@ -178,3 +178,37 @@ func TestCiliumAgents_BridgeWaits(t *testing.T) {
 		})
 	}
 }
+
+// What PostInstall records is what BridgeWaits reads: between the apply
+// that names the bridge and the record, the bridge waits; after it, it
+// waits for an agent that started before the change, and not for one that
+// started after.
+func TestCiliumAgents_BridgeWaitsForWhatPostInstallRecords(t *testing.T) {
+	ctx := context.Background()
+	before := map[string]string{"devices": "ovs-bridge"}
+	early, late := ciliumAgent("cilium-early", agentsStart), ciliumAgent("cilium-late", configChange.Add(time.Minute))
+	early.Spec.NodeName, late.Spec.NodeName = "n1", "n2"
+	h, c, _ := ciliumConfigHook(ciliumConfigMap(before, map[string]string{ciliumConfigHashAnnotation: configHash(before)}), early, late)
+	setData(t, c, map[string]string{"devices": "ovs-bridge brlab"})
+	waits := func(node string) string {
+		t.Helper()
+		agents, err := ReadCiliumAgents(ctx, c, "kube-system")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return agents.BridgeWaits("brlab", node)
+	}
+
+	if got := waits("n2"); !strings.Contains(got, "k4all has not recorded the last change") {
+		t.Errorf("before the record: %q", got)
+	}
+	if err := h.PostInstall(ctx, ciliumComponent, ciliumConfig(false, false)); err != nil {
+		t.Fatal(err)
+	}
+	if got := waits("n1"); !strings.Contains(got, "must restart before the bridge takes the node's addresses") {
+		t.Errorf("an agent from before the change: %q", got)
+	}
+	if got := waits("n2"); got != "" {
+		t.Errorf("an agent from after the change: %q", got)
+	}
+}
