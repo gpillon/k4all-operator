@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -1229,5 +1230,70 @@ func TestNetwork_NNCPOfADeletedNodeGoes(t *testing.T) {
 	lab.reconcile()
 	if lab.nncp("net-w2") != nil {
 		t.Error("the NNCP of a deleted node stays when nothing else is left")
+	}
+}
+
+// A confirm timeout that is no duration fails closed: the change is not
+// confirmed and does not reach the nodes, the status says why with an
+// Event, and the annotation stays for the user to correct. Corrected, the
+// change goes as any change with a timeout.
+func TestNetwork_ConfirmTimeoutThatIsNoDurationFailsClosed(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	rec := events.NewFakeRecorder(100)
+	lab.r.Recorder = rec
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgeOnly())
+	lab.reconcile()
+	before := lab.generations("net-w1")
+	confirmed := lab.bridge("brlab").Annotations[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation]
+	recordedEvents(rec)
+
+	got := lab.bridge("brlab")
+	mtu := int32(9000)
+	got.Spec.MTU = &mtu
+	got.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "5min"
+	lab.update(got)
+	lab.reconcile()
+	lab.reconcile()
+	lab.untouched("a timeout that is no duration", before)
+	got = lab.bridge("brlab")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.HasPrefix(got.Status.Message, `the confirm timeout "5min" is not a duration like 2m`) ||
+		!strings.HasSuffix(got.Status.Message, "; the nodes keep their current configuration") {
+		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+	if got.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] != "5min" ||
+		got.Annotations[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation] != confirmed {
+		t.Errorf("annotations: %v", got.Annotations)
+	}
+	if c := got.Status.Confirmation; c != nil && c.State == confirmationConfirmed {
+		t.Errorf("the change was confirmed: %+v", c)
+	}
+	invalid := 0
+	for _, e := range recordedEvents(rec) {
+		if strings.HasPrefix(e, "Warning InvalidConfirmTimeout ") {
+			invalid++
+		}
+	}
+	lab.reconcile()
+	for _, e := range recordedEvents(rec) {
+		if strings.HasPrefix(e, "Warning InvalidConfirmTimeout ") {
+			invalid++
+		}
+	}
+	if invalid != 1 {
+		t.Errorf("%d InvalidConfirmTimeout Events, want one", invalid)
+	}
+
+	got.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+	lab.update(got)
+	lab.reconcile()
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		got.Status.Confirmation == nil || got.Status.Confirmation.State != confirmationWaiting {
+		t.Errorf("corrected: %s %q, confirmation %+v", got.Status.Phase, got.Status.Message, got.Status.Confirmation)
 	}
 }

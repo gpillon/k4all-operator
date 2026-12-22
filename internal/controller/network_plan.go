@@ -187,9 +187,14 @@ func planNetwork(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1
 		}
 	}
 	// Each bridge's nodeSelector, once; one that is not valid is in no
-	// selectors, and fails the bridge on every node.
+	// selectors, and fails the bridge on every node. So does a confirm
+	// timeout that is no duration: the change fails closed.
 	selectors := map[string]labels.Selector{}
 	for _, b := range bridges {
+		if why := confirmTimeoutError(b.Annotations); why != "" && b.DeletionTimestamp.IsZero() {
+			plan.bridgeErrors[b.Name] = why
+			continue
+		}
 		selector, err := nodeSelectorOf(b.Spec.NodeSelector)
 		if err != nil {
 			plan.bridgeErrors[b.Name] = err.Error()
@@ -972,7 +977,10 @@ func checkNetworks(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alph
 	holders := map[string]string{}
 	for _, n := range networks {
 		c := networkCheck{nodes: map[string]string{}}
-		c.err = checkNetwork(&n, known, c.nodes)
+		c.err = confirmTimeoutError(n.Annotations)
+		if c.err == "" {
+			c.err = checkNetwork(&n, known, c.nodes)
+		}
 		if c.err == "" && n.Spec.NodeAccess != nil {
 			vlan, what := int32(0), "the untagged network"
 			if n.Spec.VLAN != nil {

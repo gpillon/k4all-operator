@@ -61,6 +61,20 @@ type confirmDecision struct {
 	reason, note string
 }
 
+// confirmTimeoutError says why an object's confirm-timeout annotation is
+// not a duration, "" when it is one or there is none. Such a change fails
+// closed: it is not confirmed and not rolled out (the plan fails the
+// object, and the nodes keep what they have), until the annotation is
+// corrected or removed.
+func confirmTimeoutError(annotations map[string]string) string {
+	text, asked := annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation]
+	if _, err := time.ParseDuration(text); !asked || err == nil {
+		return ""
+	}
+	return fmt.Sprintf("the confirm timeout %q is not a duration like 2m: the change is not rolled out; "+
+		"correct or remove the annotation %s", text, k4allv1alpha1.NetworkConfirmTimeoutAnnotation)
+}
+
 // decideConfirmation is the confirmation's step for an object.
 func decideConfirmation(in confirmInput) confirmDecision {
 	d := confirmDecision{status: in.status.DeepCopy()}
@@ -68,24 +82,19 @@ func decideConfirmation(in confirmInput) confirmDecision {
 	timeout, err := time.ParseDuration(text)
 	confirmed := in.annotations[k4allv1alpha1.NetworkConfirmedGenerationAnnotation] == strconv.FormatInt(in.generation, 10)
 
-	confirm := func(message string) confirmDecision {
-		d.record = !in.sameAsConfirmed
-		d.dropTimeout = asked
-		// A spec the operator put back stays Reverted: that is what
-		// happened last, and the write made a new generation.
-		if d.status != nil && d.status.State == confirmationWaiting {
-			d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationConfirmed, Message: message}
-		}
-		return d
-	}
 	switch {
 	case !asked:
 		// A change without a timeout is confirmed at once.
-		return confirm("")
+		return d.confirm(in, asked)
 	case err != nil:
-		return confirm(fmt.Sprintf("the confirm timeout %q is not a duration like 2m: the change was kept", text))
+		// Not a duration: nothing is confirmed, and the annotation stays.
+		// A deadline that started with a valid timeout still counts.
+		if d.waitingWithDeadline(in.generation) {
+			return d.countDown(in, 0)
+		}
+		return d
 	case confirmed:
-		return confirm("")
+		return d.confirm(in, asked)
 	case in.everConfirmed && in.sameAsConfirmed:
 		// Nothing changed since the last confirmation: a timeout left
 		// behind.
@@ -94,26 +103,11 @@ func decideConfirmation(in confirmInput) confirmDecision {
 	}
 	timeout = min(max(timeout, confirmTimeoutMin), confirmTimeoutMax)
 
-	revert := func() confirmDecision {
-		d.dropTimeout = true
-		d.reason = confirmationReverted
-		if in.everConfirmed {
-			d.revert = true
-			d.note = fmt.Sprintf("the change (generation %d) was not confirmed within %s: the spec was put back as last confirmed",
-				in.generation, timeout)
-		} else {
-			d.remove = true
-			d.note = fmt.Sprintf("the new object was not confirmed within %s: it was deleted", timeout)
-		}
-		d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationReverted,
-			Deadline: deadlineOf(in.status), Message: d.note}
-		return d
-	}
 	current := in.status != nil && in.status.Generation == in.generation
 	switch {
 	case current && in.status.State == confirmationReverted:
 		// The revert was decided, and its write did not happen: again.
-		d = revert()
+		d = d.undo(in, timeout)
 		d.reason, d.note = "", ""
 		return d
 	case !current || in.status.State != confirmationWaiting:
@@ -131,11 +125,58 @@ func decideConfirmation(in confirmInput) confirmDecision {
 		d.note = fmt.Sprintf("the change (generation %d) is on the nodes: confirm it before %s, or it is undone",
 			in.generation, deadline.UTC().Format(time.RFC3339))
 	}
+	return d.countDown(in, timeout)
+}
+
+// confirm keeps the spec as it is: it becomes the last confirmed one.
+func (d confirmDecision) confirm(in confirmInput, asked bool) confirmDecision {
+	d.record = !in.sameAsConfirmed
+	d.dropTimeout = asked
+	// A spec the operator put back stays Reverted: that is what happened
+	// last, and the write made a new generation.
+	if d.status != nil && d.status.State == confirmationWaiting {
+		d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationConfirmed}
+	}
+	return d
+}
+
+// waitingWithDeadline tells whether the change of generation waits for its
+// confirmation and its deadline started.
+func (d confirmDecision) waitingWithDeadline(generation int64) bool {
+	return d.status != nil && d.status.Generation == generation && d.status.State == confirmationWaiting &&
+		d.status.Deadline != nil
+}
+
+// countDown waits for the deadline, and undoes the change once it passed.
+// timeout is the confirm timeout, 0 when the annotation no longer says.
+func (d confirmDecision) countDown(in confirmInput, timeout time.Duration) confirmDecision {
 	if left := d.status.Deadline.Sub(in.now); left > 0 {
 		d.requeue = left
 		return d
 	}
-	return revert()
+	return d.undo(in, timeout)
+}
+
+// undo undoes a change nobody confirmed: the last confirmed spec goes
+// back, or an object never confirmed is deleted.
+func (d confirmDecision) undo(in confirmInput, timeout time.Duration) confirmDecision {
+	within := "before its deadline"
+	if timeout > 0 {
+		within = "within " + timeout.String()
+	}
+	d.dropTimeout = true
+	d.reason = confirmationReverted
+	if in.everConfirmed {
+		d.revert = true
+		d.note = fmt.Sprintf("the change (generation %d) was not confirmed %s: the spec was put back as last confirmed",
+			in.generation, within)
+	} else {
+		d.remove = true
+		d.note = fmt.Sprintf("the new object was not confirmed %s: it was deleted", within)
+	}
+	d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationReverted,
+		Deadline: deadlineOf(in.status), Message: d.note}
+	return d
 }
 
 // deadlineOf is the deadline of a confirmation, nil when it has none.

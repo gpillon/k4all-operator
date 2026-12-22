@@ -208,10 +208,24 @@ func TestDecideConfirmation(t *testing.T) {
 			state: confirmationWaiting},
 		{name: "a timeout left on an unchanged spec goes",
 			in: confirmInput{generation: 3, annotations: timeout, everConfirmed: true, sameAsConfirmed: true}, drop: true},
-		{name: "a timeout that is no duration: the change is kept",
-			in: confirmInput{generation: 3, everConfirmed: true, status: waiting(nil),
-				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "soon"}},
-			state: confirmationConfirmed, record: true, drop: true},
+		// A timeout that is no duration fails closed: the change is not
+		// confirmed, the annotation stays for the user to correct (the plan
+		// does not roll the change out: confirmTimeoutError).
+		{name: "a timeout that is no duration: nothing is confirmed",
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(nil),
+				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
+			state: confirmationWaiting},
+		{name: "a timeout that is no duration, on a new object: nothing is confirmed",
+			in:    confirmInput{generation: 1, settled: true, annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "soon"}},
+			state: ""},
+		{name: "a timeout made no duration after the deadline started: the deadline still counts",
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(time.Minute)),
+				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
+			state: confirmationWaiting, timer: true},
+		{name: "a timeout made no duration, and the deadline passed: the spec goes back",
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(-time.Second)),
+				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
+			state: confirmationReverted, drop: true, revert: true, reason: "Reverted"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

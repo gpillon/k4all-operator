@@ -416,6 +416,15 @@ func (r *NetworkReconciler) nodeEvents(obj client.Object, before, after map[stri
 	}
 }
 
+// invalidTimeoutEvent writes the Event of a confirm timeout that is no
+// duration, once: when the object's message comes to say so.
+func (r *NetworkReconciler) invalidTimeoutEvent(obj client.Object, before, after string) {
+	if why := confirmTimeoutError(obj.GetAnnotations()); why != "" && obj.GetDeletionTimestamp().IsZero() &&
+		strings.HasPrefix(after, why) && !strings.HasPrefix(before, why) {
+		r.event(obj, true, "InvalidConfirmTimeout", why)
+	}
+}
+
 func bridgeNodePhases(nodes []k4allv1alpha1.BridgeNodeStatus) map[string][2]string {
 	out := map[string][2]string{}
 	for _, n := range nodes {
@@ -467,6 +476,7 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 			}
 		}
 		r.nodeEvents(b, bridgeNodePhases(before.Nodes), bridgeNodePhases(status.Nodes))
+		r.invalidTimeoutEvent(b, before.Message, status.Message)
 		r.event(b, d.reason == confirmationReverted, d.reason, d.note)
 		switch {
 		case d.revert:
@@ -515,6 +525,7 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 			}
 		}
 		r.nodeEvents(n, networkNodePhases(before.Nodes), networkNodePhases(status.Nodes))
+		r.invalidTimeoutEvent(n, before.Message, status.Message)
 		r.event(n, d.reason == confirmationReverted, d.reason, d.note)
 		switch {
 		case d.revert:
