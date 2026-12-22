@@ -394,3 +394,87 @@ func TestFirewallScript_Parses(t *testing.T) {
 		t.Error("an API server that is no address is accepted")
 	}
 }
+
+// Before anything, the node checks that it reaches the API server: when it
+// does not, nothing changes.
+func TestFirewallScript_NothingChangesWithoutTheAPIServer(t *testing.T) {
+	node := newFwNode(t)
+	if err := os.WriteFile(filepath.Join(node.state, "api-down"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, calls := node.run(&firewallApply{wanted: []firewallEntry{{ports: "80", protocol: "tcp"}}})
+	if report.Applied != firewallUnchecked || report.Policy || report.Permanent {
+		t.Errorf("with the API server down: %+v", report)
+	}
+	if called(calls, "--new-policy")+called(calls, "--reload")+called(calls, "--add-") != 0 {
+		t.Errorf("the firewall changed: %v", calls)
+	}
+}
+
+// The one reload, that brings the new policy to the running firewall,
+// happens only when it drops nothing: a running firewall with changes its
+// permanent configuration lacks stays as it is. The zones' interfaces,
+// which a reload keeps, and a permanent policy k4all are no such change.
+func TestFirewallScript_TheReloadDropsNothing(t *testing.T) {
+	node := newFwNode(t)
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(node.state, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	web := []firewallEntry{{ports: "80", protocol: "tcp"}}
+	write("zone-runtime", "8080/tcp\n")
+	report, calls := node.run(&firewallApply{wanted: web})
+	if report.Applied != firewallUnsaved || report.Policy || report.Permanent ||
+		called(calls, "--new-policy")+called(calls, "--reload")+called(calls, "--add-") != 0 {
+		t.Fatalf("a running-only opening: %+v\n%v", report, calls)
+	}
+
+	// Saved, it is no longer in the way; a permanent policy k4all left by
+	// an earlier run is used as it is.
+	write("zone-permanent", "8080/tcp\n")
+	if err := os.MkdirAll(filepath.Join(node.state, "permanent", "k4all"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("permanent/k4all/ports", "")
+	write("permanent/k4all/rules", "")
+	report, calls = node.run(&firewallApply{wanted: web})
+	if report.Applied != firewallApplied || called(calls, "--reload") != 1 || called(calls, "--new-policy") != 0 {
+		t.Errorf("saved: %+v\n%v", report, calls)
+	}
+}
+
+// A first change whose reload cuts the node off is taken back: the
+// openings, and the permanent policy it made; the running firewall keeps
+// the policy, empty, which changes nothing.
+func TestFirewallScript_AFirstChangeThatCutsTheNodeOff(t *testing.T) {
+	node := newFwNode(t)
+	if err := os.WriteFile(filepath.Join(node.state, "reload-cuts"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, calls := node.run(&firewallApply{wanted: []firewallEntry{{ports: "80", protocol: "tcp"}}})
+	if report.Applied != firewallCheckFailed || report.Permanent || len(report.runtime()) != 0 {
+		t.Errorf("a first change that cuts the node off: %+v\n%v", report, calls)
+	}
+	if called(calls, "--permanent --delete-policy k4all") != 1 || called(calls, "--permanent --policy k4all --add-port") != 0 {
+		t.Errorf("calls: %v", calls)
+	}
+}
+
+// Each way a change can end says, on the rule's node, what happened.
+func TestApplyFailure(t *testing.T) {
+	for applied, want := range map[string]string{
+		firewallApplied:           "",
+		"":                        "",
+		firewallCheckFailed:       "no longer reached the API server: the change was taken back",
+		firewallUnchecked:         "did not reach the API server before the change",
+		firewallUnsaved:           "make them permanent (firewall-cmd --runtime-to-permanent) or drop them",
+		"error: firewall-cmd ...": "firewalld refused the change, which was taken back: firewall-cmd ...",
+	} {
+		got := applyFailure(firewallReport{Applied: applied})
+		if (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%q: %q, want %q", applied, got, want)
+		}
+	}
+}

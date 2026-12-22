@@ -291,16 +291,23 @@ func firewallScript(node string, apply *firewallApply, apiServer string) (string
 // change. POSIX sh: it runs under the node's /bin/sh.
 //
 // The order of a change, and why:
-//  1. A policy is born in the permanent configuration only, and reaches
+//  1. The node checks that it reaches the API server, before anything. If
+//     it does not, or cannot tell, nothing changes (unchecked): nothing
+//     could tell whether the change cut it off.
+//  2. A policy is born in the permanent configuration only, and reaches
 //     the running firewall with a reload. So a node without the policy
 //     gets it empty (an empty policy with target CONTINUE changes
-//     nothing), then one reload. That is the only reload k4all ever does:
-//     a reload drops what others added to the running firewall only.
-//  2. The running firewall gets the change.
-//  3. The node checks that it still reaches the API server, when it did
-//     before. If not, the change is taken back from the running firewall,
-//     command by command (no reload), and nothing permanent was written.
-//  4. Only then the permanent policy gets the same change, by its own
+//     nothing), then one reload. That is the only reload k4all ever does,
+//     and only when the running firewall has nothing its permanent
+//     configuration lacks (but the interfaces' zones, which a reload
+//     keeps): the reload would drop it (unsaved), and nothing changes.
+//  3. The running firewall gets the change.
+//  4. The node checks again that it reaches the API server. If not, the
+//     change is taken back from the running firewall, command by command
+//     (no reload), a policy just made goes from the permanent
+//     configuration (the running one keeps it, empty), and nothing else
+//     permanent was written.
+//  5. Only then the permanent policy gets the same change, by its own
 //     commands. Not --runtime-to-permanent: that would also make
 //     permanent whatever others added to the running firewall.
 const firewallBody = `set -u
@@ -338,12 +345,32 @@ has_policy() {
 running() { command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; }
 
 # The policy, empty: it accepts nothing yet, and passes everything on.
+# created says that this run made it.
+created=0
 make_policy() {
-	fw --permanent --new-policy "$POLICY" &&
-		fw --permanent --policy "$POLICY" --set-target CONTINUE &&
+	fw --permanent --new-policy "$POLICY" || return 1
+	created=1
+	fw --permanent --policy "$POLICY" --set-target CONTINUE &&
 		fw --permanent --policy "$POLICY" --set-priority -100 &&
 		fw --permanent --policy "$POLICY" --add-ingress-zone ANY &&
 		fw --permanent --policy "$POLICY" --add-egress-zone HOST
+}
+
+# A policy this run made goes again from the permanent configuration.
+drop_new() {
+	if [ "$created" = 1 ]; then
+		fw --permanent --delete-policy "$POLICY" || true
+	fi
+}
+
+# The configuration of the zones and of the policies but k4all's, without
+# what a reload keeps: the zones' interfaces, and the active marks.
+config() {
+	{
+		firewall-cmd "$@" --list-all-zones
+		firewall-cmd "$@" --list-all-policies
+	} 2>/dev/null | sed -e 's/^\([^[:space:]][^[:space:]]*\) (.*)$/\1/' -e '/^[[:space:]]*interfaces:/d' \
+		-e '/^[[:space:]]*$/d' -e "/^$POLICY\$/,/^[^[:space:]]/{/^$POLICY\$/d;/^[[:space:]]/d;}"
 }
 
 # Where the node's API server is: what its kubelet talks to.
@@ -369,43 +396,50 @@ check() {
 }
 
 change() {
+	if ! has_policy "$(firewall-cmd --get-policies 2>/dev/null)" && [ "$WANTED" = 0 ]; then
+		# Nothing to open, and the running firewall has no policy: the
+		# permanent one goes too, which changes nothing that runs.
+		if has_policy "$(firewall-cmd --permanent --get-policies 2>/dev/null)"; then
+			fw --permanent --delete-policy "$POLICY" || { applied="error: $err"; return; }
+		fi
+		applied="ok"
+		return
+	fi
+
+	if ! check; then
+		applied="unchecked"
+		return
+	fi
 	if ! has_policy "$(firewall-cmd --get-policies 2>/dev/null)"; then
-		if [ "$WANTED" = 0 ]; then
-			# Nothing to open, and the running firewall has no policy: the
-			# permanent one goes too.
-			if has_policy "$(firewall-cmd --permanent --get-policies 2>/dev/null)"; then
-				fw --permanent --delete-policy "$POLICY" || { applied="error: $err"; return; }
-			fi
-			applied="ok"
+		if [ "$(config)" != "$(config --permanent)" ]; then
+			applied="unsaved"
 			return
 		fi
 		if ! has_policy "$(firewall-cmd --permanent --get-policies 2>/dev/null)"; then
-			make_policy || { applied="error: $err"; return; }
+			make_policy || { failure="$err"; drop_new; applied="error: $failure"; return; }
 		fi
-		fw --reload || { applied="error: $err"; return; }
+		fw --reload || { failure="$err"; drop_new; applied="error: $failure"; return; }
 	fi
 
-	check
-	before=$?
 	if ! run_adds || ! run_removes; then
 		failure="$err"
 		run_undo
+		drop_new
 		applied="error: $failure"
 		return
 	fi
-	if [ "$before" = 0 ]; then
-		checked="api"
-		tries=0
-		until check; do
-			tries=$((tries + 1))
-			[ "$tries" -ge 3 ] && break
-			sleep 2
-		done
-		if [ "$tries" -ge 3 ]; then
-			run_undo
-			applied="check-failed"
-			return
-		fi
+	checked="api"
+	tries=0
+	until check; do
+		tries=$((tries + 1))
+		[ "$tries" -ge 3 ] && break
+		sleep 2
+	done
+	if [ "$tries" -ge 3 ]; then
+		run_undo
+		drop_new
+		applied="check-failed"
+		return
 	fi
 
 	if [ "$WANTED" = 0 ]; then
@@ -458,6 +492,13 @@ exit 0
 const (
 	firewallApplied     = "ok"
 	firewallCheckFailed = "check-failed"
+	// firewallUnchecked: the node did not reach the API server before the
+	// change, or could not tell: nothing changed.
+	firewallUnchecked = "unchecked"
+	// firewallUnsaved: the policy had to be made, and the running firewall
+	// had changes its permanent configuration lacks, which the reload
+	// would drop: nothing changed.
+	firewallUnsaved = "unsaved"
 )
 
 // firewallReport is the JSON a node's firewall script prints.

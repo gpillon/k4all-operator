@@ -347,6 +347,13 @@ func applyFailure(report firewallReport) string {
 		return ""
 	case firewallCheckFailed:
 		return "with the change the node no longer reached the API server: the change was taken back"
+	case firewallUnchecked:
+		return "the node did not reach the API server before the change (or has no curl to tell): nothing was " +
+			"changed, since nothing could tell whether the change cuts it off"
+	case firewallUnsaved:
+		return "the running firewall has changes its permanent configuration lacks, which the one reload that " +
+			"brings the policy " + k4allv1alpha1.FirewallPolicyName + " would drop: nothing was changed; make them " +
+			"permanent (firewall-cmd --runtime-to-permanent) or drop them (firewall-cmd --reload)"
 	}
 	return "firewalld refused the change, which was taken back: " + strings.TrimPrefix(report.Applied, "error: ")
 }
