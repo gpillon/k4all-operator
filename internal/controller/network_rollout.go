@@ -196,7 +196,9 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		return ro.unreported(n)
 	case n.nncp == nncpNone && !n.wanted:
 		return rolloutStep{step: rolloutDone}
-	case n.nncp == nncpProgressing:
+	case n.nncp == nncpProgressing && (n.nncpHash == n.wantHash || (n.ready && !n.overdue)):
+		// A node lost, or late, during an apply the spec has moved on from
+		// holds nobody: it takes the new spec as any node does.
 		return ro.progressing(n)
 	case !n.wanted:
 		// Nothing to make and nothing left to remove: the NNCP goes.
@@ -258,7 +260,7 @@ func (ro *rollout) stop(why string, failed bool) {
 // it waits.
 func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	switch {
-	case ro.stopped != "" && !(ro.failed && n.revertOnly):
+	case ro.stopped != "" && (!ro.failed || !n.revertOnly):
 		return rolloutStep{step: rolloutPending, message: ro.stopped, ended: ro.failed}
 	case ro.inProgress != "":
 		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress)}

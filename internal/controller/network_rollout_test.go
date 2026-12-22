@@ -103,7 +103,7 @@ func TestDecideRollout(t *testing.T) {
 			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true,
 			w1: "nmstate has not finished"},
 		{name: "a node lost during its apply is not waited for as in progress",
-			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(want("w1", "worker", "h1", nncpProgressing))},
+			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(want("w1", "worker", "h2", nncpProgressing))},
 			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true,
 			w1: "the node stopped answering"},
 		// A revert is not held by a failure that is not its own: a node whose
@@ -120,6 +120,14 @@ func TestDecideRollout(t *testing.T) {
 			nodes: []rolloutNode{revert(want("cp", "control", "h1", nncpAvailable)), revert(want("w2", "worker", "h1", nncpProgressing)),
 				want("w1", "worker", "h2", nncpFailing)},
 			steps: map[string]string{"w1": rolloutFailed, "w2": rolloutApplying, "cp": rolloutPending}, pending: "waits for node w2"},
+		// The spec moved on from the apply a node was lost in, or that
+		// nmstate did not finish: the node holds nobody any more.
+		{name: "a node lost during an apply the spec moved on from is passed by",
+			nodes: []rolloutNode{notReady(want("w1", "worker", "h1", nncpProgressing)), want("cp", "control", "h1", nncpAvailable)},
+			apply: "cp", steps: map[string]string{"w1": rolloutAbsent, "cp": rolloutApplying}},
+		{name: "a late apply the spec moved on from is written again",
+			nodes: []rolloutNode{overdue(want("w1", "worker", "h1", nncpProgressing)), want("cp", "control", "h1", nncpAvailable)},
+			apply: "w1", steps: map[string]string{"w1": rolloutApplying, "cp": rolloutPending}},
 		{name: "an NNCP with nothing left to say goes",
 			nodes: []rolloutNode{{name: "w1", kind: "worker", ready: true, wantHash: "empty", nncpHash: "empty", nncp: nncpAvailable},
 				want("cp", "control", "h2", nncpAvailable)},
