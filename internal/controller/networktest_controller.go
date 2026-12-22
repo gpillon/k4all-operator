@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -60,19 +59,9 @@ type NetworkTestReconciler struct {
 	Now func() time.Time
 }
 
-func (r *NetworkTestReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now()
-	}
-	return time.Now()
-}
+func (r *NetworkTestReconciler) now() time.Time { return clockNow(r.Now) }
 
-func (r *NetworkTestReconciler) reader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
-}
+func (r *NetworkTestReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
 
 // SetupWithManager watches the tests and their pods.
 func (r *NetworkTestReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -120,7 +109,7 @@ func (r *NetworkTestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	switch {
 	case testFinished(test):
 		// A pod that outlived its test is ended here.
-		err = r.Runner.deletePods(ctx, map[string]string{networkTestLabel: labelValue(test.Name)})
+		err = r.Runner.deletePods(ctx, map[string]string{networkTestLabel: shortName(test.Name)})
 	case test.Status.Phase == k4allv1alpha1.NetworkTestRunning:
 		requeue, err = r.collect(ctx, test)
 	default:
@@ -215,7 +204,7 @@ func (r *NetworkTestReconciler) start(ctx context.Context, test *k4allv1alpha1.N
 			return 0, nil
 		}
 		pod := r.Runner.pod(networkTestPodName(test, part.node), part.node, script,
-			map[string]string{networkTestLabel: labelValue(test.Name), runnerNodeLabel: labelValue(part.node)}, networkTestPodDeadline)
+			map[string]string{networkTestLabel: shortName(test.Name), runnerNodeLabel: shortName(part.node)}, networkTestPodDeadline)
 		if err := controllerutil.SetOwnerReference(test, pod, r.Scheme()); err != nil {
 			return 0, err
 		}
@@ -246,31 +235,12 @@ const (
 	// networkTestWhatAnnotation on a test is the tested network in words,
 	// for the summary.
 	networkTestWhatAnnotation = "network.k4all.magesgate.com/tested"
-	// runnerNodeLabel on a runner pod names its node, shortened to a label
-	// value (labelValue): the node is the pod's nodeName.
-	runnerNodeLabel = "network.k4all.magesgate.com/node"
-	// labelValueMax is the length of a label value.
-	labelValueMax = 63
 )
-
-// labelValue is a name as a label value: a node's or an object's name can
-// be longer than one.
-func labelValue(name string) string { return shortName(name, labelValueMax) }
 
 // networkTestPodName is the name of a test's pod on a node: the test's
 // UID keeps two tests of one name apart, and the name short.
 func networkTestPodName(test *k4allv1alpha1.NetworkTest, node string) string {
-	return shortName("k4all-nettest-"+networkTestInterface(string(test.UID))[len(networkTestInterfacePrefix):]+"-"+node, 63)
-}
-
-// shortName is name cut to limit characters, its end replaced by a hash of
-// the whole when it is longer. The cut drops the dots and the dashes it
-// ends on: the result is still a DNS name and a label value.
-func shortName(name string, limit int) string {
-	if len(name) <= limit {
-		return name
-	}
-	return strings.TrimRight(name[:limit-9], ".-") + "-" + networkTestInterface(name)[len(networkTestInterfacePrefix):]
+	return shortName("k4all-nettest-" + hashHex([]byte(test.UID), 8) + "-" + node)
 }
 
 // collect reads the results of a running test's pods, and ends the test
@@ -278,7 +248,7 @@ func shortName(name string, limit int) string {
 func (r *NetworkTestReconciler) collect(ctx context.Context, test *k4allv1alpha1.NetworkTest) (time.Duration, error) {
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(r.Runner.Namespace),
-		client.MatchingLabels{networkTestLabel: labelValue(test.Name)}); err != nil {
+		client.MatchingLabels{networkTestLabel: shortName(test.Name)}); err != nil {
 		return 0, err
 	}
 	byNode := map[string]*corev1.Pod{}
@@ -354,7 +324,7 @@ func (r *NetworkTestReconciler) collect(ctx context.Context, test *k4allv1alpha1
 		test.Status.Phase, test.Status.Message = summarizeNetworkTest(test.Annotations[networkTestWhatAnnotation], nodes, results)
 	}
 	// The pods end now: their scripts remove the temporary interfaces.
-	return 0, r.Runner.deletePods(ctx, map[string]string{networkTestLabel: labelValue(test.Name)})
+	return 0, r.Runner.deletePods(ctx, map[string]string{networkTestLabel: shortName(test.Name)})
 }
 
 // prune deletes the finished tests but the last networkTestsKept.

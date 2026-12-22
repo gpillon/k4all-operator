@@ -92,16 +92,25 @@ type FirewallReconciler struct {
 type nodeFirewall struct {
 	report firewallReport
 	at     time.Time
-	// tried is the hash of the policy last applied there, so a change that
+	// tried names the policy last applied there, so a change that
 	// failed is not tried again until the rules change or the node is
 	// read again; failure is why it failed.
-	tried, failure string
+	tried   triedPolicy
+	failure string
 	// unread says why the node's firewall could not be read.
 	unread string
 	// soon: the last change did not start, and is tried again after
 	// firewallRetry rather than firewallReread.
 	soon bool
 }
+
+// triedPolicy names the policy of the last change tried on a node; "" when
+// none was since the node was last read. The empty policy's hash is "": its
+// name is not.
+type triedPolicy string
+
+// triedFor names the policy of hash.
+func triedFor(hash string) triedPolicy { return triedPolicy("want:" + hash) }
 
 // reread is how long the node's report holds before it is read again.
 func (s *nodeFirewall) reread() time.Duration {
@@ -111,19 +120,9 @@ func (s *nodeFirewall) reread() time.Duration {
 	return firewallReread
 }
 
-func (r *FirewallReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now()
-	}
-	return time.Now()
-}
+func (r *FirewallReconciler) now() time.Time { return clockNow(r.Now) }
 
-func (r *FirewallReconciler) reader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
-}
+func (r *FirewallReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
 
 // SetupWithManager watches the rules, the networks they name, the nodes
 // and the reconciler's own pods.
@@ -160,7 +159,7 @@ func apiServerDefault() string {
 }
 
 // firewallPodName is the name of the firewall pod of a node.
-func firewallPodName(node string) string { return shortName("k4all-firewall-"+node, 63) }
+func firewallPodName(node string) string { return shortName("k4all-firewall-" + node) }
 
 // Reconcile moves the nodes' firewall one step on: it reads the pod that
 // runs, or starts the next node's.
@@ -289,51 +288,49 @@ func (r *FirewallReconciler) step(ctx context.Context, nodes []corev1.Node, want
 
 // finish reads what a firewall pod found on its node, and deletes it.
 func (r *FirewallReconciler) finish(ctx context.Context, pod *corev1.Pod) (string, time.Duration, error) {
-	{
-		node, applying := pod.Spec.NodeName, pod.Labels[firewallLabel] == firewallWrite
-		out := r.Runner.outcome(ctx, pod)
-		late := r.now().Sub(pod.CreationTimestamp.Time) > firewallPodTimeout
-		if out.result == "" && !out.ended && !late {
-			if applying {
-				return node, firewallPoll, nil
-			}
-			return "", firewallPoll, nil
-		}
-		state := r.known[node]
-		if state == nil {
-			state = &nodeFirewall{}
-			r.known[node] = state
-		}
-		state.at, state.unread = r.now(), ""
-		report, err := parseFirewallReport(out.result)
-		switch {
-		case out.result == "":
-			state.unread = "the node's firewall could not be read: " + out.why
-			if out.why == "" {
-				state.unread = "the node's firewall could not be read in time"
-			}
-		case err != nil:
-			state.unread = err.Error()
-		default:
-			state.report = report
-			if applying {
-				state.failure = applyFailure(report)
-				state.soon = report.Applied == firewallUnchecked || report.Applied == firewallUnsaved
-			}
-			if err := r.writeNodeStatus(ctx, node, report); err != nil {
-				return "", 0, err
-			}
-		}
-		if state.unread != "" && applying {
-			state.failure = state.unread
-		}
-		logf.FromContext(ctx).Info("node firewall", "node", node, "what", pod.Labels[firewallLabel], "running", state.report.Running,
-			"applied", state.report.Applied, "unread", state.unread)
-		if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
-			return "", 0, err
+	node, applying := pod.Spec.NodeName, pod.Labels[firewallLabel] == firewallWrite
+	out := r.Runner.outcome(ctx, pod)
+	late := r.now().Sub(pod.CreationTimestamp.Time) > firewallPodTimeout
+	if out.result == "" && !out.ended && !late {
+		if applying {
+			return node, firewallPoll, nil
 		}
 		return "", firewallPoll, nil
 	}
+	state := r.known[node]
+	if state == nil {
+		state = &nodeFirewall{}
+		r.known[node] = state
+	}
+	state.at, state.unread = r.now(), ""
+	report, err := parseFirewallReport(out.result)
+	switch {
+	case out.result == "":
+		state.unread = "the node's firewall could not be read: " + out.why
+		if out.why == "" {
+			state.unread = "the node's firewall could not be read in time"
+		}
+	case err != nil:
+		state.unread = err.Error()
+	default:
+		state.report = report
+		if applying {
+			state.failure = applyFailure(report)
+			state.soon = report.Applied == firewallUnchecked || report.Applied == firewallUnsaved
+		}
+		if err := r.writeNodeStatus(ctx, node, report); err != nil {
+			return "", 0, err
+		}
+	}
+	if state.unread != "" && applying {
+		state.failure = state.unread
+	}
+	logf.FromContext(ctx).Info("node firewall", "node", node, "what", pod.Labels[firewallLabel], "running", state.report.Running,
+		"applied", state.report.Applied, "unread", state.unread)
+	if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+		return "", 0, err
+	}
+	return "", firewallPoll, nil
 }
 
 // next starts the pod of the next node that needs one: a node is read
@@ -367,10 +364,10 @@ func (r *FirewallReconciler) next(ctx context.Context, nodes []corev1.Node, want
 			state.tried, state.failure = "", ""
 			continue
 		}
-		if state.tried == "want:"+want {
+		if state.tried == triedFor(want) {
 			continue // it failed: not again until something changes
 		}
-		state.tried, state.failure = "want:"+want, ""
+		state.tried, state.failure = triedFor(want), ""
 		apply := &firewallApply{wanted: wanted[node.Name], runtime: state.report.runtime(), permanent: state.report.permanent()}
 		return node.Name, firewallPoll, r.run(ctx, node.Name, apply)
 	}
@@ -463,7 +460,7 @@ func (r *FirewallReconciler) run(ctx context.Context, node string, apply *firewa
 	if apply != nil {
 		what = firewallWrite
 	}
-	pod := r.Runner.pod(firewallPodName(node), node, script, map[string]string{firewallLabel: what, runnerNodeLabel: labelValue(node)}, firewallPodDeadline)
+	pod := r.Runner.pod(firewallPodName(node), node, script, map[string]string{firewallLabel: what, runnerNodeLabel: shortName(node)}, firewallPodDeadline)
 	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create the firewall pod %s: %w", pod.Name, err)
 	}
@@ -502,7 +499,7 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 	rule.Status.Nodes = nil
 	if invalid != "" {
 		rule.Status.Phase, rule.Status.Message = k4allv1alpha1.FirewallPhaseFailed, invalid+"; the nodes keep their current openings"
-		meta.SetStatusCondition(&rule.Status.Conditions, networkReadyCondition(rule.Status.Phase, rule.Status.Message, rule.Generation))
+		meta.SetStatusCondition(&rule.Status.Conditions, phaseReadyCondition(rule.Status.Phase == k4allv1alpha1.FirewallPhaseReady, rule.Status.Phase, rule.Status.Message, rule.Generation))
 		return
 	}
 	count := map[string]int{}
@@ -527,7 +524,7 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, firewallNodeNotReady
 		case applying == node.Name:
 			entry.Phase = k4allv1alpha1.FirewallPhaseApplying
-		case state.failure != "" && state.tried == "want:"+firewallHash(wanted[node.Name]):
+		case state.failure != "" && state.tried == triedFor(firewallHash(wanted[node.Name])):
 			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseFailed, state.failure
 		case len(missing(entries, state.report.runtime())) == 0:
 			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseApplying, "open now; not yet in the firewall's permanent configuration"
@@ -557,7 +554,7 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 	if concerned == 0 {
 		rule.Status.Message = "no node is concerned"
 	}
-	meta.SetStatusCondition(&rule.Status.Conditions, networkReadyCondition(rule.Status.Phase, rule.Status.Message, rule.Generation))
+	meta.SetStatusCondition(&rule.Status.Conditions, phaseReadyCondition(rule.Status.Phase == k4allv1alpha1.FirewallPhaseReady, rule.Status.Phase, rule.Status.Message, rule.Generation))
 }
 
 // missing are the entries of want that have lacks.

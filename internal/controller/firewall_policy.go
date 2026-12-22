@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -168,8 +166,7 @@ func firewallHash(policy []firewallEntry) string {
 	if len(policy) == 0 {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(strings.Join(firewallTexts(policy), "\n")))
-	return hex.EncodeToString(sum[:])[:16]
+	return hashHex([]byte(strings.Join(firewallTexts(policy), "\n")), 16)
 }
 
 // firewallTexts are a policy's entries as text, sorted.

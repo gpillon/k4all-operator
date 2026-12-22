@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -38,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -60,11 +58,7 @@ type NodeConfigReconciler struct {
 
 	// The watch of the NodeNetworkStates starts once nmstate serves them:
 	// the operator may install nmstate after it starts, or never.
-	ctrl   controller.Controller
-	cache  cache.Cache
-	mapper meta.RESTMapper
-	// watching: the NodeNetworkStates are watched.
-	watching atomic.Bool
+	late lateWatch
 }
 
 func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -85,8 +79,8 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			ObjectMeta: metav1.ObjectMeta{
 				Name: node.Name,
 				Labels: map[string]string{
-					"app.kubernetes.io/managed-by": "k4all-operator",
-					"k4all.magesgate.com/node":     node.Name,
+					managedByLabel:             managedByK4all,
+					"k4all.magesgate.com/node": node.Name,
 				},
 			},
 		}
@@ -140,7 +134,7 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{RequeueAfter: ovsBridgeRetry}, nil
 	case ovs.retry > 0:
 		return ctrl.Result{RequeueAfter: ovs.retry}, nil
-	case r.ctrl != nil && !r.watchNodeNetworkStates():
+	case r.late.running() && !r.watchNodeNetworkStates():
 		// nmstate is not installed (yet): ask again, there is no watch to
 		// tell.
 		return ctrl.Result{RequeueAfter: nmstatePoll}, nil
@@ -182,32 +176,21 @@ func (r *NodeConfigReconciler) inventory(ctx context.Context, node *corev1.Node)
 // nmstate serves them, and tells whether they are watched: a
 // NodeNetworkState has its node's name.
 func (r *NodeConfigReconciler) watchNodeNetworkStates() bool {
-	if r.watching.Load() {
+	if r.late.started(nnsGVK) {
 		return true
 	}
-	if !kindServed(r.mapper, nnsGVK) {
-		return false
-	}
-	nns := &unstructured.Unstructured{}
-	nns.SetGroupVersionKind(nnsGVK)
-	if err := r.ctrl.Watch(source.Kind(r.cache, nns,
-		&handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{})); err != nil {
+	watched, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
+		nns := &unstructured.Unstructured{}
+		nns.SetGroupVersionKind(gvk)
+		return []source.Source{source.Kind(c, nns, &handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{})}
+	}, nnsGVK)
+	if err != nil {
 		r.Log.Error(err, "watch NodeNetworkStates")
-		return false
 	}
-	r.watching.Store(true)
-	r.Log.Info("watching NodeNetworkStates for the nodes' network inventory")
-	return true
-}
-
-// kindServed tells whether the cluster serves a kind now: the kinds of
-// nmstate and of Multus come with a feature, after the operator started.
-func kindServed(mapper meta.RESTMapper, gvk schema.GroupVersionKind) bool {
-	if mapper == nil {
-		return false
+	if watched {
+		r.Log.Info("watching NodeNetworkStates for the nodes' network inventory")
 	}
-	_, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	return err == nil
+	return watched
 }
 
 // ovsBridgeRetry is how soon the bridge is tried again while nmstate is not
@@ -409,7 +392,7 @@ func (r *NodeConfigReconciler) nodeNetworkState(ctx context.Context, nodeName st
 
 // managedByOperator tells whether obj is labelled as k4all-operator's.
 func managedByOperator(obj *unstructured.Unstructured) bool {
-	return obj.GetLabels()["app.kubernetes.io/managed-by"] == "k4all-operator"
+	return obj.GetLabels()[managedByLabel] == managedByK4all
 }
 
 // nncpFailed tells whether nmstate failed to apply the NNCP: Degraded, or
@@ -431,14 +414,21 @@ func nncpFailed(nncp *unstructured.Unstructured) bool {
 	return false
 }
 
+// The types of a node (NodeConfig's status.nodeType).
+const (
+	nodeTypeWorker    = "worker"
+	nodeTypeControl   = "control"
+	nodeTypeBootstrap = "bootstrap"
+)
+
 func resolveNodeType(node *corev1.Node) string {
 	if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; ok {
 		if _, hasWorker := node.Labels["node-role.kubernetes.io/worker"]; hasWorker {
-			return "bootstrap"
+			return nodeTypeBootstrap
 		}
-		return "control"
+		return nodeTypeControl
 	}
-	return "worker"
+	return nodeTypeWorker
 }
 
 func extractInterfaces(node *corev1.Node) []k4allv1alpha1.AvailableInterface {
@@ -466,7 +456,6 @@ func extractMACFromAnnotation(node *corev1.Node) string {
 }
 
 func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.cache, r.mapper = mgr.GetCache(), mgr.GetRESTMapper()
 	// The inventory names the bridge and the network of each interface.
 	allNodes := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		nodes := &corev1.NodeList{}
@@ -494,6 +483,6 @@ func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.ctrl = c
+	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
 	return nil
 }

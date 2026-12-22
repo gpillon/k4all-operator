@@ -283,7 +283,7 @@ func buildOVSBridgeNNCP(name, nodeName string, nic uplinkNIC, state *networkStat
 			"metadata": map[string]interface{}{
 				"name": name,
 				"labels": map[string]interface{}{
-					"app.kubernetes.io/managed-by": "k4all-operator",
+					managedByLabel: managedByK4all,
 				},
 			},
 			"spec": map[string]interface{}{

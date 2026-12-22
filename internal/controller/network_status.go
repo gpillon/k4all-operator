@@ -25,8 +25,8 @@ type networkView struct {
 	plan        networkPlan
 	decision    rolloutDecision
 	attachments map[string]attachmentsOf
-	// held are the networks on each bridge.
-	held map[string][]string
+	// networksOn are the networks on each bridge.
+	networksOn map[string][]string
 }
 
 // noNmstate is what a node's status says on a cluster without nmstate.
@@ -190,10 +190,11 @@ func summary(phase string, names, phases, messages []string) string {
 	return fmt.Sprintf("ready on %d of %d nodes", ready, concerned)
 }
 
-// networkReadyCondition is the Ready condition of a phase.
-func networkReadyCondition(phase, message string, generation int64) metav1.Condition {
+// phaseReadyCondition is the Ready condition of a bridge, a network or a
+// firewall rule: true when it is ready, its phase as the reason.
+func phaseReadyCondition(ready bool, phase, message string, generation int64) metav1.Condition {
 	c := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: phase, Message: message, ObservedGeneration: generation}
-	if phase == k4allv1alpha1.NetworkPhaseReady {
+	if ready {
 		c.Status = metav1.ConditionTrue
 	}
 	return c
@@ -205,7 +206,7 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	status = *b.Status.DeepCopy()
 	status.ObservedGeneration = b.Generation
 	status.Nodes = nil
-	deleting, networks := !b.DeletionTimestamp.IsZero(), v.held[b.Name]
+	deleting, networks := !b.DeletionTimestamp.IsZero(), v.networksOn[b.Name]
 	settled = true
 	var names, phases, messages []string
 	left := 0
@@ -244,7 +245,7 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 			status.Message += keepsSeparator + nodesKeepNote
 		}
 	}
-	meta.SetStatusCondition(&status.Conditions, networkReadyCondition(status.Phase, status.Message, b.Generation))
+	meta.SetStatusCondition(&status.Conditions, phaseReadyCondition(status.Phase == k4allv1alpha1.NetworkPhaseReady, status.Phase, status.Message, b.Generation))
 	return status, settled, gone
 }
 
@@ -293,7 +294,7 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 			}
 		}
 	}
-	meta.SetStatusCondition(&status.Conditions, networkReadyCondition(status.Phase, status.Message, n.Generation))
+	meta.SetStatusCondition(&status.Conditions, phaseReadyCondition(status.Phase == k4allv1alpha1.NetworkPhaseReady, status.Phase, status.Message, n.Generation))
 	return status, settled, gone
 }
 

@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -68,14 +66,10 @@ type testNodeParams struct {
 // far as a test takes it.
 var interfaceNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
 
-// nodeNamePattern is a Kubernetes node name.
-var nodeNamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
-
 // networkTestInterface is the name of a test's temporary interfaces, the
 // same on every node: k4t and a part of the test's UID.
 func networkTestInterface(uid string) string {
-	sum := sha256.Sum256([]byte(uid))
-	return networkTestInterfacePrefix + hex.EncodeToString(sum[:])[:8]
+	return networkTestInterfacePrefix + hashHex([]byte(uid), 8)
 }
 
 // networkTestScript is the script of a node's part in a test. Every value

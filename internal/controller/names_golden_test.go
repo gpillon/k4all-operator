@@ -17,9 +17,9 @@ func TestPersistedNamesAndHashesDoNotMove(t *testing.T) {
 		{"short interface", shortInterfaceName("stor7"), "stor7"},
 		{"interface cut at a dot", shortInterfaceName("a-very-long.name"), "a-very-lo-d6400"},
 		{"test interface", networkTestInterface("6f1c2a52-8a0e-4f43-9d2b-0c3a4e5f6a7b"), "k4t53720b8e"},
-		{"long pod name", shortName("k4all-firewall-node-with-a-rather-long-name.k4all-lab.example.internal", 63),
+		{"long pod name", shortName("k4all-firewall-node-with-a-rather-long-name.k4all-lab.example.internal"),
 			"k4all-firewall-node-with-a-rather-long-name.k4all-lab-0e68b272"},
-		{"short pod name", shortName("k4all-firewall-n1", 63), "k4all-firewall-n1"},
+		{"short pod name", shortName("k4all-firewall-n1"), "k4all-firewall-n1"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {

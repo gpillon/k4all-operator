@@ -13,7 +13,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,7 +20,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -90,10 +88,8 @@ type MetadataReconciler struct {
 	// serves VirtualMachines yet (one minute when 0).
 	APIPollInterval time.Duration
 
-	ctrl     controller.Controller
-	cache    cache.Cache
-	mapper   meta.RESTMapper
-	watching atomic.Bool
+	// late watches VMs and Namespaces, once KubeVirt serves VMs.
+	late lateWatch
 	// settings as the last cluster reconcile read them, for the VM watch's
 	// filter; nil before it.
 	settings atomic.Pointer[hooks.MetadataSettings]
@@ -108,7 +104,6 @@ type MetadataReconciler struct {
 // watched once KubeVirt serves VirtualMachines (the operator may install
 // KubeVirt after it starts, or never).
 func (r *MetadataReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.cache, r.mapper = mgr.GetCache(), mgr.GetRESTMapper()
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &k4allv1alpha1.ClusterConfig{}}
 	toCluster := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
@@ -123,7 +118,7 @@ func (r *MetadataReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.ctrl = c
+	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
 	return nil
 }
 
@@ -181,7 +176,7 @@ func (r *MetadataReconciler) readSettings(ctx context.Context) (hooks.MetadataSe
 // reconcileAll starts the VM watch once KubeVirt serves VMs, then renders
 // (or removes) the Secret of every VM.
 func (r *MetadataReconciler) reconcileAll(ctx context.Context, s hooks.MetadataSettings) (ctrl.Result, error) {
-	if !r.watching.Load() {
+	if !r.late.started(vmGVK) {
 		started, err := r.startWatches()
 		if err != nil || !started {
 			poll := r.APIPollInterval
@@ -207,42 +202,34 @@ func (r *MetadataReconciler) reconcileAll(ctx context.Context, s hooks.MetadataS
 
 // startWatches watches VMs and Namespaces, once KubeVirt serves VMs.
 func (r *MetadataReconciler) startWatches() (bool, error) {
-	if r.ctrl == nil {
-		return false, nil
-	}
-	if _, err := r.mapper.RESTMapping(vmGVK.GroupKind(), vmGVK.Version); err != nil {
-		if meta.IsNoMatchError(err) {
-			return false, nil
+	started, err := r.late.start(func(c cache.Cache, _ schema.GroupVersionKind) []source.Source {
+		return []source.Source{
+			source.Kind(c, newVM(), &handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{},
+				predicate.TypedFuncs[*unstructured.Unstructured]{
+					CreateFunc: func(e event.TypedCreateEvent[*unstructured.Unstructured]) bool { return r.mayServe(e.Object) },
+					UpdateFunc: func(e event.TypedUpdateEvent[*unstructured.Unstructured]) bool {
+						return r.mayServe(e.ObjectOld) || r.mayServe(e.ObjectNew)
+					},
+					// The Secret goes with its VM: nothing to do.
+					DeleteFunc:  func(event.TypedDeleteEvent[*unstructured.Unstructured]) bool { return false },
+					GenericFunc: func(event.TypedGenericEvent[*unstructured.Unstructured]) bool { return false },
+				}),
+			source.Kind(c, &corev1.Namespace{},
+				handler.TypedEnqueueRequestsFromMapFunc(r.vmsOf),
+				predicate.TypedFuncs[*corev1.Namespace]{
+					CreateFunc: func(event.TypedCreateEvent[*corev1.Namespace]) bool { return false },
+					UpdateFunc: func(e event.TypedUpdateEvent[*corev1.Namespace]) bool {
+						return e.ObjectOld.Labels[psaEnforce] != e.ObjectNew.Labels[psaEnforce]
+					},
+					DeleteFunc:  func(event.TypedDeleteEvent[*corev1.Namespace]) bool { return false },
+					GenericFunc: func(event.TypedGenericEvent[*corev1.Namespace]) bool { return false },
+				}),
 		}
-		return false, err
+	}, vmGVK)
+	if started {
+		r.Log.Info("watching VirtualMachines for the metadata service")
 	}
-	if err := r.ctrl.Watch(source.Kind(r.cache, newVM(), &handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{},
-		predicate.TypedFuncs[*unstructured.Unstructured]{
-			CreateFunc: func(e event.TypedCreateEvent[*unstructured.Unstructured]) bool { return r.mayServe(e.Object) },
-			UpdateFunc: func(e event.TypedUpdateEvent[*unstructured.Unstructured]) bool {
-				return r.mayServe(e.ObjectOld) || r.mayServe(e.ObjectNew)
-			},
-			// The Secret goes with its VM: nothing to do.
-			DeleteFunc:  func(event.TypedDeleteEvent[*unstructured.Unstructured]) bool { return false },
-			GenericFunc: func(event.TypedGenericEvent[*unstructured.Unstructured]) bool { return false },
-		})); err != nil {
-		return false, err
-	}
-	if err := r.ctrl.Watch(source.Kind(r.cache, &corev1.Namespace{},
-		handler.TypedEnqueueRequestsFromMapFunc(r.vmsOf),
-		predicate.TypedFuncs[*corev1.Namespace]{
-			CreateFunc: func(event.TypedCreateEvent[*corev1.Namespace]) bool { return false },
-			UpdateFunc: func(e event.TypedUpdateEvent[*corev1.Namespace]) bool {
-				return e.ObjectOld.Labels[psaEnforce] != e.ObjectNew.Labels[psaEnforce]
-			},
-			DeleteFunc:  func(event.TypedDeleteEvent[*corev1.Namespace]) bool { return false },
-			GenericFunc: func(event.TypedGenericEvent[*corev1.Namespace]) bool { return false },
-		})); err != nil {
-		return false, err
-	}
-	r.watching.Store(true)
-	r.Log.Info("watching VirtualMachines for the metadata service")
-	return true, nil
+	return started, err
 }
 
 // vmsOf are the VMs of a namespace whose PodSecurity level changed.

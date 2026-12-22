@@ -7,13 +7,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -22,7 +20,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -39,8 +36,6 @@ import (
 const (
 	// networkFinalizer keeps a bridge or a network until the nodes are rid
 	// of it.
-	// labelTrue is the value of a label that only marks.
-	labelTrue        = "true"
 	networkFinalizer = "network.k4all.magesgate.com/finalizer"
 	// networkHashAnnotation on a node's NNCP names what it was written for
 	// (nodeIntent.hash).
@@ -110,32 +105,17 @@ type NetworkReconciler struct {
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
 
-	ctrl   controller.Controller
-	cache  cache.Cache
-	mapper meta.RESTMapper
-	mu     sync.Mutex
-	// watched are the kinds of nmstate and of Multus already watched.
-	watched map[schema.GroupVersionKind]bool
+	// late watches the kinds of nmstate and of Multus.
+	late lateWatch
 }
 
-func (r *NetworkReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now()
-	}
-	return time.Now()
-}
+func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
 
-func (r *NetworkReconciler) reader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
-}
+func (r *NetworkReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
 
 // SetupWithManager watches bridges, networks and nodes; the kinds of
 // nmstate and of Multus are watched once the cluster serves them.
 func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.cache, r.mapper = mgr.GetCache(), mgr.GetRESTMapper()
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &k4allv1alpha1.NetworkBridge{}}
 	all := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
@@ -157,7 +137,7 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.ctrl = c
+	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
 	return nil
 }
 
@@ -177,34 +157,19 @@ var nodeReadyChanged = predicate.Funcs{
 // watchLate starts the watches of the kinds of nmstate and of Multus that
 // the cluster serves now, and tells whether all of them are watched.
 func (r *NetworkReconciler) watchLate(ctx context.Context) bool {
-	if r.ctrl == nil {
+	if !r.late.running() {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.watched == nil {
-		r.watched = map[schema.GroupVersionKind]bool{}
-	}
-	all := true
-	for _, gvk := range []schema.GroupVersionKind{nncpGVK, nnceGVK, nnsGVK, nadGVK} {
-		if r.watched[gvk] {
-			continue
-		}
-		if !kindServed(r.mapper, gvk) {
-			all = false
-			continue
-		}
+	all, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(gvk)
-		if err := r.ctrl.Watch(source.Kind(r.cache, obj,
+		return []source.Source{source.Kind(c, obj,
 			handler.TypedEnqueueRequestsFromMapFunc(func(context.Context, *unstructured.Unstructured) []reconcile.Request {
 				return []reconcile.Request{networkRequest}
-			}))); err != nil {
-			logf.FromContext(ctx).Error(err, "watch for the node network", "kind", gvk.Kind)
-			all = false
-			continue
-		}
-		r.watched[gvk] = true
+			}))}
+	}, nncpGVK, nnceGVK, nnsGVK, nadGVK)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "watch for the node network")
 	}
 	return all
 }
@@ -266,7 +231,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
-	plan, _, held := planWorld(w)
+	plan, _, networksOn := planWorld(w)
 	busy, err := r.nodesBusy(ctx, w.nodes)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -280,7 +245,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	view := networkView{world: w, plan: plan, decision: decision, attachments: attachments, held: held}
+	view := networkView{world: w, plan: plan, decision: decision, attachments: attachments, networksOn: networksOn}
 	requeue, err := r.writeStatuses(ctx, view)
 	if err != nil {
 		if apierrors.IsConflict(err) {
@@ -323,7 +288,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []ro
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
-			rn.nncp, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
@@ -398,21 +363,21 @@ func differing[T any](a, b []T, name func(T) string) []string {
 }
 
 // planWorld is the plan of the bridges and the networks that are wanted,
-// on the nodes as they are; held are the networks on each bridge. A
+// on the nodes as they are; networksOn are the networks on each bridge. A
 // network being deleted is gone from the plan at once; a bridge being
 // deleted stays while networks that are not are on it.
-func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, held map[string][]string) {
+func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn map[string][]string) {
 	var bridges []k4allv1alpha1.NetworkBridge
 	var networks []k4allv1alpha1.ClusterNetwork
-	held = map[string][]string{}
+	networksOn = map[string][]string{}
 	for _, n := range w.networks {
 		if n.DeletionTimestamp.IsZero() {
-			held[n.Spec.Bridge] = append(held[n.Spec.Bridge], n.Name)
+			networksOn[n.Spec.Bridge] = append(networksOn[n.Spec.Bridge], n.Name)
 			networks = append(networks, n)
 		}
 	}
 	for _, b := range w.bridges {
-		if b.DeletionTimestamp.IsZero() || len(held[b.Name]) > 0 {
+		if b.DeletionTimestamp.IsZero() || len(networksOn[b.Name]) > 0 {
 			bridges = append(bridges, b)
 		}
 	}
@@ -428,7 +393,7 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, held map[st
 		}
 		nodes = append(nodes, pn)
 	}
-	return planNetwork(bridges, networks, nodes), nodes, held
+	return planNetwork(bridges, networks, nodes), nodes, networksOn
 }
 
 // read reads the bridges, the networks, the nodes and what nmstate says of
@@ -670,7 +635,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 			labels = map[string]string{}
 		}
 		labels[k4allv1alpha1.NetworkManagedByLabel] = labelTrue
-		labels["app.kubernetes.io/managed-by"] = metadataFieldOwner
+		labels[managedByLabel] = managedByK4all
 		obj.SetLabels(labels)
 		annotations := obj.GetAnnotations()
 		if annotations == nil {

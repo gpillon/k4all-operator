@@ -166,9 +166,9 @@ func metadataSecret(vm *unstructured.Unstructured, data map[string][]byte, probl
 			Name:      metadata.SecretName(vm.GetName()),
 			Namespace: vm.GetNamespace(),
 			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "k4all-operator",
-				"app.kubernetes.io/component":  "metadata",
-				metadataVMLabel:                vm.GetName(),
+				managedByLabel:                managedByK4all,
+				"app.kubernetes.io/component": "metadata",
+				metadataVMLabel:               vm.GetName(),
 			},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: vmGVK.GroupVersion().String(), Kind: vmGVK.Kind,
@@ -186,6 +186,6 @@ func metadataSecret(vm *unstructured.Unstructured, data map[string][]byte, probl
 
 // isK4allMetadataSecret says whether s is a per-VM Secret k4all made.
 func isK4allMetadataSecret(s *corev1.Secret) bool {
-	return s.Labels["app.kubernetes.io/managed-by"] == "k4all-operator" && s.Labels[metadataVMLabel] != "" &&
+	return s.Labels[managedByLabel] == managedByK4all && s.Labels[metadataVMLabel] != "" &&
 		s.Type == metadata.SecretType
 }

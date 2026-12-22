@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"net"
 	"slices"
 	"sort"
@@ -265,6 +263,5 @@ func shortInterfaceName(name string) string {
 	if len(name) <= interfaceNameMax {
 		return name
 	}
-	sum := sha256.Sum256([]byte(name))
-	return strings.TrimRight(name[:9], "-.") + "-" + hex.EncodeToString(sum[:])[:5]
+	return strings.TrimRight(name[:9], "-.") + "-" + hashHex([]byte(name), 5)
 }

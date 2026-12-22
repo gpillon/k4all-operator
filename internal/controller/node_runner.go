@@ -71,7 +71,7 @@ func (r *NodeRunner) image() string {
 // run, in seconds; labels tell whose it is.
 func (r *NodeRunner) pod(name, node, script string, labels map[string]string, deadline int64) *corev1.Pod {
 	privileged, grace := true, int64(20)
-	all := map[string]string{k4allv1alpha1.NetworkManagedByLabel: "true", "app.kubernetes.io/managed-by": "k4all-operator"}
+	all := map[string]string{k4allv1alpha1.NetworkManagedByLabel: labelTrue, managedByLabel: managedByK4all}
 	for k, v := range labels {
 		all[k] = v
 	}

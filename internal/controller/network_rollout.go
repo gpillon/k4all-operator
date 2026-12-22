@@ -72,9 +72,10 @@ type rolloutNode struct {
 	// NNCP would say nothing: no interface to make, none left to remove.
 	wantHash string
 	wanted   bool
-	// The node's NNCP: the hash it was written for, and how its apply went.
-	nncpHash string
-	nncp     string
+	// The node's NNCP: the hash it was written for, and how its apply went
+	// (nncpNone when it has none).
+	nncpHash  string
+	nncpState string
 	// message is nmstate's, for an apply that failed.
 	message string
 	// revertOnly: all the node's change puts back what nobody confirmed. It
@@ -137,9 +138,9 @@ type rolloutStep struct {
 // rolloutRank orders the node kinds: the node that is needed least first.
 func rolloutRank(kind string) int {
 	switch kind {
-	case "worker":
+	case nodeTypeWorker:
 		return 0
-	case "control":
+	case nodeTypeControl:
 		return 1
 	}
 	return 2
@@ -178,7 +179,7 @@ func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
 	ro := &rollout{d: rolloutDecision{nodes: map[string]rolloutStep{}}, busy: busy}
 	ordered := rolloutOrder(nodes)
 	for _, n := range ordered {
-		if n.nncp == nncpProgressing && n.ready && !n.overdue {
+		if n.nncpState == nncpProgressing && n.ready && !n.overdue {
 			ro.inProgress = n.name
 			break
 		}
@@ -194,9 +195,9 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 	switch {
 	case n.waiting:
 		return ro.unreported(n)
-	case n.nncp == nncpNone && !n.wanted:
+	case n.nncpState == nncpNone && !n.wanted:
 		return rolloutStep{step: rolloutDone}
-	case n.nncp == nncpProgressing && (n.nncpHash == n.wantHash || (n.ready && !n.overdue)):
+	case n.nncpState == nncpProgressing && (n.nncpHash == n.wantHash || (n.ready && !n.overdue)):
 		// A node lost, or late, during an apply the spec has moved on from
 		// holds nobody: it takes the new spec as any node does.
 		return ro.progressing(n)
@@ -205,11 +206,11 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		ro.d.remove = append(ro.d.remove, n.name)
 		return rolloutStep{step: rolloutDone}
 	}
-	upToDate := n.nncpHash == n.wantHash && n.nncp != nncpNone
+	upToDate := n.nncpHash == n.wantHash && n.nncpState != nncpNone
 	switch {
-	case upToDate && n.nncp == nncpAvailable:
+	case upToDate && n.nncpState == nncpAvailable:
 		return rolloutStep{step: rolloutDone}
-	case upToDate && n.nncp == nncpFailing:
+	case upToDate && n.nncpState == nncpFailing:
 		return ro.fail(n, n.message, "where the change failed")
 	case !n.ready:
 		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}

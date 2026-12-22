@@ -28,8 +28,8 @@ func TestRolloutOrder(t *testing.T) {
 }
 
 func TestDecideRollout(t *testing.T) {
-	want := func(name, kind, nncpHash, nncp string) rolloutNode {
-		return rolloutNode{name: name, kind: kind, ready: true, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncp: nncp, message: "boom"}
+	want := func(name, kind, nncpHash, nncpState string) rolloutNode {
+		return rolloutNode{name: name, kind: kind, ready: true, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncpState: nncpState, message: "boom"}
 	}
 	notReady := func(n rolloutNode) rolloutNode { n.ready = false; return n }
 	overdue := func(n rolloutNode) rolloutNode { n.overdue = true; return n }
@@ -129,7 +129,7 @@ func TestDecideRollout(t *testing.T) {
 			nodes: []rolloutNode{overdue(want("w1", "worker", "h1", nncpProgressing)), want("cp", "control", "h1", nncpAvailable)},
 			apply: "w1", steps: map[string]string{"w1": rolloutApplying, "cp": rolloutPending}},
 		{name: "an NNCP with nothing left to say goes",
-			nodes: []rolloutNode{{name: "w1", kind: "worker", ready: true, wantHash: "empty", nncpHash: "empty", nncp: nncpAvailable},
+			nodes: []rolloutNode{{name: "w1", kind: "worker", ready: true, wantHash: "empty", nncpHash: "empty", nncpState: nncpAvailable},
 				want("cp", "control", "h2", nncpAvailable)},
 			remove: []string{"w1"}, steps: map[string]string{"w1": rolloutDone, "cp": rolloutDone}},
 		{name: "everything done",

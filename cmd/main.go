@@ -227,7 +227,7 @@ func main() {
 		os.Exit(1)
 	}
 	// The pods that run a script on a node live next to the operator.
-	runnerNamespace := os.Getenv("POD_NAMESPACE")
+	runnerNamespace := self.Namespace
 	if runnerNamespace == "" {
 		runnerNamespace = "k4all-operator-system"
 	}

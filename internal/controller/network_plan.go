@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -169,8 +167,7 @@ func (i nodeIntent) empty() bool { return len(i.Bridges) == 0 && len(i.Ports) ==
 
 func (i nodeIntent) hash() string {
 	raw, _ := json.Marshal(i)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])[:16]
+	return hashHex(raw, 16)
 }
 
 // defaultBondMode is the mode of a bond whose spec names none: it needs

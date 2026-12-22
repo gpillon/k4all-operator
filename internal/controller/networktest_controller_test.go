@@ -85,7 +85,7 @@ func (l *testLab) get(name string) *k4allv1alpha1.NetworkTest {
 func (l *testLab) pods(name string) []corev1.Pod {
 	l.t.Helper()
 	pods := &corev1.PodList{}
-	if err := l.c.List(context.Background(), pods, client.InNamespace("default"), client.MatchingLabels{networkTestLabel: labelValue(name)}); err != nil {
+	if err := l.c.List(context.Background(), pods, client.InNamespace("default"), client.MatchingLabels{networkTestLabel: shortName(name)}); err != nil {
 		l.t.Fatal(err)
 	}
 	var live []corev1.Pod
@@ -302,7 +302,7 @@ func TestNetworkTest_LongNames(t *testing.T) {
 // shortName keeps a name whole when it fits, else cuts it to a valid name
 // of at most limit characters: no dot or dash before the hash.
 func TestShortName(t *testing.T) {
-	if got := shortName("k4all-firewall-n1", 63); got != "k4all-firewall-n1" {
+	if got := shortName("k4all-firewall-n1"); got != "k4all-firewall-n1" {
 		t.Errorf("a short name: %s", got)
 	}
 	for _, name := range []string{
@@ -310,12 +310,12 @@ func TestShortName(t *testing.T) {
 		"k4all-firewall-" + strings.Repeat("a", 38) + "-.lab.example.internal",
 		strings.Repeat("node.", 20),
 	} {
-		got := shortName(name, 63)
+		got := shortName(name)
 		if len(got) > 63 || strings.Contains(got, ".-") || strings.Contains(got, "--") ||
 			!regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`).MatchString(got) {
 			t.Errorf("shortName(%s) = %s", name, got)
 		}
-		if again := shortName(name, 63); again != got {
+		if again := shortName(name); again != got {
 			t.Errorf("not stable: %s, %s", got, again)
 		}
 	}
