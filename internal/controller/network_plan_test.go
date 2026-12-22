@@ -909,3 +909,68 @@ func TestPlan_ExistingBridgeMovedToTheDefaultRoute(t *testing.T) {
 		}
 	})
 }
+
+// A bridge that is to take the node's addresses from a NIC waits for the
+// CNI to know it (Cilium's devices): it says that it carries them, so that
+// Cilium names it, keeps its NICs from other bridges, and the node keeps
+// what it has meanwhile. A bridge that carries them already, or that takes
+// a NIC without addresses, does not wait.
+func TestPlan_BridgeTakingTheAddressesWaitsForTheCNI(t *testing.T) {
+	const why = "waits for Cilium"
+	wait := func(string) string { return why }
+	node := func(state *networkState, made []string, applied nodeIntent) planNode {
+		return planNode{name: "n1", kind: "worker", state: state, made: made, applied: applied, addressWait: wait}
+	}
+	defaultRoute := testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+
+	t.Run("a new bridge", func(t *testing.T) {
+		other := testBridge("brother", nics("ens18"))
+		other.CreationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
+		stor := testNetwork("stor7", labBridge, 7, staticAccess("n1", "192.168.77.10/24"))
+		p := planOf([]k4allv1alpha1.NetworkBridge{defaultRoute, other}, []k4allv1alpha1.ClusterNetwork{stor},
+			node(plainNode(), nil, nodeIntent{}))
+		on := p.bridges[labBridge]
+		if on.phase != k4allv1alpha1.NetworkPhasePending || on.message != why || !on.carries || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+		if p.desired != nil || !p.intent.empty() {
+			t.Errorf("the node changes: intent %+v", p.intent)
+		}
+		if on := p.bridges["brother"]; on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, "ens18 is the uplink of the bridge "+labBridge) {
+			t.Errorf("the other bridge took the NIC: %+v", on)
+		}
+		if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhasePending || net.port ||
+			net.message != "waits for the bridge "+labBridge+" on this node: "+why {
+			t.Errorf("the network: %+v", net)
+		}
+	})
+	t.Run("a bridge that carries the addresses already", func(t *testing.T) {
+		first := planOne(t, []k4allv1alpha1.NetworkBridge{defaultRoute}, nil, plainNode())
+		p := planOf([]k4allv1alpha1.NetworkBridge{defaultRoute}, nil, node(carryingNode(), first.made, first.intent))
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+	})
+	t.Run("a bridge on a NIC without addresses", func(t *testing.T) {
+		p := planOf([]k4allv1alpha1.NetworkBridge{testBridge(labBridge, nics("ens19"))}, nil, node(plainNode(), nil, nodeIntent{}))
+		if on := p.bridges[labBridge]; on.phase != "" || on.carries || p.intent.bridge(labBridge) == nil {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+	})
+	t.Run("a bridge the node has, moved to the NIC with the addresses", func(t *testing.T) {
+		good := testBridge(labBridge, nil)
+		stor := testNetwork("stor7", labBridge, 7, staticAccess("n1", "192.168.77.10/24"))
+		has := plainNode(ovsBridgeIface(labBridge, "up", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+		applied := appliedNode(t, []k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, has)
+		applied.addressWait = wait
+		healthy := planOf([]k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, applied)
+		p := planOf([]k4allv1alpha1.NetworkBridge{defaultRoute}, []k4allv1alpha1.ClusterNetwork{stor}, applied)
+		unchanged(t, healthy, p)
+		if on := p.bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhasePending || on.message != why || !on.carries || !on.kept {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+		if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhasePending || !net.port {
+			t.Errorf("the network: %+v", net)
+		}
+	})
+}

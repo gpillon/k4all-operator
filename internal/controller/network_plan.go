@@ -44,6 +44,11 @@ type planNode struct {
 	// applied is what nmstate last applied on the node, as the node's NNCP
 	// remembers it.
 	applied nodeIntent
+	// addressWait says why a bridge cannot take the node's addresses from a
+	// NIC yet ("" when it can); nil when nothing makes it wait. The one CNI
+	// that needs it is Cilium: the bridge must be among the devices of the
+	// node's agent first (hooks.CiliumAgents).
+	addressWait func(bridge string) string
 }
 
 // networkPlan is the plan of every node, and what is wrong with a network
@@ -55,6 +60,19 @@ type networkPlan struct {
 	// bridgeErrors says why a bridge is on no node: its nodeSelector is
 	// not valid.
 	bridgeErrors map[string]string
+}
+
+// waitsForCNI tells whether a bridge waits on some node for the CNI to
+// know it before it takes the node's addresses (planNode.addressWait).
+func (p networkPlan) waitsForCNI() bool {
+	for _, n := range p.nodes {
+		for _, on := range n.bridges {
+			if on.phase == k4allv1alpha1.NetworkPhasePending && on.carries {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // nodePlan is the plan of one node.
@@ -222,7 +240,8 @@ func planNode1(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.C
 		}
 		return p
 	}
-	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{}}
+	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
+		applied: node.applied, addressWait: node.addressWait}
 	for _, key := range node.made {
 		r.made[key] = true
 	}
@@ -314,6 +333,9 @@ type nodeRender struct {
 	// takes them from (the uplink, a NIC of the bond, or its own internal
 	// interface when it has them already).
 	sources map[string]string
+	// applied and addressWait are the node's (planNode).
+	applied     nodeIntent
+	addressWait func(bridge string) string
 }
 
 func failedBridge(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
@@ -440,7 +462,30 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 			source = with[0]
 		}
 	}
+	if source != "" && source != b.Name && r.addressWait != nil {
+		if why := r.addressWait(b.Name); why != "" {
+			return r.waitForAddresses(b.Name, intent.nics(), why)
+		}
+	}
 	return r.claim(intent, source), intent
+}
+
+// waitForAddresses is a bridge that is to take the node's addresses from a
+// NIC, and waits (why) for the CNI to know it: its status says that it
+// carries them already, so that Cilium names it among its devices, and its
+// NICs are reserved. The node keeps what it has of the bridge meanwhile.
+func (r *nodeRender) waitForAddresses(name string, nics []string, why string) (bridgeOnNode, *bridgeIntent) {
+	on, intent := r.keep(name, bridgeOnNode{message: why}, r.applied)
+	on.phase, on.message, on.carries = k4allv1alpha1.NetworkPhasePending, why, true
+	if intent == nil {
+		on.uplink = nics
+	}
+	for _, nic := range nics {
+		if r.taken[nic] == "" {
+			r.taken[nic] = name
+		}
+	}
+	return on, intent
 }
 
 // nics are the NICs of a bridge's uplink: the bond's, or the one.
@@ -661,7 +706,7 @@ func (r *nodeRender) keepPort(n *k4allv1alpha1.ClusterNetwork, on networkOnNode,
 	applied nodeIntent) (networkOnNode, *portIntent) {
 	bridge := p.bridges[n.Spec.Bridge]
 	failed := on.phase == k4allv1alpha1.NetworkPhaseFailed
-	if !failed && (on.phase != k4allv1alpha1.NetworkPhasePending || bridge.phase != k4allv1alpha1.NetworkPhaseFailed) {
+	if !failed && (on.phase != k4allv1alpha1.NetworkPhasePending || (bridge.phase != k4allv1alpha1.NetworkPhaseFailed && !bridge.kept)) {
 		return on, nil
 	}
 	was := applied.port(networkInterfaceName(n.Name))

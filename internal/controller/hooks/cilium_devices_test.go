@@ -3,9 +3,12 @@ package hooks
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -114,5 +117,52 @@ func TestCarryingBridgesChange(t *testing.T) {
 	if !CarryingBridgesChange.Delete(event.DeleteEvent{Object: carrying("br0", true)}) ||
 		CarryingBridgesChange.Create(event.CreateEvent{Object: carrying("br0", false)}) {
 		t.Error("create and delete")
+	}
+}
+
+// A bridge takes a node's addresses once cilium-config names it among its
+// devices and the node's agent started after cilium-config last changed;
+// a node without a running agent reads it when its agent starts.
+func TestCiliumAgents_BridgeWaits(t *testing.T) {
+	changed := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	config := func(devices string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system",
+			Annotations: map[string]string{ciliumConfigChangedAtAnnotation: changed.Format(time.RFC3339)}},
+			Data: map[string]string{"devices": devices}}
+	}
+	agent := func(node string, started time.Time) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-" + node, Namespace: "kube-system",
+			Labels: map[string]string{ciliumAgentLabel: "cilium"}}, Spec: corev1.PodSpec{NodeName: node},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: ciliumAgentContainer,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}}}}}}
+	}
+	tests := []struct {
+		name string
+		objs []client.Object
+		node string
+		want string
+	}{
+		{name: "no cilium-config", node: "n1", want: "does not name the bridge among its devices yet"},
+		{name: "cilium-config without the bridge", objs: []client.Object{config("ovs-bridge eth1")}, node: "n1",
+			want: "does not name the bridge among its devices yet"},
+		{name: "the agent started before the change", objs: []client.Object{config("ovs-bridge brlab"), agent("n1", changed.Add(-time.Hour))},
+			node: "n1", want: "the agent on this node started before kube-system/cilium-config named the bridge"},
+		{name: "the agent started after the change", objs: []client.Object{config("ovs-bridge brlab"), agent("n1", changed.Add(time.Minute))},
+			node: "n1"},
+		{name: "another node's agent is stale", objs: []client.Object{config("brlab"), agent("n2", changed.Add(-time.Hour))}, node: "n1"},
+		{name: "devices joined by commas", objs: []client.Object{config("eth1,brlab")}, node: "n1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(operatorscheme.New()).WithObjects(tt.objs...).Build()
+			agents, err := ReadCiliumAgents(context.Background(), c, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := agents.BridgeWaits("brlab", tt.node)
+			if (tt.want == "") != (got == "") || !strings.Contains(got, tt.want) {
+				t.Errorf("BridgeWaits = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

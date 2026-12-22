@@ -6,9 +6,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -58,7 +63,8 @@ func ciliumDevices(config k4allv1alpha1.ClusterConfigSpec, bridges []string) (de
 
 // carryingBridges are the NetworkBridges whose status says they carry the
 // node's address on some node. The network reconciler says so as soon as
-// it plans the move, before the node's NNCP is written.
+// it plans the move, and moves the addresses (writes the node's NNCP) only
+// once Cilium on the node knows the bridge (CiliumAgents.BridgeWaits).
 func carryingBridges(bridges []k4allv1alpha1.NetworkBridge) []string {
 	var out []string
 	for _, b := range bridges {
@@ -134,4 +140,74 @@ var CarryingBridgesChange = predicate.Funcs{
 		return ok && len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0
 	},
 	GenericFunc: func(event.GenericEvent) bool { return false },
+}
+
+// ciliumDevicesKey is the key of cilium-config that lists the devices, as
+// the chart renders `devices` (joined by spaces).
+const ciliumDevicesKey = "devices"
+
+// CiliumAgents is what the Cilium agents run with, as far as a bridge that
+// takes a node's addresses needs it: the devices cilium-config names, when
+// it last changed, and when the agent of each node started. An agent reads
+// cilium-config at its start only, and k4all does not restart the agents:
+// a bridge that takes the node's addresses before its node's agent knows
+// it as a device leaves the agent with no device at its next restart.
+type CiliumAgents struct {
+	namespace string
+	// found: cilium-config is there.
+	found     bool
+	devices   []string
+	changedAt time.Time
+	// started is when the agent of each node started; a node without a
+	// running agent is not in it.
+	started map[string]time.Time
+}
+
+// ReadCiliumAgents reads <namespace>/cilium-config and the agents.
+func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*CiliumAgents, error) {
+	if namespace == "" {
+		namespace = ciliumNamespace
+	}
+	a := &CiliumAgents{namespace: namespace, started: map[string]time.Time{}}
+	cm := &corev1.ConfigMap{}
+	err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ciliumConfigName}, cm)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return nil, fmt.Errorf("read %s/%s: %w", namespace, ciliumConfigName, err)
+	default:
+		a.found = true
+		a.devices = strings.FieldsFunc(cm.Data[ciliumDevicesKey], func(r rune) bool { return r == ' ' || r == ',' })
+		if at, err := time.Parse(time.RFC3339, cm.Annotations[ciliumConfigChangedAtAnnotation]); err == nil {
+			a.changedAt = at
+		}
+	}
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{ciliumAgentLabel: "cilium"}); err != nil {
+		return nil, fmt.Errorf("list the Cilium agents: %w", err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if started := agentStarted(pod); pod.DeletionTimestamp == nil && !started.IsZero() && pod.Spec.NodeName != "" {
+			a.started[pod.Spec.NodeName] = started
+		}
+	}
+	return a, nil
+}
+
+// BridgeWaits says why bridge cannot take the node's addresses on node yet;
+// "" when it can: cilium-config names it among its devices, and the node's
+// agent started after cilium-config last changed (or runs no more: it
+// reads the configuration with the bridge when it starts).
+func (a *CiliumAgents) BridgeWaits(bridge, node string) string {
+	if !a.found || !slices.Contains(a.devices, bridge) {
+		return fmt.Sprintf("waits for Cilium: %s/%s does not name the bridge among its devices yet, which it must "+
+			"before the bridge takes the node's addresses (k4all adds it when it manages Cilium)", a.namespace, ciliumConfigName)
+	}
+	if started, runs := a.started[node]; runs && started.Before(a.changedAt) {
+		return fmt.Sprintf("waits for Cilium: the agent on this node started before %s/%s named the bridge among its "+
+			"devices, and must restart before the bridge takes the node's addresses: `%s`",
+			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
+	}
+	return ""
 }

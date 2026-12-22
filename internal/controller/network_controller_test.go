@@ -1368,3 +1368,64 @@ func TestNetwork_RevertGoesPastAnotherFailure(t *testing.T) {
 		t.Errorf("the other failure: %+v", s)
 	}
 }
+
+// Under Cilium a bridge takes a node's addresses only once the node's
+// agent knows it as a device: first its status says it carries them (the
+// release reconciler adds it to cilium-config's devices), then the agent
+// restarts on that configuration, then the NNCP moves the addresses.
+func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	ctx := context.Background()
+	config := &k4allv1alpha1.ClusterConfig{ObjectMeta: metav1.ObjectMeta{Name: "a-network-cilium"},
+		Spec: k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: ciliumCNI}}}}
+	lab.create(config)
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), config) })
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	lab.create(&b)
+
+	lab.reconcile()
+	if lab.nncp("net-w1") != nil {
+		t.Fatal("the addresses moved before Cilium names the bridge among its devices")
+	}
+	s := bridgeNode(lab.bridge("brlab"), "net-w1")
+	if s.Phase != k4allv1alpha1.NetworkPhasePending || !s.CarriesNodeAddress ||
+		!strings.Contains(s.Message, "kube-system/cilium-config does not name the bridge among its devices yet") {
+		t.Errorf("before cilium-config names it: %+v", s)
+	}
+
+	// The release reconciler applied Cilium with the bridge; the agent runs
+	// the configuration from before.
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system",
+		Annotations: map[string]string{"k4all.magesgate.com/config-changed-at": lab.now.Format(time.RFC3339)}},
+		Data: map[string]string{"devices": "brlab"}}
+	lab.create(cm)
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), cm) })
+	agent := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-net-w1", Namespace: "kube-system",
+		Labels: map[string]string{"k8s-app": "cilium"}},
+		Spec: corev1.PodSpec{NodeName: "net-w1", Containers: []corev1.Container{{Name: "cilium-agent", Image: "cilium"}}}}
+	lab.create(agent)
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), agent, client.GracePeriodSeconds(0)) })
+	startedAt := func(at time.Time) {
+		agent.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "cilium-agent",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
+		if err := lab.c.Status().Update(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startedAt(lab.now.Add(-time.Hour))
+	lab.reconcile()
+	if lab.nncp("net-w1") != nil {
+		t.Fatal("the addresses moved before the node's agent restarted")
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); !strings.Contains(s.Message, "the agent on this node started before") ||
+		!strings.Contains(s.Message, "rollout restart ds/cilium") {
+		t.Errorf("before the agent restarts: %+v", s)
+	}
+
+	startedAt(lab.now.Add(time.Minute))
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Fatal("the agent knows the bridge, and the addresses did not move")
+	}
+}

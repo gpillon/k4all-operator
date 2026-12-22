@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
 
@@ -89,6 +90,9 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups=nmstate.io,resources=nodenetworkconfigurationenactments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
 
 // NetworkReconciler turns the NetworkBridges and the ClusterNetworks into
 // one nmstate NodeNetworkConfigurationPolicy per node, applied one node at
@@ -146,6 +150,9 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// and whether it is ready are what the rollout reads.
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
 			predicate.Or(predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}, nodeReadyChanged))).
+		// A bridge that is to take a node's addresses waits for the node's
+		// Cilium agent to restart on a configuration that names it.
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all, hooks.CiliumAgentChange)).
 		Build(r)
 	if err != nil {
 		return err
@@ -231,6 +238,9 @@ type networkWorld struct {
 	nncps   map[string]*nodeNNCP
 	// orphans are the NNCPs of nodes that left the cluster.
 	orphans []*unstructured.Unstructured
+	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
+	// bridge takes a node's addresses once its agent knows it.
+	cilium *hooks.CiliumAgents
 }
 
 // Reconcile moves the node network one step on.
@@ -289,7 +299,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 			requeue = networkApplyingPoll
 		}
 	}
-	if decision.held != "" && (requeue == 0 || requeue > nmstatePoll) {
+	// A bridge that waits for Cilium: its agents' restarts are watched,
+	// cilium-config by the clock.
+	if (decision.held != "" || plan.waitsForCNI()) && (requeue == 0 || requeue > nmstatePoll) {
 		requeue = nmstatePoll
 	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
@@ -410,6 +422,10 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, held map[st
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied = nncp.made, nncp.applied
 		}
+		if w.cilium != nil {
+			node := n.Name
+			pn.addressWait = func(bridge string) string { return w.cilium.BridgeWaits(bridge, node) }
+		}
 		nodes = append(nodes, pn)
 	}
 	return planNetwork(bridges, networks, nodes), nodes, held
@@ -433,6 +449,11 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	}
 	w.bridges, w.networks, w.nodes = bridges.Items, networks.Items, nodes.Items
 	sort.Slice(w.nodes, func(a, b int) bool { return w.nodes[a].Name < w.nodes[b].Name })
+	cilium, err := r.readCilium(ctx)
+	if err != nil {
+		return nil, err
+	}
+	w.cilium = cilium
 
 	list := func(gvk schema.GroupVersionKind, opts ...client.ListOption) ([]unstructured.Unstructured, error) {
 		l := &unstructured.UnstructuredList{}
@@ -494,6 +515,32 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 		}
 	}
 	return w, nil
+}
+
+// readCilium is what the Cilium agents run with, when Cilium is the CNI of
+// the cluster's ClusterConfig (the first by name, as the ReleaseReconciler
+// takes it); nil otherwise.
+func (r *NetworkReconciler) readCilium(ctx context.Context) (*hooks.CiliumAgents, error) {
+	configs := &k4allv1alpha1.ClusterConfigList{}
+	if err := r.reader().List(ctx, configs); err != nil {
+		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
+	}
+	if len(configs.Items) == 0 {
+		return nil, nil
+	}
+	sort.Slice(configs.Items, func(a, b int) bool { return configs.Items[a].Name < configs.Items[b].Name })
+	if configs.Items[0].Spec.Networking.CNI.Type != ciliumCNI {
+		return nil, nil
+	}
+	releases := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.reader().List(ctx, releases); err != nil {
+		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
+	}
+	namespace := ""
+	if len(releases.Items) > 0 {
+		namespace = releases.Items[0].Spec.Components["cilium"].Namespace
+	}
+	return hooks.ReadCiliumAgents(ctx, r.reader(), namespace)
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
