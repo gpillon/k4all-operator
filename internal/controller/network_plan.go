@@ -400,16 +400,18 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 		// A bridge with no uplink.
 	case uplink.DefaultRoute && len(current) > 0:
 		// A bridge that has an uplink keeps it only when the default route
-		// goes through the bridge already (when nmstate reports no default
-		// route at all, the bridge carries the addresses and waits for its
-		// DHCP lease). Moving the uplink and the node's addresses at once is
-		// not planned.
+		// goes through the bridge already, or still through that uplink
+		// while nmstate has not reported the move (when nmstate reports no
+		// default route at all, the bridge carries the addresses and waits
+		// for its DHCP lease). Moving the uplink and the node's addresses at
+		// once is not planned.
 		route := s.defaultRouteInterface()
+		through := route == b.Name || (route == "" && s.iface(b.Name, nmstateOVSInterface) != nil)
 		switch {
 		case len(current) == 1 && r.made[ifaceKey(nmstateBond, current[0])]:
 			return failedBridge("the bridge's uplink is the bond %s k4all made: name the bond's interfaces in "+
 				"uplink.interfaces, or delete the bridge and make it again with uplink.defaultRoute", current[0])
-		case len(current) != 1 || s.iface(b.Name, nmstateOVSInterface) == nil || (route != b.Name && route != ""):
+		case len(current) != 1 || (!through && route != current[0]):
 			return failedBridge("the bridge has an uplink already (%s), and the default route does not go through it: "+
 				"delete the bridge and make it again with uplink.defaultRoute, or name its uplink's interfaces",
 				strings.Join(current, ", "))
