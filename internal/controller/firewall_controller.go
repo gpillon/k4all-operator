@@ -39,6 +39,10 @@ const (
 	// firewallReread is how often a node's firewall is read again when
 	// nothing changes: somebody may have changed it on the node.
 	firewallReread = 30 * time.Minute
+	// firewallRetry is how soon a node whose change did not start (its API
+	// server did not answer, its running firewall had unsaved changes) is
+	// read again, and the change tried again.
+	firewallRetry = 5 * time.Minute
 	// firewallPodTimeout is how long a node's pod may take, and its
 	// deadline in seconds.
 	firewallPodTimeout  = 2 * time.Minute
@@ -94,6 +98,17 @@ type nodeFirewall struct {
 	tried, failure string
 	// unread says why the node's firewall could not be read.
 	unread string
+	// soon: the last change did not start, and is tried again after
+	// firewallRetry rather than firewallReread.
+	soon bool
+}
+
+// reread is how long the node's report holds before it is read again.
+func (s *nodeFirewall) reread() time.Duration {
+	if s != nil && s.soon {
+		return firewallRetry
+	}
+	return firewallReread
 }
 
 func (r *FirewallReconciler) now() time.Time {
@@ -303,6 +318,7 @@ func (r *FirewallReconciler) finish(ctx context.Context, pod *corev1.Pod) (strin
 			state.report = report
 			if applying {
 				state.failure = applyFailure(report)
+				state.soon = report.Applied == firewallUnchecked || report.Applied == firewallUnsaved
 			}
 			if err := r.writeNodeStatus(ctx, node, report); err != nil {
 				return "", 0, err
@@ -327,17 +343,20 @@ func (r *FirewallReconciler) next(ctx context.Context, nodes []corev1.Node, want
 	going map[string]bool) (string, time.Duration, error) {
 	next := firewallReread
 	for _, node := range nodes {
+		state := r.known[node.Name]
 		if going[node.Name] || !nodeReady(&node) {
+			if state != nil && state.unread != "" {
+				state.at = time.Time{} // read it at once when it is back
+			}
 			next = min(next, nmstatePoll)
 			continue
 		}
-		state := r.known[node.Name]
-		if age := r.age(state); state == nil || age >= firewallReread {
+		if age := r.age(state); state == nil || age >= state.reread() {
 			if state != nil {
-				state.tried, state.failure = "", ""
+				state.tried, state.failure, state.soon = "", "", false
 			}
 			return "", firewallPoll, r.run(ctx, node.Name, nil)
-		} else if left := firewallReread - age; left < next {
+		} else if left := state.reread() - age; left < next {
 			next = left
 		}
 		if state.unread != "" || !state.report.Running {

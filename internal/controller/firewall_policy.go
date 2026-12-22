@@ -291,9 +291,9 @@ func firewallScript(node string, apply *firewallApply, apiServer string) (string
 // change. POSIX sh: it runs under the node's /bin/sh.
 //
 // The order of a change, and why:
-//  1. The node checks that it reaches the API server, before anything. If
-//     it does not, or cannot tell, nothing changes (unchecked): nothing
-//     could tell whether the change cut it off.
+//  1. The node checks that it reaches the API server, before anything (three
+//     tries). If it does not, or cannot tell, nothing changes (unchecked):
+//     nothing could tell whether the change cut it off.
 //  2. A policy is born in the permanent configuration only, and reaches
 //     the running firewall with a reload. So a node without the policy
 //     gets it empty (an empty policy with target CONTINUE changes
@@ -395,6 +395,16 @@ check() {
 	return 2
 }
 
+# The API server answers, within three tries.
+reaches() {
+	tries=0
+	until check; do
+		tries=$((tries + 1))
+		[ "$tries" -ge 3 ] && return 1
+		sleep 2
+	done
+}
+
 change() {
 	if ! has_policy "$(firewall-cmd --get-policies 2>/dev/null)" && [ "$WANTED" = 0 ]; then
 		# Nothing to open, and the running firewall has no policy: the
@@ -406,7 +416,7 @@ change() {
 		return
 	fi
 
-	if ! check; then
+	if ! reaches; then
 		applied="unchecked"
 		return
 	fi
@@ -429,13 +439,7 @@ change() {
 		return
 	fi
 	checked="api"
-	tries=0
-	until check; do
-		tries=$((tries + 1))
-		[ "$tries" -ge 3 ] && break
-		sleep 2
-	done
-	if [ "$tries" -ge 3 ]; then
+	if ! reaches; then
 		run_undo
 		drop_new
 		applied="check-failed"

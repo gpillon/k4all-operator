@@ -29,7 +29,11 @@ type firewallLab struct {
 	// runs no firewalld. refuse makes a node's next change fail its check.
 	firewalls map[string][]firewallEntry
 	refuse    map[string]bool
-	applies   []string
+	// answer makes a node's next changes end so, changing nothing;
+	// unreadable nodes answer with no report.
+	answer     map[string]string
+	unreadable map[string]bool
+	applies []string
 	// stuck are the nodes whose kubelet does not confirm the end of a pod:
 	// their pods, once deleted, stay terminating.
 	stuck map[string]bool
@@ -38,7 +42,8 @@ type firewallLab struct {
 func newFirewallLab(t *testing.T, withFirewalld []string, without ...string) *firewallLab {
 	t.Helper()
 	lab := &firewallLab{t: t, c: envtestClient(t), now: time.Now().Truncate(time.Second),
-		firewalls: map[string][]firewallEntry{}, refuse: map[string]bool{}, stuck: map[string]bool{}}
+		firewalls: map[string][]firewallEntry{}, refuse: map[string]bool{}, stuck: map[string]bool{},
+		answer: map[string]string{}, unreadable: map[string]bool{}}
 	ctx := context.Background()
 	lab.r = &FirewallReconciler{Client: lab.c, APIReader: lab.c, Now: func() time.Time { return lab.now },
 		Runner: &NodeRunner{Client: lab.c, Namespace: "default", Logs: lab.logs}}
@@ -81,6 +86,9 @@ func (l *firewallLab) logs(ctx context.Context, namespace, name string) (string,
 		return "", err
 	}
 	node := pod.Spec.NodeName
+	if l.unreadable[node] {
+		return runnerResultMarker + "{\n", nil
+	}
 	policy, running := l.firewalls[node]
 	if !running {
 		return runnerResultMarker + fmt.Sprintf(`{"node":%q,"running":false}`, node) + "\n", nil
@@ -89,9 +97,12 @@ func (l *firewallLab) logs(ctx context.Context, namespace, name string) (string,
 	if pod.Labels[firewallLabel] == firewallWrite && pod.Annotations["test/answered"] == "" {
 		l.applies = append(l.applies, node)
 		applied = firewallApplied
-		if l.refuse[node] {
+		switch {
+		case l.answer[node] != "":
+			applied = l.answer[node]
+		case l.refuse[node]:
 			applied = firewallCheckFailed
-		} else {
+		default:
 			// The script carries the change as firewall-cmd calls.
 			script := pod.Spec.Containers[0].Env[0].Value
 			body := script[strings.Index(script, "run_adds()"):strings.Index(script, "run_undo()")]
@@ -506,5 +517,53 @@ func TestFirewall_ANodeThatDoesNotAnswerHoldsNobody(t *testing.T) {
 	lab.settle()
 	if got := firewallTexts(lab.firewalls["fw-b"]); len(got) != 2 {
 		t.Errorf("fw-b back: %v", got)
+	}
+}
+
+// A change that did not start (the API server did not answer before it, or
+// the running firewall had unsaved changes) is tried again soon, not after
+// the half-hour read.
+func TestFirewall_AChangeThatDidNotStartIsTriedAgainSoon(t *testing.T) {
+	lab := newFirewallLab(t, []string{"fw-a"})
+	lab.answer["fw-a"] = firewallUnsaved
+	if err := lab.c.Create(context.Background(), fwRule("web", []k4allv1alpha1.FirewallPort{fwPort(8080, 0, "TCP")})); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(n.Message, "--runtime-to-permanent") {
+		t.Fatalf("an unsaved firewall: %+v", n)
+	}
+	tries := len(lab.applies)
+	lab.settle()
+	if len(lab.applies) != tries {
+		t.Errorf("tried again at once: %v", lab.applies)
+	}
+	delete(lab.answer, "fw-a")
+	lab.now = lab.now.Add(firewallRetry + time.Second)
+	lab.settle()
+	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 1 || lab.rule("web").Status.Phase != k4allv1alpha1.FirewallPhaseReady {
+		t.Errorf("after the retry: %v, %+v", got, lab.rule("web").Status)
+	}
+}
+
+// A node whose firewall could not be read while it went down is read at
+// once when it is back, not after the half-hour read.
+func TestFirewall_ANodeBackIsReadAtOnce(t *testing.T) {
+	lab := newFirewallLab(t, []string{"fw-a"})
+	lab.unreadable["fw-a"] = true
+	if err := lab.c.Create(context.Background(), fwRule("web", []k4allv1alpha1.FirewallPort{fwPort(8080, 0, "TCP")})); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed {
+		t.Fatalf("an unread node: %+v", n)
+	}
+	setNodeReady(t, lab.c, "fw-a", false, lab.now)
+	lab.settle()
+	delete(lab.unreadable, "fw-a")
+	setNodeReady(t, lab.c, "fw-a", true, lab.now)
+	lab.settle()
+	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 1 {
+		t.Errorf("the node back: %v, %+v", got, lab.rule("web").Status)
 	}
 }
