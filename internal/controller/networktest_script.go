@@ -202,9 +202,10 @@ if [ "$made" = 1 ]; then
 		[ -n "$taken" ] && fail "the address $IP is in use on this network already, by $taken"
 		;;
 	esac
-	# No prefix route: a probe in the node's own subnet must not take the
-	# node's route to it. The pings are bound to the interface, and find the
-	# address on its link; loose reverse-path filtering lets the answers in.
+	# No prefix route: a test address in the node's own subnet must not take
+	# the node's route to it. The pings are bound to the interface, and find
+	# the address on its link; loose reverse-path filtering lets the answers
+	# in.
 	out=$(ip addr add "$ADDR" dev "$IF" noprefixroute 2>&1) || fail "cannot give $IF the address $ADDR: $out"
 	case "$IP" in *:*) ;; *) echo 2 >"/proc/sys/net/ipv4/conf/$IF/rp_filter" 2>/dev/null ;; esac
 fi
@@ -224,7 +225,7 @@ while [ -n "$pending" ]; do
 done
 
 results=""
-probe() {
+ping_one() {
 	kind="$1" name="$2" ip="$3"
 	reach=false rtt="" mac="" macs=0 mtu=""
 	out=$(ping -c "$COUNT" -i 0.2 -W 1 -I "$IF" "$ip" 2>&1)
@@ -250,8 +251,8 @@ probe() {
 	fi
 	results="$results${results:+,}{\"to\":\"$name\",\"kind\":\"$kind\",\"address\":\"$ip\",\"reachable\":$reach,\"loss\":$loss,\"rtt\":\"$(clean "$rtt")\",\"mac\":\"$(clean "$mac")\",\"macs\":$macs,\"mtu\":\"$mtu\"}"
 }
-for peer in $PEERS; do probe node "${peer%%=*}" "${peer#*=}"; done
-for target in $TARGETS; do probe target "$target" "$target"; done
+for peer in $PEERS; do ping_one node "${peer%%=*}" "${peer#*=}"; done
+for target in $TARGETS; do ping_one target "$target" "$target"; done
 
 printf '%s {"node":"%s","interface":"%s","address":"%s","error":"","results":[%s]}\n' \
 	"$MARK" "$NODE" "$IF" "$ADDR" "$results"
@@ -285,10 +286,10 @@ type testNodeReport struct {
 }
 
 // parseTestReport reads a node's report into the test's results, with a
-// sentence for each probe that did not go well. mtu is the packet size
+// sentence for each ping that did not go well. mtu is the packet size
 // the test checked, 0 for none.
-// probeKindNode is the kind of a result between two nodes.
-const probeKindNode = "node"
+// resultKindNode is the kind of a result between two nodes.
+const resultKindNode = "node"
 
 func parseTestReport(raw string, mtu int32) (testNodeReport, []k4allv1alpha1.NetworkTestResult, error) {
 	var report testNodeReport
@@ -301,7 +302,7 @@ func parseTestReport(raw string, mtu int32) (testNodeReport, []k4allv1alpha1.Net
 		out := k4allv1alpha1.NetworkTestResult{From: report.Node, To: r.To, Kind: r.Kind, Address: r.Address,
 			Reachable: r.Reachable, LossPercent: &loss, MAC: r.MAC}
 		if out.Kind != "target" {
-			out.Kind = probeKindNode
+			out.Kind = resultKindNode
 		}
 		if r.RTT != "" {
 			out.RTT = r.RTT + " ms"
@@ -332,14 +333,14 @@ func parseTestReport(raw string, mtu int32) (testNodeReport, []k4allv1alpha1.Net
 	return report, results, nil
 }
 
-// testProblem tells whether a probe's result is one: no answer, lost
+// testProblem tells whether a ping's result is one: no answer, lost
 // pings, an address conflict or a packet size that does not pass.
 func testProblem(r k4allv1alpha1.NetworkTestResult) bool { return r.Message != "" }
 
 // summarizeNetworkTest is a finished test's phase and its message, for a
 // reader who does not look at the results: "3 of 3 nodes reach each other
 // on VLAN 7 of the bridge brlab; 192.168.7.1 does not answer". what names
-// the tested network; nodes are all the test's nodes, results every probe.
+// the tested network; nodes are all the test's nodes, results every ping.
 func summarizeNetworkTest(what string, nodes []k4allv1alpha1.NetworkTestNode, results []k4allv1alpha1.NetworkTestResult) (phase, message string) {
 	took := map[string]bool{}
 	var out []string
@@ -366,10 +367,10 @@ func summarizeNetworkTest(what string, nodes []k4allv1alpha1.NetworkTestNode, re
 			continue
 		}
 		switch {
-		case r.Kind == probeKindNode && !r.Reachable:
+		case r.Kind == resultKindNode && !r.Reachable:
 			bad[r.From], bad[r.To] = true, true
 			pairs = append(pairs, fmt.Sprintf("%s does not reach %s", r.From, r.To))
-		case r.Kind == probeKindNode:
+		case r.Kind == resultKindNode:
 			other = append(other, fmt.Sprintf("%s to %s: %s", r.From, r.To, r.Message))
 		case r.Reachable:
 			other = append(other, fmt.Sprintf("%s to %s: %s", r.From, r.To, r.Message))

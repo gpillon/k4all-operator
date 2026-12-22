@@ -434,8 +434,8 @@ type ClusterNetworkList struct {
 const (
 	NetworkTestPending   = "Pending"
 	NetworkTestRunning   = "Running"
-	NetworkTestSucceeded = "Succeeded" // every probe passed
-	NetworkTestFailed    = "Failed"    // the test ran, and a probe failed
+	NetworkTestSucceeded = "Succeeded" // every ping of the test passed
+	NetworkTestFailed    = "Failed"    // the test ran, and a ping failed
 	NetworkTestError     = "Error"     // the test could not run
 )
 
@@ -449,8 +449,9 @@ type NetworkTestSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Network string `json:"network,omitempty"`
-	// Test a VLAN that is not configured: each node gets a temporary
-	// interface for the time of the test, and nothing stays.
+	// A probe: test a VLAN that is not configured, before it is a
+	// network. Each node gets a temporary interface for the time of the
+	// test, and nothing stays.
 	// +optional
 	Probe *NetworkTestProbe `json:"probe,omitempty"`
 	// The nodes that take part. Absent: every node the network or the
@@ -472,7 +473,7 @@ type NetworkTestSpec struct {
 	MTU *int32 `json:"mtu,omitempty"`
 }
 
-// NetworkTestProbe is where the temporary interfaces of a test go.
+// NetworkTestProbe is where the temporary interfaces of a probe go.
 // +kubebuilder:validation:XValidation:rule="has(self.bridge) != has(self.interface)",message="bridge or interface, one of them"
 type NetworkTestProbe struct {
 	// On a NetworkBridge (a temporary internal port).
@@ -513,7 +514,7 @@ type NetworkTestStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Nodes []NetworkTestNode `json:"nodes,omitempty"`
-	// One entry per probe: a node to another node, or to a target.
+	// One entry per ping: from a node to another node, or to a target.
 	// +optional
 	// +listType=atomic
 	Results []NetworkTestResult `json:"results,omitempty"`
@@ -532,7 +533,9 @@ type NetworkTestNode struct {
 	Message string `json:"message,omitempty"`
 }
 
-// NetworkTestResult is one probe.
+// NetworkTestResult is one ping of a test, between a pair: from a node to
+// another node, or to a target. (A probe is the mode of spec.probe, which
+// tests a VLAN before it is a network.)
 type NetworkTestResult struct {
 	// The node that pinged.
 	From string `json:"from"`
