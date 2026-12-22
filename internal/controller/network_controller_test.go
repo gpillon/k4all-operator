@@ -362,9 +362,26 @@ func TestNetwork_RolloutOneNodeAtATime(t *testing.T) {
 func TestNetwork_ConfirmOrRevert(t *testing.T) {
 	lab := newNetworkLab(t, true, labNode("net-w1", false))
 	lab.reports("net-w1", plainNode())
-	ctx := context.Background()
+	unconfirmedBridgeIsDeleted(t, lab)
 
-	// A new bridge, never confirmed: deleted.
+	// A bridge made without a timeout is confirmed at once.
+	kept := testBridge("brkept", nics("ens19"))
+	lab.create(&kept)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	b := lab.bridge("brkept")
+	if b.Annotations[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation] == "" || b.Status.Confirmation != nil {
+		t.Fatalf("a change without a timeout: annotations %v, confirmation %+v", b.Annotations, b.Status.Confirmation)
+	}
+	mtu := int32(9000)
+	unconfirmedChangeGoesBack(t, lab, b, mtu)
+	confirmedChangeStays(t, lab, mtu)
+}
+
+// unconfirmedBridgeIsDeleted: a new bridge, never confirmed, is deleted.
+func unconfirmedBridgeIsDeleted(t *testing.T, lab *networkLab) {
+	t.Helper()
 	fresh := testBridge("brnew", nics("ens19"))
 	fresh.Annotations = map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "2m"}
 	lab.create(&fresh)
@@ -382,27 +399,19 @@ func TestNetwork_ConfirmOrRevert(t *testing.T) {
 	lab.now = lab.now.Add(3 * time.Minute)
 	lab.reconcile()
 	lab.reconcile()
-	err := lab.c.Get(ctx, types.NamespacedName{Name: "brnew"}, &k4allv1alpha1.NetworkBridge{})
+	err := lab.c.Get(context.Background(), types.NamespacedName{Name: "brnew"}, &k4allv1alpha1.NetworkBridge{})
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("the bridge nobody confirmed is still there: %v", err)
 	}
+}
 
-	// A bridge made without a timeout is confirmed at once.
-	kept := testBridge("brkept", nics("ens19"))
-	lab.create(&kept)
-	lab.reconcile()
-	lab.enacts("net-w1", "Available", "")
-	lab.reconcile()
-	b := lab.bridge("brkept")
-	if b.Annotations[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation] == "" || b.Status.Confirmation != nil {
-		t.Fatalf("a change without a timeout: annotations %v, confirmation %+v", b.Annotations, b.Status.Confirmation)
-	}
-
-	// Its change with a timeout, not confirmed: the spec goes back.
-	mtu := int32(9000)
+// unconfirmedChangeGoesBack: a change of b with a timeout, not confirmed:
+// the spec goes back, Reverting until the node has it again.
+func unconfirmedChangeGoesBack(t *testing.T, lab *networkLab, b *k4allv1alpha1.NetworkBridge, mtu int32) {
+	t.Helper()
 	b.Spec.MTU = &mtu
 	b.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "1m"
-	if err := lab.c.Update(ctx, b); err != nil {
+	if err := lab.c.Update(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
 	lab.reconcile()
@@ -433,12 +442,15 @@ func TestNetwork_ConfirmOrRevert(t *testing.T) {
 	if c := lab.bridge("brkept").Status.Confirmation; c == nil || c.State != confirmationReverted {
 		t.Errorf("the status forgot the revert: %+v", c)
 	}
+}
 
-	// The same change, confirmed in time: it stays.
-	b = lab.bridge("brkept")
+// confirmedChangeStays: the same change, confirmed in time, stays.
+func confirmedChangeStays(t *testing.T, lab *networkLab, mtu int32) {
+	t.Helper()
+	b := lab.bridge("brkept")
 	b.Spec.MTU = &mtu
 	b.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "1m"
-	if err := lab.c.Update(ctx, b); err != nil {
+	if err := lab.c.Update(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
 	lab.reconcile()
@@ -449,7 +461,7 @@ func TestNetwork_ConfirmOrRevert(t *testing.T) {
 		t.Fatalf("waiting for the confirmation: %+v", c)
 	}
 	b.Annotations[k4allv1alpha1.NetworkConfirmedGenerationAnnotation] = strconv.FormatInt(b.Generation, 10)
-	if err := lab.c.Update(ctx, b); err != nil {
+	if err := lab.c.Update(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
 	lab.now = lab.now.Add(5 * time.Minute)
@@ -625,11 +637,48 @@ func networkNode(n *k4allv1alpha1.ClusterNetwork, node string) k4allv1alpha1.Net
 // networks' interfaces on it removed, through its NNCP; the status says
 // so while they go, and Skipped once they are gone. The chosen node keeps
 // its NNCP untouched.
-//
-//nolint:gocyclo // one scenario, step by step
 func TestNetwork_NodeLeavesTheSelection(t *testing.T) {
-	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab := storageNetworkLab(t)
 	ctx := context.Background()
+
+	// The console keeps net-w1 only.
+	got := lab.bridge("brlab")
+	got.Spec.NodeSelector = hostnameIn("net-w1")
+	if err := lab.c.Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	w1Generation := lab.nncp("net-w1").GetGeneration()
+	lab.reconcile()
+	if absent := absentIn(lab.nncp("net-w2")); !slices.Contains(absent, "ovs-bridge/brlab") || !slices.Contains(absent, "ovs-interface/stor") {
+		t.Errorf("net-w2's NNCP removes %v, want the bridge and the network's interface", absent)
+	}
+	if lab.nncp("net-w1").GetGeneration() != w1Generation {
+		t.Error("net-w1, still chosen, got its NNCP written again")
+	}
+	nodeLosesTheBridge(t, lab)
+
+	// nmstate removed them: Skipped, and the NNCP has nothing left to say.
+	lab.enacts("net-w2", "Available", "")
+	lab.reports("net-w2", plainNode())
+	lab.reconcile()
+	got = lab.bridge("brlab")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || bridgeNode(got, "net-w2").Phase != k4allv1alpha1.NetworkPhaseSkipped ||
+		got.Status.Message != "ready on 1 of 1 nodes" {
+		t.Errorf("once net-w2 has no bridge: %+v", got.Status)
+	}
+	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseSkipped {
+		t.Errorf("the network on net-w2 once gone: %+v", s)
+	}
+	if lab.nncp("net-w2") != nil {
+		t.Error("net-w2's NNCP stays with nothing left to say")
+	}
+}
+
+// storageNetworkLab is a lab of two nodes with the bridge brlab and the
+// network stor on it, Ready.
+func storageNetworkLab(t *testing.T) *networkLab {
+	t.Helper()
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
 	lab.reports("net-w1", plainNode())
 	lab.reports("net-w2", plainNode())
 	b := testBridge("brlab", nics("ens19"))
@@ -647,22 +696,14 @@ func TestNetwork_NodeLeavesTheSelection(t *testing.T) {
 	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || bridgeNode(got, "net-w2").Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Fatalf("before: %+v", got.Status)
 	}
+	return lab
+}
 
-	// The console keeps net-w1 only.
+// nodeLosesTheBridge: while nmstate removes the bridge and the network from
+// net-w2, which left the bridge's nodeSelector.
+func nodeLosesTheBridge(t *testing.T, lab *networkLab) {
+	t.Helper()
 	got := lab.bridge("brlab")
-	got.Spec.NodeSelector = hostnameIn("net-w1")
-	if err := lab.c.Update(ctx, got); err != nil {
-		t.Fatal(err)
-	}
-	w1Generation := lab.nncp("net-w1").GetGeneration()
-	lab.reconcile()
-	if absent := absentIn(lab.nncp("net-w2")); !slices.Contains(absent, "ovs-bridge/brlab") || !slices.Contains(absent, "ovs-interface/stor") {
-		t.Errorf("net-w2's NNCP removes %v, want the bridge and the network's interface", absent)
-	}
-	if lab.nncp("net-w1").GetGeneration() != w1Generation {
-		t.Error("net-w1, still chosen, got its NNCP written again")
-	}
-	got = lab.bridge("brlab")
 	w2 := bridgeNode(got, "net-w2")
 	if got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || w2.Phase != k4allv1alpha1.NetworkPhaseApplying ||
 		!strings.Contains(w2.Message, "outside the nodeSelector: being removed") || bridgeNode(got, "net-w1").Phase != k4allv1alpha1.NetworkPhaseReady {
@@ -671,22 +712,6 @@ func TestNetwork_NodeLeavesTheSelection(t *testing.T) {
 	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
 		!strings.Contains(s.Message, "the bridge brlab is not on this node; its interface is being removed") {
 		t.Errorf("the network on net-w2 while it goes: %+v", s)
-	}
-
-	// nmstate removed them: Skipped, and the NNCP has nothing left to say.
-	lab.enacts("net-w2", "Available", "")
-	lab.reports("net-w2", plainNode())
-	lab.reconcile()
-	got = lab.bridge("brlab")
-	if got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || bridgeNode(got, "net-w2").Phase != k4allv1alpha1.NetworkPhaseSkipped ||
-		got.Status.Message != "ready on 1 of 1 nodes" {
-		t.Errorf("once net-w2 has no bridge: %+v", got.Status)
-	}
-	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseSkipped {
-		t.Errorf("the network on net-w2 once gone: %+v", s)
-	}
-	if lab.nncp("net-w2") != nil {
-		t.Error("net-w2's NNCP stays with nothing left to say")
 	}
 }
 
@@ -818,80 +843,15 @@ func bridgeOnly() *networkState {
 // that is none) changes nothing on the nodes that have them: their NNCPs
 // are not written again, and the status says why and that the nodes keep
 // what they have. Fixed, everything is Ready again, still without a write.
-//
-//nolint:gocyclo // one scenario, step by step
 func TestNetwork_UnplannableChangeChangesNothing(t *testing.T) {
-	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
-	lab.reports("net-w1", plainNode())
-	lab.reports("net-w2", plainNode())
-	b := testBridge("brlab", nics("ens19"))
-	lab.create(&b)
-	n := testNetwork("stor", "brlab", 7, staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12/24"))
-	lab.create(&n)
-	lab.reconcile()
-	lab.enacts("net-w1", "Available", "")
-	lab.reports("net-w1", bridgedNode("192.168.77.11"))
-	lab.reconcile()
-	lab.enacts("net-w2", "Available", "")
-	lab.reports("net-w2", bridgedNode("192.168.77.12"))
-	lab.reconcile()
-	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
-		t.Fatalf("before: %+v", got.Status)
-	}
+	lab := storageNetworkLab(t)
 	before := lab.generations("net-w1", "net-w2")
-
-	// A typo in the uplink.
-	got := lab.bridge("brlab")
-	got.Spec.Uplink = nics("ens91")
-	lab.update(got)
-	lab.reconcile()
-	lab.untouched("an uplink NIC no node has", before)
-	got = lab.bridge("brlab")
-	for _, node := range []string{"net-w1", "net-w2"} {
-		if s := bridgeNode(got, node); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
-			s.Message != "the node has no interface named ens91; "+keptNote || !slices.Equal(s.Uplink, []string{"ens19"}) {
-			t.Errorf("the bridge on %s: %+v", node, s)
-		}
-		if s := networkNode(lab.network("stor"), node); s.Phase != k4allv1alpha1.NetworkPhasePending ||
-			!strings.Contains(s.Message, "waits for the bridge brlab on this node: the node has no interface named ens91; "+keptNote) {
-			t.Errorf("the network on %s: %+v", node, s)
-		}
-	}
-	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed {
-		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
-	}
-
-	// A nodeSelector that is not valid.
-	got.Spec.Uplink = nics("ens19")
-	got.Spec.NodeSelector = hostnameIn()
-	lab.update(got)
-	lab.reconcile()
-	lab.untouched("a nodeSelector that is not valid", before)
-	got = lab.bridge("brlab")
-	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || !strings.HasPrefix(got.Status.Message, "the nodeSelector is not valid: ") ||
-		!strings.HasSuffix(got.Status.Message, "; the nodes keep their current configuration") {
-		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
-	}
-
-	// The selector fixed, an address that is none for one node.
-	got.Spec.NodeSelector = nil
-	lab.update(got)
-	net := lab.network("stor")
-	net.Spec.NodeAccess = staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12")
-	lab.update(net)
-	lab.reconcile()
-	lab.untouched("an address that is none", before)
-	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
-		!strings.Contains(s.Message, "is not an address with its prefix length") || !strings.HasSuffix(s.Message, "; "+keptNote) ||
-		s.Address != "192.168.77.12/24" {
-		t.Errorf("the network on net-w2: %+v", s)
-	}
-	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
-		t.Errorf("the bridge, fixed: %s, %q", got.Status.Phase, got.Status.Message)
-	}
+	unplannableUplink(t, lab, before)
+	unplannableSelector(t, lab, before)
+	unplannableAddress(t, lab, before)
 
 	// A subnet that is none: the whole network fails.
-	net = lab.network("stor")
+	net := lab.network("stor")
 	net.Spec.NodeAccess = staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12/24")
 	net.Spec.CIDR = "192.168.77.0"
 	lab.update(net)
@@ -911,6 +871,69 @@ func TestNetwork_UnplannableChangeChangesNothing(t *testing.T) {
 	if got, net := lab.bridge("brlab"), lab.network("stor"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady ||
 		net.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Errorf("fixed: bridge %s %q, network %s %q", got.Status.Phase, got.Status.Message, net.Status.Phase, net.Status.Message)
+	}
+}
+
+// unplannableUplink: a typo in the uplink.
+func unplannableUplink(t *testing.T, lab *networkLab, before map[string]int64) {
+	t.Helper()
+	got := lab.bridge("brlab")
+	got.Spec.Uplink = nics("ens91")
+	lab.update(got)
+	lab.reconcile()
+	lab.untouched("an uplink NIC no node has", before)
+	got = lab.bridge("brlab")
+	for _, node := range []string{"net-w1", "net-w2"} {
+		if s := bridgeNode(got, node); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+			s.Message != "the node has no interface named ens91; "+keptNote || !slices.Equal(s.Uplink, []string{"ens19"}) {
+			t.Errorf("the bridge on %s: %+v", node, s)
+		}
+		if s := networkNode(lab.network("stor"), node); s.Phase != k4allv1alpha1.NetworkPhasePending ||
+			!strings.Contains(s.Message, "waits for the bridge brlab on this node: the node has no interface named ens91; "+keptNote) {
+			t.Errorf("the network on %s: %+v", node, s)
+		}
+	}
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+}
+
+// unplannableSelector: a nodeSelector that is not valid, after the uplink
+// is fixed.
+func unplannableSelector(t *testing.T, lab *networkLab, before map[string]int64) {
+	t.Helper()
+	got := lab.bridge("brlab")
+	got.Spec.Uplink = nics("ens19")
+	got.Spec.NodeSelector = hostnameIn()
+	lab.update(got)
+	lab.reconcile()
+	lab.untouched("a nodeSelector that is not valid", before)
+	got = lab.bridge("brlab")
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || !strings.HasPrefix(got.Status.Message, "the nodeSelector is not valid: ") ||
+		!strings.HasSuffix(got.Status.Message, "; the nodes keep their current configuration") {
+		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+}
+
+// unplannableAddress: the selector fixed, an address that is none for one
+// node.
+func unplannableAddress(t *testing.T, lab *networkLab, before map[string]int64) {
+	t.Helper()
+	got := lab.bridge("brlab")
+	got.Spec.NodeSelector = nil
+	lab.update(got)
+	net := lab.network("stor")
+	net.Spec.NodeAccess = staticAccess("net-w1", "192.168.77.11/24", "net-w2", "192.168.77.12")
+	lab.update(net)
+	lab.reconcile()
+	lab.untouched("an address that is none", before)
+	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(s.Message, "is not an address with its prefix length") || !strings.HasSuffix(s.Message, "; "+keptNote) ||
+		s.Address != "192.168.77.12/24" {
+		t.Errorf("the network on net-w2: %+v", s)
+	}
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("the bridge, fixed: %s, %q", got.Status.Phase, got.Status.Message)
 	}
 }
 

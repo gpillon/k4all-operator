@@ -625,34 +625,45 @@ func planOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.Clus
 	return planNetwork(bridges, networks, []planNode{node}).nodes[node.name]
 }
 
-// A spec the operator cannot plan changes nothing on a node that has the
-// bridge: not the bridge, not the networks' interfaces on it. The status
-// says why, and that the node keeps what it has. Only a deletion, or a
-// valid nodeSelector that leaves the node out, removes them.
-//
-//nolint:gocyclo // one table, and the removals that still happen
-func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
+// bondedBridgeNode is a node that has the bridge brlab k4all made on a
+// bond, with the network stor7 on it, as nmstate applied them; healthy is
+// the node's plan for the same spec.
+func bondedBridgeNode(t *testing.T) (node planNode, healthy *nodePlan, good k4allv1alpha1.NetworkBridge, stor k4allv1alpha1.ClusterNetwork) {
+	t.Helper()
 	bond := map[string]interface{}{"name": labBond, "type": "bond", "state": "up",
 		"link-aggregation": map[string]interface{}{"port": []interface{}{"ens19", "ens20"}}}
 	has := plainNode(bond, ovsBridgeIface("brlab", "up", labBond, "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
-	good := testBridge("brlab", nics("ens19", "ens20"))
-	stor := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
-	node := appliedNode(t, []k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, has)
-	healthy := planOf([]k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, node)
+	good = testBridge("brlab", nics("ens19", "ens20"))
+	stor = testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
+	node = appliedNode(t, []k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, has)
+	healthy = planOf([]k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor}, node)
 	if healthy.desired == nil || len(healthy.removing) != 0 || healthy.bridges["brlab"].phase != "" || !healthy.networks["stor7"].port {
 		t.Fatalf("the healthy plan: %+v", healthy)
 	}
+	return node, healthy, good, stor
+}
 
-	bridgeWith := func(edit func(b *k4allv1alpha1.NetworkBridge)) []k4allv1alpha1.NetworkBridge {
-		b := testBridge("brlab", nics("ens19", "ens20"))
-		edit(&b)
-		return []k4allv1alpha1.NetworkBridge{b}
-	}
-	networkWith := func(edit func(n *k4allv1alpha1.ClusterNetwork)) []k4allv1alpha1.ClusterNetwork {
-		n := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
-		edit(&n)
-		return []k4allv1alpha1.ClusterNetwork{n}
-	}
+// bridgeWith is the bridge of bondedBridgeNode, edited.
+func bridgeWith(edit func(b *k4allv1alpha1.NetworkBridge)) []k4allv1alpha1.NetworkBridge {
+	b := testBridge("brlab", nics("ens19", "ens20"))
+	edit(&b)
+	return []k4allv1alpha1.NetworkBridge{b}
+}
+
+// networkWith is the network of bondedBridgeNode, edited.
+func networkWith(edit func(n *k4allv1alpha1.ClusterNetwork)) []k4allv1alpha1.ClusterNetwork {
+	n := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
+	edit(&n)
+	return []k4allv1alpha1.ClusterNetwork{n}
+}
+
+// A spec the operator cannot plan changes nothing on a node that has the
+// bridge: not the bridge, not the networks' interfaces on it. The status
+// says why, and that the node keeps what it has. Only a deletion, or a
+// valid nodeSelector that leaves the node out, removes them
+// (TestPlan_RemovalsStillHappen).
+func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
+	node, healthy, _, stor := bondedBridgeNode(t)
 	mtu := int32(9000)
 	bridgeCases := []struct {
 		name    string
@@ -699,7 +710,11 @@ func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
 			}
 		})
 	}
+}
 
+// A network the operator cannot plan changes nothing on the node either.
+func TestPlan_UnplannableNetworkChangesNothing(t *testing.T) {
+	node, healthy, good, _ := bondedBridgeNode(t)
 	networkCases := []struct {
 		name     string
 		networks []k4allv1alpha1.ClusterNetwork
@@ -725,7 +740,12 @@ func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
 			}
 		})
 	}
+}
 
+// What a deletion, or a valid nodeSelector that leaves the node out,
+// removes still goes.
+func TestPlan_RemovalsStillHappen(t *testing.T) {
+	node, _, good, stor := bondedBridgeNode(t)
 	t.Run("a deleted network's interface goes, the failed bridge stays", func(t *testing.T) {
 		p := planOf(bridgeWith(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens99") }), nil, node)
 		if !reflect.DeepEqual(p.removing, []string{"ovs-interface/stor7"}) {

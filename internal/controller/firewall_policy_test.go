@@ -249,8 +249,6 @@ func called(calls []string, want string) int {
 }
 
 // The script against a firewall-cmd stand-in: the sequence of a change.
-//
-//nolint:gocyclo // one scenario, step by step
 func TestFirewallScript_OnAFirewall(t *testing.T) {
 	node := newFwNode(t)
 	web := firewallEntry{ports: "80", protocol: "tcp"}
@@ -265,10 +263,25 @@ func TestFirewallScript_OnAFirewall(t *testing.T) {
 	if called(calls, "--add-")+called(calls, "--reload")+called(calls, "--new-policy") != 0 {
 		t.Errorf("a read changed the firewall: %v", calls)
 	}
+	report = firewallScriptFirstChange(t, node, web, ceph)
+	firewallScriptLaterChanges(t, node, report, web, ceph)
+	firewallScriptLastRuleGoes(t, web, ceph)
 
-	// The first change: the policy is made, empty, and reaches the running
-	// firewall with the one reload; then the openings, running first.
-	report, calls = node.run(&firewallApply{wanted: []firewallEntry{web, ceph}})
+	// firewalld stopped: nothing is enforced, nothing is touched.
+	if err := os.WriteFile(filepath.Join(node.state, "stopped"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, calls = node.run(&firewallApply{wanted: []firewallEntry{web}})
+	if report.Running || called(calls, "--add-") != 0 {
+		t.Errorf("without firewalld: %+v, %v", report, calls)
+	}
+}
+
+// firewallScriptFirstChange: the policy is made, empty, and reaches the
+// running firewall with the one reload; then the openings, running first.
+func firewallScriptFirstChange(t *testing.T, node *fwNode, web, ceph firewallEntry) firewallReport {
+	t.Helper()
+	report, calls := node.run(&firewallApply{wanted: []firewallEntry{web, ceph}})
 	if report.Applied != "ok" || report.Checked != "api" || !report.Policy || !report.Permanent {
 		t.Fatalf("first change: %+v\n%v", report, calls)
 	}
@@ -298,11 +311,18 @@ func TestFirewallScript_OnAFirewall(t *testing.T) {
 	if reload >= firstAdd || firstAdd >= firstPermanentAdd {
 		t.Errorf("order: reload %d, running %d, permanent %d\n%v", reload, firstAdd, firstPermanentAdd, calls)
 	}
+	return report
+}
 
+// firewallScriptLaterChanges: a change after the first one, one that cuts
+// the node off the API server, one firewalld refuses, and one that would
+// close the API server's port.
+func firewallScriptLaterChanges(t *testing.T, node *fwNode, report firewallReport, web, ceph firewallEntry) {
+	t.Helper()
 	// A later change: no reload, only what differs.
 	dns := firewallEntry{ports: "53", protocol: "udp"}
-	report, calls = node.run(&firewallApply{wanted: []firewallEntry{ceph, dns}, runtime: report.runtime(), permanent: report.permanent()})
-	want = []string{"53/udp", "6789-6790/tcp from 192.168.7.0/24"}
+	report, calls := node.run(&firewallApply{wanted: []firewallEntry{ceph, dns}, runtime: report.runtime(), permanent: report.permanent()})
+	want := []string{"53/udp", "6789-6790/tcp from 192.168.7.0/24"}
 	if report.Applied != "ok" || !reflect.DeepEqual(firewallTexts(report.runtime()), want) || !reflect.DeepEqual(firewallTexts(report.permanent()), want) {
 		t.Errorf("second change: %+v", report)
 	}
@@ -340,13 +360,16 @@ func TestFirewallScript_OnAFirewall(t *testing.T) {
 	if report.Applied != firewallCheckFailed || report.status().AppliedHash != firewallHash(withAPI.runtime()) {
 		t.Fatalf("removing the API server's port: %+v", report)
 	}
+}
 
-	// The last rule goes: the openings go, and the permanent policy. A
-	// rule that comes later finds the running policy and makes the
-	// permanent one again, without a reload.
+// firewallScriptLastRuleGoes: the openings go, and the permanent policy. A
+// rule that comes later finds the running policy and makes the permanent
+// one again, without a reload.
+func firewallScriptLastRuleGoes(t *testing.T, web, ceph firewallEntry) {
+	t.Helper()
 	other := newFwNode(t)
-	report, _ = other.run(&firewallApply{wanted: []firewallEntry{web, ceph}})
-	report, calls = other.run(&firewallApply{runtime: report.runtime(), permanent: report.permanent()})
+	report, _ := other.run(&firewallApply{wanted: []firewallEntry{web, ceph}})
+	report, calls := other.run(&firewallApply{runtime: report.runtime(), permanent: report.permanent()})
 	if report.Applied != "ok" || len(report.runtime()) != 0 || report.Permanent || called(calls, "--permanent --delete-policy k4all") != 1 ||
 		called(calls, "--reload") != 0 {
 		t.Errorf("the last rule gone: %+v\n%v", report, calls)
@@ -356,15 +379,6 @@ func TestFirewallScript_OnAFirewall(t *testing.T) {
 		!reflect.DeepEqual(firewallTexts(report.permanent()), []string{"6789-6790/tcp from 192.168.7.0/24"}) ||
 		!reflect.DeepEqual(firewallTexts(report.runtime()), firewallTexts(report.permanent())) {
 		t.Errorf("a rule after the last one went: %+v\n%v", report, calls)
-	}
-
-	// firewalld stopped: nothing is enforced, nothing is touched.
-	if err := os.WriteFile(filepath.Join(node.state, "stopped"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	report, calls = node.run(&firewallApply{wanted: []firewallEntry{web}})
-	if report.Running || called(calls, "--add-") != 0 {
-		t.Errorf("without firewalld: %+v, %v", report, calls)
 	}
 }
 

@@ -117,8 +117,6 @@ func bridgeProbe(name string, targets ...string) *k4allv1alpha1.NetworkTest {
 // A test from its creation to its result: a privileged pod per node on
 // the host's network, the results from the pods' logs into the status, a
 // summary in words, and the pods deleted.
-//
-//nolint:gocyclo // one scenario, step by step
 func TestNetworkTest_RunsAndReports(t *testing.T) {
 	lab := newTestLab(t, "nt-a", "nt-b")
 	ctx := context.Background()
@@ -132,23 +130,7 @@ func TestNetworkTest_RunsAndReports(t *testing.T) {
 	if test.Status.Phase != k4allv1alpha1.NetworkTestRunning || len(test.Status.Nodes) < 2 || test.Status.StartTime == nil {
 		t.Fatalf("status after the start: %+v", test.Status)
 	}
-	pods := lab.pods("probe7")
-	if len(pods) < 2 {
-		t.Fatalf("%d pods", len(pods))
-	}
-	var pod corev1.Pod
-	for _, p := range pods {
-		if p.Spec.NodeName == labNodeA {
-			pod = p
-		}
-	}
-	c := pod.Spec.Containers[0]
-	if !pod.Spec.HostNetwork || !pod.Spec.HostPID || c.SecurityContext.Privileged == nil || !*c.SecurityContext.Privileged ||
-		pod.Spec.RestartPolicy != corev1.RestartPolicyNever || pod.Spec.Tolerations[0].Operator != corev1.TolerationOpExists ||
-		c.Image != DefaultNodeRunnerImage || !strings.Contains(c.Command[2], "nsenter -t 1 -m -u -n -i") ||
-		!strings.Contains(c.Env[0].Value, "BRIDGE='brlab'") || len(pod.OwnerReferences) != 1 {
-		t.Errorf("the test pod: %+v", pod.Spec)
-	}
+	checkTestPod(t, lab.pods("probe7"))
 
 	// One node has reported: the test waits for the other.
 	lab.runs("probe7")
@@ -171,7 +153,36 @@ func TestNetworkTest_RunsAndReports(t *testing.T) {
 		}
 	}
 	lab.reconcile("probe7")
-	test = lab.get("probe7")
+	checkProbe7Result(t, lab)
+}
+
+// checkTestPod checks the pod of a test on the node nt-a: what the runner
+// gives every pod, and the test's script.
+func checkTestPod(t *testing.T, pods []corev1.Pod) {
+	t.Helper()
+	if len(pods) < 2 {
+		t.Fatalf("%d pods", len(pods))
+	}
+	var pod corev1.Pod
+	for _, p := range pods {
+		if p.Spec.NodeName == labNodeA {
+			pod = p
+		}
+	}
+	c := pod.Spec.Containers[0]
+	if !pod.Spec.HostNetwork || !pod.Spec.HostPID || c.SecurityContext.Privileged == nil || !*c.SecurityContext.Privileged ||
+		pod.Spec.RestartPolicy != corev1.RestartPolicyNever || pod.Spec.Tolerations[0].Operator != corev1.TolerationOpExists ||
+		c.Image != DefaultNodeRunnerImage || !strings.Contains(c.Command[2], "nsenter -t 1 -m -u -n -i") ||
+		!strings.Contains(c.Env[0].Value, "BRIDGE='brlab'") || len(pod.OwnerReferences) != 1 {
+		t.Errorf("the test pod: %+v", pod.Spec)
+	}
+}
+
+// checkProbe7Result checks the test probe7 once every node reported: the
+// target did not answer.
+func checkProbe7Result(t *testing.T, lab *testLab) {
+	t.Helper()
+	test := lab.get("probe7")
 	if test.Status.Phase != k4allv1alpha1.NetworkTestFailed || test.Status.CompletionTime == nil ||
 		!strings.Contains(test.Status.Message, "nodes reach each other on VLAN 7 of the bridge brlab") ||
 		!strings.Contains(test.Status.Message, "192.168.7.1 does not answer") {

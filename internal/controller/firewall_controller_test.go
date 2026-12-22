@@ -226,13 +226,36 @@ func (l *firewallLab) nodeFirewall(node string) *k4allv1alpha1.NodeFirewallStatu
 // Rules from their creation to the nodes' firewall: a node's policy is
 // all its rules, a node without firewalld is not enforced, a node outside
 // the selector is skipped, and the last rule's end empties the policy.
-//
-//nolint:gocyclo // one scenario, step by step
 func TestFirewall_RulesReachTheNodes(t *testing.T) {
 	lab := newFirewallLab(t, []string{"fw-a", "fw-b"}, "fw-open")
 	ctx := context.Background()
+	firewallFirstRead(t, lab)
+	firewallRulesForTwoNodes(t, lab)
+	firewallRulesApplied(t, lab)
 
-	// With no rule the nodes are read, and nothing changes.
+	// A settled cluster is left alone.
+	applies := len(lab.applies)
+	lab.settle()
+	if len(lab.applies) != applies {
+		t.Errorf("changes on a settled cluster: %v", lab.applies[applies:])
+	}
+	firewallUnresolvableRules(t, lab)
+
+	// The rules go: the nodes' policies empty.
+	for _, name := range []string{"ceph", "web", "bad", "badsel"} {
+		if err := lab.c.Delete(ctx, lab.rule(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lab.settle()
+	if len(lab.firewalls["fw-a"])+len(lab.firewalls["fw-b"]) != 0 || lab.nodeFirewall("fw-a").AppliedHash != "" || lab.nodeFirewall("fw-a").K4allPorts != nil {
+		t.Errorf("policies after the rules: %v, %v; status %+v", lab.firewalls["fw-a"], lab.firewalls["fw-b"], lab.nodeFirewall("fw-a"))
+	}
+}
+
+// firewallFirstRead: with no rule the nodes are read, and nothing changes.
+func firewallFirstRead(t *testing.T, lab *firewallLab) {
+	t.Helper()
 	lab.settle()
 	if fw := lab.nodeFirewall("fw-a"); fw == nil || !fw.Running || fw.DefaultZone != labZone || fw.AppliedHash != "" || fw.ObservedAt == nil ||
 		len(fw.Zones) != 1 || fw.Zones[0].Ports[0] != "6443/tcp" {
@@ -244,7 +267,13 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 	if len(lab.applies) != 0 {
 		t.Fatalf("changes without a rule: %v", lab.applies)
 	}
+}
 
+// firewallRulesForTwoNodes makes a rule for every node, on a network, and
+// one for the node fw-a, as the console writes it.
+func firewallRulesForTwoNodes(t *testing.T, lab *firewallLab) {
+	t.Helper()
+	ctx := context.Background()
 	network := testNetwork("fwstor", "brlab", 7, nil)
 	network.Spec.CIDR = "192.168.7.0/24"
 	if err := lab.c.Create(ctx, &network); err != nil {
@@ -271,7 +300,12 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	lab.settle()
+}
 
+// firewallRulesApplied checks the nodes' policies and the rules' statuses
+// once the rules of firewallRulesForTwoNodes are applied.
+func firewallRulesApplied(t *testing.T, lab *firewallLab) {
+	t.Helper()
 	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 2 || got[0] != "6789-6790/tcp from 192.168.7.0/24" || got[1] != "8080/tcp" {
 		t.Errorf("fw-a's policy: %v", got)
 	}
@@ -297,14 +331,14 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 	if fw.AppliedHash != firewallHash(lab.firewalls["fw-a"]) || len(fw.K4allPorts) != 2 || fw.K4allPorts[1] != "8080/tcp" {
 		t.Errorf("fw-a's status: %+v", fw)
 	}
-	// A settled cluster is left alone.
-	applies := len(lab.applies)
-	lab.settle()
-	if len(lab.applies) != applies {
-		t.Errorf("changes on a settled cluster: %v", lab.applies[applies:])
-	}
+}
 
-	// A rule that cannot be resolved opens nothing, and says why.
+// firewallUnresolvableRules: a rule that cannot be resolved opens nothing,
+// and says why.
+func firewallUnresolvableRules(t *testing.T, lab *firewallLab) {
+	t.Helper()
+	ctx := context.Background()
+	applies := len(lab.applies)
 	bad := fwRule("bad", []k4allv1alpha1.FirewallPort{fwPort(9000, 0, "TCP")})
 	bad.Spec.Network = "nope"
 	if err := lab.c.Create(ctx, bad); err != nil {
@@ -327,7 +361,7 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	lab.settle()
-	got = lab.rule("badsel")
+	got := lab.rule("badsel")
 	ready := meta.FindStatusCondition(got.Status.Conditions, "Ready")
 	if got.Status.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(got.Status.Message, "the nodeSelector is not valid") ||
 		ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != k4allv1alpha1.FirewallPhaseFailed {
@@ -335,17 +369,6 @@ func TestFirewall_RulesReachTheNodes(t *testing.T) {
 	}
 	if len(lab.applies) != applies {
 		t.Errorf("a rule with an invalid nodeSelector changed a node: %v", lab.applies[applies:])
-	}
-
-	// The rules go: the nodes' policies empty.
-	for _, name := range []string{"ceph", "web", "bad", "badsel"} {
-		if err := lab.c.Delete(ctx, lab.rule(name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	lab.settle()
-	if len(lab.firewalls["fw-a"])+len(lab.firewalls["fw-b"]) != 0 || lab.nodeFirewall("fw-a").AppliedHash != "" || lab.nodeFirewall("fw-a").K4allPorts != nil {
-		t.Errorf("policies after the rules: %v, %v; status %+v", lab.firewalls["fw-a"], lab.firewalls["fw-b"], lab.nodeFirewall("fw-a"))
 	}
 }
 

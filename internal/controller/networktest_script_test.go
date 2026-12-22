@@ -184,22 +184,13 @@ func TestSummarizeNetworkTest(t *testing.T) {
 	}
 }
 
-//nolint:gocyclo // one scenario, step by step
 func TestPlanNetworkTest(t *testing.T) {
 	vlan := int32(7)
-	probe := func(p k4allv1alpha1.NetworkTestProbe, nodes ...string) *k4allv1alpha1.NetworkTest {
-		return &k4allv1alpha1.NetworkTest{ObjectMeta: metav1.ObjectMeta{Name: "t", UID: "uid-1"},
-			Spec: k4allv1alpha1.NetworkTestSpec{Probe: &p, Nodes: nodes}}
-	}
-	withBridge := &k4allv1alpha1.NodeNetworkStatus{Interfaces: []k4allv1alpha1.NodeInterface{{Name: "brlab", Type: "ovs-bridge"},
-		{Name: "stor7", Type: "ovs-interface", Addresses: []string{"192.168.7.50/24"}}}}
-	bare := &k4allv1alpha1.NodeNetworkStatus{}
-	nodes := []string{"n2", "n1", "n3"}
-	inventories := map[string]*k4allv1alpha1.NodeNetworkStatus{"n1": withBridge, "n2": withBridge, "n3": bare}
+	nodes, inventories := testPlanNodes()
 
 	// A VLAN on a bridge: temporary ports with link-local addresses, on
 	// the nodes that have the bridge.
-	plan, err := planNetworkTest(probe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab", VLAN: &vlan}), nil, nodes, inventories)
+	plan, err := planNetworkTest(testProbe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab", VLAN: &vlan}), nil, nodes, inventories)
 	if err != nil || len(plan.parts) != 2 || plan.what != "VLAN 7 of the bridge brlab" {
 		t.Fatalf("plan %+v, %v", plan, err)
 	}
@@ -213,20 +204,40 @@ func TestPlanNetworkTest(t *testing.T) {
 	}
 
 	// A VLAN on a NIC, with the addresses of the probe.
-	plan, err = planNetworkTest(probe(k4allv1alpha1.NetworkTestProbe{Interface: "ens19", VLAN: &vlan,
+	plan, err = planNetworkTest(testProbe(k4allv1alpha1.NetworkTestProbe{Interface: "ens19", VLAN: &vlan,
 		Addresses: []k4allv1alpha1.NetworkNodeAddress{{Node: "n1", Address: "192.168.7.201/24"}, {Node: "n2", Address: "192.168.7.202/24"}}}),
 		nil, nodes, inventories)
 	if err != nil || len(plan.parts) != 2 || plan.parts[0].mode != testModeVLAN || plan.parts[0].parent != "ens19" ||
 		plan.parts[1].address.String() != "192.168.7.202/24" || plan.what != "VLAN 7 on ens19" {
 		t.Errorf("plan %+v, %v", plan, err)
 	}
+}
 
+// testProbe is a test of a probe on nodes (every node when none).
+func testProbe(p k4allv1alpha1.NetworkTestProbe, nodes ...string) *k4allv1alpha1.NetworkTest {
+	return &k4allv1alpha1.NetworkTest{ObjectMeta: metav1.ObjectMeta{Name: "t", UID: "uid-1"},
+		Spec: k4allv1alpha1.NetworkTestSpec{Probe: &p, Nodes: nodes}}
+}
+
+// testPlanNodes are three nodes: n1 and n2 have the bridge brlab and the
+// network stor7, n3 has neither.
+func testPlanNodes() ([]string, map[string]*k4allv1alpha1.NodeNetworkStatus) {
+	withBridge := &k4allv1alpha1.NodeNetworkStatus{Interfaces: []k4allv1alpha1.NodeInterface{{Name: "brlab", Type: "ovs-bridge"},
+		{Name: "stor7", Type: "ovs-interface", Addresses: []string{"192.168.7.50/24"}}}}
+	bare := &k4allv1alpha1.NodeNetworkStatus{}
+	return []string{"n2", "n1", "n3"}, map[string]*k4allv1alpha1.NodeNetworkStatus{"n1": withBridge, "n2": withBridge, "n3": bare}
+}
+
+// A test of a network: on the nodes' own interfaces when the network gives
+// them addresses, else on temporary ports of its bridge.
+func TestPlanNetworkTest_OfANetwork(t *testing.T) {
+	nodes, inventories := testPlanNodes()
 	// A network with node addresses: the nodes' own interfaces, with the
 	// address the node reports.
 	network := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.7.11/24", "n2", "192.168.7.12/24"))
 	onNetwork := &k4allv1alpha1.NetworkTest{ObjectMeta: metav1.ObjectMeta{Name: "t", UID: "uid-1"},
 		Spec: k4allv1alpha1.NetworkTestSpec{Network: "stor7"}}
-	plan, err = planNetworkTest(onNetwork, &network, nodes, inventories)
+	plan, err := planNetworkTest(onNetwork, &network, nodes, inventories)
 	if err != nil || len(plan.parts) != 2 || plan.parts[0].mode != testModeExisting || plan.parts[0].iface != "stor7" ||
 		plan.parts[0].address.String() != "192.168.7.50/24" || plan.what != "the network stor7" {
 		t.Errorf("plan %+v, %v", plan, err)
@@ -238,25 +249,31 @@ func TestPlanNetworkTest(t *testing.T) {
 	if err != nil || plan.parts[0].mode != testModeOVS || plan.parts[0].bridge != "brlab" || plan.parts[0].vlan != 7 {
 		t.Errorf("plan %+v, %v", plan, err)
 	}
+}
 
+// What cannot run says why; a single node with a target is a test.
+func TestPlanNetworkTest_WhatCannotRun(t *testing.T) {
+	nodes, inventories := testPlanNodes()
+	onNetwork := &k4allv1alpha1.NetworkTest{ObjectMeta: metav1.ObjectMeta{Name: "t", UID: "uid-1"},
+		Spec: k4allv1alpha1.NetworkTestSpec{Network: "stor7"}}
 	// What cannot run says why.
 	for name, tt := range map[string]struct {
 		test    *k4allv1alpha1.NetworkTest
 		network *k4allv1alpha1.ClusterNetwork
 		want    string
 	}{
-		"one node, no target":         {test: probe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab"}, "n1"), want: "nothing to ping: only the node n1"},
-		"no node":                     {test: probe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab"}, "n3"), want: "no node can take part: n3: it has no OVS bridge brlab"},
+		"one node, no target":         {test: testProbe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab"}, "n1"), want: "nothing to ping: only the node n1"},
+		"no node":                     {test: testProbe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab"}, "n3"), want: "no node can take part: n3: it has no OVS bridge brlab"},
 		"an unknown network":          {test: onNetwork, want: "the network stor7 does not exist"},
-		"an interface without a VLAN": {test: probe(k4allv1alpha1.NetworkTestProbe{Interface: "ens19"}), want: "needs a vlan"},
-		"a bridge that is no name":    {test: probe(k4allv1alpha1.NetworkTestProbe{Bridge: "br;id"}), want: "is not an interface name"},
+		"an interface without a VLAN": {test: testProbe(k4allv1alpha1.NetworkTestProbe{Interface: "ens19"}), want: "needs a vlan"},
+		"a bridge that is no name":    {test: testProbe(k4allv1alpha1.NetworkTestProbe{Bridge: "br;id"}), want: "is not an interface name"},
 	} {
 		if _, err := planNetworkTest(tt.test, tt.network, nodes, inventories); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: %v, want %q", name, err, tt.want)
 		}
 	}
 	// A single node with a target is a test.
-	single := probe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab"}, "n1")
+	single := testProbe(k4allv1alpha1.NetworkTestProbe{Bridge: "brlab"}, "n1")
 	single.Spec.Targets = []string{"192.168.7.1"}
 	if plan, err := planNetworkTest(single, nil, nodes, inventories); err != nil || len(plan.parts[0].targets) != 1 || len(plan.parts[0].peers) != 0 {
 		t.Errorf("a single node with a target: %+v, %v", plan, err)
