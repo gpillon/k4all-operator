@@ -295,6 +295,7 @@ rules:
   - delete
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - k8s.cni.cncf.io

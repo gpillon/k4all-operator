@@ -42,7 +42,7 @@ const (
 	networkTestsKept = 20
 )
 
-// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networktests,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networktests,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networktests/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
