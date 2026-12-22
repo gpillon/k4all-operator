@@ -166,10 +166,12 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 	}
 
 	// What each rule opens, on which nodes, and what each node should
-	// have. A rule that is not valid opens nothing anywhere.
+	// have. A rule that cannot be resolved opens nothing new, and closes
+	// nothing either: each node keeps what it has of it (keeps).
 	invalid := map[string]string{}
 	opens := map[string][]firewallEntry{}
 	selectors := map[string]labels.Selector{}
+	keeps := map[string]firewallKeep{}
 	for i := range rules.Items {
 		rule := &rules.Items[i]
 		if !rule.DeletionTimestamp.IsZero() {
@@ -177,12 +179,12 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 		}
 		selector, err := nodeSelectorOf(rule.Spec.NodeSelector)
 		if err != nil {
-			invalid[rule.Name] = err.Error()
+			invalid[rule.Name], keeps[rule.Name] = err.Error(), firewallKeep{of: keptBy(rule)}
 			continue
 		}
 		entries, why := firewallRuleEntries(rule, cidrs)
 		if why != "" {
-			invalid[rule.Name] = why
+			invalid[rule.Name], keeps[rule.Name] = why, firewallKeep{on: selector, of: keptBy(rule)}
 			continue
 		}
 		opens[rule.Name], selectors[rule.Name] = entries, selector
@@ -191,8 +193,12 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 	for _, node := range nodes.Items {
 		var entries []firewallEntry
 		for i := range rules.Items {
-			if selector, valid := selectors[rules.Items[i].Name]; valid && selector.Matches(labels.Set(node.Labels)) {
-				entries = append(entries, opens[rules.Items[i].Name]...)
+			name := rules.Items[i].Name
+			if selector, valid := selectors[name]; valid && selector.Matches(labels.Set(node.Labels)) {
+				entries = append(entries, opens[name]...)
+			}
+			if keep, unresolved := keeps[name]; unresolved {
+				entries = append(entries, keep.from(&node, r.known[node.Name])...)
 			}
 		}
 		wanted[node.Name] = firewallPolicy(entries)
@@ -332,6 +338,46 @@ func (r *FirewallReconciler) next(ctx context.Context, nodes []corev1.Node, want
 	return "", next, nil
 }
 
+// firewallKeep is what a rule that cannot be resolved keeps on the nodes:
+// on those its nodeSelector takes (every node when the selector is not
+// valid), the openings of the node's policy it may have made.
+type firewallKeep struct {
+	on labels.Selector
+	of func(firewallEntry) bool
+}
+
+// from are the openings a node keeps; none when the node has not been read.
+func (k firewallKeep) from(node *corev1.Node, state *nodeFirewall) []firewallEntry {
+	if state == nil || state.unread != "" || (k.on != nil && !k.on.Matches(labels.Set(node.Labels))) {
+		return nil
+	}
+	var out []firewallEntry
+	for _, e := range append(state.report.runtime(), state.report.permanent()...) {
+		if k.of(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// keptBy tells which openings of a node an unresolvable rule may have
+// made: those of its ports, whatever their source (its sources may be what
+// cannot be resolved); every opening when its ports cannot be read either.
+func keptBy(rule *k4allv1alpha1.FirewallRule) func(firewallEntry) bool {
+	ports := map[string]bool{}
+	for _, p := range rule.Spec.Ports {
+		entries, why := firewallRuleEntries(&k4allv1alpha1.FirewallRule{Spec: k4allv1alpha1.FirewallRuleSpec{
+			Ports: []k4allv1alpha1.FirewallPort{p}}}, nil)
+		if why != "" {
+			return func(firewallEntry) bool { return true }
+		}
+		for _, e := range entries {
+			ports[e.ports+"/"+e.protocol] = true
+		}
+	}
+	return func(e firewallEntry) bool { return e.raw == "" && ports[e.ports+"/"+e.protocol] }
+}
+
 // age is how old a node's report is.
 func (r *FirewallReconciler) age(state *nodeFirewall) time.Duration {
 	if state == nil {
@@ -406,7 +452,7 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 	rule.Status.ObservedGeneration = rule.Generation
 	rule.Status.Nodes = nil
 	if invalid != "" {
-		rule.Status.Phase, rule.Status.Message = k4allv1alpha1.FirewallPhaseFailed, invalid+": the rule opens nothing"
+		rule.Status.Phase, rule.Status.Message = k4allv1alpha1.FirewallPhaseFailed, invalid+"; the nodes keep their current openings"
 		meta.SetStatusCondition(&rule.Status.Conditions, networkReadyCondition(rule.Status.Phase, rule.Status.Message, rule.Generation))
 		return
 	}

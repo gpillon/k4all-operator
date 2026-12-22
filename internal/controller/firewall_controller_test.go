@@ -370,3 +370,68 @@ func TestFirewall_FailureAndDrift(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// A rule that can no longer be resolved closes nothing: each node keeps
+// what it has of it, also after the operator restarts. Only its deletion,
+// or a valid nodeSelector that leaves a node out, closes its ports.
+func TestFirewall_UnresolvableRuleKeepsItsOpenings(t *testing.T) {
+	lab := newFirewallLab(t, []string{"fw-a", "fw-b"})
+	ctx := context.Background()
+	if err := lab.c.Create(ctx, fwRule("web", []k4allv1alpha1.FirewallPort{fwPort(8080, 0, "TCP")}, "10.1.0.0/16")); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	opened := firewallTexts(lab.firewalls["fw-a"])
+	if len(opened) != 1 || opened[0] != "8080/tcp from 10.1.0.0/16" {
+		t.Fatalf("fw-a's policy: %v", opened)
+	}
+	applies := len(lab.applies)
+	kept := func(step string) {
+		t.Helper()
+		for _, node := range []string{"fw-a", "fw-b"} {
+			if got := firewallTexts(lab.firewalls[node]); len(got) != 1 || got[0] != opened[0] {
+				t.Errorf("%s: %s's policy: %v", step, node, got)
+			}
+		}
+		if len(lab.applies) != applies {
+			t.Errorf("%s: the nodes changed: %v", step, lab.applies[applies:])
+		}
+		got := lab.rule("web")
+		if got.Status.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.HasSuffix(got.Status.Message, "; the nodes keep their current openings") {
+			t.Errorf("%s: %s %q", step, got.Status.Phase, got.Status.Message)
+		}
+	}
+	edit := func(change func(*k4allv1alpha1.FirewallRule)) {
+		t.Helper()
+		rule := lab.rule("web")
+		change(rule)
+		if err := lab.c.Update(ctx, rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	edit(func(r *k4allv1alpha1.FirewallRule) { r.Spec.Sources, r.Spec.Network = nil, "nope" })
+	lab.settle()
+	kept("a network that does not exist")
+
+	// The operator restarts: it reads the nodes again before it changes one.
+	lab.r = &FirewallReconciler{Client: lab.c, APIReader: lab.c, Now: lab.r.Now, Runner: lab.r.Runner}
+	lab.settle()
+	kept("after a restart")
+
+	edit(func(r *k4allv1alpha1.FirewallRule) {
+		r.Spec.Network = ""
+		r.Spec.NodeSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+			{Key: corev1.LabelHostname, Operator: metav1.LabelSelectorOpIn}}}
+	})
+	lab.settle()
+	kept("a nodeSelector that is not valid")
+
+	if err := lab.c.Delete(ctx, lab.rule("web")); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	if len(lab.firewalls["fw-a"])+len(lab.firewalls["fw-b"]) != 0 {
+		t.Errorf("the deleted rule's openings stay: %v, %v", lab.firewalls["fw-a"], lab.firewalls["fw-b"])
+	}
+}
