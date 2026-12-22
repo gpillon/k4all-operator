@@ -376,13 +376,24 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	switch {
 	case uplink == nil || (!uplink.DefaultRoute && len(uplink.Interfaces) == 0):
 		// A bridge with no uplink.
-	case uplink.DefaultRoute:
-		if len(current) == 1 {
-			// The bridge has the default route's interface already: the
-			// route now goes through the bridge itself.
-			intent.Port = current[0]
-			break
+	case uplink.DefaultRoute && len(current) > 0:
+		// A bridge that has an uplink keeps it only when the default route
+		// goes through the bridge already (when nmstate reports no default
+		// route at all, the bridge carries the addresses and waits for its
+		// DHCP lease). Moving the uplink and the node's addresses at once is
+		// not planned.
+		route := s.defaultRouteInterface()
+		switch {
+		case len(current) == 1 && r.made[ifaceKey(nmstateBond, current[0])]:
+			return failedBridge("the bridge's uplink is the bond %s k4all made: name the bond's interfaces in "+
+				"uplink.interfaces, or delete the bridge and make it again with uplink.defaultRoute", current[0])
+		case len(current) != 1 || s.iface(b.Name, nmstateOVSInterface) == nil || (route != b.Name && route != ""):
+			return failedBridge("the bridge has an uplink already (%s), and the default route does not go through it: "+
+				"delete the bridge and make it again with uplink.defaultRoute, or name its uplink's interfaces",
+				strings.Join(current, ", "))
 		}
+		intent.Port = current[0]
+	case uplink.DefaultRoute:
 		name := s.defaultRouteInterface()
 		if name == "" {
 			return failedBridge("the node has no default route: name the uplink's interfaces instead")

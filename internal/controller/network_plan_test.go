@@ -676,6 +676,13 @@ func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
 					{Key: "kubernetes.io/hostname", Operator: "Bogus", Values: []string{"n1"}}}}
 			}),
 			want: "the nodeSelector is not valid"},
+		// The bridge k4all made on a bond, moved to the default route: the
+		// bond is not where the default route goes.
+		{name: "an uplink moved to the default route",
+			bridges: bridgeWith(func(b *k4allv1alpha1.NetworkBridge) {
+				b.Spec.Uplink = &k4allv1alpha1.BridgeUplink{DefaultRoute: true}
+			}),
+			want: "the bridge's uplink is the bond " + labBond + " k4all made: name the bond's interfaces in uplink.interfaces"},
 	}
 	for _, tt := range bridgeCases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -857,4 +864,48 @@ func TestPlan_KeptBridgeKeepsItsNICs(t *testing.T) {
 	if on := lag.bridges[labBridge]; on.phase != "" || lag.hash != planOne(t, carrying, nil, plainNode()).hash {
 		t.Errorf("the bridge of the default route, applied: %+v", on)
 	}
+}
+
+// An existing bridge moved to uplink.defaultRoute keeps its uplink only when
+// the default route goes through the bridge already; else the change cannot
+// be planned, and the node keeps the bridge as it is.
+func TestPlan_ExistingBridgeMovedToTheDefaultRoute(t *testing.T) {
+	defaultRoute := testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+
+	t.Run("a bridge on a NIC the default route does not go through", func(t *testing.T) {
+		good := testBridge(labBridge, nics("ens19"))
+		nic := ethernet("ens19", off, off)
+		nic["controller"] = labBridge
+		has := plainNode(ovsBridgeIface(labBridge, "up", "ens19"))
+		has.current["interfaces"].([]interface{})[1] = nic
+		node := appliedNode(t, []k4allv1alpha1.NetworkBridge{good}, nil, has)
+		healthy := planOf([]k4allv1alpha1.NetworkBridge{good}, nil, node)
+		p := planOf([]k4allv1alpha1.NetworkBridge{defaultRoute}, nil, node)
+		unchanged(t, healthy, p)
+		on := p.bridges[labBridge]
+		if on.phase != k4allv1alpha1.NetworkPhaseFailed || on.carries || !reflect.DeepEqual(on.uplink, []string{"ens19"}) ||
+			!strings.Contains(on.message, "the bridge has an uplink already (ens19), and the default route does not go through it: "+
+				"delete the bridge and make it again with uplink.defaultRoute") ||
+			!strings.HasSuffix(on.message, "; "+keptNote) {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+	})
+	t.Run("a bridge the default route goes through already", func(t *testing.T) {
+		node := appliedNode(t, []k4allv1alpha1.NetworkBridge{testBridge(labBridge, nics("ens18"))}, nil, carryingNode())
+		p := planOf([]k4allv1alpha1.NetworkBridge{defaultRoute}, nil, node)
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+		if p.intent.Bridges[0].Port != "ens18" || len(p.removing) != 0 {
+			t.Errorf("intent %+v, removing %v", p.intent, p.removing)
+		}
+	})
+	t.Run("a bridge with no uplink takes the default route's NIC", func(t *testing.T) {
+		has := plainNode(ovsBridgeIface(labBridge, "up"))
+		node := appliedNode(t, []k4allv1alpha1.NetworkBridge{testBridge(labBridge, nil)}, nil, has)
+		p := planOf([]k4allv1alpha1.NetworkBridge{defaultRoute}, nil, node)
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
+			t.Errorf("the bridge on the node: %+v", on)
+		}
+	})
 }
