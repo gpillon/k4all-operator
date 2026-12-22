@@ -262,3 +262,71 @@ func TestPlanNetworkTest(t *testing.T) {
 		t.Errorf("a single node with a target: %+v, %v", plan, err)
 	}
 }
+
+// A probe's address must not take one that is in use: a node's own, or a
+// node's gateway. A free address in the node's own subnet is fine (the lab
+// case: the untagged LAN through a new bridge, toward its gateway): the
+// script adds it without a prefix route, and the node's routes stay.
+func TestPlanNetworkTest_ProbeAddresses(t *testing.T) {
+	lan := &k4allv1alpha1.NodeNetworkStatus{
+		Interfaces: []k4allv1alpha1.NodeInterface{{Name: "ovs-bridge", Type: "ovs-bridge"},
+			{Name: "ovs-bridge", Type: "ovs-interface", Addresses: []string{"192.168.6.200/24"}},
+			{Name: "brnew", Type: "ovs-bridge"}},
+		DefaultRouteInterface: "ovs-bridge", DefaultGateway: "192.168.6.1"}
+	other := &k4allv1alpha1.NodeNetworkStatus{
+		Interfaces: []k4allv1alpha1.NodeInterface{{Name: "brnew", Type: "ovs-bridge"},
+			{Name: "ens18", Type: "ethernet", Addresses: []string{"192.168.6.201/24"}}},
+		DefaultGateway: "192.168.6.254"}
+	inventories := map[string]*k4allv1alpha1.NodeNetworkStatus{"n1": lan, "n2": other}
+	probe := func(addresses ...string) *k4allv1alpha1.NetworkTest {
+		p := k4allv1alpha1.NetworkTestProbe{Bridge: "brnew"}
+		for i := 0; i+1 < len(addresses); i += 2 {
+			p.Addresses = append(p.Addresses, k4allv1alpha1.NetworkNodeAddress{Node: addresses[i], Address: addresses[i+1]})
+		}
+		return &k4allv1alpha1.NetworkTest{ObjectMeta: metav1.ObjectMeta{Name: "t", UID: "uid-1"},
+			Spec: k4allv1alpha1.NetworkTestSpec{Probe: &p, Nodes: []string{"n1"}, Targets: []string{"192.168.6.1"}}}
+	}
+
+	plan, err := planNetworkTest(probe("n1", "192.168.6.204/24"), nil, []string{"n1", "n2"}, inventories)
+	if err != nil || len(plan.parts) != 1 || plan.parts[0].address.String() != "192.168.6.204/24" {
+		t.Fatalf("the lab's probe of its own LAN: %+v, %v", plan, err)
+	}
+	for name, tt := range map[string]struct {
+		test *k4allv1alpha1.NetworkTest
+		want string
+	}{
+		"the node's own address": {test: probe("n1", "192.168.6.200/24"),
+			want: "the probe address 192.168.6.200 of node n1 is the address of node n1's interface ovs-bridge"},
+		"another node's address": {test: probe("n1", "192.168.6.201/24"),
+			want: "the probe address 192.168.6.201 of node n1 is the address of node n2's interface ens18"},
+		"the gateway": {test: probe("n1", "192.168.6.1/24"),
+			want: "the probe address 192.168.6.1 of node n1 is the default gateway of node n1"},
+		"another node's gateway": {test: probe("n1", "192.168.6.254/24"),
+			want: "the probe address 192.168.6.254 of node n1 is the default gateway of node n2"},
+	} {
+		if _, err := planNetworkTest(tt.test, nil, []string{"n1", "n2"}, inventories); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: %v, want %q", name, err, tt.want)
+		}
+	}
+	two := probe("n1", "192.168.6.204/24", "n2", "192.168.6.204/24")
+	two.Spec.Nodes = nil
+	if _, err := planNetworkTest(two, nil, []string{"n1", "n2"}, inventories); err == nil ||
+		!strings.Contains(err.Error(), "the probe gives 192.168.6.204 to both node n1 and node n2") {
+		t.Errorf("one address for two nodes: %v", err)
+	}
+}
+
+// The script gives its interface the address without a prefix route: a
+// probe in the node's own subnet leaves the node's routes as they are, and
+// every ping is bound to the interface.
+func TestNetworkTestScript_AddsNoRoute(t *testing.T) {
+	script := scriptOf(t, ovsPart())
+	if !strings.Contains(script, `ip addr add "$ADDR" dev "$IF" noprefixroute`) {
+		t.Error("the address comes with a prefix route")
+	}
+	for _, line := range strings.Split(script, "\n") {
+		if strings.Contains(line, "ping -") && !strings.Contains(line, `-I "$IF"`) {
+			t.Errorf("a ping that is not bound to the interface: %s", strings.TrimSpace(line))
+		}
+	}
+}

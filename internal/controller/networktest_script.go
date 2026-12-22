@@ -207,7 +207,11 @@ if [ "$made" = 1 ]; then
 		[ -n "$taken" ] && fail "the address $IP is in use on this network already, by $taken"
 		;;
 	esac
-	out=$(ip addr add "$ADDR" dev "$IF" 2>&1) || fail "cannot give $IF the address $ADDR: $out"
+	# No prefix route: a probe in the node's own subnet must not take the
+	# node's route to it. The pings are bound to the interface, and find the
+	# address on its link; loose reverse-path filtering lets the answers in.
+	out=$(ip addr add "$ADDR" dev "$IF" noprefixroute 2>&1) || fail "cannot give $IF the address $ADDR: $out"
+	case "$IP" in *:*) ;; *) echo 2 >"/proc/sys/net/ipv4/conf/$IF/rp_filter" 2>/dev/null ;; esac
 fi
 
 # The other nodes start at different times: wait for each to answer once.
@@ -579,6 +583,11 @@ func planNetworkTest(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.Clu
 		plan.nodes = append(plan.nodes, k4allv1alpha1.NetworkTestNode{Name: part.node, Interface: part.iface, Address: part.address.String()})
 	}
 	sort.Slice(plan.nodes, func(a, b int) bool { return plan.nodes[a].Name < plan.nodes[b].Name })
+	if test.Spec.Probe != nil && fixed {
+		if err := probeAddressesInUse(plan.parts, inventories); err != nil {
+			return plan, err
+		}
+	}
 	switch {
 	case len(plan.parts) == 0:
 		why := "no node can take part"
@@ -590,6 +599,45 @@ func planNetworkTest(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.Clu
 		return plan, fmt.Errorf("nothing to ping: only the node %s takes part, and the test has no targets", plan.parts[0].node)
 	}
 	return plan, nil
+}
+
+// probeAddressesInUse refuses a probe that gives a node an address in use:
+// a node's own, a node's default gateway, or the one it gives another node.
+// The test would take it over while it runs. A free address in a node's
+// own subnet is fine: the script adds it without a prefix route.
+func probeAddressesInUse(parts []testNodeParams, inventories map[string]*k4allv1alpha1.NodeNetworkStatus) error {
+	names := make([]string, 0, len(inventories))
+	for name := range inventories {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	given := map[netip.Addr]string{}
+	for _, part := range parts {
+		addr := part.address.Addr()
+		if other, taken := given[addr]; taken {
+			return fmt.Errorf("the probe gives %s to both node %s and node %s: give each node its own address", addr, other, part.node)
+		}
+		given[addr] = part.node
+		for _, name := range names {
+			inventory := inventories[name]
+			if inventory == nil {
+				continue
+			}
+			if gw, err := netip.ParseAddr(inventory.DefaultGateway); err == nil && gw == addr {
+				return fmt.Errorf("the probe address %s of node %s is the default gateway of node %s: "+
+					"give the probe an address nobody has", addr, part.node, name)
+			}
+			for _, i := range inventory.Interfaces {
+				for _, a := range i.Addresses {
+					if p, err := netip.ParsePrefix(a); err == nil && p.Addr() == addr {
+						return fmt.Errorf("the probe address %s of node %s is the address of node %s's interface %s: "+
+							"give the probe an address nobody has", addr, part.node, name, i.Name)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // inventoryInterface is the interface name of type kind in a node's
