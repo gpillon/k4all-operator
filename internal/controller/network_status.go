@@ -416,6 +416,32 @@ func (r *NetworkReconciler) nodeEvents(obj client.Object, before, after map[stri
 	}
 }
 
+// onEveryNode tells whether every node has a bridge or a network as its
+// spec says, from their phases.
+func onEveryNode(nodes map[string][2]string) bool {
+	for _, n := range nodes {
+		switch n[0] {
+		case k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseSkipped, k4allv1alpha1.NetworkPhaseAdopted:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// removing is the confirmation of an object being deleted: a new object
+// nobody confirmed is Reverting while the nodes still have it, and says
+// which.
+func removing(c *k4allv1alpha1.NetworkConfirmation, nodes string, gone bool) *k4allv1alpha1.NetworkConfirmation {
+	if c == nil || c.State != confirmationReverting || gone {
+		return c
+	}
+	base, _, _ := strings.Cut(c.Message, "; ")
+	out := c.DeepCopy()
+	out.Message = base + "; not removed from every node yet: " + nodes
+	return out
+}
+
 // invalidTimeoutEvent writes the Event of a confirm timeout that is no
 // duration, once: when the object's message comes to say so.
 func (r *NetworkReconciler) invalidTimeoutEvent(obj client.Object, before, after string) {
@@ -461,13 +487,16 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 		var d confirmDecision
 		if b.DeletionTimestamp.IsZero() {
 			d = decideConfirmation(confirmInput{generation: b.Generation, annotations: b.Annotations, everConfirmed: last != "",
-				sameAsConfirmed: sameSpec(last, &b.Spec), status: before.Confirmation, settled: settled, now: r.now()})
+				sameAsConfirmed: sameSpec(last, &b.Spec), status: before.Confirmation, settled: settled,
+				onNodes: settled && onEveryNode(bridgeNodePhases(status.Nodes)), nodes: status.Message, now: r.now()})
 			if confirmAnnotations(b, d, b.Spec) {
 				if err := r.Update(ctx, b); err != nil {
 					return 0, err
 				}
 			}
 			status.Confirmation = d.status
+		} else {
+			status.Confirmation = removing(status.Confirmation, status.Message, gone)
 		}
 		b.Status = status
 		if !equality.Semantic.DeepEqual(before, &b.Status) {
@@ -510,13 +539,16 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 		var d confirmDecision
 		if n.DeletionTimestamp.IsZero() {
 			d = decideConfirmation(confirmInput{generation: n.Generation, annotations: n.Annotations, everConfirmed: last != "",
-				sameAsConfirmed: sameSpec(last, &n.Spec), status: before.Confirmation, settled: settled, now: r.now()})
+				sameAsConfirmed: sameSpec(last, &n.Spec), status: before.Confirmation, settled: settled,
+				onNodes: settled && onEveryNode(networkNodePhases(status.Nodes)), nodes: status.Message, now: r.now()})
 			if confirmAnnotations(n, d, n.Spec) {
 				if err := r.Update(ctx, n); err != nil {
 					return 0, err
 				}
 			}
 			status.Confirmation = d.status
+		} else {
+			status.Confirmation = removing(status.Confirmation, status.Message, gone)
 		}
 		n.Status = status
 		if !equality.Semantic.DeepEqual(before, &n.Status) {

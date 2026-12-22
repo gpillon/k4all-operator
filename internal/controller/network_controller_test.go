@@ -403,11 +403,23 @@ func TestNetwork_ConfirmOrRevert(t *testing.T) {
 	lab.now = lab.now.Add(2 * time.Minute)
 	lab.reconcile()
 	b = lab.bridge("brkept")
-	if b.Spec.MTU != nil || b.Status.Confirmation == nil || b.Status.Confirmation.State != confirmationReverted {
+	if b.Spec.MTU != nil || b.Status.Confirmation == nil || b.Status.Confirmation.State != confirmationReverting {
 		t.Fatalf("after the deadline: mtu %v, confirmation %+v", b.Spec.MTU, b.Status.Confirmation)
 	}
 	if _, has := b.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation]; has {
 		t.Error("the timeout stays after the revert")
+	}
+	// Reverting until the node has the spec of before again.
+	lab.reconcile()
+	if c := lab.bridge("brkept").Status.Confirmation; c == nil || c.State != confirmationReverting ||
+		!strings.Contains(c.Message, "; not on every node yet: ") {
+		t.Errorf("while the node is taken back: %+v", c)
+	}
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	if c := lab.bridge("brkept").Status.Confirmation; c == nil || c.State != confirmationReverted ||
+		!strings.HasSuffix(c.Message, "; the nodes have the last confirmed configuration again") {
+		t.Errorf("the node has the spec of before: %+v", c)
 	}
 	lab.reconcile()
 	if c := lab.bridge("brkept").Status.Confirmation; c == nil || c.State != confirmationReverted {
@@ -951,13 +963,14 @@ func TestNetwork_UnplannableEditIsReverted(t *testing.T) {
 	lab.reconcile()
 	got = lab.bridge("brlab")
 	if got.Spec.Uplink == nil || !slices.Equal(got.Spec.Uplink.Interfaces, []string{"ens19"}) ||
-		got.Status.Confirmation == nil || got.Status.Confirmation.State != confirmationReverted {
+		got.Status.Confirmation == nil || got.Status.Confirmation.State != confirmationReverting {
 		t.Fatalf("after the deadline: uplink %+v, confirmation %+v", got.Spec.Uplink, got.Status.Confirmation)
 	}
 	lab.reconcile()
 	lab.untouched("after the revert", before)
-	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
-		t.Errorf("after the revert: %s, %q", got.Status.Phase, got.Status.Message)
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady ||
+		got.Status.Confirmation == nil || got.Status.Confirmation.State != confirmationReverted {
+		t.Errorf("after the revert: %s, %q, confirmation %+v", got.Status.Phase, got.Status.Message, got.Status.Confirmation)
 	}
 }
 
@@ -1295,5 +1308,63 @@ func TestNetwork_ConfirmTimeoutThatIsNoDurationFailsClosed(t *testing.T) {
 	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying ||
 		got.Status.Confirmation == nil || got.Status.Confirmation.State != confirmationWaiting {
 		t.Errorf("corrected: %s %q, confirmation %+v", got.Status.Phase, got.Status.Message, got.Status.Confirmation)
+	}
+}
+
+// A failure on one node does not hold back the undoing of a change nobody
+// confirmed on another: the node whose whole change is the revert goes
+// past it. The status says Reverting until the node has the spec of before
+// again, then Reverted.
+func TestNetwork_RevertGoesPastAnotherFailure(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	ctx := context.Background()
+	kept := testBridge("brlab", nics("ens19"))
+	kept.Spec.NodeSelector = hostnameIn("net-w2")
+	lab.create(&kept)
+	lab.reconcile()
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+
+	// Its change with a timeout reaches net-w2.
+	b := lab.bridge("brlab")
+	mtu := int32(9000)
+	b.Spec.MTU = &mtu
+	b.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "1m"
+	if err := lab.c.Update(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	// Meanwhile another bridge fails on net-w1, first in the order.
+	other := testBridge("brother", nics("ens20"))
+	other.Spec.NodeSelector = hostnameIn("net-w1")
+	lab.create(&other)
+	lab.reconcile()
+	lab.enacts("net-w1", "Failing", "error: no such device")
+	lab.reconcile()
+
+	lab.now = lab.now.Add(2 * time.Minute)
+	lab.reconcile()
+	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.State != confirmationReverting {
+		t.Fatalf("after the deadline: %+v", c)
+	}
+	before := lab.generations("net-w2")
+	lab.reconcile()
+	if lab.generations("net-w2")["net-w2"] == before["net-w2"] {
+		t.Fatalf("the revert waits behind the failure on net-w1: %+v", bridgeNode(lab.bridge("brlab"), "net-w2"))
+	}
+	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.State != confirmationReverting {
+		t.Errorf("Reverted before the node has the spec of before: %+v", c)
+	}
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.State != confirmationReverted {
+		t.Errorf("the node has the spec of before: %+v", c)
+	}
+	if s := bridgeNode(lab.bridge("brother"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("the other failure: %+v", s)
 	}
 }

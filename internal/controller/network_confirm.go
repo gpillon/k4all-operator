@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,12 +17,18 @@ import (
 // the change that nmstate's own checks let through and that still cuts the
 // admin off: nobody is left to confirm it.
 
-// The states of a NetworkConfirmation.
+// The states of a NetworkConfirmation. A revert is Reverting from the
+// moment the spec is put back until every node has the last confirmed
+// configuration again: only then is it Reverted.
 const (
 	confirmationWaiting   = "Waiting"
 	confirmationConfirmed = "Confirmed"
+	confirmationReverting = "Reverting"
 	confirmationReverted  = "Reverted"
 )
+
+// The Event of a revert that reached every node.
+const revertedOnNodesReason = "RevertedOnNodes"
 
 // The bounds of the confirm-timeout annotation.
 const (
@@ -41,6 +48,10 @@ type confirmInput struct {
 	// settled: the rollout of the spec as it is has ended, on the nodes or
 	// with a failure.
 	settled bool
+	// onNodes: every node the object concerns has it as its spec says;
+	// nodes says which do not, when some do not (the status' message).
+	onNodes bool
+	nodes   string
 	now     time.Time
 }
 
@@ -77,6 +88,11 @@ func confirmTimeoutError(annotations map[string]string) string {
 
 // decideConfirmation is the confirmation's step for an object.
 func decideConfirmation(in confirmInput) confirmDecision {
+	return decideChange(in).followRevert(in)
+}
+
+// decideChange is the confirmation's step for the object's change.
+func decideChange(in confirmInput) confirmDecision {
 	d := confirmDecision{status: in.status.DeepCopy()}
 	text, asked := in.annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation]
 	timeout, err := time.ParseDuration(text)
@@ -105,7 +121,7 @@ func decideConfirmation(in confirmInput) confirmDecision {
 
 	current := in.status != nil && in.status.Generation == in.generation
 	switch {
-	case current && in.status.State == confirmationReverted:
+	case current && (in.status.State == confirmationReverting || in.status.State == confirmationReverted):
 		// The revert was decided, and its write did not happen: again.
 		d = d.undo(in, timeout)
 		d.reason, d.note = "", ""
@@ -132,11 +148,33 @@ func decideConfirmation(in confirmInput) confirmDecision {
 func (d confirmDecision) confirm(in confirmInput, asked bool) confirmDecision {
 	d.record = !in.sameAsConfirmed
 	d.dropTimeout = asked
-	// A spec the operator put back stays Reverted: that is what happened
-	// last, and the write made a new generation.
-	if d.status != nil && d.status.State == confirmationWaiting {
+	// A spec the operator put back stays Reverting, then Reverted: that is
+	// what happened last, and the write made a new generation. A new
+	// change, confirmed, ends it.
+	if d.status != nil && (d.status.State == confirmationWaiting || (d.status.State == confirmationReverting && d.record)) {
 		d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationConfirmed}
 	}
+	return d
+}
+
+// followRevert follows a spec put back to the nodes: Reverting says which
+// nodes do not have it yet, and it is Reverted once they all have it.
+func (d confirmDecision) followRevert(in confirmInput) confirmDecision {
+	if d.status == nil || d.status.State != confirmationReverting || d.revert || d.remove || !in.sameAsConfirmed {
+		return d
+	}
+	base, _, _ := strings.Cut(d.status.Message, "; ")
+	status := d.status.DeepCopy()
+	switch {
+	case in.onNodes:
+		status.State = confirmationReverted
+		status.Message = base + "; the nodes have the last confirmed configuration again"
+		d.reason = revertedOnNodesReason
+		d.note = fmt.Sprintf("the nodes have the configuration of before the change (generation %d) again", status.Generation)
+	case in.nodes != "":
+		status.Message = base + "; not on every node yet: " + in.nodes
+	}
+	d.status = status
 	return d
 }
 
@@ -174,7 +212,7 @@ func (d confirmDecision) undo(in confirmInput, timeout time.Duration) confirmDec
 		d.remove = true
 		d.note = fmt.Sprintf("the new object was not confirmed %s: it was deleted", within)
 	}
-	d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationReverted,
+	d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationReverting,
 		Deadline: deadlineOf(in.status), Message: d.note}
 	return d
 }

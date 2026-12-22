@@ -268,10 +268,15 @@ spec:
                   message:
                     type: string
                   state:
-                    description: Waiting (confirm before deadline), Confirmed or Reverted.
+                    description: |-
+                      Waiting (confirm before deadline), Confirmed, Reverting (the spec was
+                      put back as last confirmed, and the nodes are being taken back: the
+                      message says which are not there yet) or Reverted (the nodes have
+                      the last confirmed configuration again).
                     enum:
                     - Waiting
                     - Confirmed
+                    - Reverting
                     - Reverted
                     type: string
                 required:

@@ -33,6 +33,7 @@ func TestDecideRollout(t *testing.T) {
 	}
 	notReady := func(n rolloutNode) rolloutNode { n.ready = false; return n }
 	overdue := func(n rolloutNode) rolloutNode { n.overdue = true; return n }
+	revert := func(n rolloutNode) rolloutNode { n.revertOnly = true; return n }
 	unreported := func(name, kind string) rolloutNode {
 		return rolloutNode{name: name, kind: kind, ready: true, waiting: true}
 	}
@@ -105,6 +106,20 @@ func TestDecideRollout(t *testing.T) {
 			nodes: []rolloutNode{want("cp", "control", "", nncpNone), notReady(want("w1", "worker", "h1", nncpProgressing))},
 			steps: map[string]string{"w1": rolloutFailed, "cp": rolloutPending}, pending: "the rollout stopped at node w1", ended: true,
 			w1: "the node stopped answering"},
+		// A revert is not held by a failure that is not its own: a node whose
+		// whole change puts back what nobody confirmed goes past it, one
+		// node at a time.
+		{name: "a revert goes past a failure that is not its own",
+			nodes: []rolloutNode{revert(want("cp", "control", "h1", nncpAvailable)), want("w1", "worker", "h2", nncpFailing)},
+			apply: "cp", steps: map[string]string{"w1": rolloutFailed, "cp": rolloutApplying}},
+		{name: "two reverts past a failure go one at a time",
+			nodes: []rolloutNode{revert(want("cp", "control", "h1", nncpAvailable)), revert(want("w2", "worker", "h1", nncpAvailable)),
+				want("w1", "worker", "h2", nncpFailing)},
+			apply: "w2", steps: map[string]string{"w1": rolloutFailed, "w2": rolloutApplying, "cp": rolloutPending}, pending: "waits for node w2"},
+		{name: "a revert past a failure waits for the node at work",
+			nodes: []rolloutNode{revert(want("cp", "control", "h1", nncpAvailable)), revert(want("w2", "worker", "h1", nncpProgressing)),
+				want("w1", "worker", "h2", nncpFailing)},
+			steps: map[string]string{"w1": rolloutFailed, "w2": rolloutApplying, "cp": rolloutPending}, pending: "waits for node w2"},
 		{name: "an NNCP with nothing left to say goes",
 			nodes: []rolloutNode{{name: "w1", kind: "worker", ready: true, wantHash: "empty", nncpHash: "empty", nncp: nncpAvailable},
 				want("cp", "control", "h2", nncpAvailable)},
@@ -191,18 +206,31 @@ func TestDecideConfirmation(t *testing.T) {
 			state: confirmationWaiting, timer: true},
 		{name: "the deadline passed: the spec goes back",
 			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(at(-time.Second))},
-			state: confirmationReverted, drop: true, revert: true, reason: "Reverted"},
+			state: confirmationReverting, drop: true, revert: true, reason: "Reverted"},
 		{name: "the deadline passed on an object never confirmed: it is deleted",
 			in:    confirmInput{generation: 3, annotations: timeout, settled: true, status: waiting(at(-time.Second))},
-			state: confirmationReverted, drop: true, remove: true, reason: "Reverted"},
+			state: confirmationReverting, drop: true, remove: true, reason: "Reverted"},
 		{name: "a revert whose write was lost is done again",
 			in: confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true,
-				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverted}},
-			state: confirmationReverted, drop: true, revert: true},
+				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
+			state: confirmationReverting, drop: true, revert: true},
+		// The spec is back: Reverting until every node has it again.
+		{name: "after the revert, the nodes not there yet",
+			in: confirmInput{generation: 4, everConfirmed: true, sameAsConfirmed: true, nodes: "1 of 2 nodes ready; node cp: waits",
+				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
+			state: confirmationReverting},
+		{name: "after the revert, every node there",
+			in: confirmInput{generation: 4, everConfirmed: true, sameAsConfirmed: true, settled: true, onNodes: true,
+				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
+			state: confirmationReverted, reason: revertedOnNodesReason},
 		{name: "after the revert the status still says so",
-			in: confirmInput{generation: 4, everConfirmed: true, sameAsConfirmed: true,
+			in: confirmInput{generation: 5, everConfirmed: true, sameAsConfirmed: true, settled: true, onNodes: true,
 				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverted}},
 			state: confirmationReverted},
+		{name: "a new change, confirmed at once, ends a revert under way",
+			in: confirmInput{generation: 5, everConfirmed: true,
+				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
+			state: confirmationConfirmed, record: true},
 		{name: "a new change while waiting starts over",
 			in:    confirmInput{generation: 4, annotations: timeout, everConfirmed: true, status: waiting(at(time.Minute))},
 			state: confirmationWaiting},
@@ -225,7 +253,7 @@ func TestDecideConfirmation(t *testing.T) {
 		{name: "a timeout made no duration, and the deadline passed: the spec goes back",
 			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(-time.Second)),
 				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
-			state: confirmationReverted, drop: true, revert: true, reason: "Reverted"},
+			state: confirmationReverting, drop: true, revert: true, reason: "Reverted"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -241,6 +269,9 @@ func TestDecideConfirmation(t *testing.T) {
 			}
 			if tt.timer && d.status.Deadline == nil {
 				t.Error("waiting on the nodes without a deadline")
+			}
+			if tt.in.nodes != "" && !strings.HasSuffix(d.status.Message, "; not on every node yet: "+tt.in.nodes) {
+				t.Errorf("a revert under way does not say where: %q", d.status.Message)
 			}
 		})
 	}

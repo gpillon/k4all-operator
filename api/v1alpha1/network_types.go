@@ -212,8 +212,11 @@ type BridgeNodeStatus struct {
 type NetworkConfirmation struct {
 	// The generation the change made.
 	Generation int64 `json:"generation"`
-	// Waiting (confirm before deadline), Confirmed or Reverted.
-	// +kubebuilder:validation:Enum=Waiting;Confirmed;Reverted
+	// Waiting (confirm before deadline), Confirmed, Reverting (the spec was
+	// put back as last confirmed, and the nodes are being taken back: the
+	// message says which are not there yet) or Reverted (the nodes have
+	// the last confirmed configuration again).
+	// +kubebuilder:validation:Enum=Waiting;Confirmed;Reverting;Reverted
 	State string `json:"state"`
 	// When the operator undoes the change, unless it is confirmed. Set
 	// once the change is on the nodes, or failed on one.

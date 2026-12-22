@@ -28,6 +28,9 @@ import (
 //     apply nmstate does not finish in time (networkApplyTimeout), stops the
 //     rollout as a failure does: the change may have cut it off. The rollout
 //     settles there, and a change nobody confirms is undone.
+//
+// A failure does not hold the undoing of a change nobody confirmed: a node
+// whose whole change is that goes past it, one node at a time.
 
 // The state of a node's NNCP, as its enactment says.
 const (
@@ -74,6 +77,9 @@ type rolloutNode struct {
 	nncp     string
 	// message is nmstate's, for an apply that failed.
 	message string
+	// revertOnly: all the node's change puts back what nobody confirmed. It
+	// goes past a failure on another node, one node at a time.
+	revertOnly bool
 }
 
 // The steps of a node in the rollout.
@@ -252,7 +258,7 @@ func (ro *rollout) stop(why string, failed bool) {
 // it waits.
 func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	switch {
-	case ro.stopped != "":
+	case ro.stopped != "" && !(ro.failed && n.revertOnly):
 		return rolloutStep{step: rolloutPending, message: ro.stopped, ended: ro.failed}
 	case ro.inProgress != "":
 		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress)}
@@ -261,7 +267,7 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 		ro.stop("waits: "+ro.busy, false)
 		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy}
 	}
-	ro.d.apply = n.name
+	ro.d.apply, ro.inProgress = n.name, n.name
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
 	return rolloutStep{step: rolloutApplying}
 }

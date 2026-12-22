@@ -300,6 +300,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 // NNCP, whether they are ready, and whether nmstate is late with them.
 func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []rolloutNode {
 	now := r.now()
+	reverting := revertingInterfaces(w)
 	out := make([]rolloutNode, 0, len(w.nodes))
 	for i := range w.nodes {
 		node := &w.nodes[i]
@@ -312,8 +313,74 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []ro
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncp, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
+			if nncp.written != nil && p != nil {
+				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
+			}
 		}
 		out = append(out, rn)
+	}
+	return out
+}
+
+// revertingInterfaces are the bridges and the network interfaces of the
+// objects whose change nobody confirmed, and that go back to the nodes now:
+// their confirmation says Reverting.
+func revertingInterfaces(w *networkWorld) map[string]bool {
+	out := map[string]bool{}
+	for i := range w.bridges {
+		if c := w.bridges[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+			out[w.bridges[i].Name] = true
+		}
+	}
+	for i := range w.networks {
+		if c := w.networks[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+			out[networkInterfaceName(w.networks[i].Name)] = true
+		}
+	}
+	return out
+}
+
+// onlyReverting tells whether all that changes from what a node's NNCP was
+// written for to what it should have is the bridges and the interfaces
+// that go back: a change nobody confirmed, undone.
+func onlyReverting(written, want nodeIntent, reverting map[string]bool) bool {
+	changed := false
+	for _, name := range differing(written.Bridges, want.Bridges, func(b bridgeIntent) string { return b.Name }) {
+		if !reverting[name] {
+			return false
+		}
+		changed = true
+	}
+	for _, name := range differing(written.Ports, want.Ports, func(p portIntent) string { return p.Name }) {
+		if !reverting[name] {
+			return false
+		}
+		changed = true
+	}
+	return changed
+}
+
+// differing are the names of the items that are in one list and not the
+// other, or not the same in both.
+func differing[T any](a, b []T, name func(T) string) []string {
+	byName := func(items []T) map[string]T {
+		out := map[string]T{}
+		for _, item := range items {
+			out[name(item)] = item
+		}
+		return out
+	}
+	ma, mb := byName(a), byName(b)
+	var out []string
+	for n, x := range ma {
+		if y, ok := mb[n]; !ok || !equality.Semantic.DeepEqual(x, y) {
+			out = append(out, n)
+		}
+	}
+	for n := range mb {
+		if _, ok := ma[n]; !ok {
+			out = append(out, n)
+		}
 	}
 	return out
 }
