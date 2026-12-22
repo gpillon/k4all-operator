@@ -18,7 +18,9 @@ import (
 // DefaultNodeRunnerImage is the image of the pods that run a script on a
 // node: all it needs is a shell and nsenter, the script runs with the
 // node's own tools. The Headlamp plugins' image is built on the same one.
-const DefaultNodeRunnerImage = "docker.io/library/busybox:1.37-musl"
+// Pinned by the digest of the multi-arch index (skopeo inspect --raw), the
+// tag kept to say which it is: the pods run privileged on the host.
+const DefaultNodeRunnerImage = "docker.io/library/busybox:1.37-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
 
 const (
 	// runnerResultMarker starts the line a node script prints its result
