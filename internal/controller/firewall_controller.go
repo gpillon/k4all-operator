@@ -245,7 +245,7 @@ func (r *FirewallReconciler) finish(ctx context.Context, pod *corev1.Pod) (strin
 		if !pod.DeletionTimestamp.IsZero() {
 			return "", firewallPoll, nil // it is going: wait for its name
 		}
-		node, applying := pod.Labels[runnerNodeLabel], pod.Labels[firewallLabel] == firewallWrite
+		node, applying := pod.Spec.NodeName, pod.Labels[firewallLabel] == firewallWrite
 		out := r.Runner.outcome(ctx, pod)
 		late := r.now().Sub(pod.CreationTimestamp.Time) > firewallPodTimeout
 		if out.result == "" && !out.ended && !late {
@@ -361,7 +361,7 @@ func (r *FirewallReconciler) run(ctx context.Context, node string, apply *firewa
 	if apply != nil {
 		what = firewallWrite
 	}
-	pod := r.Runner.pod(firewallPodName(node), node, script, map[string]string{firewallLabel: what, runnerNodeLabel: node}, firewallPodDeadline)
+	pod := r.Runner.pod(firewallPodName(node), node, script, map[string]string{firewallLabel: what, runnerNodeLabel: labelValue(node)}, firewallPodDeadline)
 	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create the firewall pod %s: %w", pod.Name, err)
 	}

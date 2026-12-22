@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -84,7 +85,7 @@ func (l *testLab) get(name string) *k4allv1alpha1.NetworkTest {
 func (l *testLab) pods(name string) []corev1.Pod {
 	l.t.Helper()
 	pods := &corev1.PodList{}
-	if err := l.c.List(context.Background(), pods, client.InNamespace("default"), client.MatchingLabels{networkTestLabel: name}); err != nil {
+	if err := l.c.List(context.Background(), pods, client.InNamespace("default"), client.MatchingLabels{networkTestLabel: labelValue(name)}); err != nil {
 		l.t.Fatal(err)
 	}
 	var live []corev1.Pod
@@ -254,5 +255,68 @@ func TestNetworkTest_QueueTimeoutAndPrune(t *testing.T) {
 	}
 	if err := lab.c.Get(ctx, types.NamespacedName{Name: fmt.Sprintf("old-%02d", networkTestsKept+1)}, &k4allv1alpha1.NetworkTest{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the oldest test stays: %v", err)
+	}
+}
+
+// A node name and a test name longer than a label value (63 characters)
+// still make a test: the labels hold them shortened, the node comes from
+// the pod's nodeName.
+func TestNetworkTest_LongNames(t *testing.T) {
+	node := "nt-" + strings.Repeat("long", 15) + ".k4all-lab.example.internal"
+	name := "probe-" + strings.Repeat("long", 16) + ".of.the.lab"
+	lab := newTestLab(t)
+	// Its hostname label, a label value, cannot hold such a name: the node
+	// has none (a hostname override).
+	long := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: node}}
+	if err := lab.c.Create(context.Background(), long); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), long) })
+	test := bridgeProbe(name, "192.168.7.1")
+	test.Spec.Nodes = []string{node}
+	if err := lab.c.Create(context.Background(), test); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile(name)
+	pods := lab.pods(name)
+	if len(pods) != 1 {
+		t.Fatalf("%d pods: %+v", len(pods), lab.get(name).Status)
+	}
+	for key, value := range pods[0].Labels {
+		if len(value) > 63 {
+			t.Errorf("label %s=%s is longer than 63", key, value)
+		}
+	}
+	lab.runs(name)
+	lab.logs[node] = runnerResultMarker + fmt.Sprintf(`{"node":"%s","interface":"k4t1","address":"169.254.77.1/24","error":"","results":[`+
+		`{"to":"192.168.7.1","kind":"target","address":"192.168.7.1","reachable":true,"loss":0,"rtt":"0.4","mac":"","macs":0,"mtu":""}]}`, node)
+	lab.reconcile(name)
+	if got := lab.get(name); got.Status.Phase != k4allv1alpha1.NetworkTestSucceeded {
+		t.Errorf("the test: %s %q", got.Status.Phase, got.Status.Message)
+	}
+	if left := lab.pods(name); len(left) != 0 {
+		t.Errorf("%d pods stay after the test", len(left))
+	}
+}
+
+// shortName keeps a name whole when it fits, else cuts it to a valid name
+// of at most limit characters: no dot or dash before the hash.
+func TestShortName(t *testing.T) {
+	if got := shortName("k4all-firewall-n1", 63); got != "k4all-firewall-n1" {
+		t.Errorf("a short name: %s", got)
+	}
+	for _, name := range []string{
+		"k4all-firewall-" + strings.Repeat("a", 39) + ".lab.example.internal",
+		"k4all-firewall-" + strings.Repeat("a", 38) + "-.lab.example.internal",
+		strings.Repeat("node.", 20),
+	} {
+		got := shortName(name, 63)
+		if len(got) > 63 || strings.Contains(got, ".-") || strings.Contains(got, "--") ||
+			!regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`).MatchString(got) {
+			t.Errorf("shortName(%s) = %s", name, got)
+		}
+		if again := shortName(name, 63); again != got {
+			t.Errorf("not stable: %s, %s", got, again)
+		}
 	}
 }
