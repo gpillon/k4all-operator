@@ -33,7 +33,7 @@ type firewallLab struct {
 	// unreadable nodes answer with no report.
 	answer     map[string]string
 	unreadable map[string]bool
-	applies []string
+	applies    []string
 	// stuck are the nodes whose kubelet does not confirm the end of a pod:
 	// their pods, once deleted, stay terminating.
 	stuck map[string]bool

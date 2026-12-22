@@ -991,15 +991,15 @@ func TestPlan_BridgeTakingTheAddressesWaitsForTheCNI(t *testing.T) {
 // Adopted, left as it is; its network interface on it is one k4all does
 // not know (it fails, and stays as it is).
 func TestPlan_RejoiningNodeKeepsWhatItHas(t *testing.T) {
-	good := testBridge("brlab", nics("ens19"))
-	stor := testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))
+	good := testBridge(labBrlab, nics("ens19"))
+	stor := testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))
 	nic := ethernet("ens19", off, off)
-	nic["controller"] = "brlab"
-	has := plainNode(ovsBridgeIface("brlab", "up", "ens19", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
+	nic["controller"] = labBrlab
+	has := plainNode(ovsBridgeIface(labBrlab, "up", "ens19", "stor7"), ovsInternal("stor7", "up", static4("192.168.77.10")))
 	has.current["interfaces"].([]interface{})[1] = nic
 	p := planOf([]k4allv1alpha1.NetworkBridge{good}, []k4allv1alpha1.ClusterNetwork{stor},
 		planNode{name: "n1", kind: "worker", state: has, labels: map[string]string{"kubernetes.io/hostname": "n1"}})
-	if on := p.bridges["brlab"]; on.phase != k4allv1alpha1.NetworkPhaseAdopted || !reflect.DeepEqual(on.uplink, []string{"ens19"}) {
+	if on := p.bridges[labBrlab]; on.phase != k4allv1alpha1.NetworkPhaseAdopted || !reflect.DeepEqual(on.uplink, []string{"ens19"}) {
 		t.Errorf("the bridge: %+v", on)
 	}
 	if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(net.message, "has an interface named stor7 already") {

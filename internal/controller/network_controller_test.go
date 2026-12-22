@@ -1448,7 +1448,7 @@ func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
 	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
 	lab.reports("net-w1", plainNode())
 	lab.reports("net-w2", plainNode())
-	b := testBridge("brlab", nics("ens19"))
+	b := testBridge(labBrlab, nics("ens19"))
 	b.Annotations = confirmTimeout("2m")
 	lab.create(&b)
 	for _, node := range []string{"net-w1", "net-w2"} {
@@ -1457,13 +1457,13 @@ func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
 		lab.reports(node, bridgeOnly())
 	}
 	lab.reconcile()
-	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.Deadline == nil {
+	if c := lab.bridge(labBrlab).Status.Confirmation; c == nil || c.Deadline == nil {
 		t.Fatalf("on the nodes: %+v", c)
 	}
 	lab.now = lab.now.Add(3 * time.Minute)
 	lab.reconcile()
 	lab.reconcile()
-	got := lab.bridge("brlab")
+	got := lab.bridge(labBrlab)
 	if got.DeletionTimestamp.IsZero() {
 		t.Fatal("the bridge nobody confirmed is not being deleted")
 	}
@@ -1478,7 +1478,7 @@ func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
 	}
 	lab.reconcile()
 	gone := &k4allv1alpha1.NetworkBridge{}
-	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "brlab"}, gone); !apierrors.IsNotFound(err) {
+	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: labBrlab}, gone); !apierrors.IsNotFound(err) {
 		t.Errorf("the bridge is still there: %v, %+v", err, gone.Status)
 	}
 }

@@ -250,23 +250,16 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 
 // networkStatus is a network's status but its confirmation; settled and
 // gone as bridgeStatus's.
-//
-//nolint:gocyclo // one decision table, read top to bottom
 func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4allv1alpha1.ClusterNetworkStatus, settled, gone bool) {
 	status = *n.Status.DeepCopy()
 	status.ObservedGeneration = n.Generation
 	status.Nodes, status.Attachments, status.InterfaceName = nil, nil, ""
-	name := networkInterfaceName(n.Name)
 	if n.Spec.NodeAccess != nil {
-		status.InterfaceName = name
+		status.InterfaceName = networkInterfaceName(n.Name)
 	}
 	deleting := !n.DeletionTimestamp.IsZero()
 	attachments := v.attachments[n.Name]
 	settled = true
-	finish := func() (k4allv1alpha1.ClusterNetworkStatus, bool, bool) {
-		meta.SetStatusCondition(&status.Conditions, networkReadyCondition(status.Phase, status.Message, n.Generation))
-		return status, settled, gone
-	}
 	if why := v.plan.networkErrors[n.Name]; why != "" && !deleting {
 		status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, why
 		if v.kept(func(p *nodePlan) bool { return p.networks[n.Name].kept }) {
@@ -276,88 +269,104 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 		if status.Attachments = attachments.refs; len(status.Attachments) > 0 {
 			status.Message += keepsSeparator + "its attachments stay as they are"
 		}
-		return finish()
-	}
-
-	var names, phases, messages []string
-	left := 0
-	for _, node := range v.world.nodes {
-		entry := k4allv1alpha1.NetworkNodeStatus{Name: node.Name}
-		p := v.plan.nodes[node.Name]
-		on := p.networks[n.Name]
+	} else {
+		var left int
+		left, settled = v.networkNodes(n, &status)
 		switch {
+		case deleting && left == 0 && attachments.left == 0:
+			gone = true
+			status.Message = "removed from every node"
 		case deleting:
-			if !v.remembered(node.Name, ifaceKey(nmstateOVSInterface, name)) {
-				continue
+			if status.Phase == k4allv1alpha1.NetworkPhaseReady {
+				status.Phase = k4allv1alpha1.NetworkPhaseApplying
 			}
-			left++
-			entry.Phase, entry.Message = v.removalOn(node.Name)
-		case on.phase == k4allv1alpha1.NetworkPhasePending:
-			// It waits for its bridge there, or for nmstate.
-			entry.Phase, entry.Message = on.phase, v.waitingMessage(on.message)
-			if bridge := p.bridges[n.Spec.Bridge]; p.waiting != "" || bridge.phase == k4allv1alpha1.NetworkPhasePending {
-				moving := false
-				entry.Message, moving = v.pendingOn(node.Name, on.message)
-				settled = settled && !moving
-			}
-		case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node.Name, ifaceKey(nmstateOVSInterface, name)):
-			// The node no longer gets the network's interface (it left the
-			// bridge's nodeSelector, or lost its address), and has it still.
-			moving := false
-			entry.Phase, entry.Message, moving = v.portRemoval(node.Name, on.message)
-			settled = settled && !moving
-		case on.phase != "":
-			entry.Phase, entry.Message = on.phase, on.message
-		case on.port:
-			same := false
-			if nncp, intent := v.world.nncps[node.Name], p.intent.port(name); nncp != nil && intent != nil {
-				same = nncp.applied.hasPort(*intent)
-			}
-			moving := false
-			entry.Phase, entry.Message, moving = v.piecePhase(node.Name, same)
-			settled = settled && !moving
 		default:
-			// Nothing of the network is on the node itself: it is there
-			// when its bridge is.
-			bridge, moving := v.bridgeOn(n.Spec.Bridge, node.Name)
-			entry.Phase = k4allv1alpha1.NetworkPhaseReady
-			if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
-				entry.Phase = k4allv1alpha1.NetworkPhasePending
-				entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
+			status.Attachments = attachments.refs
+			if attachments.waiting == "" {
+				break
 			}
-			settled = settled && !moving
-		}
-		if state := v.world.states[node.Name]; state != nil && on.port && !deleting {
-			if list := addresses(state.iface(name, nmstateOVSInterface)); len(list) > 0 {
-				entry.Address = list[0]
-			}
-		}
-		status.Nodes = append(status.Nodes, entry)
-		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
-	}
-	status.Phase = networkPhaseOf(phases)
-	status.Message = summary(status.Phase, names, phases, messages)
-	switch {
-	case deleting && left == 0 && attachments.left == 0:
-		gone = true
-		status.Message = "removed from every node"
-	case deleting:
-		if status.Phase == k4allv1alpha1.NetworkPhaseReady {
-			status.Phase = k4allv1alpha1.NetworkPhaseApplying
-		}
-	default:
-		status.Attachments = attachments.refs
-		if attachments.waiting != "" {
 			// The nodes' side still works; VMs and pods wait.
 			if status.Phase == k4allv1alpha1.NetworkPhaseReady {
-				status.Phase = k4allv1alpha1.NetworkPhasePending
-				status.Message = attachments.waiting
+				status.Phase, status.Message = k4allv1alpha1.NetworkPhasePending, attachments.waiting
 			} else {
 				status.Message += "; " + attachments.waiting
 			}
 		}
 	}
-	return finish()
+	meta.SetStatusCondition(&status.Conditions, networkReadyCondition(status.Phase, status.Message, n.Generation))
+	return status, settled, gone
+}
+
+// networkNodes puts a network's nodes, and the phase and message they make,
+// into its status. left: being deleted, how many nodes have it still;
+// settled: its rollout has ended.
+func (v networkView) networkNodes(n *k4allv1alpha1.ClusterNetwork, status *k4allv1alpha1.ClusterNetworkStatus) (left int, settled bool) {
+	settled = true
+	deleting, name := !n.DeletionTimestamp.IsZero(), networkInterfaceName(n.Name)
+	var names, phases, messages []string
+	for _, node := range v.world.nodes {
+		if deleting && !v.remembered(node.Name, ifaceKey(nmstateOVSInterface, name)) {
+			continue
+		}
+		entry, moving := v.networkOn(n, node.Name)
+		if deleting {
+			left++
+		}
+		settled = settled && !moving
+		status.Nodes = append(status.Nodes, entry)
+		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
+	}
+	status.Phase = networkPhaseOf(phases)
+	status.Message = summary(status.Phase, names, phases, messages)
+	return left, settled
+}
+
+// networkOn is a network's status on a node. moving: its rollout there has
+// not ended.
+func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (entry k4allv1alpha1.NetworkNodeStatus, moving bool) {
+	entry.Name = node
+	name := networkInterfaceName(n.Name)
+	p := v.plan.nodes[node]
+	on := p.networks[n.Name]
+	switch {
+	case !n.DeletionTimestamp.IsZero():
+		entry.Phase, entry.Message = v.removalOn(node)
+		return entry, false
+	case on.phase == k4allv1alpha1.NetworkPhasePending:
+		// It waits for its bridge there, or for nmstate.
+		entry.Phase, entry.Message = on.phase, v.waitingMessage(on.message)
+		if bridge := p.bridges[n.Spec.Bridge]; p.waiting != "" || bridge.phase == k4allv1alpha1.NetworkPhasePending {
+			entry.Message, moving = v.pendingOn(node, on.message)
+		}
+	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
+		// The node no longer gets the network's interface (it left the
+		// bridge's nodeSelector, or lost its address), and has it still.
+		entry.Phase, entry.Message, moving = v.portRemoval(node, on.message)
+	case on.phase != "":
+		entry.Phase, entry.Message = on.phase, on.message
+	case on.port:
+		same := false
+		if nncp, intent := v.world.nncps[node], p.intent.port(name); nncp != nil && intent != nil {
+			same = nncp.applied.hasPort(*intent)
+		}
+		entry.Phase, entry.Message, moving = v.piecePhase(node, same)
+	default:
+		// Nothing of the network is on the node itself: it is there when
+		// its bridge is.
+		var bridge k4allv1alpha1.BridgeNodeStatus
+		bridge, moving = v.bridgeOn(n.Spec.Bridge, node)
+		entry.Phase = k4allv1alpha1.NetworkPhaseReady
+		if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
+			entry.Phase = k4allv1alpha1.NetworkPhasePending
+			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
+		}
+	}
+	if state := v.world.states[node]; state != nil && on.port {
+		if list := addresses(state.iface(name, nmstateOVSInterface)); len(list) > 0 {
+			entry.Address = list[0]
+		}
+	}
+	return entry, moving
 }
 
 // sameSpec tells whether spec is the one of a last-confirmed-spec
@@ -393,34 +402,54 @@ func confirmAnnotations(obj client.Object, d confirmDecision, spec interface{}) 
 	return changed
 }
 
+// nodePhase is what the status of a bridge or of a network says of one
+// node.
+type nodePhase struct{ phase, message string }
+
+// nodePhases is what a status says of every node, by name.
+func nodePhases[N any](nodes []N, of func(N) (string, nodePhase)) map[string]nodePhase {
+	out := map[string]nodePhase{}
+	for _, n := range nodes {
+		name, p := of(n)
+		out[name] = p
+	}
+	return out
+}
+
+func bridgeNodePhase(n k4allv1alpha1.BridgeNodeStatus) (string, nodePhase) {
+	return n.Name, nodePhase{n.Phase, n.Message}
+}
+
+func networkNodePhase(n k4allv1alpha1.NetworkNodeStatus) (string, nodePhase) {
+	return n.Name, nodePhase{n.Phase, n.Message}
+}
+
 // nodeEvents writes the Events of what changed on the nodes between two
 // statuses of a bridge or of a network: applied, or failed.
-func (r *NetworkReconciler) nodeEvents(obj client.Object, before, after map[string][2]string) {
+func (r *NetworkReconciler) nodeEvents(obj client.Object, before, after map[string]nodePhase) {
 	for _, node := range sortedKeys(after) {
-		was, is := before[node][0], after[node][0]
-		if was == is {
+		was, is := before[node].phase, after[node]
+		if was == is.phase {
 			continue
 		}
-		switch is {
+		switch is.phase {
 		case k4allv1alpha1.NetworkPhaseReady:
 			if was != "" {
 				r.event(obj, false, "AppliedOnNode", fmt.Sprintf("applied on node %s", node))
 			}
-		case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhaseRolledBack:
-			note := fmt.Sprintf("failed on node %s: %s", node, after[node][1])
-			if is == k4allv1alpha1.NetworkPhaseRolledBack {
-				note = fmt.Sprintf("nmstate rolled node %s back: %s", node, after[node][1])
-			}
-			r.event(obj, true, "FailedOnNode", note)
+		case k4allv1alpha1.NetworkPhaseFailed:
+			r.event(obj, true, "FailedOnNode", fmt.Sprintf("failed on node %s: %s", node, is.message))
+		case k4allv1alpha1.NetworkPhaseRolledBack:
+			r.event(obj, true, "FailedOnNode", fmt.Sprintf("nmstate rolled node %s back: %s", node, is.message))
 		}
 	}
 }
 
 // onEveryNode tells whether every node has a bridge or a network as its
 // spec says, from their phases.
-func onEveryNode(nodes map[string][2]string) bool {
+func onEveryNode(nodes map[string]nodePhase) bool {
 	for _, n := range nodes {
-		switch n[0] {
+		switch n.phase {
 		case k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseSkipped, k4allv1alpha1.NetworkPhaseAdopted:
 		default:
 			return false
@@ -451,27 +480,55 @@ func (r *NetworkReconciler) invalidTimeoutEvent(obj client.Object, before, after
 	}
 }
 
-func bridgeNodePhases(nodes []k4allv1alpha1.BridgeNodeStatus) map[string][2]string {
-	out := map[string][2]string{}
-	for _, n := range nodes {
-		out[n.Name] = [2]string{n.Phase, n.Message}
-	}
-	return out
+// networkObject is a bridge or a network with its new status (but its
+// confirmation): writeStatus does the same with both. S is its spec's type.
+type networkObject[S any] struct {
+	obj  client.Object
+	kind string
+	// spec is the object's: a revert puts the last confirmed one in it.
+	spec *S
+	// confirmation is the status's before; message and nodes are what the
+	// status said, and says, of the nodes.
+	confirmation         *k4allv1alpha1.NetworkConfirmation
+	message, wasMessage  string
+	nodes, wasNodes      map[string]nodePhase
+	settled, gone, holds bool
+	// write puts the new status, with its confirmation, into obj and tells
+	// whether it differs from the one before.
+	write func(*k4allv1alpha1.NetworkConfirmation) bool
 }
 
-func networkNodePhases(nodes []k4allv1alpha1.NetworkNodeStatus) map[string][2]string {
-	out := map[string][2]string{}
-	for _, n := range nodes {
-		out[n.Name] = [2]string{n.Phase, n.Message}
-	}
-	return out
+func (v networkView) bridgeObject(b *k4allv1alpha1.NetworkBridge) networkObject[k4allv1alpha1.NetworkBridgeSpec] {
+	status, settled, gone := v.bridgeStatus(b)
+	before := b.Status.DeepCopy()
+	return networkObject[k4allv1alpha1.NetworkBridgeSpec]{obj: b, kind: "NetworkBridge", spec: &b.Spec,
+		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message,
+		nodes: nodePhases(status.Nodes, bridgeNodePhase), wasNodes: nodePhases(before.Nodes, bridgeNodePhase),
+		settled: settled, gone: gone,
+		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
+			status.Confirmation = c
+			b.Status = status
+			return !equality.Semantic.DeepEqual(before, &b.Status)
+		}}
+}
+
+func (v networkView) networkObject(n *k4allv1alpha1.ClusterNetwork) networkObject[k4allv1alpha1.ClusterNetworkSpec] {
+	status, settled, gone := v.networkStatus(n)
+	before := n.Status.DeepCopy()
+	return networkObject[k4allv1alpha1.ClusterNetworkSpec]{obj: n, kind: "ClusterNetwork", spec: &n.Spec,
+		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message,
+		nodes: nodePhases(status.Nodes, networkNodePhase), wasNodes: nodePhases(before.Nodes, networkNodePhase),
+		settled: settled, gone: gone, holds: !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0,
+		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
+			status.Confirmation = c
+			n.Status = status
+			return !equality.Semantic.DeepEqual(before, &n.Status)
+		}}
 }
 
 // writeStatuses writes the status of every bridge and network, runs their
 // confirmations, and lets go of those that are deleted and gone. It
 // returns how soon to look again (a confirmation's deadline).
-//
-//nolint:gocyclo // one decision table, read top to bottom
 func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (time.Duration, error) {
 	var requeue time.Duration
 	sooner := func(d time.Duration) {
@@ -480,110 +537,79 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 		}
 	}
 	for i := range v.world.bridges {
-		b := &v.world.bridges[i]
-		status, settled, gone := v.bridgeStatus(b)
-		before := b.Status.DeepCopy()
-		last := b.Annotations[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation]
-		var d confirmDecision
-		if b.DeletionTimestamp.IsZero() {
-			d = decideConfirmation(confirmInput{generation: b.Generation, annotations: b.Annotations, everConfirmed: last != "",
-				sameAsConfirmed: sameSpec(last, &b.Spec), status: before.Confirmation, settled: settled,
-				onNodes: settled && onEveryNode(bridgeNodePhases(status.Nodes)), nodes: status.Message, now: r.now()})
-			if confirmAnnotations(b, d, b.Spec) {
-				if err := r.Update(ctx, b); err != nil {
-					return 0, err
-				}
-			}
-			status.Confirmation = d.status
-		} else {
-			status.Confirmation = removing(status.Confirmation, status.Message, gone)
+		d, err := writeStatus(ctx, r, v.bridgeObject(&v.world.bridges[i]))
+		if err != nil {
+			return 0, err
 		}
-		b.Status = status
-		if !equality.Semantic.DeepEqual(before, &b.Status) {
-			if err := r.Status().Update(ctx, b); err != nil {
-				return 0, err
-			}
-		}
-		r.nodeEvents(b, bridgeNodePhases(before.Nodes), bridgeNodePhases(status.Nodes))
-		r.invalidTimeoutEvent(b, before.Message, status.Message)
-		r.event(b, d.reason == confirmationReverted, d.reason, d.note)
-		switch {
-		case d.revert:
-			var spec k4allv1alpha1.NetworkBridgeSpec
-			if err := json.Unmarshal([]byte(last), &spec); err != nil {
-				return 0, fmt.Errorf("the last confirmed spec of the NetworkBridge %s: %w", b.Name, err)
-			}
-			b.Spec = spec
-			delete(b.Annotations, k4allv1alpha1.NetworkConfirmTimeoutAnnotation)
-			if err := r.Update(ctx, b); err != nil {
-				return 0, err
-			}
-			sooner(time.Second)
-		case d.remove:
-			if err := r.Delete(ctx, b); err != nil && !apierrors.IsNotFound(err) {
-				return 0, err
-			}
-			sooner(time.Second)
-		case gone && controllerutil.RemoveFinalizer(b, networkFinalizer):
-			if err := r.Update(ctx, b); err != nil && !apierrors.IsNotFound(err) {
-				return 0, err
-			}
-		}
-		sooner(d.requeue)
+		sooner(d)
 	}
 	for i := range v.world.networks {
-		n := &v.world.networks[i]
-		status, settled, gone := v.networkStatus(n)
-		before := n.Status.DeepCopy()
-		last := n.Annotations[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation]
-		var d confirmDecision
-		if n.DeletionTimestamp.IsZero() {
-			d = decideConfirmation(confirmInput{generation: n.Generation, annotations: n.Annotations, everConfirmed: last != "",
-				sameAsConfirmed: sameSpec(last, &n.Spec), status: before.Confirmation, settled: settled,
-				onNodes: settled && onEveryNode(networkNodePhases(status.Nodes)), nodes: status.Message, now: r.now()})
-			if confirmAnnotations(n, d, n.Spec) {
-				if err := r.Update(ctx, n); err != nil {
-					return 0, err
-				}
-			}
-			status.Confirmation = d.status
-		} else {
-			status.Confirmation = removing(status.Confirmation, status.Message, gone)
+		d, err := writeStatus(ctx, r, v.networkObject(&v.world.networks[i]))
+		if err != nil {
+			return 0, err
 		}
-		n.Status = status
-		if !equality.Semantic.DeepEqual(before, &n.Status) {
-			if err := r.Status().Update(ctx, n); err != nil {
-				return 0, err
-			}
-		}
-		r.nodeEvents(n, networkNodePhases(before.Nodes), networkNodePhases(status.Nodes))
-		r.invalidTimeoutEvent(n, before.Message, status.Message)
-		r.event(n, d.reason == confirmationReverted, d.reason, d.note)
-		switch {
-		case d.revert:
-			var spec k4allv1alpha1.ClusterNetworkSpec
-			if err := json.Unmarshal([]byte(last), &spec); err != nil {
-				return 0, fmt.Errorf("the last confirmed spec of the ClusterNetwork %s: %w", n.Name, err)
-			}
-			n.Spec = spec
-			delete(n.Annotations, k4allv1alpha1.NetworkConfirmTimeoutAnnotation)
-			if err := r.Update(ctx, n); err != nil {
-				return 0, err
-			}
-			sooner(time.Second)
-		case d.remove:
-			if err := r.Delete(ctx, n); err != nil && !apierrors.IsNotFound(err) {
-				return 0, err
-			}
-			sooner(time.Second)
-		case gone && controllerutil.RemoveFinalizer(n, networkFinalizer):
-			if err := r.Update(ctx, n); err != nil && !apierrors.IsNotFound(err) {
-				return 0, err
-			}
-		case !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0:
-			sooner(time.Second)
-		}
-		sooner(d.requeue)
+		sooner(d)
 	}
 	return requeue, nil
+}
+
+// writeStatus writes the status of a bridge or of a network, runs its
+// confirmation, and lets go of it once it is deleted and gone. It returns
+// how soon to look again.
+func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObject[S]) (time.Duration, error) {
+	last := o.obj.GetAnnotations()[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation]
+	var d confirmDecision
+	confirmation := removing(o.confirmation, o.message, o.gone)
+	if o.obj.GetDeletionTimestamp().IsZero() {
+		d = decideConfirmation(confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(),
+			everConfirmed: last != "", sameAsConfirmed: sameSpec(last, o.spec), status: o.confirmation,
+			settled: o.settled, onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now()})
+		if confirmAnnotations(o.obj, d, *o.spec) {
+			if err := r.Update(ctx, o.obj); err != nil {
+				return 0, err
+			}
+		}
+		confirmation = d.status
+	}
+	if o.write(confirmation) {
+		if err := r.Status().Update(ctx, o.obj); err != nil {
+			return 0, err
+		}
+	}
+	r.nodeEvents(o.obj, o.wasNodes, o.nodes)
+	r.invalidTimeoutEvent(o.obj, o.wasMessage, o.message)
+	r.event(o.obj, d.reason == confirmationReverted, d.reason, d.note)
+	acted, err := follow(ctx, r, o, d, last)
+	if acted && (d.requeue <= 0 || d.requeue > time.Second) {
+		return time.Second, err
+	}
+	return d.requeue, err
+}
+
+// follow does what a confirmation decided (put the last confirmed spec
+// back, delete a new object nobody confirmed), or lets go of an object
+// deleted and gone. acted: the object is to be looked at again at once.
+func follow[S any](ctx context.Context, r *NetworkReconciler, o networkObject[S], d confirmDecision, last string) (acted bool, err error) {
+	switch {
+	case d.revert:
+		var spec S
+		if err := json.Unmarshal([]byte(last), &spec); err != nil {
+			return false, fmt.Errorf("the last confirmed spec of the %s %s: %w", o.kind, o.obj.GetName(), err)
+		}
+		*o.spec = spec
+		annotations := o.obj.GetAnnotations()
+		delete(annotations, k4allv1alpha1.NetworkConfirmTimeoutAnnotation)
+		o.obj.SetAnnotations(annotations)
+		return true, r.Update(ctx, o.obj)
+	case d.remove:
+		if err := r.Delete(ctx, o.obj); err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		return true, nil
+	case o.gone && controllerutil.RemoveFinalizer(o.obj, networkFinalizer):
+		if err := r.Update(ctx, o.obj); err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+	}
+	return o.holds, nil
 }
