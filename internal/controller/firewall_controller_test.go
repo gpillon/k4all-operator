@@ -30,12 +30,15 @@ type firewallLab struct {
 	firewalls map[string][]firewallEntry
 	refuse    map[string]bool
 	applies   []string
+	// stuck are the nodes whose kubelet does not confirm the end of a pod:
+	// their pods, once deleted, stay terminating.
+	stuck map[string]bool
 }
 
 func newFirewallLab(t *testing.T, withFirewalld []string, without ...string) *firewallLab {
 	t.Helper()
 	lab := &firewallLab{t: t, c: envtestClient(t), now: time.Now().Truncate(time.Second),
-		firewalls: map[string][]firewallEntry{}, refuse: map[string]bool{}}
+		firewalls: map[string][]firewallEntry{}, refuse: map[string]bool{}, stuck: map[string]bool{}}
 	ctx := context.Background()
 	lab.r = &FirewallReconciler{Client: lab.c, APIReader: lab.c, Now: func() time.Time { return lab.now },
 		Runner: &NodeRunner{Client: lab.c, Namespace: "default", Logs: lab.logs}}
@@ -49,6 +52,9 @@ func newFirewallLab(t *testing.T, withFirewalld []string, without ...string) *fi
 			}
 			made = append(made, obj)
 		}
+	}
+	for _, name := range append(append([]string{}, withFirewalld...), without...) {
+		setNodeReady(t, lab.c, name, true, lab.now)
 	}
 	for _, name := range withFirewalld {
 		lab.firewalls[name] = nil
@@ -145,21 +151,33 @@ func (l *firewallLab) settle() {
 		if err := l.c.List(ctx, pods, client.InNamespace("default"), client.HasLabels{firewallLabel}); err != nil {
 			l.t.Fatal(err)
 		}
-		if len(pods.Items) > 1 {
-			l.t.Fatalf("%d firewall pods at a time", len(pods.Items))
-		}
+		live, left := 0, 0
 		for i := range pods.Items {
-			// No kubelet: the test starts the pods, and a deleted one goes at once.
-			if !pods.Items[i].DeletionTimestamp.IsZero() {
-				_ = l.c.Delete(ctx, &pods.Items[i], client.GracePeriodSeconds(0))
-			} else if pods.Items[i].Status.Phase != corev1.PodRunning {
-				pods.Items[i].Status.Phase = corev1.PodRunning
-				if err := l.c.Status().Update(ctx, &pods.Items[i]); err != nil {
+			pod := &pods.Items[i]
+			if pod.DeletionTimestamp.IsZero() {
+				live++
+			}
+			stuck := l.stuck[pod.Spec.NodeName] && !pod.DeletionTimestamp.IsZero()
+			if !stuck {
+				left++
+			}
+			// No kubelet: the test starts the pods, and a deleted one goes at
+			// once, but on a stuck node.
+			switch {
+			case stuck:
+			case !pod.DeletionTimestamp.IsZero():
+				_ = l.c.Delete(ctx, pod, client.GracePeriodSeconds(0))
+			case pod.Status.Phase != corev1.PodRunning:
+				pod.Status.Phase = corev1.PodRunning
+				if err := l.c.Status().Update(ctx, pod); err != nil {
 					l.t.Fatal(err)
 				}
 			}
 		}
-		if len(pods.Items) == 0 && res.RequeueAfter > firewallPoll {
+		if live > 1 {
+			l.t.Fatalf("%d firewall pods at a time", live)
+		}
+		if left == 0 && res.RequeueAfter > firewallPoll {
 			return
 		}
 	}
@@ -433,5 +451,60 @@ func TestFirewall_UnresolvableRuleKeepsItsOpenings(t *testing.T) {
 	lab.settle()
 	if len(lab.firewalls["fw-a"])+len(lab.firewalls["fw-b"]) != 0 {
 		t.Errorf("the deleted rule's openings stay: %v, %v", lab.firewalls["fw-a"], lab.firewalls["fw-b"])
+	}
+}
+
+// A node whose kubelet does not answer holds nobody: its pod, deleted, stays
+// terminating; the other nodes go on, and after a while the pod is let go.
+// A node that is not ready is left until it is back.
+func TestFirewall_ANodeThatDoesNotAnswerHoldsNobody(t *testing.T) {
+	lab := newFirewallLab(t, []string{"fw-a", "fw-b"})
+	ctx := context.Background()
+	lab.settle()
+	lab.stuck["fw-a"] = true
+	if err := lab.c.Create(ctx, fwRule("web", []k4allv1alpha1.FirewallPort{fwPort(8080, 0, "TCP")})); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	if got := firewallTexts(lab.firewalls["fw-b"]); len(got) != 1 {
+		t.Fatalf("fw-b waits behind fw-a's pod: %v (%+v)", got, lab.rule("web").Status)
+	}
+	pods := &corev1.PodList{}
+	if err := lab.c.List(ctx, pods, client.InNamespace("default"), client.HasLabels{firewallLabel}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pods.Items) != 1 || pods.Items[0].Spec.NodeName != "fw-a" || pods.Items[0].DeletionTimestamp.IsZero() {
+		t.Fatalf("pods: %+v", pods.Items)
+	}
+
+	// The pod is let go after a while; the node, back, gets the rule.
+	lab.now = lab.now.Add(firewallPodGone + time.Minute)
+	lab.stuck["fw-a"] = false
+	lab.settle()
+	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 1 {
+		t.Errorf("fw-a after its pod was let go: %v (%+v)", got, lab.rule("web").Status)
+	}
+
+	// A node that is not ready is left alone, and says so.
+	setNodeReady(t, lab.c, "fw-b", false, lab.now)
+	rule := lab.rule("web")
+	rule.Spec.Ports = append(rule.Spec.Ports, fwPort(8081, 0, "TCP"))
+	if err := lab.c.Update(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 2 {
+		t.Errorf("fw-a: %v", got)
+	}
+	if got := firewallTexts(lab.firewalls["fw-b"]); len(got) != 1 {
+		t.Errorf("a node that is not ready changed: %v", got)
+	}
+	if n := lab.onNode(lab.rule("web"), "fw-b"); n.Phase != k4allv1alpha1.FirewallPhasePending || n.Message != firewallNodeNotReady {
+		t.Errorf("fw-b: %+v", n)
+	}
+	setNodeReady(t, lab.c, "fw-b", true, lab.now)
+	lab.settle()
+	if got := firewallTexts(lab.firewalls["fw-b"]); len(got) != 2 {
+		t.Errorf("fw-b back: %v", got)
 	}
 }

@@ -147,19 +147,25 @@ func labNode(name string, controlPlane bool) *corev1.Node {
 // the lab's now.
 func (l *networkLab) setReady(name string, ready bool) {
 	l.t.Helper()
+	setNodeReady(l.t, l.c, name, ready, l.now)
+}
+
+// setNodeReady sets a node's Ready condition, as from at.
+func setNodeReady(t *testing.T, c client.Client, name string, ready bool, at time.Time) {
+	t.Helper()
 	ctx := context.Background()
 	node := &corev1.Node{}
-	if err := l.c.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
-		l.t.Fatalf("node %s: %v", name, err)
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
+		t.Fatalf("node %s: %v", name, err)
 	}
 	status := corev1.ConditionTrue
 	if !ready {
 		status = corev1.ConditionFalse
 	}
 	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status,
-		LastTransitionTime: metav1.NewTime(l.now)}}
-	if err := l.c.Status().Update(ctx, node); err != nil {
-		l.t.Fatalf("node %s status: %v", name, err)
+		LastTransitionTime: metav1.NewTime(at)}}
+	if err := c.Status().Update(ctx, node); err != nil {
+		t.Fatalf("node %s status: %v", name, err)
 	}
 }
 

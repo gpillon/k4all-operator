@@ -44,8 +44,15 @@ const (
 	firewallPodTimeout  = 2 * time.Minute
 	firewallPodDeadline = 150
 	firewallPoll        = 3 * time.Second
+	// firewallPodGone is how long a deleted pod may stay terminating: its
+	// node's kubelet does not confirm the end (the node is not ready, or
+	// gone), and the pod is let go.
+	firewallPodGone = 2 * time.Minute
 	// notEnforced is what a rule says on a node without firewalld.
 	notEnforced = "firewalld is not running on this node: every port is open"
+	// firewallNodeNotReady is what a rule says on a node that is not ready
+	// and does not have the rule's openings.
+	firewallNodeNotReady = "the node is not ready: its firewall is read and changed once it is back"
 )
 
 // firewallRequest is the one request of the firewall reconciler: a node's
@@ -121,7 +128,8 @@ func (r *FirewallReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			predicate.GenerationChangedPredicate{})).
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.ClusterNetwork{}), all,
 			predicate.GenerationChangedPredicate{})).
-		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all, predicate.LabelChangedPredicate{})).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
+			predicate.Or(predicate.LabelChangedPredicate{}, nodeReadyChanged))).
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all, mine)).
 		Complete(r)
 }
@@ -232,25 +240,41 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 }
 
 // step reads the firewall pod that runs, or starts the next one: never two
-// at a time. It returns the node whose policy is being changed ("" for
-// none) and how soon to look again.
+// at a time. A pod that is going holds its node only: a node whose kubelet
+// does not confirm its end holds it for firewallPodGone, then the pod is
+// let go. It returns the node whose policy is being changed ("" for none)
+// and how soon to look again.
 func (r *FirewallReconciler) step(ctx context.Context, nodes []corev1.Node, wanted map[string][]firewallEntry) (string, time.Duration, error) {
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(r.Runner.Namespace), client.HasLabels{firewallLabel}); err != nil {
 		return "", 0, err
 	}
-	if len(pods.Items) > 0 {
-		return r.finish(ctx, &pods.Items[0])
+	sort.Slice(pods.Items, func(a, b int) bool { return pods.Items[a].Name < pods.Items[b].Name })
+	going := map[string]bool{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		going[pod.Spec.NodeName] = true
+		if r.now().Sub(pod.DeletionTimestamp.Time) > firewallPodGone {
+			logf.FromContext(ctx).Info("let go of a firewall pod its node does not end", "pod", pod.Name, "node", pod.Spec.NodeName)
+			if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
+				return "", 0, err
+			}
+		}
 	}
-	return r.next(ctx, nodes, wanted)
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp.IsZero() {
+			return r.finish(ctx, &pods.Items[i])
+		}
+	}
+	return r.next(ctx, nodes, wanted, going)
 }
 
 // finish reads what a firewall pod found on its node, and deletes it.
 func (r *FirewallReconciler) finish(ctx context.Context, pod *corev1.Pod) (string, time.Duration, error) {
 	{
-		if !pod.DeletionTimestamp.IsZero() {
-			return "", firewallPoll, nil // it is going: wait for its name
-		}
 		node, applying := pod.Spec.NodeName, pod.Labels[firewallLabel] == firewallWrite
 		out := r.Runner.outcome(ctx, pod)
 		late := r.now().Sub(pod.CreationTimestamp.Time) > firewallPodTimeout
@@ -297,10 +321,16 @@ func (r *FirewallReconciler) finish(ctx context.Context, pod *corev1.Pod) (strin
 }
 
 // next starts the pod of the next node that needs one: a node is read
-// before it is changed, and read again from time to time.
-func (r *FirewallReconciler) next(ctx context.Context, nodes []corev1.Node, wanted map[string][]firewallEntry) (string, time.Duration, error) {
+// before it is changed, and read again from time to time. A node that is
+// not ready, or whose last pod is still going, waits.
+func (r *FirewallReconciler) next(ctx context.Context, nodes []corev1.Node, wanted map[string][]firewallEntry,
+	going map[string]bool) (string, time.Duration, error) {
 	next := firewallReread
 	for _, node := range nodes {
+		if going[node.Name] || !nodeReady(&node) {
+			next = min(next, nmstatePoll)
+			continue
+		}
 		state := r.known[node.Name]
 		if age := r.age(state); state == nil || age >= firewallReread {
 			if state != nil {
@@ -464,6 +494,8 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 		switch {
 		case !selector.Matches(labels.Set(node.Labels)):
 			entry.Phase = k4allv1alpha1.FirewallPhaseSkipped
+		case (state == nil || state.at.IsZero()) && !nodeReady(&node):
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, firewallNodeNotReady
 		case state == nil || state.at.IsZero():
 			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, "the node's firewall has not been read yet"
 		case state.unread != "":
@@ -472,6 +504,8 @@ func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes 
 			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseNotEnforced, notEnforced
 		case len(missing(entries, state.report.runtime())) == 0 && len(missing(entries, state.report.permanent())) == 0:
 			entry.Phase = k4allv1alpha1.FirewallPhaseReady
+		case !nodeReady(&node):
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, firewallNodeNotReady
 		case applying == node.Name:
 			entry.Phase = k4allv1alpha1.FirewallPhaseApplying
 		case state.failure != "" && state.tried == "want:"+firewallHash(wanted[node.Name]):
