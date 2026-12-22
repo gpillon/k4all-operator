@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -446,125 +447,32 @@ type testPlan struct {
 // tested ClusterNetwork (nil with a probe, or when it does not exist),
 // nodes the cluster's node names, inventories each node's status.network
 // (nil when unknown). An error: the test cannot run at all.
-//
-//nolint:gocyclo // one decision table, read top to bottom
 func planNetworkTest(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.ClusterNetwork, nodes []string,
 	inventories map[string]*k4allv1alpha1.NodeNetworkStatus) (testPlan, error) {
 	plan := testPlan{}
-	base := testNodeParams{iface: networkTestInterface(string(test.UID))}
-	if test.Spec.MTU != nil {
-		base.mtu = *test.Spec.MTU
+	tested, err := testedNetwork(test, network)
+	if err != nil {
+		return plan, err
 	}
-	for _, t := range test.Spec.Targets {
-		addr, err := netip.ParseAddr(t)
-		if err != nil {
-			return plan, fmt.Errorf("the target %q is not an address", t)
-		}
-		base.targets = append(base.targets, addr)
-	}
-	// given are the addresses the spec gives the nodes; fixed is false when
-	// the test picks link-local ones.
-	given, fixed := map[string]string{}, false
-	vlanText := func(vlan int32) string {
-		if vlan > 0 {
-			return fmt.Sprintf("VLAN %d", vlan)
-		}
-		return "the untagged network"
-	}
-	switch probe := test.Spec.Probe; {
-	case probe != nil:
-		if probe.VLAN != nil {
-			base.vlan = *probe.VLAN
-		}
-		for _, a := range probe.Addresses {
-			given[a.Node], fixed = a.Address, true
-		}
-		if probe.Bridge != "" {
-			base.mode, base.bridge = testModeOVS, probe.Bridge
-			plan.what = fmt.Sprintf("%s of the bridge %s", vlanText(base.vlan), probe.Bridge)
-		} else {
-			if base.vlan == 0 {
-				return plan, fmt.Errorf("a probe on an interface needs a vlan: untagged tests go through a bridge")
-			}
-			base.mode, base.parent = testModeVLAN, probe.Interface
-			plan.what = fmt.Sprintf("VLAN %d on %s", base.vlan, probe.Interface)
-		}
-	case network == nil:
-		return plan, fmt.Errorf("the network %s does not exist", test.Spec.Network)
-	case network.Spec.NodeAccess != nil:
-		base.mode, base.iface, fixed = testModeExisting, networkInterfaceName(network.Name), true
-		plan.what = "the network " + network.Name
-		for _, a := range network.Spec.NodeAccess.Addresses {
-			given[a.Node] = a.Address
-		}
-	default:
-		base.mode, base.bridge = testModeOVS, network.Spec.Bridge
-		if network.Spec.VLAN != nil {
-			base.vlan = *network.Spec.VLAN
-		}
-		plan.what = fmt.Sprintf("the network %s (%s of the bridge %s)", network.Name, vlanText(base.vlan), base.bridge)
-	}
-	for _, name := range []string{base.bridge, base.parent, base.iface} {
-		if name != "" && !interfaceNamePattern.MatchString(name) {
-			return plan, fmt.Errorf("%q is not an interface name", name)
-		}
-	}
-
-	wanted := append([]string(nil), nodes...)
+	plan.what = tested.what
+	wanted := slices.Clone(nodes)
 	if len(test.Spec.Nodes) > 0 {
-		wanted = append([]string(nil), test.Spec.Nodes...)
+		wanted = slices.Clone(test.Spec.Nodes)
 	}
 	sort.Strings(wanted)
-	known := map[string]bool{}
-	for _, n := range nodes {
-		known[n] = true
-	}
-	cannot := func(node, why string) {
-		plan.nodes = append(plan.nodes, k4allv1alpha1.NetworkTestNode{Name: node, Message: why})
-	}
 	for _, node := range wanted {
-		part := base
-		part.node = node
-		inventory := inventories[node]
-		var address string
-		switch {
-		case !known[node]:
-			cannot(node, "the cluster has no such node")
+		if !slices.Contains(nodes, node) {
+			plan.nodes = append(plan.nodes, k4allv1alpha1.NetworkTestNode{Name: node, Message: "the cluster has no such node"})
 			continue
-		case base.mode == testModeExisting:
-			// The node's own interface on the network, with the address it
-			// has (DHCP) or should have (static).
-			address = given[node]
-			if found := inventoryInterface(inventory, base.iface, nmstateOVSInterface); found != nil && len(found.Addresses) > 0 {
-				address = found.Addresses[0]
-			} else if inventory != nil && found == nil {
-				cannot(node, fmt.Sprintf("it has no interface %s on the network", base.iface))
-				continue
-			}
-			if address == "" {
-				cannot(node, "it has no address on the network")
-				continue
-			}
-		case base.mode == testModeOVS && inventory != nil && inventoryInterface(inventory, base.bridge, nmstateOVSBridge) == nil:
-			cannot(node, fmt.Sprintf("it has no OVS bridge %s", base.bridge))
-			continue
-		case fixed:
-			if address = given[node]; address == "" {
-				cannot(node, "the probe gives it no address (probe.addresses)")
-				continue
-			}
 		}
-		if address != "" {
-			prefix, err := netip.ParsePrefix(address)
-			if err != nil {
-				cannot(node, fmt.Sprintf("%q is not an address with its prefix length, like 192.168.7.11/24", address))
-				continue
-			}
-			part.address = prefix
+		part, why := tested.part(node, inventories[node])
+		if why != "" {
+			plan.nodes = append(plan.nodes, k4allv1alpha1.NetworkTestNode{Name: node, Message: why})
+			continue
 		}
 		plan.parts = append(plan.parts, part)
 	}
-	if !fixed {
+	if !tested.fixed {
 		if len(plan.parts) > 250 {
 			return plan, fmt.Errorf("%d nodes are more than the test's temporary addresses: name some in spec.nodes", len(plan.parts))
 		}
@@ -583,7 +491,7 @@ func planNetworkTest(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.Clu
 		plan.nodes = append(plan.nodes, k4allv1alpha1.NetworkTestNode{Name: part.node, Interface: part.iface, Address: part.address.String()})
 	}
 	sort.Slice(plan.nodes, func(a, b int) bool { return plan.nodes[a].Name < plan.nodes[b].Name })
-	if test.Spec.Probe != nil && fixed {
+	if test.Spec.Probe != nil && tested.fixed {
 		if err := probeAddressesInUse(plan.parts, inventories); err != nil {
 			return plan, err
 		}
@@ -595,10 +503,121 @@ func planNetworkTest(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.Clu
 			why += ": " + plan.nodes[0].Name + ": " + plan.nodes[0].Message
 		}
 		return plan, fmt.Errorf("%s", why)
-	case len(plan.parts) == 1 && len(base.targets) == 0:
+	case len(plan.parts) == 1 && len(tested.base.targets) == 0:
 		return plan, fmt.Errorf("nothing to ping: only the node %s takes part, and the test has no targets", plan.parts[0].node)
 	}
 	return plan, nil
+}
+
+// tested is what a test tests, the same on every node.
+type tested struct {
+	// base are the scripts' parameters but the node's own.
+	base testNodeParams
+	// what names the tested network in the summary.
+	what string
+	// given are the addresses the spec gives the nodes; fixed is false when
+	// the test picks link-local ones.
+	given map[string]string
+	fixed bool
+}
+
+// vlanText names a VLAN in a test's summary.
+func vlanText(vlan int32) string {
+	if vlan > 0 {
+		return fmt.Sprintf("VLAN %d", vlan)
+	}
+	return "the untagged network"
+}
+
+// testedNetwork is what a test tests: a probe, or the network (nil when it
+// does not exist).
+func testedNetwork(test *k4allv1alpha1.NetworkTest, network *k4allv1alpha1.ClusterNetwork) (tested, error) {
+	t := tested{base: testNodeParams{iface: networkTestInterface(string(test.UID))}, given: map[string]string{}}
+	if test.Spec.MTU != nil {
+		t.base.mtu = *test.Spec.MTU
+	}
+	for _, target := range test.Spec.Targets {
+		addr, err := netip.ParseAddr(target)
+		if err != nil {
+			return t, fmt.Errorf("the target %q is not an address", target)
+		}
+		t.base.targets = append(t.base.targets, addr)
+	}
+	switch probe := test.Spec.Probe; {
+	case probe != nil:
+		if probe.VLAN != nil {
+			t.base.vlan = *probe.VLAN
+		}
+		for _, a := range probe.Addresses {
+			t.given[a.Node], t.fixed = a.Address, true
+		}
+		if probe.Bridge != "" {
+			t.base.mode, t.base.bridge = testModeOVS, probe.Bridge
+			t.what = fmt.Sprintf("%s of the bridge %s", vlanText(t.base.vlan), probe.Bridge)
+		} else {
+			if t.base.vlan == 0 {
+				return t, fmt.Errorf("a probe on an interface needs a vlan: untagged tests go through a bridge")
+			}
+			t.base.mode, t.base.parent = testModeVLAN, probe.Interface
+			t.what = fmt.Sprintf("VLAN %d on %s", t.base.vlan, probe.Interface)
+		}
+	case network == nil:
+		return t, fmt.Errorf("the network %s does not exist", test.Spec.Network)
+	case network.Spec.NodeAccess != nil:
+		t.base.mode, t.base.iface, t.fixed = testModeExisting, networkInterfaceName(network.Name), true
+		t.what = "the network " + network.Name
+		for _, a := range network.Spec.NodeAccess.Addresses {
+			t.given[a.Node] = a.Address
+		}
+	default:
+		t.base.mode, t.base.bridge = testModeOVS, network.Spec.Bridge
+		if network.Spec.VLAN != nil {
+			t.base.vlan = *network.Spec.VLAN
+		}
+		t.what = fmt.Sprintf("the network %s (%s of the bridge %s)", network.Name, vlanText(t.base.vlan), t.base.bridge)
+	}
+	for _, name := range []string{t.base.bridge, t.base.parent, t.base.iface} {
+		if name != "" && !interfaceNamePattern.MatchString(name) {
+			return t, fmt.Errorf("%q is not an interface name", name)
+		}
+	}
+	return t, nil
+}
+
+// part is a node's part in the test, from its inventory (nil when
+// unknown); why says why the node cannot take part.
+func (t tested) part(node string, inventory *k4allv1alpha1.NodeNetworkStatus) (part testNodeParams, why string) {
+	part = t.base
+	part.node = node
+	var address string
+	switch {
+	case t.base.mode == testModeExisting:
+		// The node's own interface on the network, with the address it has
+		// (DHCP) or should have (static).
+		address = t.given[node]
+		if found := inventoryInterface(inventory, t.base.iface, nmstateOVSInterface); found != nil && len(found.Addresses) > 0 {
+			address = found.Addresses[0]
+		} else if inventory != nil && found == nil {
+			return part, fmt.Sprintf("it has no interface %s on the network", t.base.iface)
+		}
+		if address == "" {
+			return part, "it has no address on the network"
+		}
+	case t.base.mode == testModeOVS && inventory != nil && inventoryInterface(inventory, t.base.bridge, nmstateOVSBridge) == nil:
+		return part, fmt.Sprintf("it has no OVS bridge %s", t.base.bridge)
+	case t.fixed:
+		if address = t.given[node]; address == "" {
+			return part, "the probe gives it no address (probe.addresses)"
+		}
+	}
+	if address != "" {
+		prefix, err := netip.ParsePrefix(address)
+		if err != nil {
+			return part, fmt.Sprintf("%q is not an address with its prefix length, like 192.168.7.11/24", address)
+		}
+		part.address = prefix
+	}
+	return part, ""
 }
 
 // probeAddressesInUse refuses a probe that gives a node an address in use:
