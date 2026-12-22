@@ -305,6 +305,12 @@ type ClusterNetworkSpec struct {
 	WorkloadAccess *NetworkWorkloadAccess `json:"workloadAccess,omitempty"`
 }
 
+// Modes of a network's nodeAccess.
+const (
+	NetworkNodeAccessStatic = "Static"
+	NetworkNodeAccessDHCP   = "DHCP"
+)
+
 // NetworkNodeAccess is the nodes' own interface on a network: an OVS
 // internal port of the bridge. It never carries a default route or DNS.
 // +kubebuilder:validation:XValidation:rule="self.mode != 'DHCP' || !has(self.addresses) || size(self.addresses) == 0",message="DHCP takes no addresses"
