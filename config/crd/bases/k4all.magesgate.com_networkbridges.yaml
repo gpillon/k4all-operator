@@ -1,0 +1,395 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: networkbridges.k4all.magesgate.com
+spec:
+  group: k4all.magesgate.com
+  names:
+    kind: NetworkBridge
+    listKind: NetworkBridgeList
+    plural: networkbridges
+    shortNames:
+    - nbr
+    singular: networkbridge
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: 'NetworkBridge is an OVS bridge on the nodes: its name is the
+          bridge''s.'
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: NetworkBridgeSpec is an OVS bridge on the nodes.
+            properties:
+              description:
+                description: What the bridge is for, in a few words.
+                maxLength: 256
+                type: string
+              mtu:
+                description: 'MTU of the bridge and of its uplink. Absent: the uplink''s.'
+                format: int32
+                maximum: 9216
+                minimum: 576
+                type: integer
+              nodeSelector:
+                description: |-
+                  The nodes that get the bridge: a label selector over the Node
+                  objects. matchLabels picks nodes by label; chosen nodes are a
+                  matchExpressions entry {key: kubernetes.io/hostname, operator: In,
+                  values: [their hostname labels]}. Absent or empty: every node. A node
+                  that leaves the selection has the bridge removed. A selector that is
+                  not valid fails the bridge (phase Failed), and the nodes keep what
+                  they have of it, as any change the operator cannot plan.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              nodes:
+                description: The uplink on the nodes whose NICs differ.
+                items:
+                  description: BridgeNodeUplink is the uplink of a bridge on one node.
+                  properties:
+                    name:
+                      description: The node's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    uplink:
+                      description: The uplink there, in place of spec.uplink.
+                      properties:
+                        bond:
+                          description: |-
+                            The bond of two or more interfaces. Absent with two or more
+                            interfaces: active-backup.
+                          properties:
+                            mode:
+                              description: |-
+                                active-backup needs nothing on the switch. 802.3ad is LACP: the
+                                switch ports must be an LACP group. balance-xor needs a static
+                                group on the switch.
+                              enum:
+                              - active-backup
+                              - 802.3ad
+                              - balance-xor
+                              - balance-tlb
+                              - balance-alb
+                              type: string
+                            name:
+                              description: |-
+                                The bond's name on the node. Absent: the operator names it after
+                                the bridge.
+                              maxLength: 15
+                              pattern: ^[a-zA-Z][a-zA-Z0-9_.-]*$
+                              type: string
+                          type: object
+                        defaultRoute:
+                          description: |-
+                            Take the interface the node's default route goes through, whatever
+                            its name. The node's addresses, routes and DNS move to the bridge:
+                            the node keeps its address. This is "an OVS bridge on every node".
+                          type: boolean
+                        interfaces:
+                          description: |-
+                            The NICs, by name. One: the uplink is that NIC. Two or more: they
+                            are bonded. An interface that carries the node's addresses moves
+                            them to the bridge.
+                          items:
+                            maxLength: 15
+                            type: string
+                          maxItems: 8
+                          type: array
+                          x-kubernetes-list-type: set
+                      type: object
+                      x-kubernetes-validations:
+                      - message: defaultRoute or interfaces, not both
+                        rule: '!(has(self.defaultRoute) && self.defaultRoute && has(self.interfaces)
+                          && size(self.interfaces) > 0)'
+                      - message: a bond needs interfaces
+                        rule: '!has(self.bond) || (has(self.interfaces) && size(self.interfaces)
+                          >= 1)'
+                  required:
+                  - name
+                  - uplink
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              uplink:
+                description: |-
+                  The uplink of the bridge on every node, unless nodes says otherwise
+                  for one. Absent: a bridge with no uplink, a network inside each node.
+                properties:
+                  bond:
+                    description: |-
+                      The bond of two or more interfaces. Absent with two or more
+                      interfaces: active-backup.
+                    properties:
+                      mode:
+                        description: |-
+                          active-backup needs nothing on the switch. 802.3ad is LACP: the
+                          switch ports must be an LACP group. balance-xor needs a static
+                          group on the switch.
+                        enum:
+                        - active-backup
+                        - 802.3ad
+                        - balance-xor
+                        - balance-tlb
+                        - balance-alb
+                        type: string
+                      name:
+                        description: |-
+                          The bond's name on the node. Absent: the operator names it after
+                          the bridge.
+                        maxLength: 15
+                        pattern: ^[a-zA-Z][a-zA-Z0-9_.-]*$
+                        type: string
+                    type: object
+                  defaultRoute:
+                    description: |-
+                      Take the interface the node's default route goes through, whatever
+                      its name. The node's addresses, routes and DNS move to the bridge:
+                      the node keeps its address. This is "an OVS bridge on every node".
+                    type: boolean
+                  interfaces:
+                    description: |-
+                      The NICs, by name. One: the uplink is that NIC. Two or more: they
+                      are bonded. An interface that carries the node's addresses moves
+                      them to the bridge.
+                    items:
+                      maxLength: 15
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
+                x-kubernetes-validations:
+                - message: defaultRoute or interfaces, not both
+                  rule: '!(has(self.defaultRoute) && self.defaultRoute && has(self.interfaces)
+                    && size(self.interfaces) > 0)'
+                - message: a bond needs interfaces
+                  rule: '!has(self.bond) || (has(self.interfaces) && size(self.interfaces)
+                    >= 1)'
+            type: object
+            x-kubernetes-validations:
+            - message: a node has one entry in nodes
+              rule: '!has(self.nodes) || self.nodes.all(n, self.nodes.exists_one(m,
+                m.name == n.name))'
+          status:
+            description: NetworkBridgeStatus is where the bridge is on the nodes.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              confirmation:
+                description: The change that waits for its confirmation, or the last
+                  one.
+                properties:
+                  deadline:
+                    description: |-
+                      When the operator undoes the change, unless it is confirmed. Set
+                      once the change is on the nodes, or failed on one.
+                    format: date-time
+                    type: string
+                  generation:
+                    description: The generation the change made.
+                    format: int64
+                    type: integer
+                  message:
+                    type: string
+                  state:
+                    description: |-
+                      Waiting (confirm before deadline), Confirmed, Reverting (the spec was
+                      put back as last confirmed, and the nodes are being taken back: the
+                      message says which are not there yet) or Reverted (the nodes have
+                      the last confirmed configuration again).
+                    enum:
+                    - Waiting
+                    - Confirmed
+                    - Reverting
+                    - Reverted
+                    type: string
+                required:
+                - generation
+                - state
+                type: object
+              message:
+                type: string
+              nodes:
+                description: One entry per node.
+                items:
+                  description: BridgeNodeStatus is the bridge on one node.
+                  properties:
+                    bond:
+                      description: The bond, when the uplink is one.
+                      type: string
+                    carriesNodeAddress:
+                      description: |-
+                        The bridge carries the node's own addresses (it took the interface
+                        of the default route, or one with addresses).
+                      type: boolean
+                    message:
+                      type: string
+                    name:
+                      type: string
+                    phase:
+                      description: Pending, Applying, Ready, Failed, RolledBack, Skipped
+                        or Adopted.
+                      type: string
+                    uplink:
+                      description: The NICs of the uplink on this node.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: atomic
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: Pending, Applying, Ready, Failed or RolledBack.
+                type: string
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: a bridge name has at most 15 characters, as a Linux interface
+          rule: size(self.metadata.name) <= 15
+    served: true
+    storage: true
+    subresources:
+      status: {}

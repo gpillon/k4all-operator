@@ -1,0 +1,28 @@
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: NetworkBridge
+metadata:
+  labels:
+    app.kubernetes.io/name: k4all-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: brlab
+  annotations:
+    # Not confirmed within five minutes, the change is taken back.
+    network.k4all.magesgate.com/confirm-timeout: 5m
+spec:
+  description: Storage and workload networks, on two NICs of the chosen nodes
+  # The chosen nodes, by their kubernetes.io/hostname label. By label
+  # instead: matchLabels. Absent: every node.
+  nodeSelector:
+    matchExpressions:
+    - key: kubernetes.io/hostname
+      operator: In
+      values:
+      - node-1
+      - node-2
+  uplink:
+    interfaces:
+    - ens19
+    - ens20
+    bond:
+      mode: active-backup
+  mtu: 9000

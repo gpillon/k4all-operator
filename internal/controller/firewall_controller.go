@@ -1,0 +1,564 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+const (
+	// firewallLabel on a runner pod says what it does on its node's
+	// firewall: read or apply.
+	firewallLabel = "network.k4all.magesgate.com/firewall"
+	firewallRead  = "read"
+	firewallWrite = "apply"
+	// firewallReread is how often a node's firewall is read again when
+	// nothing changes: somebody may have changed it on the node.
+	firewallReread = 30 * time.Minute
+	// firewallRetry is how soon a node whose change did not start (its API
+	// server did not answer, its running firewall had unsaved changes) is
+	// read again, and the change tried again.
+	firewallRetry = 5 * time.Minute
+	// firewallPodTimeout is how long a node's pod may take, and its
+	// deadline in seconds.
+	firewallPodTimeout  = 2 * time.Minute
+	firewallPodDeadline = 150
+	firewallPoll        = 3 * time.Second
+	// firewallPodGone is how long a deleted pod may stay terminating: its
+	// node's kubelet does not confirm the end (the node is not ready, or
+	// gone), and the pod is let go.
+	firewallPodGone = 2 * time.Minute
+	// notEnforced is what a rule says on a node without firewalld.
+	notEnforced = "firewalld is not running on this node: every port is open"
+	// firewallNodeNotReady is what a rule says on a node that is not ready
+	// and does not have the rule's openings.
+	firewallNodeNotReady = "the node is not ready: its firewall is read and changed once it is back"
+)
+
+// firewallRequest is the one request of the firewall reconciler: a node's
+// policy is made of every rule.
+var firewallRequest = reconcile.Request{NamespacedName: types.NamespacedName{Name: "firewall"}}
+
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=firewallrules,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=firewallrules/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=nodeconfigs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=nodeconfigs/status,verbs=get;update;patch
+
+// FirewallReconciler opens the ports of the FirewallRules on the nodes'
+// firewalld: one policy k4all per node, changed through the NodeRunner one
+// node at a time, when the node's policy is not what its rules ask. It
+// also reads each node's firewall into NodeConfig.status.firewall, again
+// every half hour. A node without firewalld is NotEnforced, not an error.
+// Nothing here depends on the CNI.
+type FirewallReconciler struct {
+	client.Client
+	APIReader client.Reader
+	Recorder  events.EventRecorder
+	Runner    *NodeRunner
+	// Now is time.Now unless a test sets it.
+	Now func() time.Time
+
+	mu sync.Mutex
+	// known is each node's firewall as its last report said, in memory:
+	// after a restart every node is read again.
+	known map[string]*nodeFirewall
+}
+
+// nodeFirewall is what the reconciler knows of a node's firewall.
+type nodeFirewall struct {
+	report firewallReport
+	at     time.Time
+	// tried names the policy last applied there, so a change that
+	// failed is not tried again until the rules change or the node is
+	// read again; failure is why it failed.
+	tried   triedPolicy
+	failure string
+	// unread says why the node's firewall could not be read.
+	unread string
+	// soon: the last change did not start, and is tried again after
+	// firewallRetry rather than firewallReread.
+	soon bool
+}
+
+// triedPolicy names the policy of the last change tried on a node; "" when
+// none was since the node was last read. The empty policy's hash is "": its
+// name is not.
+type triedPolicy string
+
+// triedFor names the policy of hash.
+func triedFor(hash string) triedPolicy { return triedPolicy("want:" + hash) }
+
+// reread is how long the node's report holds before it is read again.
+func (s *nodeFirewall) reread() time.Duration {
+	if s != nil && s.soon {
+		return firewallRetry
+	}
+	return firewallReread
+}
+
+func (r *FirewallReconciler) now() time.Time { return clockNow(r.Now) }
+
+func (r *FirewallReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
+
+// SetupWithManager watches the rules, the networks they name, the nodes
+// and the reconciler's own pods.
+func (r *FirewallReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	start := make(chan event.GenericEvent, 1)
+	start <- event.GenericEvent{Object: &k4allv1alpha1.FirewallRule{}}
+	all := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
+		return []reconcile.Request{firewallRequest}
+	})
+	mine := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetLabels()[firewallLabel] != "" && obj.GetNamespace() == r.Runner.Namespace
+	})
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("firewall").
+		WatchesRawSource(source.Channel(start, all)).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.FirewallRule{}), all,
+			predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.ClusterNetwork{}), all,
+			predicate.GenerationChangedPredicate{})).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
+			predicate.Or(predicate.LabelChangedPredicate{}, nodeReadyChanged))).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all, mine)).
+		Complete(r)
+}
+
+// apiServerDefault is the API server's address as the operator's pod
+// knows it, for a node whose kubelet.conf does not say.
+func apiServerDefault() string {
+	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
+	if net.ParseIP(host) == nil || port == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// firewallPodName is the name of the firewall pod of a node.
+func firewallPodName(node string) string { return shortName("k4all-firewall-" + node) }
+
+// Reconcile moves the nodes' firewall one step on: it reads the pod that
+// runs, or starts the next node's.
+func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.known == nil {
+		r.known = map[string]*nodeFirewall{}
+	}
+	rules := &k4allv1alpha1.FirewallRuleList{}
+	if err := r.reader().List(ctx, rules); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list FirewallRules: %w", err)
+	}
+	nodes := &corev1.NodeList{}
+	if err := r.reader().List(ctx, nodes); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list Nodes: %w", err)
+	}
+	sort.Slice(nodes.Items, func(a, b int) bool { return nodes.Items[a].Name < nodes.Items[b].Name })
+	networks := &k4allv1alpha1.ClusterNetworkList{}
+	if err := r.reader().List(ctx, networks); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list ClusterNetworks: %w", err)
+	}
+	cidrs := map[string]string{}
+	for _, n := range networks.Items {
+		cidrs[n.Name] = n.Spec.CIDR
+	}
+
+	// What each rule opens, on which nodes, and what each node should
+	// have. A rule that cannot be resolved opens nothing new, and closes
+	// nothing either: each node keeps what it has of it (keeps).
+	invalid := map[string]string{}
+	opens := map[string][]firewallEntry{}
+	selectors := map[string]labels.Selector{}
+	keeps := map[string]firewallKeep{}
+	for i := range rules.Items {
+		rule := &rules.Items[i]
+		if !rule.DeletionTimestamp.IsZero() {
+			continue
+		}
+		selector, err := nodeSelectorOf(rule.Spec.NodeSelector)
+		if err != nil {
+			invalid[rule.Name], keeps[rule.Name] = err.Error(), firewallKeep{of: keptBy(rule)}
+			continue
+		}
+		entries, why := firewallRuleEntries(rule, cidrs)
+		if why != "" {
+			invalid[rule.Name], keeps[rule.Name] = why, firewallKeep{on: selector, of: keptBy(rule)}
+			continue
+		}
+		opens[rule.Name], selectors[rule.Name] = entries, selector
+	}
+	wanted := map[string][]firewallEntry{}
+	for _, node := range nodes.Items {
+		var entries []firewallEntry
+		for i := range rules.Items {
+			name := rules.Items[i].Name
+			if selector, valid := selectors[name]; valid && selector.Matches(labels.Set(node.Labels)) {
+				entries = append(entries, opens[name]...)
+			}
+			if keep, unresolved := keeps[name]; unresolved {
+				entries = append(entries, keep.from(&node, r.known[node.Name])...)
+			}
+		}
+		wanted[node.Name] = firewallPolicy(entries)
+	}
+
+	active, requeue, err := r.step(ctx, nodes.Items, wanted)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	for i := range rules.Items {
+		rule := &rules.Items[i]
+		if !rule.DeletionTimestamp.IsZero() {
+			continue
+		}
+		before := rule.Status.DeepCopy()
+		r.ruleStatus(rule, nodes.Items, invalid[rule.Name], selectors[rule.Name], opens[rule.Name], wanted, active)
+		if equality.Semantic.DeepEqual(before, &rule.Status) {
+			continue
+		}
+		if err := r.Status().Update(ctx, rule); err != nil {
+			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		if rule.Status.Phase == k4allv1alpha1.FirewallPhaseFailed && before.Phase != rule.Status.Phase && r.Recorder != nil {
+			r.Recorder.Eventf(rule, nil, corev1.EventTypeWarning, "FirewallFailed", "OpenPorts", "%s", eventNote(rule.Status.Message))
+		}
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// step reads the firewall pod that runs, or starts the next one: never two
+// at a time. A pod that is going holds its node only: a node whose kubelet
+// does not confirm its end holds it for firewallPodGone, then the pod is
+// let go. It returns the node whose policy is being changed ("" for none)
+// and how soon to look again.
+func (r *FirewallReconciler) step(ctx context.Context, nodes []corev1.Node, wanted map[string][]firewallEntry) (string, time.Duration, error) {
+	pods := &corev1.PodList{}
+	if err := r.reader().List(ctx, pods, client.InNamespace(r.Runner.Namespace), client.HasLabels{firewallLabel}); err != nil {
+		return "", 0, err
+	}
+	sort.Slice(pods.Items, func(a, b int) bool { return pods.Items[a].Name < pods.Items[b].Name })
+	going := map[string]bool{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		going[pod.Spec.NodeName] = true
+		if r.now().Sub(pod.DeletionTimestamp.Time) > firewallPodGone {
+			logf.FromContext(ctx).Info("let go of a firewall pod its node does not end", "pod", pod.Name, "node", pod.Spec.NodeName)
+			if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
+				return "", 0, err
+			}
+		}
+	}
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp.IsZero() {
+			return r.finish(ctx, &pods.Items[i])
+		}
+	}
+	return r.next(ctx, nodes, wanted, going)
+}
+
+// finish reads what a firewall pod found on its node, and deletes it.
+func (r *FirewallReconciler) finish(ctx context.Context, pod *corev1.Pod) (string, time.Duration, error) {
+	node, applying := pod.Spec.NodeName, pod.Labels[firewallLabel] == firewallWrite
+	out := r.Runner.outcome(ctx, pod)
+	late := r.now().Sub(pod.CreationTimestamp.Time) > firewallPodTimeout
+	if out.result == "" && !out.ended && !late {
+		if applying {
+			return node, firewallPoll, nil
+		}
+		return "", firewallPoll, nil
+	}
+	state := r.known[node]
+	if state == nil {
+		state = &nodeFirewall{}
+		r.known[node] = state
+	}
+	state.at, state.unread = r.now(), ""
+	report, err := parseFirewallReport(out.result)
+	switch {
+	case out.result == "":
+		state.unread = "the node's firewall could not be read: " + out.why
+		if out.why == "" {
+			state.unread = "the node's firewall could not be read in time"
+		}
+	case err != nil:
+		state.unread = err.Error()
+	default:
+		state.report = report
+		if applying {
+			state.failure = applyFailure(report)
+			state.soon = report.Applied == firewallUnchecked || report.Applied == firewallUnsaved
+		}
+		if err := r.writeNodeStatus(ctx, node, report); err != nil {
+			return "", 0, err
+		}
+	}
+	if state.unread != "" && applying {
+		state.failure = state.unread
+	}
+	logf.FromContext(ctx).Info("node firewall", "node", node, "what", pod.Labels[firewallLabel], "running", state.report.Running,
+		"applied", state.report.Applied, "unread", state.unread)
+	if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+		return "", 0, err
+	}
+	return "", firewallPoll, nil
+}
+
+// next starts the pod of the next node that needs one: a node is read
+// before it is changed, and read again from time to time. A node that is
+// not ready, or whose last pod is still going, waits.
+func (r *FirewallReconciler) next(ctx context.Context, nodes []corev1.Node, wanted map[string][]firewallEntry,
+	going map[string]bool) (string, time.Duration, error) {
+	next := firewallReread
+	for _, node := range nodes {
+		state := r.known[node.Name]
+		if going[node.Name] || !nodeReady(&node) {
+			if state != nil && state.unread != "" {
+				state.at = time.Time{} // read it at once when it is back
+			}
+			next = min(next, nmstatePoll)
+			continue
+		}
+		if age := r.age(state); state == nil || age >= state.reread() {
+			if state != nil {
+				state.tried, state.failure, state.soon = "", "", false
+			}
+			return "", firewallPoll, r.run(ctx, node.Name, nil)
+		} else if left := state.reread() - age; left < next {
+			next = left
+		}
+		if state.unread != "" || !state.report.Running {
+			continue
+		}
+		want := firewallHash(wanted[node.Name])
+		if firewallHash(state.report.runtime()) == want && firewallHash(state.report.permanent()) == want {
+			state.tried, state.failure = "", ""
+			continue
+		}
+		if state.tried == triedFor(want) {
+			continue // it failed: not again until something changes
+		}
+		state.tried, state.failure = triedFor(want), ""
+		apply := &firewallApply{wanted: wanted[node.Name], runtime: state.report.runtime(), permanent: state.report.permanent()}
+		return node.Name, firewallPoll, r.run(ctx, node.Name, apply)
+	}
+	// Nodes that are gone are forgotten.
+	for name := range r.known {
+		found := false
+		for _, node := range nodes {
+			found = found || node.Name == name
+		}
+		if !found {
+			delete(r.known, name)
+		}
+	}
+	return "", next, nil
+}
+
+// firewallKeep is what a rule that cannot be resolved keeps on the nodes:
+// on those its nodeSelector takes (every node when the selector is not
+// valid), the openings of the node's policy it may have made.
+type firewallKeep struct {
+	on labels.Selector
+	of func(firewallEntry) bool
+}
+
+// from are the openings a node keeps; none when the node has not been read.
+func (k firewallKeep) from(node *corev1.Node, state *nodeFirewall) []firewallEntry {
+	if state == nil || state.unread != "" || (k.on != nil && !k.on.Matches(labels.Set(node.Labels))) {
+		return nil
+	}
+	var out []firewallEntry
+	for _, e := range append(state.report.runtime(), state.report.permanent()...) {
+		if k.of(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// keptBy tells which openings of a node an unresolvable rule may have
+// made: those of its ports, whatever their source (its sources may be what
+// cannot be resolved); every opening when its ports cannot be read either.
+func keptBy(rule *k4allv1alpha1.FirewallRule) func(firewallEntry) bool {
+	ports := map[string]bool{}
+	for _, p := range rule.Spec.Ports {
+		entries, why := firewallRuleEntries(&k4allv1alpha1.FirewallRule{Spec: k4allv1alpha1.FirewallRuleSpec{
+			Ports: []k4allv1alpha1.FirewallPort{p}}}, nil)
+		if why != "" {
+			return func(firewallEntry) bool { return true }
+		}
+		for _, e := range entries {
+			ports[e.ports+"/"+e.protocol] = true
+		}
+	}
+	return func(e firewallEntry) bool { return e.raw == "" && ports[e.ports+"/"+e.protocol] }
+}
+
+// age is how old a node's report is.
+func (r *FirewallReconciler) age(state *nodeFirewall) time.Duration {
+	if state == nil {
+		return firewallReread
+	}
+	return r.now().Sub(state.at)
+}
+
+// applyFailure says why a change failed, "" when it did not.
+func applyFailure(report firewallReport) string {
+	switch report.Applied {
+	case firewallApplied, "":
+		return ""
+	case firewallCheckFailed:
+		return "with the change the node no longer reached the API server: the change was taken back"
+	case firewallUnchecked:
+		return "the node did not reach the API server before the change (or has no curl to tell): nothing was " +
+			"changed, since nothing could tell whether the change cuts it off"
+	case firewallUnsaved:
+		return "the running firewall has changes its permanent configuration lacks, which the one reload that " +
+			"brings the policy " + k4allv1alpha1.FirewallPolicyName + " would drop: nothing was changed; make them " +
+			"permanent (firewall-cmd --runtime-to-permanent) or drop them (firewall-cmd --reload)"
+	}
+	return "firewalld refused the change, which was taken back: " + strings.TrimPrefix(report.Applied, "error: ")
+}
+
+// run starts the firewall pod of a node: a read, or with apply a change.
+func (r *FirewallReconciler) run(ctx context.Context, node string, apply *firewallApply) error {
+	script, err := firewallScript(node, apply, apiServerDefault())
+	if err != nil {
+		return err
+	}
+	what := firewallRead
+	if apply != nil {
+		what = firewallWrite
+	}
+	pod := r.Runner.pod(firewallPodName(node), node, script, map[string]string{firewallLabel: what, runnerNodeLabel: shortName(node)}, firewallPodDeadline)
+	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create the firewall pod %s: %w", pod.Name, err)
+	}
+	return nil
+}
+
+// writeNodeStatus writes a node's report into its NodeConfig's
+// status.firewall; observedAt moves when something else changed, or the
+// report is a new read after firewallReread.
+func (r *FirewallReconciler) writeNodeStatus(ctx context.Context, node string, report firewallReport) error {
+	nc := &k4allv1alpha1.NodeConfig{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: node}, nc); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	status := report.status()
+	now := metav1.NewTime(r.now())
+	status.ObservedAt = &now
+	if old := nc.Status.Firewall; old != nil && old.ObservedAt != nil && now.Sub(old.ObservedAt.Time) < firewallReread {
+		was := old.DeepCopy()
+		was.ObservedAt = status.ObservedAt
+		if equality.Semantic.DeepEqual(was, status) {
+			return nil
+		}
+	}
+	base := nc.DeepCopy()
+	nc.Status.Firewall = status
+	return r.Status().Patch(ctx, nc, client.MergeFrom(base))
+}
+
+// ruleStatus sets a rule's status from what the nodes have. selector is
+// the rule's nodeSelector, nil when the rule is invalid; applying is the
+// node whose policy is being changed now.
+func (r *FirewallReconciler) ruleStatus(rule *k4allv1alpha1.FirewallRule, nodes []corev1.Node, invalid string,
+	selector labels.Selector, entries []firewallEntry, wanted map[string][]firewallEntry, applying string) {
+	rule.Status.ObservedGeneration = rule.Generation
+	rule.Status.Nodes = nil
+	if invalid != "" {
+		rule.Status.Phase, rule.Status.Message = k4allv1alpha1.FirewallPhaseFailed, invalid+"; the nodes keep their current openings"
+		meta.SetStatusCondition(&rule.Status.Conditions, phaseReadyCondition(rule.Status.Phase == k4allv1alpha1.FirewallPhaseReady, rule.Status.Phase, rule.Status.Message, rule.Generation))
+		return
+	}
+	count := map[string]int{}
+	first := map[string]string{}
+	for _, node := range nodes {
+		entry := k4allv1alpha1.FirewallNodeStatus{Name: node.Name}
+		state := r.known[node.Name]
+		switch {
+		case !selector.Matches(labels.Set(node.Labels)):
+			entry.Phase = k4allv1alpha1.FirewallPhaseSkipped
+		case (state == nil || state.at.IsZero()) && !nodeReady(&node):
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, firewallNodeNotReady
+		case state == nil || state.at.IsZero():
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, "the node's firewall has not been read yet"
+		case state.unread != "":
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseFailed, state.unread
+		case !state.report.Running:
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseNotEnforced, notEnforced
+		case len(missing(entries, state.report.runtime())) == 0 && len(missing(entries, state.report.permanent())) == 0:
+			entry.Phase = k4allv1alpha1.FirewallPhaseReady
+		case !nodeReady(&node):
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, firewallNodeNotReady
+		case applying == node.Name:
+			entry.Phase = k4allv1alpha1.FirewallPhaseApplying
+		case state.failure != "" && state.tried == triedFor(firewallHash(wanted[node.Name])):
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseFailed, state.failure
+		case len(missing(entries, state.report.runtime())) == 0:
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhaseApplying, "open now; not yet in the firewall's permanent configuration"
+		default:
+			entry.Phase, entry.Message = k4allv1alpha1.FirewallPhasePending, "waits for its turn: one node at a time"
+		}
+		rule.Status.Nodes = append(rule.Status.Nodes, entry)
+		count[entry.Phase]++
+		if first[entry.Phase] == "" {
+			first[entry.Phase] = fmt.Sprintf("node %s: %s", node.Name, entry.Message)
+		}
+	}
+	concerned := len(nodes) - count[k4allv1alpha1.FirewallPhaseSkipped]
+	done := count[k4allv1alpha1.FirewallPhaseReady] + count[k4allv1alpha1.FirewallPhaseNotEnforced]
+	rule.Status.Phase = k4allv1alpha1.FirewallPhaseReady
+	rule.Status.Message = fmt.Sprintf("open on %d of %d nodes", count[k4allv1alpha1.FirewallPhaseReady], concerned)
+	if n := count[k4allv1alpha1.FirewallPhaseNotEnforced]; n > 0 {
+		rule.Status.Message += fmt.Sprintf("; firewalld does not run on %d (every port is open there)", n)
+	}
+	for _, phase := range []string{k4allv1alpha1.FirewallPhaseFailed, k4allv1alpha1.FirewallPhaseApplying, k4allv1alpha1.FirewallPhasePending} {
+		if count[phase] > 0 {
+			rule.Status.Phase = phase
+			rule.Status.Message = fmt.Sprintf("%d of %d nodes done; %s", done, concerned, first[phase])
+			break
+		}
+	}
+	if concerned == 0 {
+		rule.Status.Message = "no node is concerned"
+	}
+	meta.SetStatusCondition(&rule.Status.Conditions, phaseReadyCondition(rule.Status.Phase == k4allv1alpha1.FirewallPhaseReady, rule.Status.Phase, rule.Status.Message, rule.Generation))
+}
+
+// missing are the entries of want that have lacks.
+func missing(want, have []firewallEntry) []firewallEntry {
+	add, _ := firewallDiff(have, want)
+	return add
+}

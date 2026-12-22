@@ -1,0 +1,78 @@
+#!/bin/bash
+# A stand-in for firewalld's firewall-cmd, for the firewall script's test:
+# policies with ports and rich rules, a zone with ports, a running and a
+# permanent configuration under $FW_STATE, and a reload that copies the
+# permanent one over the running one. $FW_STATE/log gets every call.
+set -u
+S="$FW_STATE"
+mkdir -p "$S/runtime" "$S/permanent"
+printf '%s\n' "$*" >>"$S/log"
+[ -e "$S/stopped" ] && { echo "not running" >&2; exit 252; }
+
+where=runtime policy="" zone=""
+args=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--permanent) where=permanent ;;
+	--policy) policy="$2"; shift ;;
+	--zone=*) zone="${1#--zone=}" ;;
+	*) args+=("$1") ;;
+	esac
+	shift
+done
+set -- "${args[@]}"
+dir="$S/$where/$policy"
+
+case "${1:-}" in
+--state) echo running ;;
+--get-policies) ls "$S/$where" | tr '\n' ' '; echo ;;
+--new-policy)
+	[ "$where" = permanent ] || { echo "Error: runtime policies cannot be made" >&2; exit 2; }
+	[ -d "$S/permanent/$2" ] && { echo "Error: NAME_CONFLICT" >&2; exit 26; }
+	mkdir -p "$S/permanent/$2"; touch "$S/permanent/$2/ports" "$S/permanent/$2/rules" ;;
+--delete-policy) rm -rf "$S/permanent/$2" ;;
+--reload)
+	rm -rf "$S/runtime"; cp -r "$S/permanent" "$S/runtime"
+	rm -f "$S/zone-runtime"; [ -e "$S/zone-permanent" ] && cp "$S/zone-permanent" "$S/zone-runtime"
+	# The test's node whose reload cuts it off.
+	[ -e "$S/reload-cuts" ] && touch "$S/api-down"
+	;;
+--list-all-zones)
+	# One zone; its ports from $S/zone-<where>, the interfaces at runtime.
+	if [ "$where" = runtime ]; then printf 'public (default, active)\n'; else printf 'public (default)\n'; fi
+	printf '  target: default\n'
+	[ "$where" = runtime ] && printf '  interfaces: ens18\n'
+	printf '  services: ssh dhcpv6-client\n  ports: %s\n\n' "$(tr '\n' ' ' <"$S/zone-$where" 2>/dev/null)" ;;
+--list-all-policies)
+	for p in $(ls "$S/$where"); do
+		if [ "$where" = runtime ]; then printf '%s (active)\n' "$p"; else printf '%s\n' "$p"; fi
+		sed 's/^/  /' "$S/$where/$p/settings" 2>/dev/null
+		printf '  ports: %s\n  rich rules:\n' "$(tr '\n' ' ' <"$S/$where/$p/ports")"
+		sed 's/^/\t/' "$S/$where/$p/rules"
+		echo
+	done ;;
+--set-target | --set-priority | --add-ingress-zone | --add-egress-zone)
+	[ -d "$dir" ] || { echo "Error: INVALID_POLICY" >&2; exit 116; }
+	echo "$1 $2" >>"$dir/settings" ;;
+--add-port | --add-rich-rule | --remove-port | --remove-rich-rule)
+	[ -d "$dir" ] || { echo "Error: INVALID_POLICY: $policy" >&2; exit 116; }
+	file="$dir/ports"
+	case "$1" in *rich-rule) file="$dir/rules" ;; esac
+	case "$2" in *refused*) echo "Error: INVALID_RULE" >&2; exit 105 ;; esac
+	grep -Fxv -- "$2" "$file" >"$file.new"
+	case "$1" in --add-*) printf '%s\n' "$2" >>"$file.new" ;; esac
+	mv "$file.new" "$file"
+	# The test's node loses its API server when port 6443 goes.
+	if [ "$where" = runtime ] && [ "$2" = "6443/tcp" ]; then
+		case "$1" in --remove-port) touch "$S/api-down" ;; --add-port) rm -f "$S/api-down" ;; esac
+	fi ;;
+--list-ports)
+	if [ -n "$zone" ]; then echo "6443/tcp 10250/tcp"; else tr '\n' ' ' <"$dir/ports"; echo; fi ;;
+--list-rich-rules) cat "$dir/rules" ;;
+--get-active-zones) printf 'public (default)\n  interfaces: ens18\n' ;;
+--list-interfaces) echo ens18 ;;
+--list-services) echo "ssh dhcpv6-client" ;;
+--get-default-zone) echo public ;;
+*) echo "the stand-in does not know: $*" >&2; exit 2 ;;
+esac
+exit 0

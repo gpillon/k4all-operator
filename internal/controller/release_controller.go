@@ -1684,6 +1684,10 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// (gpillon/k4all-operator#97), not at the next resync.
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
 			builder.WithPredicates(hooks.CiliumAgentChange)).
+		// A NetworkBridge that takes, or gives back, a node's address:
+		// Cilium's devices follow (hooks.CarryingBridgesChange).
+		Watches(&k4allv1alpha1.NetworkBridge{}, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests),
+			builder.WithPredicates(hooks.CarryingBridgesChange)).
 		// Velero's storage locations, polled while VeleroReady waits on
 		// them: their CRDs may be absent, so no watch.
 		WatchesRawSource(source.Channel(r.veleroPoll, handler.EnqueueRequestsFromMapFunc(r.allReleaseManifests))).

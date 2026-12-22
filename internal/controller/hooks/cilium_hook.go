@@ -46,7 +46,8 @@ const ciliumValuesRevision = "4"
 // ValuesRevision implements ValuesRevisioner.
 func (h *CiliumHook) ValuesRevision() string { return ciliumValuesRevision }
 
-// PreInstall renders BuildCiliumValues, the IPAM: the pool Cilium runs, or
+// PreInstall renders BuildCiliumValues, the devices of the NetworkBridges
+// that carry a node's address (ciliumDevices), the IPAM: the pool Cilium runs, or
 // spec.cluster.podNetwork on a new cluster (ReadCiliumIPAM), and, with
 // kube-proxy replacement or on a cluster without kube-proxy, the API
 // server's endpoint (ciliumAPIServerValues).
@@ -56,6 +57,11 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 		return nil, err
 	}
 	extra := BuildCiliumValues(config)
+	bridges, err := h.bridgeDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	setCiliumDevices(extra, config, bridges)
 	extra["ipam"] = ipam.helmValues()
 	if err := ciliumAPIServerValues(ctx, h.client, h.log, name, config, extra); err != nil {
 		return nil, err
@@ -124,21 +130,12 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 		values["l2announcements"] = map[string]interface{}{"enabled": true}
 	}
 
-	// The OVS bridge: Cilium (1.20) skips devices of kind openvswitch in its
-	// auto-detection, so once k4all moved the node IP to ovs-bridge an agent
-	// that starts finds no device and stops ("unable to determine direct
-	// routing device"), at every reboot. ovs-bridge is named, and
-	// forceDeviceDetection keeps the auto-detection for every other device:
-	// on a new node the agent starts on the NIC before the bridge exists,
-	// and the NIC, once a port of the bridge, is skipped.
-	// Setting devices without the OVS bridge turns off the auto-detection:
-	// additionalDevices are then the whole list, as before.
-	if config.Features.OVSBridge.Enabled {
-		values["devices"] = append([]string{ovsBridgeDevice}, cilium.AdditionalDevices...)
-		values["forceDeviceDetection"] = true
-	} else if len(cilium.AdditionalDevices) > 0 {
-		values["devices"] = append([]string{}, cilium.AdditionalDevices...)
-	}
+	// devices: the OVS bridge that has the node's address must be named
+	// (ciliumDevices). On a new node the agent starts on the NIC before
+	// the bridge exists, and the NIC, once a port of the bridge, is
+	// skipped. PreInstall adds the NetworkBridges that carry a node's
+	// address.
+	setCiliumDevices(values, config, nil)
 
 	// KubeVirt: a VM on the pod network sends its packets through
 	// virt-launcher's NAT, not from a socket in the pod. With the socket load

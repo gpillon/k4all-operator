@@ -1,0 +1,15 @@
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: NetworkTest
+metadata:
+  labels:
+    app.kubernetes.io/name: k4all-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: vlan7-before
+spec:
+  # Does VLAN 7 pass between the nodes on the bridge, before a network
+  # is made of it?
+  probe:
+    bridge: brlab
+    vlan: 7
+  targets:
+  - 192.168.7.1

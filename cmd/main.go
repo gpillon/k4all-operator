@@ -61,6 +61,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var toolsImage string
+	var nodeRunnerImage string
 	var tlsOpts []func(*tls.Config)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -78,6 +79,9 @@ func main() {
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "Metrics certificate file name.")
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "Metrics key file name.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "Enable HTTP/2 for metrics and webhook servers.")
+	flag.StringVar(&nodeRunnerImage, "node-runner-image", controller.DefaultNodeRunnerImage,
+		"Image of the pods that run a script on a node (network tests, node firewall): "+
+			"it needs only a shell and nsenter, the tools are the node's own.")
 	flag.StringVar(&toolsImage, "tools-image", "ghcr.io/gpillon/k4all-tools:latest",
 		"Container image used for node-level operations (binary install, static pods).")
 
@@ -212,6 +216,48 @@ func main() {
 		Recorder:  mgr.GetEventRecorder("k4all-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NodeSettings")
+		os.Exit(1)
+	}
+	if err := (&controller.NetworkReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "Network")
+		os.Exit(1)
+	}
+	// The pods that run a script on a node live next to the operator.
+	runnerNamespace := self.Namespace
+	if runnerNamespace == "" {
+		runnerNamespace = "k4all-operator-system"
+	}
+	podLogs, err := controller.PodLogs(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to read pod logs")
+		os.Exit(1)
+	}
+	nodeRunner := &controller.NodeRunner{
+		Client:    mgr.GetClient(),
+		Namespace: runnerNamespace,
+		Image:     nodeRunnerImage,
+		Logs:      podLogs,
+	}
+	if err := (&controller.NetworkTestReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
+		Runner:    nodeRunner,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "NetworkTest")
+		os.Exit(1)
+	}
+	if err := (&controller.FirewallReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
+		Runner:    nodeRunner,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "Firewall")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

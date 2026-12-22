@@ -1,0 +1,1173 @@
+package controller
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"slices"
+	"sort"
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// The plan of the node network: what the NetworkBridges and the
+// ClusterNetworks ask of each node, checked against the node's network as
+// nmstate reports it, and rendered as the desiredState of the node's
+// NodeNetworkConfigurationPolicy. Nothing here reads the cluster.
+//
+// A spec the plan cannot make on a node changes nothing there: a bridge or
+// a network interface whose plan fails stays as nmstate last applied it
+// (keep, keepPort). Only a deletion, or a valid nodeSelector that leaves a
+// node out (or a network without an address for it), removes them.
+//
+// Nothing here knows the CNI either: a bridge, a node port and an
+// attachment are the same on Calico, on Cilium or on any other.
+
+// planNode is a node as the plan needs it.
+type planNode struct {
+	name   string
+	labels map[string]string
+	// kind is worker, control or bootstrap (resolveNodeType).
+	kind string
+	// state is the node's NodeNetworkState; nil when nmstate has none.
+	state *networkState
+	// made are the interfaces k4all made on the node earlier (ifaceKeys),
+	// as the node's NNCP remembers them.
+	made []string
+	// applied is what nmstate last applied on the node, as the node's NNCP
+	// remembers it.
+	applied nodeIntent
+	// addressWait says why a bridge cannot take the node's addresses from a
+	// NIC yet ("" when it can); nil when nothing makes it wait. The one CNI
+	// that needs it is Cilium: the bridge must be among the devices of the
+	// node's agent first (hooks.CiliumAgents).
+	addressWait func(bridge string) string
+}
+
+// networkPlan is the plan of every node, and what is wrong with a network
+// on all of them.
+type networkPlan struct {
+	nodes map[string]*nodePlan
+	// networkErrors says why a network is not rendered at all.
+	networkErrors map[string]string
+	// bridgeErrors says why a bridge is on no node: its nodeSelector is
+	// not valid.
+	bridgeErrors map[string]string
+}
+
+// waitsForCNI tells whether a bridge waits on some node for the CNI to
+// know it before it takes the node's addresses (planNode.addressWait).
+func (p networkPlan) waitsForCNI() bool {
+	for _, n := range p.nodes {
+		for _, on := range n.bridges {
+			if on.phase == k4allv1alpha1.NetworkPhasePending && on.carries {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nodePlan is the plan of one node.
+type nodePlan struct {
+	// waiting says why the node has no plan yet: nmstate has not reported
+	// its network.
+	waiting string
+	// intent is what the node gets, and hash names it: the NNCP is written
+	// again when the hash changes, and only then.
+	intent nodeIntent
+	hash   string
+	// desired is the NNCP's desiredState; nil when there is nothing to
+	// configure and nothing to remove.
+	desired map[string]interface{}
+	// made is what the NNCP remembers after this plan: what it makes, and
+	// what it still removes.
+	made []string
+	// removing are the interfaces the desiredState removes.
+	removing []string
+	// stuck are the bridges that should go and cannot: they carry the
+	// node's addresses and have no single uplink to give them back to.
+	stuck    []string
+	bridges  map[string]bridgeOnNode
+	networks map[string]networkOnNode
+}
+
+// bridgeOnNode is a NetworkBridge on one node.
+type bridgeOnNode struct {
+	// phase is set when the plan settles it: Skipped, Adopted, Failed or
+	// Pending. Empty: the bridge is in the node's NNCP, and its phase is
+	// the rollout's.
+	phase   string
+	message string
+	uplink  []string
+	bond    string
+	carries bool
+	// kept: its plan failed, and the node keeps the bridge as it has it.
+	kept bool
+}
+
+// networkOnNode is a ClusterNetwork on one node.
+type networkOnNode struct {
+	// phase as bridgeOnNode's.
+	phase   string
+	message string
+	// port: the node gets an interface on the network.
+	port bool
+	// kept: the plan failed, and the node keeps the interface as it has it.
+	kept bool
+}
+
+// A spec the operator cannot plan changes nothing on the nodes: the
+// message of what failed says so where something is kept.
+const (
+	nodeKeepsNote  = "the node keeps its current configuration"
+	nodesKeepNote  = "the nodes keep their current configuration"
+	keepsSeparator = "; "
+)
+
+// nodeIntent is what a node gets, without what is read from the node (the
+// addresses a bridge takes over): its hash changes when the bridges or the
+// networks change, not when nmstate reports the node again.
+type nodeIntent struct {
+	Bridges []bridgeIntent `json:"bridges,omitempty"`
+	Ports   []portIntent   `json:"ports,omitempty"`
+}
+
+// bridgeIntent is an OVS bridge k4all makes on a node.
+type bridgeIntent struct {
+	Name string `json:"name"`
+	// Port is the uplink: a NIC, or the bond. Empty: no uplink.
+	Port string `json:"port,omitempty"`
+	// Members are the NICs of the bond, when the uplink is one k4all makes.
+	Members  []string `json:"members,omitempty"`
+	BondMode string   `json:"bondMode,omitempty"`
+	MTU      int32    `json:"mtu,omitempty"`
+}
+
+// portIntent is a node's interface on a network: an internal port of a
+// bridge.
+type portIntent struct {
+	Name   string `json:"name"`
+	Bridge string `json:"bridge"`
+	VLAN   int32  `json:"vlan,omitempty"`
+	MTU    int32  `json:"mtu,omitempty"`
+	DHCP   bool   `json:"dhcp,omitempty"`
+	// Address is the static address, as address/prefix.
+	Address string `json:"address,omitempty"`
+	// Adopted: the bridge is one k4all did not make.
+	Adopted bool `json:"adopted,omitempty"`
+}
+
+func (i nodeIntent) empty() bool { return len(i.Bridges) == 0 && len(i.Ports) == 0 }
+
+func (i nodeIntent) hash() string {
+	raw, _ := json.Marshal(i)
+	return hashHex(raw, 16)
+}
+
+// defaultBondMode is the mode of a bond whose spec names none: it needs
+// nothing on the switch.
+const defaultBondMode = "active-backup"
+
+// byAge sorts objects oldest first, then by name: of two that want the
+// same thing, the older has it.
+func byAge[T any](items []T, meta func(*T) (int64, string)) {
+	sort.SliceStable(items, func(a, b int) bool {
+		ta, na := meta(&items[a])
+		tb, nb := meta(&items[b])
+		if ta != tb {
+			return ta < tb
+		}
+		return na < nb
+	})
+}
+
+// planNetwork is the plan of every node for the bridges and the networks
+// that are wanted (not being deleted).
+func planNetwork(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, nodes []planNode) networkPlan {
+	bridges, networks = slices.Clone(bridges), slices.Clone(networks)
+	byAge(bridges, func(b *k4allv1alpha1.NetworkBridge) (int64, string) { return b.CreationTimestamp.Unix(), b.Name })
+	byAge(networks, func(n *k4allv1alpha1.ClusterNetwork) (int64, string) { return n.CreationTimestamp.Unix(), n.Name })
+
+	checks := checkNetworks(bridges, networks)
+	plan := networkPlan{nodes: map[string]*nodePlan{}, networkErrors: map[string]string{}, bridgeErrors: map[string]string{}}
+	for name, c := range checks {
+		if c.err != "" {
+			plan.networkErrors[name] = c.err
+		}
+	}
+	// Each bridge's nodeSelector, once; one that is not valid is in no
+	// selectors, and fails the bridge on every node. So does a confirm
+	// timeout that is no duration: the change fails closed.
+	selectors := map[string]labels.Selector{}
+	for _, b := range bridges {
+		if why := confirmTimeoutError(b.Annotations); why != "" && b.DeletionTimestamp.IsZero() {
+			plan.bridgeErrors[b.Name] = why
+			continue
+		}
+		selector, err := nodeSelectorOf(b.Spec.NodeSelector)
+		if err != nil {
+			plan.bridgeErrors[b.Name] = err.Error()
+			continue
+		}
+		selectors[b.Name] = selector
+	}
+	for _, node := range nodes {
+		plan.nodes[node.name] = nodePlanOf(bridges, networks, checks, selectors, plan.bridgeErrors, node)
+	}
+	return plan
+}
+
+// nodePlanOf is the plan of one node.
+func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, checks map[string]networkCheck,
+	selectors map[string]labels.Selector, bridgeErrors map[string]string, node planNode) *nodePlan {
+	p := &nodePlan{bridges: map[string]bridgeOnNode{}, networks: map[string]networkOnNode{}}
+	if node.state == nil {
+		p.waiting = "nmstate has not reported this node's network yet"
+		for _, b := range bridges {
+			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhasePending, message: p.waiting}
+		}
+		for _, n := range networks {
+			p.networks[n.Name] = networkOnNode{phase: k4allv1alpha1.NetworkPhasePending, message: p.waiting}
+		}
+		return p
+	}
+	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
+		applied: node.applied, addressWait: node.addressWait}
+	for _, key := range node.made {
+		r.made[key] = true
+	}
+	// The NICs of the node's bridges, as nmstate applied them, stay theirs
+	// while they are wanted, even before nmstate reports them as their
+	// ports: a bridge whose plan fails keeps them (keep).
+	for i := range node.applied.Bridges {
+		b := &node.applied.Bridges[i]
+		if !slices.ContainsFunc(bridges, func(w k4allv1alpha1.NetworkBridge) bool { return w.Name == b.Name }) {
+			continue
+		}
+		for _, nic := range append(b.nics(), b.Port) {
+			if nic != "" {
+				r.taken[nic] = b.Name
+			}
+		}
+	}
+
+	for i := range bridges {
+		b := &bridges[i]
+		selector, valid := selectors[b.Name]
+		var on bridgeOnNode
+		var intent *bridgeIntent
+		switch {
+		case valid && !selector.Matches(labels.Set(node.labels)):
+			// Outside the selection: what k4all made of it there is removed.
+			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped}
+			continue
+		case !valid:
+			// It may or may not select the node: it fails there.
+			on, intent = failedBridge("%s", bridgeErrors[b.Name])
+		default:
+			on, intent = r.bridge(b, node.name)
+		}
+		if on.phase == k4allv1alpha1.NetworkPhaseFailed {
+			on, intent = r.keep(b.Name, on, node.applied)
+		}
+		p.bridges[b.Name] = on
+		switch {
+		case intent != nil:
+			p.intent.Bridges = append(p.intent.Bridges, *intent)
+			r.mtu[b.Name] = intent.MTU
+		case b.Spec.MTU != nil:
+			r.mtu[b.Name] = *b.Spec.MTU
+		}
+	}
+	for i := range networks {
+		n := &networks[i]
+		on, intent := r.network(n, checks[n.Name], p.bridges, node.name)
+		if intent == nil {
+			on, intent = r.keepPort(n, on, p, node.applied)
+		}
+		p.networks[n.Name] = on
+		if intent != nil {
+			p.intent.Ports = append(p.intent.Ports, *intent)
+		}
+	}
+	sort.Slice(p.intent.Bridges, func(a, b int) bool { return p.intent.Bridges[a].Name < p.intent.Bridges[b].Name })
+	sort.Slice(p.intent.Ports, func(a, b int) bool { return p.intent.Ports[a].Name < p.intent.Ports[b].Name })
+	p.hash = p.intent.hash()
+	r.render(p)
+	return p
+}
+
+// nodeSelectorOf is the nodeSelector of a bridge or of a firewall rule,
+// ready to match the nodes' labels: absent or empty, every node. Its error
+// says why the selector is not valid.
+func nodeSelectorOf(selector *metav1.LabelSelector) (labels.Selector, error) {
+	if selector == nil {
+		// LabelSelectorAsSelector takes nil for no node at all.
+		return labels.Everything(), nil
+	}
+	parsed, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil {
+		return nil, fmt.Errorf("the nodeSelector is not valid: %w", err)
+	}
+	return parsed, nil
+}
+
+// nodeRender plans and renders one node.
+type nodeRender struct {
+	state *networkState
+	made  map[string]bool
+	// taken are the NICs an older bridge has, by the bridge's name.
+	taken map[string]string
+	// mtu is the MTU of each bridge that sets one.
+	mtu map[string]int32
+	// sources: for each bridge that takes addresses over, the interface it
+	// takes them from (the uplink, a NIC of the bond, or its own internal
+	// interface when it has them already).
+	sources map[string]string
+	// applied and addressWait are the node's (planNode).
+	applied     nodeIntent
+	addressWait func(bridge string) string
+}
+
+func failedBridge(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
+	return bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: fmt.Sprintf(format, args...)}, nil
+}
+
+// uplinkIface is the interface of the node named name that can be an
+// uplink (an ethernet, bond or vlan interface); nil when it has none.
+func (s *networkState) uplinkIface(name string) map[string]interface{} {
+	for _, i := range s.named(name) {
+		if slices.Contains(uplinkTypes, str(i, "type")) {
+			return i
+		}
+	}
+	return nil
+}
+
+// uplinkKind is the nmstate type of a NIC of the node: ethernet when the
+// node does not report it.
+func (s *networkState) uplinkKind(name string) string {
+	if i := s.uplinkIface(name); i != nil {
+		return str(i, "type")
+	}
+	return nmstateEthernet
+}
+
+// uplinkPorts are the ports of an OVS bridge that are no internal
+// interfaces: its uplink.
+func (s *networkState) uplinkPorts(br map[string]interface{}) []string {
+	var out []string
+	for _, port := range bridgePorts(br) {
+		if s.uplinkIface(port) != nil {
+			out = append(out, port)
+		}
+	}
+	return out
+}
+
+// failedUplink is an uplink that cannot be: the bridge fails, saying why.
+func failedUplink(format string, args ...interface{}) (bridgeOnNode, bool) {
+	on, _ := failedBridge(format, args...)
+	return on, false
+}
+
+// bridge plans a NetworkBridge on the node: what its status says there,
+// and what goes into the NNCP (nil when nothing does).
+func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridgeOnNode, *bridgeIntent) {
+	s := r.state
+	existing := s.iface(b.Name, nmstateOVSBridge)
+	if existing != nil && !r.made[ifaceKey(nmstateOVSBridge, b.Name)] {
+		return r.adopt(b.Name, existing), nil
+	}
+	if named := s.named(b.Name); existing == nil && len(named) > 0 {
+		return failedBridge("the node has an interface named %s already (%s): give the bridge another name",
+			b.Name, str(named[0], "type"))
+	}
+	intent := &bridgeIntent{Name: b.Name}
+	if b.Spec.MTU != nil {
+		intent.MTU = *b.Spec.MTU
+	}
+	var current []string
+	if existing != nil {
+		current = s.uplinkPorts(existing)
+	}
+	if failed, ok := r.uplinkOf(b, uplinkOn(b, node), current, intent); !ok {
+		return failed, nil
+	}
+	for _, nic := range append(intent.nics(), intent.Port) {
+		if owner := r.taken[nic]; nic != "" && owner != "" && owner != b.Name {
+			return failedBridge("%s is the uplink of the bridge %s already", nic, owner)
+		}
+	}
+	source, failed, ok := r.addressSource(intent, existing != nil, current)
+	if !ok {
+		return failed, nil
+	}
+	if source != "" && source != b.Name && r.addressWait != nil {
+		if why := r.addressWait(b.Name); why != "" {
+			return r.waitForAddresses(b.Name, intent.nics(), why)
+		}
+	}
+	return r.claim(intent, source), intent
+}
+
+// adopt is a bridge the node had before k4all managed it: k4all leaves it
+// as it is, and its NICs are its own.
+func (r *nodeRender) adopt(name string, existing map[string]interface{}) bridgeOnNode {
+	on := bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseAdopted, uplink: r.state.uplinkPorts(existing),
+		carries: addressed(r.state.iface(name, nmstateOVSInterface)),
+		message: "the node had this OVS bridge before k4all managed it: k4all leaves it as it is, and networks can use it"}
+	for _, nic := range on.uplink {
+		r.taken[nic] = name
+	}
+	return on
+}
+
+// uplinkOn is a bridge's uplink on a node: the node's own, or the bridge's.
+func uplinkOn(b *k4allv1alpha1.NetworkBridge, node string) *k4allv1alpha1.BridgeUplink {
+	uplink := b.Spec.Uplink
+	for i := range b.Spec.Nodes {
+		if b.Spec.Nodes[i].Name == node {
+			uplink = &b.Spec.Nodes[i].Uplink
+		}
+	}
+	return uplink
+}
+
+// uplinkOf resolves a bridge's uplink into intent; current is the uplink
+// the bridge has (nil when it is not there yet). ok is false with why it
+// cannot be.
+func (r *nodeRender) uplinkOf(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1alpha1.BridgeUplink, current []string,
+	intent *bridgeIntent) (bridgeOnNode, bool) {
+	s := r.state
+	switch {
+	case uplink == nil || (!uplink.DefaultRoute && len(uplink.Interfaces) == 0):
+		// A bridge with no uplink.
+	case uplink.DefaultRoute && len(current) > 0:
+		return r.keptDefaultRoute(b.Name, current, intent)
+	case uplink.DefaultRoute:
+		name := s.defaultRouteInterface()
+		if name == "" {
+			return failedUplink("the node has no default route: name the uplink's interfaces instead")
+		}
+		if owner := r.taken[name]; owner != "" && owner != b.Name {
+			return failedUplink("the default route goes through %s, which is the uplink of the bridge %s already", name, owner)
+		}
+		if _, why := s.uplink(name); why != "" {
+			return failedUplink("the default route goes through %s, which %s: an uplink is an ethernet, bond or vlan "+
+				"interface that is no port of another bridge", name, why)
+		}
+		intent.Port = name
+	default:
+		return r.namedUplink(b, uplink, intent)
+	}
+	return bridgeOnNode{}, true
+}
+
+// keptDefaultRoute is the uplink of a bridge that has one (current) and is
+// to take the default route's. It keeps it only when the default route goes
+// through the bridge already, or still through that uplink while nmstate
+// has not reported the move (when nmstate reports no default route at all,
+// the bridge carries the addresses and waits for its DHCP lease). Moving
+// the uplink and the node's addresses at once is not planned.
+func (r *nodeRender) keptDefaultRoute(name string, current []string, intent *bridgeIntent) (bridgeOnNode, bool) {
+	s := r.state
+	route := s.defaultRouteInterface()
+	through := route == name || (route == "" && s.iface(name, nmstateOVSInterface) != nil)
+	switch {
+	case len(current) == 1 && r.made[ifaceKey(nmstateBond, current[0])]:
+		return failedUplink("the bridge's uplink is the bond %s k4all made: name the bond's interfaces in "+
+			"uplink.interfaces, or delete the bridge and make it again with uplink.defaultRoute", current[0])
+	case len(current) != 1 || (!through && route != current[0]):
+		return failedUplink("the bridge has an uplink already (%s), and the default route does not go through it: "+
+			"delete the bridge and make it again with uplink.defaultRoute, or name its uplink's interfaces",
+			strings.Join(current, ", "))
+	}
+	intent.Port = current[0]
+	return bridgeOnNode{}, true
+}
+
+// addressSource is where a bridge takes the node's addresses from: its own
+// internal interface when it has them (its uplink cannot change then), the
+// one NIC of its uplink that has them, or nowhere (""). ok is false with
+// why it cannot be.
+func (r *nodeRender) addressSource(intent *bridgeIntent, exists bool, current []string) (string, bridgeOnNode, bool) {
+	s := r.state
+	if exists && addressed(s.iface(intent.Name, nmstateOVSInterface)) {
+		if (len(current) != 0 || intent.Port != "") && (len(current) != 1 || current[0] != intent.Port) {
+			failed, ok := failedUplink("the bridge carries the node's addresses, so its uplink (%s) cannot change: delete "+
+				"the bridge, which gives the addresses back to the uplink, then make it again", strings.Join(current, ", "))
+			return "", failed, ok
+		}
+		return intent.Name, bridgeOnNode{}, true
+	}
+	with := s.addressedNICs(intent.nics())
+	switch len(with) {
+	case 0:
+		return "", bridgeOnNode{}, true
+	case 1:
+		return with[0], bridgeOnNode{}, true
+	}
+	failed, ok := failedUplink("%s have addresses: only one interface of a bond can carry the node's addresses",
+		strings.Join(with, " and "))
+	return "", failed, ok
+}
+
+// waitForAddresses is a bridge that is to take the node's addresses from a
+// NIC, and waits (why) for the CNI to know it: its status says that it
+// carries them already, so that Cilium names it among its devices, and its
+// NICs are reserved. The node keeps what it has of the bridge meanwhile.
+func (r *nodeRender) waitForAddresses(name string, nics []string, why string) (bridgeOnNode, *bridgeIntent) {
+	on, intent := r.keep(name, bridgeOnNode{message: why}, r.applied)
+	on.phase, on.message, on.carries = k4allv1alpha1.NetworkPhasePending, why, true
+	if intent == nil {
+		on.uplink = nics
+	}
+	for _, nic := range nics {
+		if r.taken[nic] == "" {
+			r.taken[nic] = name
+		}
+	}
+	return on, intent
+}
+
+// nics are the NICs of a bridge's uplink: the bond's, or the one.
+func (i *bridgeIntent) nics() []string {
+	if len(i.Members) > 0 {
+		return slices.Clone(i.Members)
+	}
+	if i.Port != "" {
+		return []string{i.Port}
+	}
+	return nil
+}
+
+// addressedNICs are the NICs, of nics, that carry the node's addresses.
+func (s *networkState) addressedNICs(nics []string) []string {
+	var with []string
+	for _, nic := range nics {
+		if addressed(s.uplinkIface(nic)) {
+			with = append(with, nic)
+		}
+	}
+	return with
+}
+
+// claim gives a bridge that goes into the node's NNCP its uplink: no other
+// bridge can take its NICs, and its internal interface gets the node's
+// addresses from source ("" when it carries none).
+func (r *nodeRender) claim(intent *bridgeIntent, source string) bridgeOnNode {
+	on := bridgeOnNode{uplink: intent.nics()}
+	if source != "" {
+		on.carries = true
+		if r.sources == nil {
+			r.sources = map[string]string{}
+		}
+		r.sources[intent.Name] = source
+	}
+	for _, nic := range on.uplink {
+		r.taken[nic] = intent.Name
+	}
+	if intent.Port != "" {
+		r.taken[intent.Port] = intent.Name
+	}
+	if len(intent.Members) > 0 {
+		on.bond = intent.Port
+	}
+	return on
+}
+
+// keep is a bridge whose plan failed on the node (failed says why). A spec
+// the operator cannot plan changes nothing on a node: the bridge stays in
+// the node's NNCP as nmstate last applied it there (applied), with its
+// uplink and the node's addresses, and a bridge k4all did not make stays
+// as it is, with the networks' interfaces on it. A node that never had the
+// bridge gets nothing.
+func (r *nodeRender) keep(name string, failed bridgeOnNode, applied nodeIntent) (bridgeOnNode, *bridgeIntent) {
+	s := r.state
+	existing := s.iface(name, nmstateOVSBridge)
+	internal := s.iface(name, nmstateOVSInterface)
+	note := failed.message + keepsSeparator + nodeKeepsNote
+	if existing != nil && !r.made[ifaceKey(nmstateOVSBridge, name)] {
+		// Only a nodeSelector that is not valid fails such a bridge.
+		on := bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: note, kept: true,
+			uplink: s.uplinkPorts(existing), carries: addressed(internal)}
+		for _, nic := range on.uplink {
+			r.taken[nic] = name
+		}
+		return on, nil
+	}
+	was := applied.bridge(name)
+	if was == nil {
+		return failed, nil
+	}
+	intent := *was
+	intent.Members = slices.Clone(was.Members)
+	// Where the node's addresses are, as the plan that made the bridge
+	// said: on the bridge, or still on its uplink while nmstate has not
+	// reported the move.
+	source := ""
+	with := s.addressedNICs(intent.nics())
+	switch {
+	case existing != nil && addressed(internal):
+		source = name
+	case len(with) == 1:
+		source = with[0]
+	}
+	on := r.claim(&intent, source)
+	on.phase, on.message, on.kept = k4allv1alpha1.NetworkPhaseFailed, note, true
+	return on, &intent
+}
+
+// namedUplink resolves an uplink given by its interfaces into intent: the
+// NIC, or the bond k4all makes of them. ok is false with why it cannot be.
+func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1alpha1.BridgeUplink,
+	intent *bridgeIntent) (bridgeOnNode, bool) {
+	s := r.state
+	fail := failedUplink
+	bonded := len(uplink.Interfaces) > 1 || uplink.Bond != nil
+	bond := ""
+	if bonded {
+		bond = shortInterfaceName("bond-" + b.Name)
+		intent.BondMode = defaultBondMode
+		if uplink.Bond != nil {
+			if uplink.Bond.Name != "" {
+				bond = uplink.Bond.Name
+			}
+			if uplink.Bond.Mode != "" {
+				intent.BondMode = uplink.Bond.Mode
+			}
+		}
+		if !r.made[ifaceKey(nmstateBond, bond)] {
+			for _, i := range s.named(bond) {
+				return fail("the node has an interface named %s already (%s): give the bond another name (uplink.bond.name)",
+					bond, str(i, "type"))
+			}
+		}
+	}
+	for _, name := range uplink.Interfaces {
+		named, nic := s.named(name), s.uplinkIface(name)
+		switch {
+		case len(named) == 0:
+			return fail("the node has no interface named %s", name)
+		case nic == nil:
+			return fail("%s is of type %s: an uplink is an ethernet, bond or vlan interface", name, str(named[len(named)-1], "type"))
+		case bonded && str(nic, "type") == nmstateBond:
+			return fail("%s is a bond: a bond is made of NICs, name it alone to use it as the uplink", name)
+		}
+		// A NIC that is already where it goes is fine: the bond or the
+		// bridge k4all made of it.
+		controller := s.controllerOf(name)
+		mine := (bonded && controller == bond && r.made[ifaceKey(nmstateBond, bond)]) ||
+			(!bonded && controller == b.Name && r.made[ifaceKey(nmstateOVSBridge, b.Name)])
+		if controller != "" && !mine {
+			return fail("%s is a port of %s already", name, controller)
+		}
+	}
+	if bonded {
+		intent.Port, intent.Members = bond, slices.Clone(uplink.Interfaces)
+	} else {
+		intent.Port = uplink.Interfaces[0]
+	}
+	return bridgeOnNode{}, true
+}
+
+// network plans a ClusterNetwork on the node.
+func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck, bridges map[string]bridgeOnNode,
+	node string) (networkOnNode, *portIntent) {
+	if check.err != "" {
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: check.err}, nil
+	}
+	bridge := bridges[n.Spec.Bridge]
+	switch bridge.phase {
+	case k4allv1alpha1.NetworkPhaseSkipped:
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped,
+			message: fmt.Sprintf("the bridge %s is not on this node", n.Spec.Bridge)}, nil
+	case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhasePending:
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhasePending,
+			message: fmt.Sprintf("waits for the bridge %s on this node: %s", n.Spec.Bridge, bridge.message)}, nil
+	}
+	access := n.Spec.NodeAccess
+	if access == nil {
+		return networkOnNode{}, nil
+	}
+	if why := check.nodes[node]; why != "" {
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: why}, nil
+	}
+	intent := &portIntent{Name: networkInterfaceName(n.Name), Bridge: n.Spec.Bridge,
+		Adopted: bridge.phase == k4allv1alpha1.NetworkPhaseAdopted}
+	if n.Spec.VLAN != nil {
+		intent.VLAN = *n.Spec.VLAN
+	}
+	switch {
+	case n.Spec.MTU != nil:
+		intent.MTU = *n.Spec.MTU
+	default:
+		intent.MTU = r.mtu[n.Spec.Bridge]
+	}
+	if access.Mode == k4allv1alpha1.NetworkNodeAccessDHCP {
+		intent.DHCP = true
+	} else {
+		for _, a := range access.Addresses {
+			if a.Node == node {
+				intent.Address = a.Address
+			}
+		}
+		if intent.Address == "" {
+			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped,
+				message: "no address for this node in nodeAccess.addresses: it has no interface on the network"}, nil
+		}
+	}
+	if !r.made[ifaceKey(nmstateOVSInterface, intent.Name)] {
+		for _, i := range r.state.named(intent.Name) {
+			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed,
+				message: fmt.Sprintf("the node has an interface named %s already (%s): rename the network",
+					intent.Name, str(i, "type"))}, nil
+		}
+	}
+	return networkOnNode{port: true}, intent
+}
+
+// keepPort is a network whose plan failed on the node, or waits for its
+// bridge whose plan failed there: the node keeps the network's interface
+// as nmstate last applied it (applied), as long as its bridge stays on the
+// node. A network deleted, or valid and without an interface on the node
+// (outside its bridge's nodeSelector, no address there), is not kept.
+func (r *nodeRender) keepPort(n *k4allv1alpha1.ClusterNetwork, on networkOnNode, p *nodePlan,
+	applied nodeIntent) (networkOnNode, *portIntent) {
+	bridge := p.bridges[n.Spec.Bridge]
+	failed := on.phase == k4allv1alpha1.NetworkPhaseFailed
+	if !failed && (on.phase != k4allv1alpha1.NetworkPhasePending || (bridge.phase != k4allv1alpha1.NetworkPhaseFailed && !bridge.kept)) {
+		return on, nil
+	}
+	was := applied.port(networkInterfaceName(n.Name))
+	ours := p.intent.bridge(n.Spec.Bridge) != nil
+	adopted := bridge.phase == k4allv1alpha1.NetworkPhaseAdopted || (bridge.kept && !ours)
+	if was == nil || was.Bridge != n.Spec.Bridge || (!ours && !adopted) {
+		return on, nil
+	}
+	port := *was
+	port.Adopted = adopted
+	on.port, on.kept = true, true
+	if failed {
+		// Waiting for its bridge, the message says the bridge's note.
+		on.message += keepsSeparator + nodeKeepsNote
+	}
+	return on, &port
+}
+
+// ipOff is an nmstate ip section that is disabled.
+func ipOff() map[string]interface{} { return map[string]interface{}{"enabled": false} }
+
+// nmstateDoc is a desiredState as render writes it, and the interfaces it
+// wants (by ifaceKey).
+type nmstateDoc struct {
+	ifaces, routes []interface{}
+	dns            map[string]interface{}
+	wanted         map[string]bool
+}
+
+// withMTU sets an interface's MTU, when there is one.
+func withMTU(i map[string]interface{}, mtu int32) map[string]interface{} {
+	if mtu > 0 {
+		i["mtu"] = int64(mtu)
+	}
+	return i
+}
+
+// portEntries are the networks' ports of a bridge, as its port list.
+func portEntries(ports []portIntent) []interface{} {
+	out := make([]interface{}, 0, len(ports))
+	for _, port := range ports {
+		entry := map[string]interface{}{"name": port.Name}
+		if port.VLAN > 0 {
+			entry["vlan"] = map[string]interface{}{"mode": "access", "tag": int64(port.VLAN)}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// render writes the plan's desiredState, what it removes and what the NNCP
+// remembers, from the intent and the node's state.
+func (r *nodeRender) render(p *nodePlan) {
+	doc := &nmstateDoc{wanted: map[string]bool{}}
+	ports := map[string][]portIntent{}
+	for _, port := range p.intent.Ports {
+		ports[port.Bridge] = append(ports[port.Bridge], port)
+	}
+	for _, b := range p.intent.Bridges {
+		r.renderBridge(doc, b, ports[b.Name])
+	}
+	// A bridge k4all did not make gets the networks' ports next to the
+	// ports it has: nmstate takes a bridge's port list whole.
+	for _, bridge := range sortedKeys(ports) {
+		if ports[bridge][0].Adopted {
+			r.renderAdopted(doc, bridge, ports[bridge])
+		}
+	}
+	for _, port := range p.intent.Ports {
+		renderPort(doc, port)
+	}
+	p.made, p.removing = r.renderRemovals(doc, p)
+	if len(doc.ifaces) == 0 {
+		return
+	}
+	p.desired = map[string]interface{}{"interfaces": doc.ifaces}
+	if len(doc.routes) > 0 {
+		p.desired["routes"] = map[string]interface{}{"config": doc.routes}
+	}
+	if doc.dns != nil {
+		p.desired["dns-resolver"] = map[string]interface{}{"config": doc.dns}
+	}
+}
+
+// renderBridge writes a bridge k4all makes: its uplink (a NIC, or a bond
+// and its NICs), its internal interface when it carries the node's
+// addresses, and its networks' ports.
+func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portIntent) {
+	s := r.state
+	doc.wanted[ifaceKey(nmstateOVSBridge, b.Name)] = true
+	var brPorts []interface{}
+	if b.Port != "" {
+		brPorts = append(brPorts, map[string]interface{}{"name": b.Port})
+	}
+	switch {
+	case len(b.Members) > 0:
+		doc.wanted[ifaceKey(nmstateBond, b.Port)] = true
+		members := make([]interface{}, 0, len(b.Members))
+		for _, m := range b.Members {
+			members = append(members, m)
+			doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
+				"name": m, "type": s.uplinkKind(m), "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}, b.MTU))
+		}
+		doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
+			"name": b.Port, "type": nmstateBond, "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff(),
+			"link-aggregation": map[string]interface{}{
+				"mode": b.BondMode,
+				// Without link monitoring a bond never leaves a dead NIC.
+				"options": map[string]interface{}{"miimon": int64(100)},
+				"port":    members,
+			}}, b.MTU))
+	case b.Port != "":
+		doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
+			"name": b.Port, "type": s.uplinkKind(b.Port), "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}, b.MTU))
+	}
+	if source := r.sources[b.Name]; source != "" {
+		// The bridge's own internal interface has the node's addresses.
+		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
+		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
+		doc.ifaces = append(doc.ifaces, withMTU(r.internalWithAddresses(doc, b.Name, source), b.MTU))
+	}
+	brPorts = append(brPorts, portEntries(ports)...)
+	doc.ifaces = append(doc.ifaces, map[string]interface{}{
+		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp,
+		"bridge": map[string]interface{}{
+			"options": map[string]interface{}{"stp": false},
+			"port":    brPorts,
+		},
+	})
+}
+
+// internalWithAddresses is the internal interface of a bridge that carries
+// the node's addresses, from source: itself, when it has them already, or
+// the NIC it takes them from, with the routes and the DNS.
+func (r *nodeRender) internalWithAddresses(doc *nmstateDoc, name, source string) map[string]interface{} {
+	s := r.state
+	internal := map[string]interface{}{"name": name, "type": nmstateOVSInterface, "state": nmstateUp}
+	if source == name {
+		// It has them already: they stay, with its MAC (a DHCP lease follows
+		// the MAC).
+		from := s.iface(name, nmstateOVSInterface)
+		internal["ipv4"], internal["ipv6"] = ipConfig(from, "ipv4"), ipConfig(from, "ipv6")
+		if mac := str(from, "mac-address"); mac != "" {
+			internal["mac-address"] = mac
+		}
+		return internal
+	}
+	from := s.uplinkIface(source)
+	internal["ipv4"], internal["ipv6"] = ipConfig(from, "ipv4"), ipConfig(from, "ipv6")
+	internal["copy-mac-from"] = source
+	doc.routes = append(doc.routes, s.movedRoutes(source, name)...)
+	doc.dns = s.dnsConfig()
+	return internal
+}
+
+// renderAdopted writes the port list of a bridge k4all did not make: the
+// ports it has that nmstate manages, and the networks' ports.
+func (r *nodeRender) renderAdopted(doc *nmstateDoc, bridge string, ports []portIntent) {
+	s := r.state
+	mine := map[string]bool{}
+	for _, port := range ports {
+		mine[port.Name] = true
+	}
+	var brPorts []interface{}
+	for _, existing := range adoptedPorts(s, s.iface(bridge, nmstateOVSBridge)) {
+		if !mine[str(existing, "name")] && !r.made[ifaceKey(nmstateOVSInterface, str(existing, "name"))] {
+			brPorts = append(brPorts, existing)
+		}
+	}
+	brPorts = append(brPorts, portEntries(ports)...)
+	doc.ifaces = append(doc.ifaces, map[string]interface{}{
+		"name": bridge, "type": nmstateOVSBridge, "state": nmstateUp,
+		"bridge": map[string]interface{}{"port": brPorts},
+	})
+}
+
+// renderPort writes a network's interface on the node.
+func renderPort(doc *nmstateDoc, port portIntent) {
+	doc.wanted[ifaceKey(nmstateOVSInterface, port.Name)] = true
+	entry := map[string]interface{}{"name": port.Name, "type": nmstateOVSInterface, "state": nmstateUp}
+	v4, v6 := ipOff(), ipOff()
+	switch {
+	case port.DHCP:
+		// A network gives the node an address, never its default route or
+		// its DNS: those stay the management interface's.
+		v4 = map[string]interface{}{"enabled": true, "dhcp": true,
+			"auto-dns": false, "auto-gateway": false, "auto-routes": false}
+	default:
+		if prefix, err := netip.ParsePrefix(port.Address); err == nil {
+			static := map[string]interface{}{"enabled": true, "dhcp": false, "address": []interface{}{
+				map[string]interface{}{"ip": prefix.Addr().String(), "prefix-length": int64(prefix.Bits())}}}
+			if prefix.Addr().Is4() {
+				v4 = static
+			} else {
+				static["autoconf"] = false
+				v6 = static
+			}
+		}
+	}
+	entry["ipv4"], entry["ipv6"] = v4, v6
+	doc.ifaces = append(doc.ifaces, withMTU(entry, port.MTU))
+}
+
+// renderRemovals writes the removal of what k4all made earlier and no
+// longer wants, when the node still has it, and returns what the NNCP
+// remembers k4all made (made) and the keys of what goes (removing).
+func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removing []string) {
+	s := r.state
+	kept := r.giveBack(doc, p)
+	ours := map[string]bool{}
+	for key := range doc.wanted {
+		ours[key] = true
+	}
+	for _, key := range sortedKeys(r.made) {
+		kind, name := splitIfaceKey(key)
+		if doc.wanted[key] || s.iface(name, kind) == nil {
+			continue
+		}
+		if kept[key] {
+			// A stuck bridge is still k4all's; a given-back uplink is the
+			// node's own again.
+			if kind == nmstateOVSBridge || (kind == nmstateOVSInterface && kept[ifaceKey(nmstateOVSBridge, name)]) {
+				ours[key] = true
+			}
+			continue
+		}
+		ours[key] = true
+		removing = append(removing, key)
+		doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": name, "type": kind, "state": nmstateAbsent})
+	}
+	return sortedKeys(ours), removing
+}
+
+// giveBack writes, for each bridge k4all made that goes and carries the
+// node's addresses, the addresses given back to its uplink, which then
+// stays (even a bond k4all made). A bridge with nowhere to give them back
+// to stays (p.stuck). It returns what stays of what k4all made.
+func (r *nodeRender) giveBack(doc *nmstateDoc, p *nodePlan) map[string]bool {
+	s := r.state
+	kept := map[string]bool{}
+	for _, key := range sortedKeys(r.made) {
+		kind, name := splitIfaceKey(key)
+		if doc.wanted[key] || kind != nmstateOVSBridge || s.iface(name, kind) == nil {
+			continue
+		}
+		internal := s.iface(name, nmstateOVSInterface)
+		if !addressed(internal) {
+			continue
+		}
+		uplinks := s.uplinkPorts(s.iface(name, kind))
+		if len(uplinks) != 1 {
+			// Nowhere to give the addresses back to: the bridge stays.
+			kept[key], kept[ifaceKey(nmstateOVSInterface, name)] = true, true
+			p.stuck = append(p.stuck, name)
+			continue
+		}
+		uplink := uplinks[0]
+		if i := s.uplinkIface(uplink); i != nil {
+			kept[ifaceKey(str(i, "type"), uplink)] = true
+			doc.ifaces = append(doc.ifaces, map[string]interface{}{
+				"name": uplink, "type": str(i, "type"), "state": nmstateUp,
+				"ipv4": ipConfig(internal, "ipv4"), "ipv6": ipConfig(internal, "ipv6"),
+			})
+		}
+		doc.routes = append(doc.routes, s.movedRoutes(name, uplink)...)
+		doc.dns = s.dnsConfig()
+	}
+	return kept
+}
+
+// adoptedPorts are the ports of a bridge k4all did not make, as its port
+// list in a desiredState: those nmstate manages (a NIC, a bond, an internal
+// interface), with their VLAN. What a CNI plugs into the bridge (the veth
+// of a pod, the tap of a VM) is not NetworkManager's, and nmstate leaves it.
+func adoptedPorts(s *networkState, br map[string]interface{}) []map[string]interface{} {
+	list, _, _ := unstructured.NestedSlice(br, "bridge", "port")
+	var out []map[string]interface{}
+	for _, p := range list {
+		port, _ := p.(map[string]interface{})
+		managed := false
+		for _, i := range s.named(str(port, "name")) {
+			kind := str(i, "type")
+			if (kind == nmstateOVSInterface || slices.Contains(uplinkTypes, kind)) && str(i, "state") == nmstateUp {
+				managed = true
+			}
+		}
+		if managed {
+			out = append(out, port)
+		}
+	}
+	return out
+}
+
+// hasBridge tells whether the intent has a bridge exactly as b.
+func (i nodeIntent) hasBridge(b bridgeIntent) bool {
+	for _, mine := range i.Bridges {
+		if mine.Name == b.Name {
+			return mine.Port == b.Port && mine.BondMode == b.BondMode && mine.MTU == b.MTU && slices.Equal(mine.Members, b.Members)
+		}
+	}
+	return false
+}
+
+// hasPort tells whether the intent has a network's interface exactly as
+// port.
+func (i nodeIntent) hasPort(port portIntent) bool {
+	return slices.Contains(i.Ports, port)
+}
+
+// bridge is the intent's bridge of that name; nil when it has none.
+func (i nodeIntent) bridge(name string) *bridgeIntent {
+	for n := range i.Bridges {
+		if i.Bridges[n].Name == name {
+			return &i.Bridges[n]
+		}
+	}
+	return nil
+}
+
+// port is the intent's network interface of that name; nil when it has
+// none.
+func (i nodeIntent) port(name string) *portIntent {
+	for n := range i.Ports {
+		if i.Ports[n].Name == name {
+			return &i.Ports[n]
+		}
+	}
+	return nil
+}
+
+// networkCheck is what is wrong with a ClusterNetwork: err for all of it,
+// nodes for the address of one node.
+type networkCheck struct {
+	err   string
+	nodes map[string]string
+}
+
+// checkNetworks checks what the CRD's schema cannot: the bridge exists, the
+// subnet, the gateway and the node addresses make sense together, and no
+// two networks give the nodes an interface on the same VLAN of a bridge.
+// bridges and networks come oldest first.
+func checkNetworks(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) map[string]networkCheck {
+	known := map[string]bool{}
+	for _, b := range bridges {
+		known[b.Name] = true
+	}
+	out := map[string]networkCheck{}
+	// The first network with node addresses on each VLAN of each bridge.
+	holders := map[string]string{}
+	for _, n := range networks {
+		c := networkCheck{nodes: map[string]string{}}
+		c.err = confirmTimeoutError(n.Annotations)
+		if c.err == "" {
+			c.err = checkNetwork(&n, known, c.nodes)
+		}
+		if c.err == "" && n.Spec.NodeAccess != nil {
+			vlan, what := int32(0), "the untagged network"
+			if n.Spec.VLAN != nil {
+				vlan, what = *n.Spec.VLAN, fmt.Sprintf("VLAN %d", *n.Spec.VLAN)
+			}
+			key := fmt.Sprintf("%s/%d", n.Spec.Bridge, vlan)
+			if holder := holders[key]; holder != "" {
+				c.err = fmt.Sprintf("the network %s gives the nodes an address on %s of the bridge %s already: "+
+					"a node has one interface there", holder, what, n.Spec.Bridge)
+			} else {
+				holders[key] = n.Name
+			}
+		}
+		out[n.Name] = c
+	}
+	return out
+}
+
+// checkNetwork checks one network by itself; what is wrong with one node's
+// address goes into nodes.
+func checkNetwork(n *k4allv1alpha1.ClusterNetwork, bridges map[string]bool, nodes map[string]string) string {
+	if !bridges[n.Spec.Bridge] {
+		return fmt.Sprintf("the bridge %s does not exist: make the NetworkBridge first", n.Spec.Bridge)
+	}
+	var subnet netip.Prefix
+	if n.Spec.CIDR != "" {
+		parsed, err := netip.ParsePrefix(n.Spec.CIDR)
+		if err != nil {
+			return fmt.Sprintf("the cidr %q is not a subnet: write it like 192.168.7.0/24", n.Spec.CIDR)
+		}
+		subnet = parsed.Masked()
+	}
+	var gateway netip.Addr
+	if n.Spec.Gateway != "" {
+		parsed, err := netip.ParseAddr(n.Spec.Gateway)
+		if err != nil {
+			return fmt.Sprintf("the gateway %q is not an address: write it like 192.168.7.1", n.Spec.Gateway)
+		}
+		if subnet.IsValid() && !subnet.Contains(parsed) {
+			return fmt.Sprintf("the gateway %s is outside the subnet %s", parsed, subnet)
+		}
+		gateway = parsed
+	}
+	if n.Spec.NodeAccess == nil {
+		return ""
+	}
+	if name := networkInterfaceName(n.Name); bridges[name] {
+		return fmt.Sprintf("the nodes' interface on the network would be named %s, as the bridge %s: rename the network", name, name)
+	}
+	holders := map[netip.Addr]string{}
+	for _, a := range n.Spec.NodeAccess.Addresses {
+		prefix, err := netip.ParsePrefix(a.Address)
+		switch {
+		case err != nil:
+			nodes[a.Node] = fmt.Sprintf("the address %q is not an address with its prefix length: write it like 192.168.7.11/24", a.Address)
+			continue
+		case subnet.IsValid() && !subnet.Contains(prefix.Addr()):
+			nodes[a.Node] = fmt.Sprintf("the address %s is outside the subnet %s", a.Address, subnet)
+			continue
+		case gateway.IsValid() && prefix.Addr() == gateway:
+			nodes[a.Node] = fmt.Sprintf("the address %s is the gateway's", a.Address)
+			continue
+		}
+		if other := holders[prefix.Addr()]; other != "" {
+			why := fmt.Sprintf("the nodes %s and %s have the same address %s", other, a.Node, prefix.Addr())
+			nodes[other], nodes[a.Node] = why, why
+			continue
+		}
+		holders[prefix.Addr()] = a.Node
+	}
+	return ""
+}

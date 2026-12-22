@@ -1,0 +1,857 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/nodesettings"
+)
+
+const (
+	// networkFinalizer keeps a bridge or a network until the nodes are rid
+	// of it.
+	networkFinalizer = "network.k4all.magesgate.com/finalizer"
+	// networkHashAnnotation on a node's NNCP names what it was written for
+	// (nodeIntent.hash).
+	networkHashAnnotation = "network.k4all.magesgate.com/hash"
+	// networkMadeAnnotation on a node's NNCP lists the interfaces k4all made
+	// on the node (ifaceKeys, JSON): what it may remove later.
+	networkMadeAnnotation = "network.k4all.magesgate.com/made"
+	// networkAppliedAnnotation on a node's NNCP is the nodeIntent nmstate
+	// last applied there (JSON): what the node really has when a later
+	// change fails, in nmstate or in the plan.
+	networkAppliedAnnotation = "network.k4all.magesgate.com/applied"
+	// networkIntentAnnotation on a node's NNCP is the nodeIntent it was
+	// written for (JSON): once nmstate applied it, it is the applied one.
+	networkIntentAnnotation = "network.k4all.magesgate.com/intent"
+	// networkWrittenAtAnnotation on a node's NNCP is when the operator last
+	// wrote it (RFC 3339): how long nmstate has been at it.
+	networkWrittenAtAnnotation = "network.k4all.magesgate.com/written-at"
+	// networkNameLabel on a NetworkAttachmentDefinition names its
+	// ClusterNetwork.
+	networkNameLabel = "network.k4all.magesgate.com/network"
+	// nadResourceAnnotation is how ovs-cni's device plugin finds the bridge
+	// of an attachment.
+	nadResourceAnnotation = "k8s.v1.cni.cncf.io/resourceName"
+
+	networkEventAction = "ConfigureNetwork"
+	// networkApplyingPoll is how soon a rollout in progress is looked at
+	// again, should a watch miss nmstate's answer.
+	networkApplyingPoll = 15 * time.Second
+)
+
+var (
+	nnceGVK = schema.GroupVersionKind{Group: "nmstate.io", Version: "v1beta1", Kind: "NodeNetworkConfigurationEnactment"}
+	nadGVK  = schema.GroupVersionKind{Group: "k8s.cni.cncf.io", Version: "v1", Kind: "NetworkAttachmentDefinition"}
+)
+
+// networkRequest is the one request of the network reconciler: a node's
+// NNCP is made of every bridge and every network, so they are reconciled
+// together.
+var networkRequest = reconcile.Request{NamespacedName: types.NamespacedName{Name: "network"}}
+
+// networkNNCPName is the name of a node's NNCP for bridges and networks.
+func networkNNCPName(node string) string { return "k4all-network-" + node }
+
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges/status;clusternetworks/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges/finalizers;clusternetworks/finalizers,verbs=update
+// +kubebuilder:rbac:groups=nmstate.io,resources=nodenetworkconfigurationenactments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
+
+// NetworkReconciler turns the NetworkBridges and the ClusterNetworks into
+// one nmstate NodeNetworkConfigurationPolicy per node, applied one node at
+// a time (decideRollout), and into NetworkAttachmentDefinitions. It undoes
+// a change nobody confirmed (decideConfirmation). nmstate and Multus may
+// come after the operator, or never: their kinds are watched once served.
+type NetworkReconciler struct {
+	client.Client
+	// APIReader reads past the cache: a reconcile acts on what it wrote in
+	// the one before.
+	APIReader client.Reader
+	// Recorder writes the Events of the rollout and of the confirmation;
+	// none when nil.
+	Recorder events.EventRecorder
+	// Now is time.Now unless a test sets it.
+	Now func() time.Time
+
+	// late watches the kinds of nmstate and of Multus.
+	late lateWatch
+}
+
+func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
+
+func (r *NetworkReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
+
+// SetupWithManager watches bridges, networks and nodes; the kinds of
+// nmstate and of Multus are watched once the cluster serves them.
+func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	start := make(chan event.GenericEvent, 1)
+	start <- event.GenericEvent{Object: &k4allv1alpha1.NetworkBridge{}}
+	all := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
+		return []reconcile.Request{networkRequest}
+	})
+	c, err := ctrl.NewControllerManagedBy(mgr).
+		Named("network").
+		WatchesRawSource(source.Channel(start, all)).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.NetworkBridge{}), all)).
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.ClusterNetwork{}), all)).
+		// A Node's status changes all the time: its labels, its annotations
+		// and whether it is ready are what the rollout reads.
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
+			predicate.Or(predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}, nodeReadyChanged))).
+		// A bridge that is to take a node's addresses waits for the node's
+		// Cilium agent to restart on a configuration that names it.
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all, hooks.CiliumAgentChange)).
+		Build(r)
+	if err != nil {
+		return err
+	}
+	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
+	return nil
+}
+
+// nodeReadyChanged passes the Node updates that change whether the node is
+// ready.
+var nodeReadyChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		was, ok1 := e.ObjectOld.(*corev1.Node)
+		is, ok2 := e.ObjectNew.(*corev1.Node)
+		return ok1 && ok2 && nodeReady(was) != nodeReady(is)
+	},
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+}
+
+// watchLate starts the watches of the kinds of nmstate and of Multus that
+// the cluster serves now, and tells whether all of them are watched.
+func (r *NetworkReconciler) watchLate(ctx context.Context) bool {
+	if !r.late.running() {
+		return true
+	}
+	all, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(gvk)
+		return []source.Source{source.Kind(c, obj,
+			handler.TypedEnqueueRequestsFromMapFunc(func(context.Context, *unstructured.Unstructured) []reconcile.Request {
+				return []reconcile.Request{networkRequest}
+			}))}
+	}, nncpGVK, nnceGVK, nnsGVK, nadGVK)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "watch for the node network")
+	}
+	return all
+}
+
+// nodeNNCP is a node's NNCP of k4all, as the reconcile reads it.
+type nodeNNCP struct {
+	obj *unstructured.Unstructured
+	// state is nncpNone, nncpProgressing, nncpAvailable or nncpFailing;
+	// message is nmstate's when it failed.
+	state, message string
+	hash           string
+	made           []string
+	// applied is what nmstate last applied on the node.
+	applied nodeIntent
+	// written is what the NNCP was written for; nil when it does not say
+	// (an NNCP of an older operator).
+	written *nodeIntent
+	// writtenAt is when the operator last wrote it; its creation when it
+	// does not say.
+	writtenAt time.Time
+}
+
+// networkWorld is the cluster as one reconcile reads it.
+type networkWorld struct {
+	bridges  []k4allv1alpha1.NetworkBridge
+	networks []k4allv1alpha1.ClusterNetwork
+	nodes    []corev1.Node
+	// nmstate: the cluster serves nmstate's kinds.
+	nmstate bool
+	states  map[string]*networkState
+	nncps   map[string]*nodeNNCP
+	// orphans are the NNCPs of nodes that left the cluster.
+	orphans []*unstructured.Unstructured
+	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
+	// bridge takes a node's addresses once its agent knows it.
+	cilium *hooks.CiliumAgents
+}
+
+// Reconcile moves the node network one step on.
+func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	watching := r.watchLate(ctx)
+	w, err := r.read(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.removeOrphans(ctx, w); err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(w.bridges) == 0 && len(w.networks) == 0 && len(w.nncps) == 0 {
+		return ctrl.Result{}, nil
+	}
+	if err := r.addFinalizers(ctx, w); err != nil {
+		return ctrl.Result{}, err
+	}
+	// What nmstate applied, before the plan: a bridge or a network whose
+	// plan fails stays on a node as it was applied there.
+	if err := r.recordApplied(ctx, w); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	plan, _, networksOn := planWorld(w)
+	busy, err := r.nodesBusy(ctx, w.nodes)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	decision := decideRollout(r.rolloutNodes(w, plan), busy)
+	if err := r.act(ctx, w, plan, decision); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	attachments, err := r.reconcileAttachments(ctx, w, plan)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	view := networkView{world: w, plan: plan, decision: decision, attachments: attachments, networksOn: networksOn}
+	requeue, err := r.writeStatuses(ctx, view)
+	if err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	if !watching && (requeue == 0 || requeue > nmstatePoll) {
+		requeue = nmstatePoll
+	}
+	for _, step := range decision.nodes {
+		// A node at work, or one nmstate has not reported: their timeouts
+		// are watched by the clock.
+		if (step.step == rolloutApplying || step.step == rolloutWaiting) && (requeue == 0 || requeue > networkApplyingPoll) {
+			requeue = networkApplyingPoll
+		}
+	}
+	// A bridge that waits for Cilium: its agents' restarts are watched,
+	// cilium-config by the clock.
+	if (decision.held != "" || plan.waitsForCNI()) && (requeue == 0 || requeue > nmstatePoll) {
+		requeue = nmstatePoll
+	}
+	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// rolloutNodes are the nodes as the rollout sees them: their plan, their
+// NNCP, whether they are ready, and whether nmstate is late with them.
+func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []rolloutNode {
+	now := r.now()
+	reverting := revertingInterfaces(w)
+	out := make([]rolloutNode, 0, len(w.nodes))
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		p := plan.nodes[node.Name]
+		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
+			wantHash: p.hash, wanted: p.desired != nil}
+		if rn.waiting {
+			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
+		}
+		if nncp := w.nncps[node.Name]; nncp != nil {
+			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
+			if nncp.written != nil && p != nil {
+				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
+			}
+		}
+		out = append(out, rn)
+	}
+	return out
+}
+
+// revertingInterfaces are the bridges and the network interfaces of the
+// objects whose change nobody confirmed, and that go back to the nodes now:
+// their confirmation says Reverting.
+func revertingInterfaces(w *networkWorld) map[string]bool {
+	out := map[string]bool{}
+	for i := range w.bridges {
+		if c := w.bridges[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+			out[w.bridges[i].Name] = true
+		}
+	}
+	for i := range w.networks {
+		if c := w.networks[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+			out[networkInterfaceName(w.networks[i].Name)] = true
+		}
+	}
+	return out
+}
+
+// onlyReverting tells whether all that changes from what a node's NNCP was
+// written for to what it should have is the bridges and the interfaces
+// that go back: a change nobody confirmed, undone.
+func onlyReverting(written, want nodeIntent, reverting map[string]bool) bool {
+	changed := false
+	for _, name := range differing(written.Bridges, want.Bridges, func(b bridgeIntent) string { return b.Name }) {
+		if !reverting[name] {
+			return false
+		}
+		changed = true
+	}
+	for _, name := range differing(written.Ports, want.Ports, func(p portIntent) string { return p.Name }) {
+		if !reverting[name] {
+			return false
+		}
+		changed = true
+	}
+	return changed
+}
+
+// differing are the names of the items that are in one list and not the
+// other, or not the same in both.
+func differing[T any](a, b []T, name func(T) string) []string {
+	byName := func(items []T) map[string]T {
+		out := map[string]T{}
+		for _, item := range items {
+			out[name(item)] = item
+		}
+		return out
+	}
+	ma, mb := byName(a), byName(b)
+	var out []string
+	for n, x := range ma {
+		if y, ok := mb[n]; !ok || !equality.Semantic.DeepEqual(x, y) {
+			out = append(out, n)
+		}
+	}
+	for n := range mb {
+		if _, ok := ma[n]; !ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// planWorld is the plan of the bridges and the networks that are wanted,
+// on the nodes as they are; networksOn are the networks on each bridge. A
+// network being deleted is gone from the plan at once; a bridge being
+// deleted stays while networks that are not are on it.
+func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn map[string][]string) {
+	var bridges []k4allv1alpha1.NetworkBridge
+	var networks []k4allv1alpha1.ClusterNetwork
+	networksOn = map[string][]string{}
+	for _, n := range w.networks {
+		if n.DeletionTimestamp.IsZero() {
+			networksOn[n.Spec.Bridge] = append(networksOn[n.Spec.Bridge], n.Name)
+			networks = append(networks, n)
+		}
+	}
+	for _, b := range w.bridges {
+		if b.DeletionTimestamp.IsZero() || len(networksOn[b.Name]) > 0 {
+			bridges = append(bridges, b)
+		}
+	}
+	nodes = make([]planNode, 0, len(w.nodes))
+	for _, n := range w.nodes {
+		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
+		if nncp := w.nncps[n.Name]; nncp != nil {
+			pn.made, pn.applied = nncp.made, nncp.applied
+		}
+		if w.cilium != nil {
+			node := n.Name
+			pn.addressWait = func(bridge string) string { return w.cilium.BridgeWaits(bridge, node) }
+		}
+		nodes = append(nodes, pn)
+	}
+	return planNetwork(bridges, networks, nodes), nodes, networksOn
+}
+
+// read reads the bridges, the networks, the nodes and what nmstate says of
+// them.
+func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
+	w := &networkWorld{states: map[string]*networkState{}, nncps: map[string]*nodeNNCP{}, nmstate: true}
+	bridges := &k4allv1alpha1.NetworkBridgeList{}
+	if err := r.reader().List(ctx, bridges); err != nil {
+		return nil, fmt.Errorf("list NetworkBridges: %w", err)
+	}
+	networks := &k4allv1alpha1.ClusterNetworkList{}
+	if err := r.reader().List(ctx, networks); err != nil {
+		return nil, fmt.Errorf("list ClusterNetworks: %w", err)
+	}
+	nodes := &corev1.NodeList{}
+	if err := r.reader().List(ctx, nodes); err != nil {
+		return nil, fmt.Errorf("list Nodes: %w", err)
+	}
+	w.bridges, w.networks, w.nodes = bridges.Items, networks.Items, nodes.Items
+	sort.Slice(w.nodes, func(a, b int) bool { return w.nodes[a].Name < w.nodes[b].Name })
+	cilium, err := r.readCilium(ctx)
+	if err != nil {
+		return nil, err
+	}
+	w.cilium = cilium
+
+	list := func(gvk schema.GroupVersionKind, opts ...client.ListOption) ([]unstructured.Unstructured, error) {
+		l := &unstructured.UnstructuredList{}
+		l.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+		err := r.reader().List(ctx, l, opts...)
+		if isNoMatchError(err) || apierrors.IsNotFound(err) {
+			w.nmstate = false
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", gvk.Kind, err)
+		}
+		return l.Items, nil
+	}
+	states, err := list(nnsGVK)
+	if err != nil {
+		return nil, err
+	}
+	for i := range states {
+		if current, found, _ := unstructured.NestedMap(states[i].Object, "status", "currentState"); found {
+			w.states[states[i].GetName()] = &networkState{current: current}
+		}
+	}
+	policies, err := list(nncpGVK, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: labelTrue})
+	if err != nil {
+		return nil, err
+	}
+	enactments, err := list(nnceGVK)
+	if err != nil {
+		return nil, err
+	}
+	for i := range policies {
+		policy := &policies[i]
+		if strings.HasPrefix(policy.GetName(), networkNNCPName("")) && !slices.ContainsFunc(w.nodes, func(n corev1.Node) bool {
+			return policy.GetName() == networkNNCPName(n.Name)
+		}) {
+			w.orphans = append(w.orphans, policy)
+			continue
+		}
+		for _, node := range w.nodes {
+			if policy.GetName() != networkNNCPName(node.Name) {
+				continue
+			}
+			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation],
+				writtenAt: policy.GetCreationTimestamp().Time}
+			if at, err := time.Parse(time.RFC3339, policy.GetAnnotations()[networkWrittenAtAnnotation]); err == nil {
+				nncp.writtenAt = at
+			}
+			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMadeAnnotation]), &nncp.made)
+			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
+			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
+				written := nodeIntent{}
+				if json.Unmarshal([]byte(raw), &written) == nil {
+					nncp.written = &written
+				}
+			}
+			nncp.state, nncp.message = enactmentState(policy, enactments, node.Name)
+			w.nncps[node.Name] = nncp
+		}
+	}
+	return w, nil
+}
+
+// readCilium is what the Cilium agents run with, when Cilium is the CNI of
+// the cluster's ClusterConfig (the first by name, as the ReleaseReconciler
+// takes it); nil otherwise.
+func (r *NetworkReconciler) readCilium(ctx context.Context) (*hooks.CiliumAgents, error) {
+	configs := &k4allv1alpha1.ClusterConfigList{}
+	if err := r.reader().List(ctx, configs); err != nil {
+		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
+	}
+	if len(configs.Items) == 0 {
+		return nil, nil
+	}
+	sort.Slice(configs.Items, func(a, b int) bool { return configs.Items[a].Name < configs.Items[b].Name })
+	if configs.Items[0].Spec.Networking.CNI.Type != ciliumCNI {
+		return nil, nil
+	}
+	releases := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.reader().List(ctx, releases); err != nil {
+		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
+	}
+	namespace := ""
+	if len(releases.Items) > 0 {
+		namespace = releases.Items[0].Spec.Components["cilium"].Namespace
+	}
+	return hooks.ReadCiliumAgents(ctx, r.reader(), namespace)
+}
+
+// removeOrphans deletes the NNCPs of the nodes that left the cluster: a
+// node that joins again with the same name would get one at once, outside
+// the rollout's order. Deleting an NNCP changes nothing on a node; a node
+// that comes back with what k4all made shows it as Adopted.
+func (r *NetworkReconciler) removeOrphans(ctx context.Context, w *networkWorld) error {
+	for _, nncp := range w.orphans {
+		if err := r.Delete(ctx, nncp); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete the NNCP %s of a node that left the cluster: %w", nncp.GetName(), err)
+		}
+		logf.FromContext(ctx).Info("deleted the network NNCP of a node that left the cluster", "nncp", nncp.GetName())
+	}
+	w.orphans = nil
+	return nil
+}
+
+// enactmentState is how nmstate's apply of a node's NNCP went: its
+// enactment on the node, once that is of the NNCP as it is now.
+func enactmentState(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) (state, message string) {
+	for i := range enactments {
+		e := &enactments[i]
+		if e.GetName() != node+"."+policy.GetName() {
+			continue
+		}
+		if generation, _, _ := unstructured.NestedInt64(e.Object, "status", "policyGeneration"); generation != policy.GetGeneration() {
+			return nncpProgressing, ""
+		}
+		conditions, _, _ := unstructured.NestedSlice(e.Object, "status", "conditions")
+		for _, kind := range []string{"Failing", "Aborted", "Available"} {
+			for _, c := range conditions {
+				cond, _ := c.(map[string]interface{})
+				if str(cond, "type") != kind || str(cond, "status") != string(metav1.ConditionTrue) {
+					continue
+				}
+				if kind == nncpAvailable {
+					return nncpAvailable, ""
+				}
+				return nncpFailing, nmstateFailure(str(cond, "message"))
+			}
+		}
+		return nncpProgressing, ""
+	}
+	// No enactment: nmstate found no node for the policy, or has not seen
+	// it yet.
+	conditions, _, _ := unstructured.NestedSlice(policy.Object, "status", "conditions")
+	for _, c := range conditions {
+		cond, _ := c.(map[string]interface{})
+		if str(cond, "status") == string(metav1.ConditionTrue) && strings.Contains(str(cond, "reason"), "NoMatchingNode") {
+			return nncpFailing, "nmstate found no node for the policy: the node's kubernetes.io/hostname label is not its name"
+		}
+	}
+	return nncpProgressing, ""
+}
+
+// addFinalizers gives every bridge and network that is not being deleted
+// the finalizer.
+func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) error {
+	for i := range w.bridges {
+		if b := &w.bridges[i]; b.DeletionTimestamp.IsZero() && controllerutil.AddFinalizer(b, networkFinalizer) {
+			if err := r.Update(ctx, b); err != nil {
+				return fmt.Errorf("add the finalizer to the NetworkBridge %s: %w", b.Name, err)
+			}
+		}
+	}
+	for i := range w.networks {
+		if n := &w.networks[i]; n.DeletionTimestamp.IsZero() && controllerutil.AddFinalizer(n, networkFinalizer) {
+			if err := r.Update(ctx, n); err != nil {
+				return fmt.Errorf("add the finalizer to the ClusterNetwork %s: %w", n.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// nodesBusy says what else changes a node now, "" when nothing: an upgrade
+// hop or a node-settings step reboots nodes, and the network of a node
+// changes when nothing else does.
+func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
+	cu := &k4allv1alpha1.ClusterUpgrade{}
+	if err := r.Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
+		cu = nil
+	} else if err != nil {
+		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
+	}
+	if busy := upgradeBusy(cu, nodes); busy != "" {
+		return busy, nil
+	}
+	for _, n := range nodes {
+		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {
+			return fmt.Sprintf("node %s is taking new node settings", n.Name), nil
+		}
+	}
+	return "", nil
+}
+
+// act does what the rollout decided: it removes the NNCPs with nothing
+// left to say, and writes one node's NNCP.
+func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan networkPlan, d rolloutDecision) error {
+	log := logf.FromContext(ctx)
+	for _, node := range d.remove {
+		nncp := w.nncps[node]
+		if err := r.Delete(ctx, nncp.obj); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete the NNCP %s: %w", nncp.obj.GetName(), err)
+		}
+		log.Info("deleted a node's network NNCP: nothing of k4all is left on the node", "node", node)
+		delete(w.nncps, node)
+	}
+	if d.apply == "" {
+		return nil
+	}
+	p := plan.nodes[d.apply]
+	hostname := d.apply
+	for _, n := range w.nodes {
+		if n.Name == d.apply && n.Labels[corev1.LabelHostname] != "" {
+			hostname = n.Labels[corev1.LabelHostname]
+		}
+	}
+	made, _ := json.Marshal(p.made)
+	intent, _ := json.Marshal(p.intent)
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(nncpGVK)
+	obj.SetName(networkNNCPName(d.apply))
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
+		labels := obj.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels[k4allv1alpha1.NetworkManagedByLabel] = labelTrue
+		labels[managedByLabel] = managedByK4all
+		obj.SetLabels(labels)
+		annotations := obj.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[networkHashAnnotation] = p.hash
+		annotations[networkMadeAnnotation] = string(made)
+		annotations[networkIntentAnnotation] = string(intent)
+		annotations[networkWrittenAtAnnotation] = r.now().UTC().Format(time.RFC3339)
+		obj.SetAnnotations(annotations)
+		return unstructured.SetNestedMap(obj.Object, map[string]interface{}{
+			"nodeSelector": map[string]interface{}{corev1.LabelHostname: hostname},
+			"desiredState": p.desired,
+		}, "spec")
+	})
+	if err != nil {
+		return fmt.Errorf("write the NNCP %s: %w", obj.GetName(), err)
+	}
+	log.Info("wrote a node's network NNCP", "node", d.apply, "hash", p.hash, "result", result, "removing", p.removing)
+	// The NNCP as written: nmstate has not answered for it yet.
+	applied := nodeIntent{}
+	if old := w.nncps[d.apply]; old != nil {
+		applied = old.applied
+	}
+	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, written: &p.intent,
+		writtenAt: r.now()}
+	return nil
+}
+
+// recordApplied remembers on each node's NNCP what nmstate applied there:
+// the intent the NNCP was written for, once nmstate says it is Available.
+// It does not depend on the plan: a change made while nmstate works, and
+// that the operator cannot plan, still finds the node's bridges in it.
+func (r *NetworkReconciler) recordApplied(ctx context.Context, w *networkWorld) error {
+	for _, node := range sortedKeys(w.nncps) {
+		nncp := w.nncps[node]
+		if nncp.state != nncpAvailable || nncp.written == nil || nncp.written.hash() != nncp.hash ||
+			nncp.applied.hash() == nncp.hash {
+			continue
+		}
+		raw, _ := json.Marshal(nncp.written)
+		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
+			"annotations": map[string]interface{}{networkAppliedAnnotation: string(raw)}}})
+		if err := r.Patch(ctx, nncp.obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			return fmt.Errorf("record what the NNCP %s applied: %w", nncp.obj.GetName(), err)
+		}
+		nncp.applied = *nncp.written
+	}
+	return nil
+}
+
+// attachmentsOf is what became of a network's NetworkAttachmentDefinitions.
+type attachmentsOf struct {
+	refs []k4allv1alpha1.NetworkAttachmentRef
+	// waiting says why some are not there.
+	waiting string
+	// left: attachments of the network that are still being removed.
+	left int
+}
+
+// reconcileAttachments makes the NetworkAttachmentDefinitions of the
+// networks with workload access, and removes those no network wants. An
+// attachment is the same with any CNI: Multus and ovs-cni plug the pod or
+// the VM into the bridge.
+func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *networkWorld, plan networkPlan) (map[string]attachmentsOf, error) {
+	out := map[string]attachmentsOf{}
+	existing := &unstructured.UnstructuredList{}
+	existing.SetGroupVersionKind(nadGVK.GroupVersion().WithKind(nadGVK.Kind + "List"))
+	err := r.reader().List(ctx, existing, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: labelTrue})
+	served := true
+	if isNoMatchError(err) || apierrors.IsNotFound(err) {
+		served = false
+	} else if err != nil {
+		return nil, fmt.Errorf("list NetworkAttachmentDefinitions: %w", err)
+	}
+	mtus := map[string]*int32{}
+	for _, b := range w.bridges {
+		mtus[b.Name] = b.Spec.MTU
+	}
+	wanted := map[string]bool{}
+	// A network that fails as a whole keeps its attachments as they are: a
+	// spec the operator cannot plan changes nothing, and the VMs and pods
+	// on the network keep it.
+	failed := map[string]bool{}
+	for i := range w.networks {
+		n := &w.networks[i]
+		access := n.Spec.WorkloadAccess
+		if n.DeletionTimestamp.IsZero() && plan.networkErrors[n.Name] != "" {
+			failed[n.Name] = true
+			continue
+		}
+		if !n.DeletionTimestamp.IsZero() || access == nil || !access.Enabled {
+			continue
+		}
+		res := attachmentsOf{}
+		if !served {
+			res.waiting = "workload access waits for the NetworkAttachmentDefinition API: turn features.ovsCni on in the ClusterConfig"
+			out[n.Name] = res
+			continue
+		}
+		namespaces := access.Namespaces
+		if len(namespaces) == 0 {
+			namespaces = []string{metav1.NamespaceDefault}
+		}
+		mtu := n.Spec.MTU
+		if mtu == nil {
+			mtu = mtus[n.Spec.Bridge]
+		}
+		var problems []string
+		for _, ns := range namespaces {
+			wanted[ns+"/"+n.Name] = true
+			why, err := r.ensureAttachment(ctx, n, ns, mtu)
+			switch {
+			case err != nil:
+				return nil, err
+			case why != "":
+				problems = append(problems, why)
+			default:
+				res.refs = append(res.refs, k4allv1alpha1.NetworkAttachmentRef{Namespace: ns, Name: n.Name})
+			}
+		}
+		res.waiting = strings.Join(problems, "; ")
+		out[n.Name] = res
+	}
+	for i := range existing.Items {
+		nad := &existing.Items[i]
+		network := nad.GetLabels()[networkNameLabel]
+		if failed[network] {
+			res := out[network]
+			res.refs = append(res.refs, k4allv1alpha1.NetworkAttachmentRef{Namespace: nad.GetNamespace(), Name: nad.GetName()})
+			out[network] = res
+			continue
+		}
+		if wanted[nad.GetNamespace()+"/"+nad.GetName()] {
+			continue
+		}
+		res := out[network]
+		res.left++
+		out[network] = res
+		if err := r.Delete(ctx, nad); err != nil && !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("delete the NetworkAttachmentDefinition %s/%s: %w", nad.GetNamespace(), nad.GetName(), err)
+		}
+	}
+	return out, nil
+}
+
+// attachmentConfig is the CNI configuration of a network's attachment.
+func attachmentConfig(n *k4allv1alpha1.ClusterNetwork, mtu *int32) string {
+	config := map[string]interface{}{"cniVersion": "0.4.0", "type": "ovs", "bridge": n.Spec.Bridge}
+	if n.Spec.VLAN != nil {
+		config["vlan"] = *n.Spec.VLAN
+	}
+	if mtu != nil {
+		config["mtu"] = *mtu
+	}
+	raw, _ := json.Marshal(config) // keys sorted
+	return string(raw)
+}
+
+// ensureAttachment makes or updates a network's NetworkAttachmentDefinition
+// in a namespace; why says what keeps it from being there.
+func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alpha1.ClusterNetwork, namespace string, mtu *int32) (why string, err error) {
+	nad := &unstructured.Unstructured{}
+	nad.SetGroupVersionKind(nadGVK)
+	key := types.NamespacedName{Namespace: namespace, Name: n.Name}
+	err = r.reader().Get(ctx, key, nad)
+	found := err == nil
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("read the NetworkAttachmentDefinition %s: %w", key, err)
+	}
+	if found && nad.GetLabels()[networkNameLabel] != n.Name {
+		return fmt.Sprintf("the namespace %s has a NetworkAttachmentDefinition named %s that k4all did not make: it is left as it is",
+			namespace, n.Name), nil
+	}
+	before := nad.DeepCopy()
+	nad.SetNamespace(namespace)
+	nad.SetName(n.Name)
+	labels := nad.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[k4allv1alpha1.NetworkManagedByLabel] = labelTrue
+	labels[networkNameLabel] = n.Name
+	nad.SetLabels(labels)
+	annotations := nad.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[nadResourceAnnotation] = "ovs-cni.network.kubevirt.io/" + n.Spec.Bridge
+	nad.SetAnnotations(annotations)
+	if err := unstructured.SetNestedField(nad.Object, attachmentConfig(n, mtu), "spec", "config"); err != nil {
+		return "", err
+	}
+	switch {
+	case !found:
+		err = r.Create(ctx, nad)
+		if apierrors.IsNotFound(err) {
+			return fmt.Sprintf("the namespace %s does not exist", namespace), nil
+		}
+	case !equality.Semantic.DeepEqual(before.Object, nad.Object):
+		err = r.Update(ctx, nad)
+	}
+	if err != nil {
+		return "", fmt.Errorf("write the NetworkAttachmentDefinition %s: %w", key, err)
+	}
+	return "", nil
+}
+
+// event writes an Event on a bridge or a network.
+func (r *NetworkReconciler) event(obj client.Object, warning bool, reason, note string) {
+	if r.Recorder == nil || reason == "" {
+		return
+	}
+	kind := corev1.EventTypeNormal
+	if warning {
+		kind = corev1.EventTypeWarning
+	}
+	r.Recorder.Eventf(obj, nil, kind, reason, networkEventAction, "%s", eventNote(note))
+}

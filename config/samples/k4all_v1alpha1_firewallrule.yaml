@@ -1,0 +1,19 @@
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: FirewallRule
+metadata:
+  labels:
+    app.kubernetes.io/name: k4all-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: ceph-mon
+spec:
+  description: Ceph monitors, from the storage network
+  # The nodes with this label. Absent: every node.
+  nodeSelector:
+    matchLabels:
+      storage: "true"
+  ports:
+  - port: 3300
+  - port: 6789
+  - port: 6800
+    endPort: 7300
+  network: storage

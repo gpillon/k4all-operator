@@ -73,6 +73,12 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
+- apiGroups:
   - admissionregistration.k8s.io
   resources:
   - mutatingadmissionpolicies
@@ -227,12 +233,37 @@ rules:
   - k4all.magesgate.com
   resources:
   - clusterconfigs/status
+  - clusternetworks/status
   - clusterupgrades/status
+  - firewallrules/status
+  - networkbridges/status
+  - networktests/status
   - nodeconfigs/status
   - releasemanifests/status
   verbs:
   - get
   - patch
+  - update
+- apiGroups:
+  - k4all.magesgate.com
+  resources:
+  - clusternetworks
+  - networkbridges
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - k4all.magesgate.com
+  resources:
+  - clusternetworks/finalizers
+  - clusterupgrades/finalizers
+  - networkbridges/finalizers
+  - releasemanifests/finalizers
+  verbs:
   - update
 - apiGroups:
   - k4all.magesgate.com
@@ -251,10 +282,33 @@ rules:
 - apiGroups:
   - k4all.magesgate.com
   resources:
-  - clusterupgrades/finalizers
-  - releasemanifests/finalizers
+  - firewallrules
   verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - k4all.magesgate.com
+  resources:
+  - networktests
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - k8s.cni.cncf.io
+  resources:
+  - network-attachment-definitions
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
   - update
+  - watch
 - apiGroups:
   - kamaji.clastix.io
   resources:
@@ -306,6 +360,15 @@ rules:
 - apiGroups:
   - nmstate.io
   resources:
+  - nodenetworkconfigurationenactments
+  - nodenetworkstates
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - nmstate.io
+  resources:
   - nodenetworkconfigurationpolicies
   verbs:
   - create
@@ -314,14 +377,6 @@ rules:
   - list
   - patch
   - update
-  - watch
-- apiGroups:
-  - nmstate.io
-  resources:
-  - nodenetworkstates
-  verbs:
-  - get
-  - list
   - watch
 - apiGroups:
   - policy

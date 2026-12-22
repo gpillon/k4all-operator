@@ -25,6 +25,7 @@ import (
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,9 +34,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // +kubebuilder:rbac:groups=nmstate.io,resources=nodenetworkstates,verbs=get;list;watch
@@ -50,6 +55,10 @@ type NodeConfigReconciler struct {
 	Scheme    *runtime.Scheme
 	Log       logr.Logger
 	APIReader client.Reader
+
+	// The watch of the NodeNetworkStates starts once nmstate serves them:
+	// the operator may install nmstate after it starts, or never.
+	late lateWatch
 }
 
 func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -70,8 +79,8 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			ObjectMeta: metav1.ObjectMeta{
 				Name: node.Name,
 				Labels: map[string]string{
-					"app.kubernetes.io/managed-by": "k4all-operator",
-					"k4all.magesgate.com/node":     node.Name,
+					managedByLabel:             managedByK4all,
+					"k4all.magesgate.com/node": node.Name,
 				},
 			},
 		}
@@ -88,6 +97,7 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		log.Error(err, "OVS bridge reconciliation failed")
 	}
 
+	before := nc.Status.DeepCopy()
 	nc.Status.NodeName = node.Name
 	nc.Status.NodeType = resolveNodeType(node)
 	nc.Status.AvailableInterfaces = extractInterfaces(node)
@@ -100,10 +110,22 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		nc.Status.NetworkInterface.Phase = ovs.phase
 		nc.Status.NetworkInterface.Message = ovs.message
 	}
+	if inventory, invErr := r.inventory(ctx, node); invErr != nil {
+		// The inventory the status has stays: this read failed, the node's
+		// network did not change.
+		log.Error(invErr, "node network inventory not read")
+	} else {
+		keepObservedAt(before.Network, inventory, metav1.Now())
+		nc.Status.Network = inventory
+	}
 
-	if err := r.Status().Update(ctx, nc); err != nil {
-		log.Error(err, "failed to update NodeConfig status")
-		return ctrl.Result{}, err
+	// nmstate reports a node's network every few seconds: the status is
+	// written when something other than a timestamp changed.
+	if nodeConfigStatusChanged(before, &nc.Status) {
+		if err := r.Status().Update(ctx, nc); err != nil {
+			log.Error(err, "failed to update NodeConfig status")
+			return ctrl.Result{}, err
+		}
 	}
 
 	switch {
@@ -112,8 +134,63 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{RequeueAfter: ovsBridgeRetry}, nil
 	case ovs.retry > 0:
 		return ctrl.Result{RequeueAfter: ovs.retry}, nil
+	case r.late.running() && !r.watchNodeNetworkStates():
+		// nmstate is not installed (yet): ask again, there is no watch to
+		// tell.
+		return ctrl.Result{RequeueAfter: nmstatePoll}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// nmstatePoll is how often the operator asks whether a kind of nmstate, or
+// of Multus, is served yet, while it is not.
+const nmstatePoll = time.Minute
+
+// nodeConfigStatusChanged tells whether a NodeConfig status differs from
+// the one before in more than its timestamps.
+func nodeConfigStatusChanged(before, after *k4allv1alpha1.NodeConfigStatus) bool {
+	was := before.DeepCopy()
+	was.NetworkInterface.LastUpdateTime = after.NetworkInterface.LastUpdateTime
+	return !equality.Semantic.DeepEqual(was, after)
+}
+
+// inventory is the node's status.network, from its NodeNetworkState; nil
+// when nmstate has none for it.
+func (r *NodeConfigReconciler) inventory(ctx context.Context, node *corev1.Node) (*k4allv1alpha1.NodeNetworkStatus, error) {
+	state, err := r.nodeNetworkState(ctx, node.Name)
+	if err != nil || state == nil {
+		return nil, err
+	}
+	bridges := &k4allv1alpha1.NetworkBridgeList{}
+	if err := r.List(ctx, bridges); err != nil {
+		return nil, fmt.Errorf("list NetworkBridges: %w", err)
+	}
+	networks := &k4allv1alpha1.ClusterNetworkList{}
+	if err := r.List(ctx, networks); err != nil {
+		return nil, fmt.Errorf("list ClusterNetworks: %w", err)
+	}
+	return nodeNetworkInventory(state, node, bridges.Items, networks.Items), nil
+}
+
+// watchNodeNetworkStates starts the watch of the NodeNetworkStates once
+// nmstate serves them, and tells whether they are watched: a
+// NodeNetworkState has its node's name.
+func (r *NodeConfigReconciler) watchNodeNetworkStates() bool {
+	if r.late.started(nnsGVK) {
+		return true
+	}
+	watched, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
+		nns := &unstructured.Unstructured{}
+		nns.SetGroupVersionKind(gvk)
+		return []source.Source{source.Kind(c, nns, &handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{})}
+	}, nnsGVK)
+	if err != nil {
+		r.Log.Error(err, "watch NodeNetworkStates")
+	}
+	if watched {
+		r.Log.Info("watching NodeNetworkStates for the nodes' network inventory")
+	}
+	return watched
 }
 
 // ovsBridgeRetry is how soon the bridge is tried again while nmstate is not
@@ -315,7 +392,7 @@ func (r *NodeConfigReconciler) nodeNetworkState(ctx context.Context, nodeName st
 
 // managedByOperator tells whether obj is labelled as k4all-operator's.
 func managedByOperator(obj *unstructured.Unstructured) bool {
-	return obj.GetLabels()["app.kubernetes.io/managed-by"] == "k4all-operator"
+	return obj.GetLabels()[managedByLabel] == managedByK4all
 }
 
 // nncpFailed tells whether nmstate failed to apply the NNCP: Degraded, or
@@ -337,14 +414,21 @@ func nncpFailed(nncp *unstructured.Unstructured) bool {
 	return false
 }
 
+// The types of a node (NodeConfig's status.nodeType).
+const (
+	nodeTypeWorker    = "worker"
+	nodeTypeControl   = "control"
+	nodeTypeBootstrap = "bootstrap"
+)
+
 func resolveNodeType(node *corev1.Node) string {
 	if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; ok {
 		if _, hasWorker := node.Labels["node-role.kubernetes.io/worker"]; hasWorker {
-			return "bootstrap"
+			return nodeTypeBootstrap
 		}
-		return "control"
+		return nodeTypeControl
 	}
-	return "worker"
+	return nodeTypeWorker
 }
 
 func extractInterfaces(node *corev1.Node) []k4allv1alpha1.AvailableInterface {
@@ -372,8 +456,22 @@ func extractMACFromAnnotation(node *corev1.Node) string {
 }
 
 func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	// The inventory names the bridge and the network of each interface.
+	allNodes := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		nodes := &corev1.NodeList{}
+		if err := r.List(ctx, nodes); err != nil {
+			return nil
+		}
+		requests := make([]reconcile.Request, 0, len(nodes.Items))
+		for _, n := range nodes.Items {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: n.Name}})
+		}
+		return requests
+	})
+	c, err := ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Node{}).
+		Watches(&k4allv1alpha1.NetworkBridge{}, allNodes, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&k4allv1alpha1.ClusterNetwork{}, allNodes, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&k4allv1alpha1.NodeConfig{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, obj client.Object) []reconcile.Request {
 				nc := obj.(*k4allv1alpha1.NodeConfig)
@@ -381,5 +479,10 @@ func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			},
 		)).
 		Named("nodeconfig").
-		Complete(r)
+		Build(r)
+	if err != nil {
+		return err
+	}
+	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
+	return nil
 }

@@ -41,6 +41,14 @@ type NodeConfigStatus struct {
 	// Node role (bootstrap, control, worker)
 	// +optional
 	NodeType string `json:"nodeType,omitempty"`
+	// The node's network, from nmstate's NodeNetworkState. Absent while
+	// nmstate has not reported it.
+	// +optional
+	Network *NodeNetworkStatus `json:"network,omitempty"`
+	// The node's firewall as last read: whether firewalld runs, its active
+	// zones, and what the k4all policy opens.
+	// +optional
+	Firewall *NodeFirewallStatus `json:"firewall,omitempty"`
 }
 
 type AvailableInterface struct {
@@ -53,6 +61,10 @@ type NetworkInterfaceStatus struct {
 	State   string `json:"state,omitempty"`
 	Phase   string `json:"phase,omitempty"`
 	Message string `json:"message,omitempty"`
+	// When the NodeConfig status last changed. It is written with a change
+	// of the status, not at every look at the node: nmstate reports a
+	// node's network every few seconds, and a status written that often
+	// would load the API server for nothing.
 	// +optional
 	LastUpdateTime metav1.Time `json:"lastUpdateTime,omitempty"`
 }
