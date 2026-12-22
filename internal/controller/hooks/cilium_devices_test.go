@@ -126,10 +126,18 @@ func TestCarryingBridgesChange(t *testing.T) {
 func TestCiliumAgents_BridgeWaits(t *testing.T) {
 	changed := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	config := func(devices string) *corev1.ConfigMap {
+		data := map[string]string{"devices": devices}
 		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system",
-			Annotations: map[string]string{ciliumConfigChangedAtAnnotation: changed.Format(time.RFC3339)}},
-			Data: map[string]string{"devices": devices}}
+			Annotations: map[string]string{ciliumConfigChangedAtAnnotation: changed.Format(time.RFC3339),
+				ciliumConfigHashAnnotation: configHash(data)}},
+			Data: data}
 	}
+	// The apply wrote the data, and k4all has not recorded it yet: the
+	// change time is the one before.
+	unrecorded := config("ovs-bridge brlab")
+	unrecorded.Annotations[ciliumConfigHashAnnotation] = configHash(map[string]string{"devices": "ovs-bridge"})
+	unmanaged := config("ovs-bridge brlab")
+	delete(unmanaged.Annotations, ciliumConfigHashAnnotation)
 	agent := func(node string, started time.Time) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-" + node, Namespace: "kube-system",
 			Labels: map[string]string{ciliumAgentLabel: "cilium"}}, Spec: corev1.PodSpec{NodeName: node},
@@ -151,6 +159,10 @@ func TestCiliumAgents_BridgeWaits(t *testing.T) {
 			node: "n1"},
 		{name: "another node's agent is stale", objs: []client.Object{config("brlab"), agent("n2", changed.Add(-time.Hour))}, node: "n1"},
 		{name: "devices joined by commas", objs: []client.Object{config("eth1,brlab")}, node: "n1"},
+		{name: "k4all has not recorded the change yet", objs: []client.Object{unrecorded, agent("n1", changed.Add(time.Minute))},
+			node: "n1", want: "k4all has not recorded the last change of kube-system/cilium-config yet"},
+		{name: "Cilium that k4all does not manage", objs: []client.Object{unmanaged, agent("n1", changed.Add(time.Minute))},
+			node: "n1", want: "k4all cannot tell whether the agents run a configuration that names the bridge"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

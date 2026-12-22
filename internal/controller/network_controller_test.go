@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -1402,9 +1404,13 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 
 	// The release reconciler applied Cilium with the bridge; the agent runs
 	// the configuration from before.
+	data := map[string]string{"devices": "brlab"}
+	raw, _ := json.Marshal(data)
+	sum := sha256.Sum256(raw)
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system",
-		Annotations: map[string]string{"k4all.magesgate.com/config-changed-at": lab.now.Format(time.RFC3339)}},
-		Data: map[string]string{"devices": "brlab"}}
+		Annotations: map[string]string{"k4all.magesgate.com/config-changed-at": lab.now.Format(time.RFC3339),
+			"k4all.magesgate.com/config-hash": hex.EncodeToString(sum[:])}},
+		Data: data}
 	lab.create(cm)
 	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), cm) })
 	agent := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-net-w1", Namespace: "kube-system",
@@ -1433,5 +1439,46 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 	lab.reconcile()
 	if lab.nncp("net-w1") == nil {
 		t.Fatal("the agent knows the bridge, and the addresses did not move")
+	}
+}
+
+// A new bridge nobody confirmed is deleted: until it is gone from every
+// node, its confirmation says Reverting, and where it still is.
+func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	b := testBridge("brlab", nics("ens19"))
+	b.Annotations = confirmTimeout("2m")
+	lab.create(&b)
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.reconcile()
+		lab.enacts(node, "Available", "")
+		lab.reports(node, bridgeOnly())
+	}
+	lab.reconcile()
+	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.Deadline == nil {
+		t.Fatalf("on the nodes: %+v", c)
+	}
+	lab.now = lab.now.Add(3 * time.Minute)
+	lab.reconcile()
+	lab.reconcile()
+	got := lab.bridge("brlab")
+	if got.DeletionTimestamp.IsZero() {
+		t.Fatal("the bridge nobody confirmed is not being deleted")
+	}
+	if c := got.Status.Confirmation; c == nil || c.State != confirmationReverting ||
+		!strings.Contains(c.Message, "; not removed from every node yet: ") {
+		t.Errorf("while it is removed: %+v", c)
+	}
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.enacts(node, "Available", "")
+		lab.reports(node, plainNode())
+		lab.reconcile()
+	}
+	lab.reconcile()
+	gone := &k4allv1alpha1.NetworkBridge{}
+	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "brlab"}, gone); !apierrors.IsNotFound(err) {
+		t.Errorf("the bridge is still there: %v, %+v", err, gone.Status)
 	}
 }

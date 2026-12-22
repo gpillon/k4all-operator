@@ -155,8 +155,14 @@ const ciliumDevicesKey = "devices"
 type CiliumAgents struct {
 	namespace string
 	// found: cilium-config is there.
-	found     bool
-	devices   []string
+	found   bool
+	devices []string
+	// recorded: the hash k4all recorded of cilium-config after its last
+	// apply ("" when k4all never did: it does not manage Cilium here);
+	// current: it is the hash of the data cilium-config has, so changedAt
+	// is when that data came.
+	recorded  string
+	current   bool
 	changedAt time.Time
 	// started is when the agent of each node started; a node without a
 	// running agent is not in it.
@@ -178,6 +184,8 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*
 	default:
 		a.found = true
 		a.devices = strings.FieldsFunc(cm.Data[ciliumDevicesKey], func(r rune) bool { return r == ' ' || r == ',' })
+		a.recorded = cm.Annotations[ciliumConfigHashAnnotation]
+		a.current = a.recorded == configHash(cm.Data)
 		if at, err := time.Parse(time.RFC3339, cm.Annotations[ciliumConfigChangedAtAnnotation]); err == nil {
 			a.changedAt = at
 		}
@@ -196,13 +204,22 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*
 }
 
 // BridgeWaits says why bridge cannot take the node's addresses on node yet;
-// "" when it can: cilium-config names it among its devices, and the node's
-// agent started after cilium-config last changed (or runs no more: it
-// reads the configuration with the bridge when it starts).
+// "" when it can: cilium-config names it among its devices, k4all recorded
+// when its data last changed, and the node's agent started after that (or
+// runs no more: it reads the configuration with the bridge when it starts).
+// Without k4all's record (it does not manage Cilium here) nothing tells
+// what the agents run: the bridge waits.
 func (a *CiliumAgents) BridgeWaits(bridge, node string) string {
-	if !a.found || !slices.Contains(a.devices, bridge) {
+	switch {
+	case !a.found || !slices.Contains(a.devices, bridge):
 		return fmt.Sprintf("waits for Cilium: %s/%s does not name the bridge among its devices yet, which it must "+
 			"before the bridge takes the node's addresses (k4all adds it when it manages Cilium)", a.namespace, ciliumConfigName)
+	case a.recorded == "":
+		return fmt.Sprintf("waits for Cilium: %s/%s has no %s, so k4all cannot tell whether the agents run a "+
+			"configuration that names the bridge (k4all does not manage Cilium here): the bridge does not take the "+
+			"node's addresses", a.namespace, ciliumConfigName, ciliumConfigHashAnnotation)
+	case !a.current:
+		return fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s/%s yet", a.namespace, ciliumConfigName)
 	}
 	if started, runs := a.started[node]; runs && started.Before(a.changedAt) {
 		return fmt.Sprintf("waits for Cilium: the agent on this node started before %s/%s named the bridge among its "+
