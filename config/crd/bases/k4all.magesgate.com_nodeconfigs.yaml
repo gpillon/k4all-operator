@@ -252,6 +252,11 @@ spec:
                 description: Current network interface status
                 properties:
                   lastUpdateTime:
+                    description: |-
+                      When the NodeConfig status last changed. It is written with a change
+                      of the status, not at every look at the node: nmstate reports a
+                      node's network every few seconds, and a status written that often
+                      would load the API server for nothing.
                     format: date-time
                     type: string
                   message:

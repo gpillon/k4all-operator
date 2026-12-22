@@ -61,6 +61,10 @@ type NetworkInterfaceStatus struct {
 	State   string `json:"state,omitempty"`
 	Phase   string `json:"phase,omitempty"`
 	Message string `json:"message,omitempty"`
+	// When the NodeConfig status last changed. It is written with a change
+	// of the status, not at every look at the node: nmstate reports a
+	// node's network every few seconds, and a status written that often
+	// would load the API server for nothing.
 	// +optional
 	LastUpdateTime metav1.Time `json:"lastUpdateTime,omitempty"`
 }
