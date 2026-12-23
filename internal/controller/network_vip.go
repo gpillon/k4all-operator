@@ -644,7 +644,7 @@ func (r *NetworkReconciler) checkAllVIPs(ctx context.Context, w *networkWorld, p
 		pod := w.vipPods[node.Name]
 		switch {
 		case pod == nil:
-			ready, err = false, r.startVIPPod(ctx, w, node.Name, move, false)
+			ready, err = false, r.startVIPPod(ctx, w, node, move, false)
 		case pod.Labels[vipLabel] != move.Key:
 			ready, err = false, r.endVIPPod(ctx, w, pod)
 		case pod.DeletionTimestamp != nil:
@@ -735,7 +735,7 @@ func (r *NetworkReconciler) keepVIPPod(ctx context.Context, w *networkWorld, nod
 	case superseded || !nodeReady(node):
 		return nil
 	case pod == nil:
-		return r.startVIPPod(ctx, w, node.Name, move, true)
+		return r.startVIPPod(ctx, w, node, move, true)
 	case pod.DeletionTimestamp == nil && (pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed):
 		return r.endVIPPod(ctx, w, pod)
 	}
@@ -784,7 +784,11 @@ func (r *NetworkReconciler) refusal(ctx context.Context, pod *corev1.Pod) string
 func (r *NetworkReconciler) armVIP(ctx context.Context, w *networkWorld, node string, move *vipMove) (ready bool, err error) {
 	pod := w.vipPods[node]
 	if pod == nil {
-		return false, r.startVIPPod(ctx, w, node, move, false)
+		i := slices.IndexFunc(w.nodes, func(n corev1.Node) bool { return n.Name == node })
+		if i < 0 {
+			return false, nil // it left the cluster
+		}
+		return false, r.startVIPPod(ctx, w, &w.nodes[i], move, false)
 	}
 	if pod.DeletionTimestamp != nil {
 		return false, nil
@@ -797,11 +801,11 @@ func (r *NetworkReconciler) armVIP(ctx context.Context, w *networkWorld, node st
 	return !out.ended && report.State == vipReady && report.Default == move.From, nil
 }
 
-func (r *NetworkReconciler) startVIPPod(ctx context.Context, w *networkWorld, node string, move *vipMove, resume bool) error {
+func (r *NetworkReconciler) startVIPPod(ctx context.Context, w *networkWorld, node *corev1.Node, move *vipMove, resume bool) error {
 	if r.Runner == nil {
-		return fmt.Errorf("the API VIP of node %s must follow its address, and there is no NodeRunner", node)
+		return fmt.Errorf("the API VIP of node %s must follow its address, and there is no NodeRunner", node.Name)
 	}
-	pod := r.Runner.pod(vipPodName(node), node, vipScript(w.vip, move, resume), map[string]string{vipLabel: move.Key, runnerNodeLabel: shortName(node)}, vipPodDeadline)
+	pod := r.Runner.pod(vipPodName(node.Name), node, vipScript(w.vip, move, resume), map[string]string{vipLabel: move.Key, runnerNodeLabel: shortName(node.Name)}, vipPodDeadline)
 	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create the pod %s: %w", pod.Name, err)
 	}

@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -68,17 +69,19 @@ func (r *NodeRunner) image() string {
 }
 
 // pod is the pod that runs script on node. deadline is how long it may
-// run, in seconds; labels tell whose it is.
-func (r *NodeRunner) pod(name, node, script string, labels map[string]string, deadline int64) *corev1.Pod {
+// run, in seconds; labels tell whose it is. Its controller is the node:
+// a pod without one makes a drain refuse the node (k4all#99).
+func (r *NodeRunner) pod(name string, node *corev1.Node, script string, labels map[string]string, deadline int64) *corev1.Pod {
 	privileged, grace := true, int64(20)
 	all := map[string]string{k4allv1alpha1.NetworkManagedByLabel: labelTrue, managedByLabel: managedByK4all}
 	for k, v := range labels {
 		all[k] = v
 	}
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.Namespace, Labels: all},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.Namespace, Labels: all,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID, Controller: ptr.To(true)}}},
 		Spec: corev1.PodSpec{
-			NodeName:      node,
+			NodeName:      node.Name,
 			HostNetwork:   true,
 			HostPID:       true,
 			RestartPolicy: corev1.RestartPolicyNever,

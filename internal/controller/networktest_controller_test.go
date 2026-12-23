@@ -176,6 +176,10 @@ func checkTestPod(t *testing.T, pods []corev1.Pod) {
 		!strings.Contains(c.Env[0].Value, "BRIDGE='brlab'") || len(pod.OwnerReferences) != 1 {
 		t.Errorf("the test pod: %+v", pod.Spec)
 	}
+	// It goes with its test, and does not hold a drain (k4all#99).
+	if owner := metav1.GetControllerOf(&pod); owner == nil || owner.Kind != "NetworkTest" || declaresNoController(pod) {
+		t.Errorf("the test pod's owners: %+v", pod.OwnerReferences)
+	}
 }
 
 // checkProbe7Result checks the test probe7 once every node reported: the

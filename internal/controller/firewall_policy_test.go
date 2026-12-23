@@ -226,6 +226,7 @@ func (n *fwNode) run(apply *firewallApply) (firewallReport, []string) {
 		n.t.Fatalf("no %q in the script", lock)
 	}
 	script = strings.Replace(script, lock, "LOCK="+shQuote(n.lock()), 1)
+	script = `echo $$ >"$FW_STATE/pid"` + "\n" + script
 	tools, _ := filepath.Abs(filepath.Join("testdata", "firewalld"))
 	_ = os.Remove(filepath.Join(n.state, "log"))
 	cmd := exec.Command("sh", "-c", script)
@@ -244,6 +245,14 @@ func (n *fwNode) run(apply *firewallApply) (firewallReport, []string) {
 	}
 	log, _ := os.ReadFile(filepath.Join(n.state, "log"))
 	return report, strings.Split(strings.TrimSpace(string(log)), "\n")
+}
+
+// flag sets a behaviour of the stand-in firewall-cmd.
+func (n *fwNode) flag(name string) {
+	n.t.Helper()
+	if err := os.WriteFile(filepath.Join(n.state, name), nil, 0o600); err != nil {
+		n.t.Fatal(err)
+	}
 }
 
 // lock is the node's lock file.
