@@ -30,7 +30,7 @@ var cniInterfacePrefixes = []string{
 // goes into the inventory.
 func inventoried(i map[string]interface{}) bool {
 	name := str(i, "name")
-	if name == "" || !slices.Contains(inventoryTypes, str(i, "type")) {
+	if name == "" || !slices.Contains(inventoryTypes, str(i, "type")) || phantom(i) {
 		return false
 	}
 	for _, prefix := range cniInterfacePrefixes {
@@ -39,6 +39,16 @@ func inventoried(i map[string]interface{}) bool {
 		}
 	}
 	return true
+}
+
+// phantom tells whether nmstate reports an ethernet interface the node does
+// not have: NetworkManager keeps one it saw for a moment (the veth of a pod
+// before it moves into it: eth0, tmp19bf9), without a link, and nmstate
+// lists it with a name and no MAC address. Every NIC has one, also when it
+// is down. The state alone does not tell: a NIC that NetworkManager does not
+// manage is "ignore" too.
+func phantom(i map[string]interface{}) bool {
+	return str(i, "type") == nmstateEthernet && str(i, "state") != nmstateUp && str(i, "mac-address") == ""
 }
 
 // nodeNetworkInventory is NodeConfig.status.network: the node's interfaces

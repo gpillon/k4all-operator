@@ -721,7 +721,7 @@ func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1
 	for _, name := range uplink.Interfaces {
 		named, nic := s.named(name), s.uplinkIface(name)
 		switch {
-		case len(named) == 0:
+		case len(named) == 0, nic != nil && phantom(nic):
 			return fail("the node has no interface named %s", name)
 		case nic == nil:
 			return fail("%s is of type %s: an uplink is an ethernet, bond or vlan interface", name, str(named[len(named)-1], "type"))
