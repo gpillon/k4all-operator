@@ -148,8 +148,8 @@ const (
 	// The node's address moves, and the API VIP with it: the operator checks
 	// that it can before, and waits until it did after (Applying).
 	NetworkReasonMovesVIP = "MovesVIP"
-	// The node's address moved, and the API VIP did not follow in time
-	// (Failed).
+	// The node's address moved, and the API VIP did not follow in time, or
+	// the node's kube-vip did not run again (Failed).
 	NetworkReasonVIPNotMoved = "VIPNotMoved"
 )
 

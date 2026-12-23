@@ -450,7 +450,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		rn.agentsAway = w.cilium.Away(ready, rn.cilium.Step != hooks.CiliumToRestart && (!p.takes || rn.revertOnly))
 		if vip := vips[node.Name]; vip.pending {
 			// nmstate is done, the node is not: its step ends with the VIP.
-			rn.nncpState, rn.vipSays, rn.vipTo = nncpProgressing, vip.says, vip.to
+			rn.nncpState, rn.vipSays, rn.vipTo, rn.kubeVIP = nncpProgressing, vip.says, vip.to, vip.kubeVIP
 			rn.overdue = rn.overdue || now.Sub(w.nncps[node.Name].writtenAt) > networkApplyTimeout
 		} else if vip.refused != "" {
 			if !vip.later {

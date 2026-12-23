@@ -415,6 +415,7 @@ func newVIPLab(t *testing.T, ha k4allv1alpha1.HAConfig, nodes ...*corev1.Node) *
 		ctx := context.Background()
 		_ = lab.c.Delete(ctx, config)
 		_ = lab.c.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(metav1.NamespaceDefault), client.HasLabels{vipLabel}, client.GracePeriodSeconds(0))
+		_ = lab.c.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace("kube-system"), client.MatchingLabels{"test": haKubeVIP}, client.GracePeriodSeconds(0))
 	})
 	for _, n := range nodes {
 		lab.reports(n.Name, plainNode())
@@ -466,10 +467,40 @@ func (l *vipLab) say(state, dev, iface string, answers bool, why string) {
 	l.sayOn(vipCP, state, dev, iface, answers, why)
 }
 
+// sayOn is say on a node, whose kubelet runs kube-vip as its manifest says.
 func (l *vipLab) sayOn(node, state, dev, iface string, answers bool, why string) {
 	l.t.Helper()
 	l.pod(node)
+	l.kubeVIP(node, iface, true)
 	l.says[node] = fmt.Sprintf("%s{\"state\":%q,\"default\":%q,\"interface\":%q,\"answers\":%t,\"why\":%q}\n", runnerResultMarker, state, dev, iface, answers, why)
+}
+
+// kubeVIP plays the kubelet: kube-vip's static pod on a node, as the API
+// server shows it, with vip_interface iface.
+func (l *vipLab) kubeVIP(node, iface string, ready bool) {
+	l.t.Helper()
+	ctx := context.Background()
+	pod := &corev1.Pod{}
+	err := l.c.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "kube-vip-" + node}, pod)
+	if client.IgnoreNotFound(err) != nil {
+		l.t.Fatal(err)
+	}
+	if err != nil || pod.Spec.Containers[0].Env[0].Value != iface {
+		if err == nil {
+			_ = l.c.Delete(ctx, pod, client.GracePeriodSeconds(0))
+		}
+		pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "kube-vip-" + node, Namespace: "kube-system", Labels: map[string]string{"test": haKubeVIP}},
+			Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "kube-vip", Image: "kube-vip",
+				Env: []corev1.EnvVar{{Name: "vip_interface", Value: iface}}}}}}
+		l.create(pod)
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	if ready {
+		pod.Status.Conditions[0].Status = corev1.ConditionTrue
+	}
+	if err := l.c.Status().Update(ctx, pod); err != nil {
+		l.t.Fatal(err)
+	}
 }
 
 func vipAnnotation(nncp *unstructured.Unstructured) string {
@@ -552,6 +583,55 @@ func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
 	}
 	if lab.pod(vipCP2) == nil {
 		t.Error("the next control plane was not started")
+	}
+}
+
+// The VIP answers from another control plane too: the next one starts only
+// once kube-vip runs again on the node, with the new manifest.
+func TestNetwork_NextControlPlaneWaitsForKubeVIP(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipCP, true), labNode(vipCP2, true))
+	b := mainBridge()
+	lab.create(&b)
+	steps := func(iface string, kubeVIP func()) {
+		t.Helper()
+		for range 3 {
+			lab.reconcile()
+			lab.gone()
+			lab.sayOn(vipCP2, vipReady, labNIC, labNIC, true, "")
+			lab.sayOn(vipCP, vipReady, iface, iface, true, "")
+			kubeVIP()
+		}
+	}
+	steps(labNIC, func() {})
+	lab.enacts(vipCP, "Available", "")
+	lab.reports(vipCP, carryingNode())
+	for name, kubeVIP := range map[string]func(){
+		"the pod of before": func() { lab.kubeVIP(vipCP, labNIC, true) },
+		"it starts":         func() { lab.kubeVIP(vipCP, labBridge, false) },
+		"it is not there yet": func() {
+			_ = lab.c.DeleteAllOf(context.Background(), &corev1.Pod{}, client.InNamespace("kube-system"),
+				client.MatchingFields{"metadata.name": "kube-vip-" + vipCP}, client.GracePeriodSeconds(0))
+		},
+	} {
+		// The first reconcile must not see it running.
+		lab.sayOn(vipCP, vipReady, labBridge, labBridge, true, "")
+		kubeVIP()
+		steps(labBridge, kubeVIP)
+		if s := bridgeNode(lab.bridge(labBridge), vipCP); lab.nncp(vipCP2) != nil || s.Reason != k4allv1alpha1.NetworkReasonMovesVIP || s.Message != kubeVIPStartsMessage {
+			t.Fatalf("%s: the next node's NNCP %t, this node %+v", name, lab.nncp(vipCP2) != nil, s)
+		}
+	}
+	lab.now = lab.now.Add(networkApplyTimeout + time.Minute)
+	lab.kubeVIP(vipCP, labBridge, false)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Reason != k4allv1alpha1.NetworkReasonVIPNotMoved ||
+		!strings.Contains(s.Message, "`kubectl -n kube-system describe pod kube-vip-"+vipCP+"`") {
+		t.Errorf("it does not come back: %+v", s)
+	}
+	lab.now = time.Now()
+	steps(labBridge, func() {})
+	if lab.nncp(vipCP2) == nil {
+		t.Errorf("kube-vip runs, and the next node did not start: %+v", bridgeNode(lab.bridge(labBridge), vipCP2))
 	}
 }
 

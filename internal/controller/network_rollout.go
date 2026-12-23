@@ -133,6 +133,9 @@ type rolloutNode struct {
 	// vipTo: nmstate is done, and the API VIP has still to follow the
 	// node's address to this interface; vipSays is where it is.
 	vipTo, vipSays string
+	// kubeVIP names the node's kube-vip pod, when the VIP answers and all that
+	// is missing is that this pod runs again.
+	kubeVIP string
 }
 
 // The steps of a node in the rollout.
@@ -328,6 +331,9 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	switch {
 	case !n.ready:
 		return ro.fail(n, lostMessage, "which stopped answering during its apply", k4allv1alpha1.NetworkReasonLost)
+	case n.overdue && n.kubeVIP != "":
+		return ro.fail(n, fmt.Sprintf(kubeVIPNotBackMessage, n.vipTo, networkApplyTimeout, n.kubeVIP), "where kube-vip does not run again",
+			k4allv1alpha1.NetworkReasonVIPNotMoved)
 	case n.overdue && n.vipTo != "":
 		return ro.fail(n, fmt.Sprintf(vipNotMovedMessage, n.vipTo, networkApplyTimeout, n.vipSays), "whose API VIP has not followed its address",
 			k4allv1alpha1.NetworkReasonVIPNotMoved)
@@ -336,6 +342,9 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 			k4allv1alpha1.NetworkReasonTimeout)
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	if n.kubeVIP != "" {
+		return rolloutStep{step: rolloutApplying, message: kubeVIPStartsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+	}
 	if n.vipTo != "" {
 		return rolloutStep{step: rolloutApplying, message: vipFollowsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
 	}

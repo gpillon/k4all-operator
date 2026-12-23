@@ -46,7 +46,9 @@ import (
 // also when nmstate takes a node back.
 //
 // The node's step ends when the VIP is announced on the interface that has
-// the address and answers from the node. What still has to follow is on the
+// the address and answers from the node, and kube-vip runs again there with
+// its new manifest: until then another control plane answers for the VIP, and
+// the next one must not go. What still has to follow is on the
 // node's NNCP (networkVIPAnnotation), so a new operator goes on with it.
 //
 // The tool reads ha.* from the ClusterConfig, and from the node's
@@ -107,7 +109,13 @@ const (
 	// to be restarted first.
 	vipPreparesRestartMessage = "checks that the API VIP can follow the address of every control plane that is still to move, " +
 		"before this node's Cilium agent restarts and its address moves"
-	vipFollowsMessage  = "the node's address moved; the API VIP follows it"
+	vipFollowsMessage = "the node's address moved; the API VIP follows it"
+	// kubeVIPStartsMessage is said once the VIP answers, while the node's own
+	// kube-vip is not back: the VIP may be another control plane's.
+	kubeVIPStartsMessage = "the node's address moved and the API VIP answers; kube-vip starts again on this node"
+	// kubeVIPNotBackMessage: the same, for too long.
+	kubeVIPNotBackMessage = "the node's address is on %s and the API VIP answers, but kube-vip does not run again on this node after %s: " +
+		"see why with `kubectl -n kube-system describe pod %s`; the rollout stopped here, and goes on once it runs"
 	vipRefusedPrefix   = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
 	vipNotMovedMessage = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
 		"`k4all-upgrade kube-vip-manifest --write` on the node (while the API server does not answer, it needs the " +
@@ -523,6 +531,9 @@ type vipState struct {
 	pending bool
 	says    string
 	to      string
+	// kubeVIP names the node's kube-vip pod, when all that is missing is that
+	// it runs again.
+	kubeVIP string
 	// refused says why the VIP cannot follow the move the plan asks for, or
 	// will ask for (nodePlan.vipLater, later); nothing was changed on the
 	// node.
@@ -675,12 +686,47 @@ func (r *NetworkReconciler) pendingVIP(ctx context.Context, w *networkWorld, pla
 	if pod != nil && pod.Labels[vipLabel] == move.Key {
 		report, _ = r.vipReport(ctx, pod)
 	}
-	if report.followed(move, expected) {
+	followed := report.followed(move, expected)
+	runs := true
+	if followed && move.Follow {
+		if runs, err = r.kubeVIPRuns(ctx, node.Name, expected); err != nil {
+			return state, keep, err
+		}
+	}
+	if followed && runs {
 		logf.FromContext(ctx).Info("the API VIP is where the node's address is", "node", node.Name, "interface", report.Interface)
 		return state, false, r.vipFollowed(ctx, nncp)
 	}
 	state = vipState{pending: true, says: report.text(), to: expected}
+	if followed {
+		state.kubeVIP = kubeVIPPod(node.Name)
+	}
 	return state, keep, r.keepVIPPod(ctx, w, node, move, pod, superseded)
+}
+
+// kubeVIPPod is the name of kube-vip's static pod on a node.
+func kubeVIPPod(node string) string { return "kube-vip-" + node }
+
+// kubeVIPRuns tells whether kube-vip runs on a node with the manifest that has
+// the VIP on iface. The kubelet deletes the static pod's object and makes it
+// again when the manifest changes, so one of before may still be there, or
+// none.
+func (r *NetworkReconciler) kubeVIPRuns(ctx context.Context, node, iface string) (bool, error) {
+	pod := &corev1.Pod{}
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: metav1.NamespaceSystem, Name: kubeVIPPod(node)}, pod)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the kube-vip pod of node %s: %w", node, err)
+	}
+	onIface := slices.ContainsFunc(pod.Spec.Containers, func(c corev1.Container) bool {
+		return slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "vip_interface" && e.Value == iface })
+	})
+	ready := slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+	})
+	return onIface && pod.DeletionTimestamp == nil && ready, nil
 }
 
 // keepVIPPod starts the pod of a move again when it is gone or over.
