@@ -468,6 +468,13 @@ func TestFirewall_UnresolvableRuleKeepsItsOpenings(t *testing.T) {
 	lab.settle()
 	kept("a network that does not exist")
 
+	// Sources edited in the same change: what the rule says now is not what
+	// the opening was made with, which stays.
+	edit(func(r *k4allv1alpha1.FirewallRule) { r.Spec.Sources, r.Spec.Network = []string{"10.2.0.0/16", "nope"}, "" })
+	lab.settle()
+	kept("another source, and one that is not valid")
+	edit(func(r *k4allv1alpha1.FirewallRule) { r.Spec.Sources, r.Spec.Network = nil, "nope" })
+
 	// The operator restarts: it reads the nodes again before it changes one.
 	lab.r = &FirewallReconciler{Client: lab.c, APIReader: lab.c, Now: lab.r.Now, Runner: lab.r.Runner}
 	lab.settle()

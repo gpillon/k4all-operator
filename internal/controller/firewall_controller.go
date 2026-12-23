@@ -409,8 +409,14 @@ func (k firewallKeep) from(node *corev1.Node, state *nodeFirewall) []firewallEnt
 }
 
 // keptBy tells which openings of a node an unresolvable rule may have
-// made: those of its ports, whatever their source (its sources may be what
-// cannot be resolved); every opening when its ports cannot be read either.
+// made: those of its ports, whatever their source; every opening when its
+// ports cannot be read either. The source is not compared, although this
+// keeps the openings of a deleted rule on the same ports too, until the
+// rule is resolved: the sources may be what cannot be resolved (a network
+// that is gone, or whose CIDR changed), and those the rule says now need
+// not be those its openings were made with (it was edited, and nothing
+// remembers what it said). A source that does not match would close an
+// opening in use.
 func keptBy(rule *k4allv1alpha1.FirewallRule) func(firewallEntry) bool {
 	ports := map[string]bool{}
 	for _, p := range rule.Spec.Ports {
