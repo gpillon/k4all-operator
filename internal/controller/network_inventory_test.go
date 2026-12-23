@@ -132,3 +132,35 @@ func TestKeepObservedAt(t *testing.T) {
 		t.Error("a status that differs in its timestamp only is written")
 	}
 }
+
+// "DHCP" is said of addresses that DHCP gave, not of a static IPv4 address
+// next to an automatic IPv6 that found nothing: what NetworkManager reports
+// of a node installed with a static address.
+func TestInventory_DHCP(t *testing.T) {
+	ip := func(dhcp, autoconf bool, addresses ...string) map[string]interface{} {
+		out := map[string]interface{}{"enabled": true, "dhcp": dhcp, "autoconf": autoconf}
+		list := make([]interface{}, 0, len(addresses))
+		for _, a := range addresses {
+			list = append(list, map[string]interface{}{"ip": a, "prefix-length": int64(64)})
+		}
+		out["address"] = list
+		return out
+	}
+	for name, tt := range map[string]struct {
+		v4, v6 map[string]interface{}
+		want   bool
+	}{
+		"static, IPv6 automatic without an address": {v4: ip(false, false, "192.0.2.10"), v6: ip(true, true, "fe80::1")},
+		"static, IPv6 from the router":              {v4: ip(false, false, "192.0.2.10"), v6: ip(true, true, "2001:db8::1")},
+		"DHCP":                                      {v4: ip(true, false, "192.0.2.10"), v6: ip(true, true), want: true},
+		"DHCP that has not answered":                {v4: ip(true, false), v6: off, want: true},
+		"IPv6 only, from the router":                {v4: off, v6: ip(true, true, "2001:db8::1"), want: true},
+		"no address at all":                         {v4: off, v6: ip(true, true, "fe80::1")},
+	} {
+		got := nodeNetworkInventory(&networkState{current: currentState([]interface{}{ethernet("ens18", tt.v4, tt.v6)}, nil, nil, nil)},
+			&corev1.Node{}, nil, nil)
+		if len(got.Interfaces) != 1 || got.Interfaces[0].DHCP != tt.want {
+			t.Errorf("%s: %+v, want DHCP %t", name, got.Interfaces, tt.want)
+		}
+	}
+}

@@ -80,7 +80,7 @@ func nodeNetworkInventory(state *networkState, node *corev1.Node, bridges []k4al
 			Name: name, Type: kind, State: "down",
 			MAC:       strings.ToUpper(str(i, "mac-address")),
 			Addresses: addresses(i),
-			DHCP:      dynamic(i),
+			DHCP:      leased(i),
 			Ports:     ifacePorts(i),
 			Bridge:    bridgeOf[ifaceKey(kind, name)],
 			Neighbor:  lldpNeighbor(i),
@@ -138,6 +138,20 @@ func nodeNetworkInventory(state *networkState, node *corev1.Node, bridges []k4al
 		return x.Type < y.Type
 	})
 	return out
+}
+
+// leased tells whether the addresses of an interface come from DHCP (or, on
+// one with IPv6 only, from router advertisements). Not dynamic: that is
+// whether anything could give it one, and NetworkManager leaves IPv6
+// automatic on a NIC with a static IPv4 address.
+func leased(i map[string]interface{}) bool {
+	if v4, _ := i["ipv4"].(map[string]interface{}); v4 != nil {
+		if enabled, _ := v4["enabled"].(bool); enabled {
+			dhcp, _ := v4["dhcp"].(bool)
+			return dhcp
+		}
+	}
+	return len(addresses(i)) > 0 && dynamic(i)
 }
 
 // inventoryController is the bond or the bridge the interface name of type
