@@ -1,12 +1,16 @@
 package controller
 
 import (
+	"bytes"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -335,8 +339,9 @@ func TestPlanNetworkTest_ProbeAddresses(t *testing.T) {
 
 // The script gives its interface the address without a prefix route: a
 // probe in the node's own subnet leaves the node's routes as they are, and
-// every ping is bound to the interface.
-func TestNetworkTestScript_AddsNoRoute(t *testing.T) {
+// every ping is bound to the interface. The only routes are to the test's
+// own addresses on the other nodes.
+func TestNetworkTestScript_AddsNoPrefixRoute(t *testing.T) {
 	script := scriptOf(t, ovsPart())
 	if !strings.Contains(script, `ip addr add "$ADDR" dev "$IF" noprefixroute`) {
 		t.Error("the address comes with a prefix route")
@@ -344,6 +349,79 @@ func TestNetworkTestScript_AddsNoRoute(t *testing.T) {
 	for _, line := range strings.Split(script, "\n") {
 		if strings.Contains(line, "ping -") && !strings.Contains(line, `-I "$IF"`) {
 			t.Errorf("a ping that is not bound to the interface: %s", strings.TrimSpace(line))
+		}
+		if strings.Contains(line, "route add") && !strings.Contains(line, `route add "$host" dev "$IF"`) {
+			t.Errorf("a route to more than a test's address: %s", strings.TrimSpace(line))
+		}
+	}
+}
+
+// Two nodes on one wire, whose default routes go elsewhere, reach each other
+// in a probe's test, and have the routes they had once their pods end. With
+// real network namespaces: it needs root.
+func TestNetworkTestScript_OnTwoNodes(t *testing.T) {
+	for _, tool := range []string{"ip", "ping", "arping"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("no %s here", tool)
+		}
+	}
+	names := []string{fmt.Sprintf("k4anta%d", os.Getpid()), fmt.Sprintf("k4antb%d", os.Getpid())}
+	ip := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("ip", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ip %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	for _, ns := range names {
+		if out, err := exec.Command("ip", "netns", "add", ns).CombinedOutput(); err != nil {
+			t.Skipf("no network namespaces here: %v: %s", err, out)
+		}
+		t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns).Run() })
+	}
+	ip("-n", names[0], "link", "add", "wire", "type", "veth", "peer", "name", "wire", "netns", names[1])
+	addresses := []string{"169.254.77.1", "169.254.77.2"}
+	before := make([]string, len(names))
+	for i, ns := range names {
+		ip("-n", ns, "link", "set", "wire", "up")
+		// The node's own network, with the probed subnet on it.
+		ip("-n", ns, "link", "add", "main", "type", "dummy")
+		ip("-n", ns, "link", "set", "main", "up")
+		ip("-n", ns, "addr", "add", fmt.Sprintf("169.254.77.1%d/24", i), "dev", "main")
+		ip("-n", ns, "route", "add", "default", "via", "169.254.77.254")
+		before[i] = ip("-n", ns, "-4", "route", "show", "table", "all")
+	}
+	outs := make([]bytes.Buffer, len(names))
+	cmds := make([]*exec.Cmd, len(names))
+	for i, ns := range names {
+		p := testNodeParams{node: ns, mode: testModeVLAN, parent: "wire", vlan: 7, iface: "k4tab12cd34",
+			address: netip.MustParsePrefix(addresses[i] + "/24"), peers: map[string]netip.Addr{names[1-i]: netip.MustParseAddr(addresses[1-i])}}
+		cmds[i] = exec.Command("ip", "netns", "exec", ns, "sh", "-c",
+			strings.Replace(scriptOf(t, p), fmt.Sprintf("WAIT=%d\n", networkTestWait), "WAIT=5\n", 1))
+		cmds[i].Stdout = &outs[i]
+		// Not its children's: the script leaves a sleep behind.
+		cmds[i].WaitDelay = time.Second
+		cmds[i].SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmds[i].Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Kill(-cmds[i].Process.Pid, syscall.SIGKILL) })
+	}
+	time.Sleep(20 * time.Second)
+	for i, cmd := range cmds {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		_ = cmd.Wait()
+		raw, ok := runnerResult(outs[i].String())
+		if !ok {
+			t.Fatalf("%s has no result: %q", names[i], outs[i].String())
+		}
+		report, results, err := parseTestReport(raw, 0)
+		if err != nil || report.Error != "" || len(results) != 1 || !results[0].Reachable {
+			t.Errorf("%s: %+v, %+v, %v", names[i], report, results, err)
+		}
+		if after := ip("-n", names[i], "-4", "route", "show", "table", "all"); after != before[i] {
+			t.Errorf("the routes of %s: %s; before: %s", names[i], after, before[i])
 		}
 	}
 }

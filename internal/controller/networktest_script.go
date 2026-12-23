@@ -205,9 +205,18 @@ if [ "$made" = 1 ]; then
 	# No prefix route: a test address in the node's own subnet must not take
 	# the node's route to it. The pings are bound to the interface, and find
 	# the address on its link; loose reverse-path filtering lets the answers
-	# in.
+	# in. The node's own answers to the other nodes' pings are bound to
+	# nothing: a route to each of these addresses alone, which are the
+	# test's too, sends them back through the interface, and goes with it.
 	out=$(ip addr add "$ADDR" dev "$IF" noprefixroute 2>&1) || fail "cannot give $IF the address $ADDR: $out"
 	case "$IP" in *:*) ;; *) echo 2 >"/proc/sys/net/ipv4/conf/$IF/rp_filter" 2>/dev/null ;; esac
+	for peer in $PEERS; do
+		peer="${peer#*=}"
+		case "$peer" in *:*) family=-6 host="$peer/128" ;; *) family=-4 host="$peer/32" ;; esac
+		[ -z "$(ip "$family" route show exact "$host" 2>/dev/null)" ] ||
+			fail "the node has a route to $peer already: the test would take it over"
+		out=$(ip "$family" route add "$host" dev "$IF" 2>&1) || fail "cannot route $peer through $IF: $out"
+	done
 fi
 
 # The other nodes start at different times: wait for each to answer once.
