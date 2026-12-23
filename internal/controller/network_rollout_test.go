@@ -389,6 +389,7 @@ func TestDecideConfirmation(t *testing.T) {
 	waiting := func(deadline *metav1.Time) *k4allv1alpha1.NetworkConfirmation {
 		return &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationWaiting, Deadline: deadline}
 	}
+	onAll := changeReach{has: 1, of: 1, there: true}
 	tests := []struct {
 		name string
 		in   confirmInput
@@ -405,27 +406,27 @@ func TestDecideConfirmation(t *testing.T) {
 			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true},
 			state: confirmationWaiting},
 		{name: "on the nodes: the deadline starts",
-			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(nil)},
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, reach: onAll, status: waiting(nil)},
 			state: confirmationWaiting, timer: true, reason: "WaitingForConfirmation"},
 		{name: "before the deadline: waiting",
-			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(at(time.Minute))},
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, reach: onAll, status: waiting(at(time.Minute))},
 			state: confirmationWaiting, timer: true},
 		{name: "confirmed in time",
-			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(time.Minute)),
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, reach: onAll, status: waiting(at(time.Minute)),
 				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "2m", k4allv1alpha1.NetworkConfirmedGenerationAnnotation: "3"}},
 			state: confirmationConfirmed, record: true, drop: true},
 		{name: "a confirmation of an older generation does not count",
-			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(time.Minute)),
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, reach: onAll, status: waiting(at(time.Minute)),
 				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "2m", k4allv1alpha1.NetworkConfirmedGenerationAnnotation: "2"}},
 			state: confirmationWaiting, timer: true},
 		{name: "the deadline passed: the spec goes back",
-			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, status: waiting(at(-time.Second))},
+			in:    confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, reach: onAll, status: waiting(at(-time.Second))},
 			state: confirmationReverting, drop: true, revert: true, reason: "Reverted"},
 		{name: "the deadline passed on an object never confirmed: it is deleted",
-			in:    confirmInput{generation: 3, annotations: timeout, settled: true, status: waiting(at(-time.Second))},
+			in:    confirmInput{generation: 3, annotations: timeout, settled: true, reach: onAll, status: waiting(at(-time.Second))},
 			state: confirmationReverting, drop: true, remove: true, reason: "Reverted"},
 		{name: "a revert whose write was lost is done again",
-			in: confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true,
+			in: confirmInput{generation: 3, annotations: timeout, everConfirmed: true, settled: true, reach: onAll,
 				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
 			state: confirmationReverting, drop: true, revert: true},
 		// The spec is back: Reverting until every node has it again.
@@ -434,11 +435,11 @@ func TestDecideConfirmation(t *testing.T) {
 				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
 			state: confirmationReverting},
 		{name: "after the revert, every node there",
-			in: confirmInput{generation: 4, everConfirmed: true, sameAsConfirmed: true, settled: true, onNodes: true,
+			in: confirmInput{generation: 4, everConfirmed: true, sameAsConfirmed: true, settled: true, reach: onAll, onNodes: true,
 				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverting}},
 			state: confirmationReverted, reason: revertedOnNodesReason},
 		{name: "after the revert the status still says so",
-			in: confirmInput{generation: 5, everConfirmed: true, sameAsConfirmed: true, settled: true, onNodes: true,
+			in: confirmInput{generation: 5, everConfirmed: true, sameAsConfirmed: true, settled: true, reach: onAll, onNodes: true,
 				status: &k4allv1alpha1.NetworkConfirmation{Generation: 3, State: confirmationReverted}},
 			state: confirmationReverted},
 		{name: "a new change, confirmed at once, ends a revert under way",
@@ -454,18 +455,18 @@ func TestDecideConfirmation(t *testing.T) {
 		// confirmed, the annotation stays for the user to correct (the plan
 		// does not roll the change out: confirmTimeoutError).
 		{name: "a timeout that is no duration: nothing is confirmed",
-			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(nil),
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, reach: onAll, status: waiting(nil),
 				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
 			state: confirmationWaiting},
 		{name: "a timeout that is no duration, on a new object: nothing is confirmed",
-			in:    confirmInput{generation: 1, settled: true, annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "soon"}},
+			in:    confirmInput{generation: 1, settled: true, reach: onAll, annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "soon"}},
 			state: ""},
 		{name: "a timeout made no duration after the deadline started: the deadline still counts",
-			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(time.Minute)),
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, reach: onAll, status: waiting(at(time.Minute)),
 				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
 			state: confirmationWaiting, timer: true},
 		{name: "a timeout made no duration, and the deadline passed: the spec goes back",
-			in: confirmInput{generation: 3, everConfirmed: true, settled: true, status: waiting(at(-time.Second)),
+			in: confirmInput{generation: 3, everConfirmed: true, settled: true, reach: onAll, status: waiting(at(-time.Second)),
 				annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "5min"}},
 			state: confirmationReverting, drop: true, revert: true, reason: "Reverted"},
 	}
@@ -491,9 +492,48 @@ func TestDecideConfirmation(t *testing.T) {
 	}
 
 	// The timeout is kept within its bounds.
-	d := decideConfirmation(confirmInput{generation: 1, settled: true, now: now,
+	d := decideConfirmation(confirmInput{generation: 1, settled: true, reach: onAll, now: now,
 		annotations: map[string]string{k4allv1alpha1.NetworkConfirmTimeoutAnnotation: "1s"}})
 	if d.requeue != confirmTimeoutMin {
 		t.Errorf("a 1s timeout waits %s", d.requeue)
+	}
+}
+
+// What is said when the rollout ended is what is true on the nodes.
+func TestDecideConfirmation_SaysWhereTheChangeIs(t *testing.T) {
+	node := func(phase, reason, message string) nodePhase { return nodePhase{phase, message, reason} }
+	ready, skipped := node(k4allv1alpha1.NetworkPhaseReady, "", ""), node(k4allv1alpha1.NetworkPhaseSkipped, k4allv1alpha1.NetworkReasonOutsideSelector, "")
+	away := node(k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonNotReady, notReadyMessage)
+	failed := node(k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonCiliumNotReady, "the agent did not come back")
+	behind := node(k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonStoppedByFailure, "the rollout stopped at node z, where the change failed")
+	tests := []struct {
+		name         string
+		nodes        map[string]nodePhase
+		phase        string
+		reason, note string
+	}{
+		{name: "on every node", nodes: map[string]nodePhase{"a": ready, "b": ready, "c": skipped},
+			reason: "WaitingForConfirmation", note: "the change (generation 3) is on the nodes: confirm it before "},
+		{name: "a node is away", nodes: map[string]nodePhase{"a": ready, "b": away},
+			reason: "WaitingForConfirmation", note: "the change (generation 3) is on 1 of 2 nodes, and on the others once they are back (b): confirm it before "},
+		{name: "a node failed", nodes: map[string]nodePhase{"a": ready, "b": failed, "c": behind},
+			reason: rolloutStoppedReason, note: "the change (generation 3) is on 1 of 3 nodes, and the rollout stopped at node b: "},
+		{name: "a node failed, another is away", nodes: map[string]nodePhase{"a": ready, "b": away, "c": failed},
+			reason: rolloutStoppedReason, note: "the change (generation 3) is on 1 of 3 nodes, and the rollout stopped at node c: "},
+		{name: "another object's failure", nodes: map[string]nodePhase{"a": ready, "c": behind},
+			reason: rolloutStoppedReason, note: "the change (generation 3) is on 1 of 2 nodes, and the rollout stopped (node c: the rollout stopped at node z, where the change failed): "},
+		{name: "every node is away", nodes: map[string]nodePhase{"a": away},
+			reason: rolloutStoppedReason, note: "the change (generation 3) is on 0 of 1 nodes, and the rollout stopped (node a: the node is not ready"},
+		{name: "a network that cannot be made", phase: k4allv1alpha1.NetworkPhaseFailed,
+			reason: rolloutStoppedReason, note: "the change (generation 3) cannot be made, and is on no node: "},
+		{name: "a network that is on no node of its own", phase: k4allv1alpha1.NetworkPhaseReady,
+			reason: "WaitingForConfirmation", note: "the change (generation 3) is on the nodes: "},
+	}
+	for _, tt := range tests {
+		d := decideConfirmation(confirmInput{generation: 3, annotations: confirmTimeout("2m"), everConfirmed: true, settled: true,
+			reach: reachOf(tt.nodes, tt.phase), now: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)})
+		if d.reason != tt.reason || !strings.HasPrefix(d.note, tt.note) || d.status.Deadline == nil {
+			t.Errorf("%s: %s %q, want %s %q", tt.name, d.reason, d.note, tt.reason, tt.note)
+		}
 	}
 }

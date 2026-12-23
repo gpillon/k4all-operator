@@ -30,6 +30,9 @@ const (
 // The Event of a revert that reached every node.
 const revertedOnNodesReason = "RevertedOnNodes"
 
+// The Event of a change whose rollout ended before every node has it.
+const rolloutStoppedReason = "RolloutStopped"
+
 // The bounds of the confirm-timeout annotation.
 const (
 	confirmTimeoutMin = 30 * time.Second
@@ -48,6 +51,8 @@ type confirmInput struct {
 	// settled: the rollout of the spec as it is has ended, on the nodes or
 	// with a failure.
 	settled bool
+	// reach is how far the change has come on the nodes.
+	reach changeReach
 	// onNodes: every node the object concerns has it as its spec says;
 	// nodes says which do not, when some do not (the status' message).
 	onNodes bool
@@ -137,9 +142,16 @@ func decideChange(in confirmInput) confirmDecision {
 		deadline := metav1.NewTime(in.now.Add(timeout))
 		d.status.Deadline = &deadline
 		d.status.Message = fmt.Sprintf("confirm the change within %s, or it is undone", timeout)
+		where := "is on the nodes"
 		d.reason = "WaitingForConfirmation"
-		d.note = fmt.Sprintf("the change (generation %d) is on the nodes: confirm it before %s, or it is undone",
-			in.generation, deadline.UTC().Format(time.RFC3339))
+		switch {
+		case !in.reach.there:
+			where, d.reason = in.reach.stopped, rolloutStoppedReason
+		case len(in.reach.away) > 0:
+			where = fmt.Sprintf("is on %d of %d nodes, and on the others once they are back (%s)", in.reach.has, in.reach.of, strings.Join(in.reach.away, ", "))
+		}
+		d.note = fmt.Sprintf("the change (generation %d) %s: confirm it before %s, or it is undone",
+			in.generation, where, deadline.UTC().Format(time.RFC3339))
 	}
 	return d.countDown(in, timeout)
 }

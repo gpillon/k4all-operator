@@ -436,7 +436,7 @@ func confirmAnnotations(obj client.Object, d confirmDecision, spec interface{}) 
 
 // nodePhase is what the status of a bridge or of a network says of one
 // node.
-type nodePhase struct{ phase, message string }
+type nodePhase struct{ phase, message, reason string }
 
 // nodePhases is what a status says of every node, by name.
 func nodePhases[N any](nodes []N, of func(N) (string, nodePhase)) map[string]nodePhase {
@@ -449,11 +449,11 @@ func nodePhases[N any](nodes []N, of func(N) (string, nodePhase)) map[string]nod
 }
 
 func bridgeNodePhase(n k4allv1alpha1.BridgeNodeStatus) (string, nodePhase) {
-	return n.Name, nodePhase{n.Phase, n.Message}
+	return n.Name, nodePhase{n.Phase, n.Message, n.Reason}
 }
 
 func networkNodePhase(n k4allv1alpha1.NetworkNodeStatus) (string, nodePhase) {
-	return n.Name, nodePhase{n.Phase, n.Message}
+	return n.Name, nodePhase{n.Phase, n.Message, n.Reason}
 }
 
 // nodeEvents writes the Events of what changed on the nodes between two
@@ -490,6 +490,56 @@ func onEveryNode(nodes map[string]nodePhase) bool {
 	return true
 }
 
+// changeReach is how far a change has come: of the nodes it concerns, has
+// have it.
+type changeReach struct {
+	has, of int
+	// there: every node has it, but the ones the rollout passes by (away).
+	there bool
+	away  []string
+	// stopped says where the rollout of a change that is not there stopped,
+	// when it ended.
+	stopped string
+}
+
+// reachOf is how far a change has come, from what the object's status says of
+// the nodes; phase is the object's.
+func reachOf(nodes map[string]nodePhase, phase string) changeReach {
+	r := changeReach{}
+	if len(nodes) == 0 && phase == k4allv1alpha1.NetworkPhaseFailed {
+		// A network that fails as a whole.
+		r.stopped = "cannot be made, and is on no node"
+		return r
+	}
+	var failed, pending []string
+	for _, name := range sortedKeys(nodes) {
+		n := nodes[name]
+		if n.phase == k4allv1alpha1.NetworkPhaseSkipped {
+			continue
+		}
+		r.of++
+		switch n.phase {
+		case k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseAdopted:
+			r.has++
+		case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhaseRolledBack:
+			failed = append(failed, name)
+		default:
+			pending = append(pending, name)
+			if n.reason == k4allv1alpha1.NetworkReasonNotReady || n.reason == k4allv1alpha1.NetworkReasonUnreported {
+				r.away = append(r.away, name)
+			}
+		}
+	}
+	r.there = len(failed) == 0 && len(pending) == len(r.away) && (r.has > 0 || r.of == 0)
+	switch {
+	case len(failed) > 0:
+		r.stopped = fmt.Sprintf("is on %d of %d nodes, and the rollout stopped at node %s", r.has, r.of, strings.Join(failed, ", "))
+	case !r.there:
+		r.stopped = fmt.Sprintf("is on %d of %d nodes, and the rollout stopped (node %s: %.200s)", r.has, r.of, pending[0], nodes[pending[0]].message)
+	}
+	return r
+}
+
 // removing is the confirmation of an object being deleted: a new object
 // nobody confirmed is Reverting while the nodes still have it, and says
 // which.
@@ -522,6 +572,7 @@ type networkObject[S any] struct {
 	// confirmation is the status's before; message and nodes are what the
 	// status said, and says, of the nodes.
 	confirmation         *k4allv1alpha1.NetworkConfirmation
+	phase                string
 	message, wasMessage  string
 	nodes, wasNodes      map[string]nodePhase
 	settled, gone, holds bool
@@ -534,7 +585,7 @@ func (v networkView) bridgeObject(b *k4allv1alpha1.NetworkBridge) networkObject[
 	status, settled, gone := v.bridgeStatus(b)
 	before := b.Status.DeepCopy()
 	return networkObject[k4allv1alpha1.NetworkBridgeSpec]{obj: b, kind: "NetworkBridge", spec: &b.Spec,
-		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message,
+		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, bridgeNodePhase), wasNodes: nodePhases(before.Nodes, bridgeNodePhase),
 		settled: settled, gone: gone,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
@@ -548,7 +599,7 @@ func (v networkView) networkObject(n *k4allv1alpha1.ClusterNetwork) networkObjec
 	status, settled, gone := v.networkStatus(n)
 	before := n.Status.DeepCopy()
 	return networkObject[k4allv1alpha1.ClusterNetworkSpec]{obj: n, kind: "ClusterNetwork", spec: &n.Spec,
-		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message,
+		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, networkNodePhase), wasNodes: nodePhases(before.Nodes, networkNodePhase),
 		settled: settled, gone: gone, holds: !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
@@ -595,7 +646,7 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 	if o.obj.GetDeletionTimestamp().IsZero() {
 		d = decideConfirmation(confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(),
 			everConfirmed: last != "", sameAsConfirmed: sameSpec(last, o.spec), status: o.confirmation,
-			settled: o.settled, onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now()})
+			settled: o.settled, reach: reachOf(o.nodes, o.phase), onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now()})
 		if confirmAnnotations(o.obj, d, *o.spec) {
 			if err := r.Update(ctx, o.obj); err != nil {
 				return 0, err
@@ -610,7 +661,7 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 	}
 	r.nodeEvents(o.obj, o.wasNodes, o.nodes)
 	r.invalidTimeoutEvent(o.obj, o.wasMessage, o.message)
-	r.event(o.obj, d.reason == confirmationReverted, d.reason, d.note)
+	r.event(o.obj, d.reason == confirmationReverted || d.reason == rolloutStoppedReason, d.reason, d.note)
 	acted, err := follow(ctx, r, o, d, last)
 	if acted && (d.requeue <= 0 || d.requeue > time.Second) {
 		return time.Second, err
