@@ -181,8 +181,10 @@ type CiliumAgents struct {
 	// pods are the agents' pods by node, one that is being deleted only when
 	// the node has no other.
 	pods map[string]*corev1.Pod
-	// rolling says that the agents' DaemonSet is being rolled out.
-	rolling string
+	// daemonSet: the agents' DaemonSet is there; rolling says that it is being
+	// rolled out.
+	daemonSet bool
+	rolling   string
 	// restarts are the agents k4all restarted, by node.
 	restarts map[string]agentRestart
 }
@@ -227,11 +229,7 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string, ma
 			a.started[node] = read
 		}
 	}
-	if !managed {
-		return a, nil
-	}
-	a.rolling, err = agentsRolling(ctx, c, namespace)
-	return a, err
+	return a, a.readDaemonSet(ctx, c)
 }
 
 // What the admin of a Cilium that k4all does not manage does before a bridge
@@ -248,10 +246,12 @@ const (
 // what it waits for. Where k4all manages Cilium, managedWait. Elsewhere it
 // can once cilium-config names it among its devices, k4all recorded (while it
 // managed Cilium) when its data last changed, and the node's agent started
-// after that (or runs no more: it reads the configuration with the bridge
-// when it starts). Without k4all's record nothing tells what the agents run:
-// the bridge waits, until the admin says that they know it (declared,
-// NetworkCiliumDeviceAddedAnnotation).
+// after that and is ready. Without k4all's record nothing tells what the
+// agents run: the bridge waits, until the admin says that they know it
+// (declared, NetworkCiliumDeviceAddedAnnotation). Then too, what can be read
+// is checked: cilium-config names the bridge, and the node's agent started
+// after its data was last written and is ready. Nothing tells whether the
+// agent restarted after the annotation was set, and it need not have.
 func (a *CiliumAgents) BridgeWait(bridge, node string, declared bool) CiliumWait {
 	switch {
 	case a.managed:
@@ -284,7 +284,23 @@ func (a *CiliumAgents) unmanagedBridgeWaits(bridge, node string) string {
 			"devices, and must restart before the bridge takes the node's addresses: `%s`",
 			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
 	}
-	return ""
+	return a.agentWaits(node)
+}
+
+// agentWaits says that the agent of a node is not ready: one that starts may
+// not come back, and would do it on an address that moves. "" when it is, or
+// when k4all sees neither the agents nor their DaemonSet (a Cilium installed
+// under other names): then only the admin can tell.
+func (a *CiliumAgents) agentWaits(node string) string {
+	pod := a.pods[node]
+	switch {
+	case agentReady(pod) || (len(a.pods) == 0 && !a.daemonSet):
+		return ""
+	case pod == nil:
+		return "waits for Cilium: no Cilium agent runs on this node"
+	}
+	return fmt.Sprintf("waits for Cilium: the agent on this node (pod %s/%s) is not ready; the bridge takes the node's addresses once it is",
+		a.namespace, pod.Name)
 }
 
 // declaredBridgeWaits says why bridge waits on node although the admin says
@@ -295,7 +311,7 @@ func (a *CiliumAgents) declaredBridgeWaits(bridge, node string) string {
 	switch {
 	case a.config == nil:
 		// Cilium keeps its configuration elsewhere: the admin's word stands.
-		return ""
+		return a.agentWaits(node)
 	case !namesDevice(a.devices, bridge):
 		return fmt.Sprintf("waits for Cilium: the annotation %s says that Cilium knows the bridge, and the `devices` of %s/%s "+
 			"do not name it: %s, %s, and restart cilium-operator, then the agents (`%s`)", k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation,
@@ -305,7 +321,7 @@ func (a *CiliumAgents) declaredBridgeWaits(bridge, node string) string {
 		return fmt.Sprintf("waits for Cilium: the agent on this node started before the last change of %s/%s, and must restart "+
 			"before the bridge takes the node's addresses: `%s`", a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
 	}
-	return ""
+	return a.agentWaits(node)
 }
 
 // namesDevice tells whether Cilium's devices name an interface: by its name,

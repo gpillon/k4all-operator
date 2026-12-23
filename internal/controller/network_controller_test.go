@@ -1451,6 +1451,7 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 	lab.create(agent)
 	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), agent, client.GracePeriodSeconds(0)) })
 	startedAt := func(at time.Time) {
+		agent.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		agent.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "cilium-agent",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
 		if err := lab.c.Status().Update(ctx, agent); err != nil {

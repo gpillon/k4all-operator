@@ -257,21 +257,22 @@ func (a *CiliumAgents) podAddress(pod *corev1.Pod) string {
 	return ""
 }
 
-// agentsRolling says that the DaemonSet of the agents is being rolled out: its
-// own controller restarts agents then, and a new agent has more that is new
-// than its configuration. "" when it is not.
-func agentsRolling(ctx context.Context, c client.Reader, namespace string) (string, error) {
+// readDaemonSet reads whether the DaemonSet of the agents is there, and is
+// being rolled out: its own controller restarts agents then, and a new agent
+// has more that is new than its configuration.
+func (a *CiliumAgents) readDaemonSet(ctx context.Context, c client.Reader) error {
 	ds := &appsv1.DaemonSet{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ciliumDaemonSet}, ds); apierrors.IsNotFound(err) {
-		return "", nil
+	if err := c.Get(ctx, types.NamespacedName{Namespace: a.namespace, Name: ciliumDaemonSet}, ds); apierrors.IsNotFound(err) {
+		return nil
 	} else if err != nil {
-		return "", fmt.Errorf("read the DaemonSet %s/%s: %w", namespace, ciliumDaemonSet, err)
+		return fmt.Errorf("read the DaemonSet %s/%s: %w", a.namespace, ciliumDaemonSet, err)
 	}
-	if ds.Status.ObservedGeneration == ds.Generation && ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled {
-		return "", nil
+	a.daemonSet = true
+	if ds.Status.ObservedGeneration != ds.Generation || ds.Status.UpdatedNumberScheduled < ds.Status.DesiredNumberScheduled {
+		a.rolling = fmt.Sprintf("the DaemonSet %s/%s is being rolled out (%d of %d agents are up to date)", a.namespace, ciliumDaemonSet,
+			ds.Status.UpdatedNumberScheduled, ds.Status.DesiredNumberScheduled)
 	}
-	return fmt.Sprintf("the DaemonSet %s/%s is being rolled out (%d of %d agents are up to date)", namespace, ciliumDaemonSet,
-		ds.Status.UpdatedNumberScheduled, ds.Status.DesiredNumberScheduled), nil
+	return nil
 }
 
 // RestartAgent restarts the agent of a node: it records it on cilium-config,
