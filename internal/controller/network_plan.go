@@ -512,7 +512,7 @@ func (r *nodeRender) uplinkOf(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1alp
 		}
 		intent.Port = name
 	default:
-		return r.namedUplink(b, uplink, intent)
+		return r.namedUplink(b, uplink, current, intent)
 	}
 	return bridgeOnNode{}, true
 }
@@ -680,8 +680,9 @@ func (r *nodeRender) keep(name string, failed bridgeOnNode, applied nodeIntent) 
 }
 
 // namedUplink resolves an uplink given by its interfaces into intent: the
-// NIC, or the bond k4all makes of them. ok is false with why it cannot be.
-func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1alpha1.BridgeUplink,
+// NIC, or the bond k4all makes of them; current is the uplink the bridge
+// has. ok is false with why it cannot be.
+func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1alpha1.BridgeUplink, current []string,
 	intent *bridgeIntent) (bridgeOnNode, bool) {
 	s := r.state
 	fail := failedUplink
@@ -716,11 +717,12 @@ func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1
 		case bonded && str(nic, "type") == nmstateBond:
 			return fail("%s is a bond: a bond is made of NICs, name it alone to use it as the uplink", name)
 		}
-		// A NIC that is already where it goes is fine: the bond or the
-		// bridge k4all made of it.
+		// A NIC of the bridge itself is fine, wherever it is now: a port of
+		// the bridge, or of the bond k4all made for it (its uplink now, or
+		// the one that goes there).
 		controller := s.controllerOf(name)
-		mine := (bonded && controller == bond && r.made[ifaceKey(nmstateBond, bond)]) ||
-			(!bonded && controller == b.Name && r.made[ifaceKey(nmstateOVSBridge, b.Name)])
+		mine := r.made[ifaceKey(nmstateOVSBridge, b.Name)] && (controller == b.Name ||
+			((controller == bond || slices.Contains(current, controller)) && r.made[ifaceKey(nmstateBond, controller)]))
 		if controller != "" && !mine {
 			return fail("%s is a port of %s already", name, controller)
 		}
@@ -827,6 +829,14 @@ type nmstateDoc struct {
 	ifaces, routes []interface{}
 	dns            map[string]interface{}
 	wanted         map[string]bool
+}
+
+// has tells whether the desiredState names a NIC, or a bond, already.
+func (d *nmstateDoc) has(name string) bool {
+	return slices.ContainsFunc(d.ifaces, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "name") == name && slices.Contains(uplinkTypes, str(iface, "type"))
+	})
 }
 
 // withMTU sets an interface's MTU, when there is one.
@@ -1031,7 +1041,29 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 		removing = append(removing, key)
 		doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": name, "type": kind, "state": nmstateAbsent})
 	}
+	r.freeMembers(doc, p, removing)
 	return sortedKeys(ours), removing
+}
+
+// freeMembers writes the NICs that a bridge which stays leaves behind with
+// the bond it no longer has: in no controller, up and without addresses, as
+// they were in the bond. nmstate moves the NICs that the bridge still uses
+// by the port list they are in now.
+func (r *nodeRender) freeMembers(doc *nmstateDoc, p *nodePlan, removing []string) {
+	s := r.state
+	for _, b := range p.intent.Bridges {
+		for _, bond := range s.uplinkPorts(s.iface(b.Name, nmstateOVSBridge)) {
+			if !slices.Contains(removing, ifaceKey(nmstateBond, bond)) {
+				continue
+			}
+			for _, nic := range ifacePorts(s.iface(bond, nmstateBond)) {
+				if !doc.has(nic) && s.uplinkIface(nic) != nil {
+					doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": nic, "type": s.uplinkKind(nic), "state": nmstateUp,
+						"controller": "", "ipv4": ipOff(), "ipv6": ipOff()})
+				}
+			}
+		}
+	}
 }
 
 // giveBack writes, for each bridge k4all made that goes and carries the

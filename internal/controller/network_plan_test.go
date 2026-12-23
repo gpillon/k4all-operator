@@ -1012,12 +1012,29 @@ func asReported(t *testing.T, before *networkState, p *nodePlan) *networkState {
 	t.Helper()
 	desired, _ := p.desired["interfaces"].([]interface{})
 	list, _ := before.current["interfaces"].([]interface{})
-	out := slices.Clone(desired)
-	for _, i := range list {
-		old := i.(map[string]interface{})
-		if !slices.ContainsFunc(desired, func(d interface{}) bool {
-			return str(d.(map[string]interface{}), "name") == str(old, "name") && str(d.(map[string]interface{}), "type") == str(old, "type")
-		}) {
+	same := func(a, b interface{}) bool {
+		x, y := a.(map[string]interface{}), b.(map[string]interface{})
+		return str(x, "name") == str(y, "name") && str(x, "type") == str(y, "type")
+	}
+	var out []interface{}
+	for _, d := range desired {
+		iface := map[string]interface{}{}
+		for _, old := range list {
+			if same(d, old) {
+				for k, v := range old.(map[string]interface{}) {
+					iface[k] = v
+				}
+			}
+		}
+		for k, v := range d.(map[string]interface{}) {
+			iface[k] = v
+		}
+		if iface["state"] != nmstateAbsent {
+			out = append(out, iface)
+		}
+	}
+	for _, old := range list {
+		if !slices.ContainsFunc(desired, func(d interface{}) bool { return same(d, old) }) {
 			out = append(out, old)
 		}
 	}
@@ -1120,5 +1137,89 @@ func TestPlan_RejoiningNodeKeepsWhatItHas(t *testing.T) {
 	}
 	if len(p.removing) != 0 || !p.intent.empty() || p.desired != nil {
 		t.Errorf("the node changes: removing %v, intent %+v", p.removing, p.intent)
+	}
+}
+
+// portsOf are the uplink and the NICs of each controller in a desiredState,
+// as nmstate reads them: a NIC in two port lists is refused by nmstate.
+func portsOf(p *nodePlan) map[string]string {
+	out := map[string]string{}
+	list, _ := p.desired["interfaces"].([]interface{})
+	for _, i := range list {
+		iface := i.(map[string]interface{})
+		if iface["state"] == nmstateAbsent {
+			continue
+		}
+		for _, port := range ifacePorts(iface) {
+			out[port] += str(iface, "name") + ";"
+		}
+	}
+	return out
+}
+
+// next is the node once nmstate applied p on it.
+func next(t *testing.T, node planNode, p *nodePlan) planNode {
+	t.Helper()
+	node.state, node.made, node.applied = asReported(t, node.state, p), p.made, p.intent
+	return node
+}
+
+// The uplink of a bridge goes from one NIC to a bond of it and another, to
+// another bond, and back: its NICs are its own wherever they are, each in
+// one port list, and the NIC left behind in none.
+func TestPlan_UplinkFromANICToABondAndBack(t *testing.T) {
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))}
+	plan := func(node planNode, uplink *k4allv1alpha1.BridgeUplink) *nodePlan {
+		t.Helper()
+		p := planOf([]k4allv1alpha1.NetworkBridge{testBridge(labBrlab, uplink)}, networks, node)
+		if on := p.bridges[labBrlab]; on.phase != "" {
+			t.Fatalf("the bridge: %+v", on)
+		}
+		if !p.networks["stor7"].port {
+			t.Fatal("the network left the bridge")
+		}
+		return p
+	}
+	check := func(p *nodePlan, ports map[string]string, removing []string) {
+		t.Helper()
+		if got := portsOf(p); !reflect.DeepEqual(got, ports) {
+			t.Errorf("ports %v, want %v", got, ports)
+		}
+		if !slices.Equal(p.removing, removing) {
+			t.Errorf("removing %v, want %v", p.removing, removing)
+		}
+	}
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: plainNode()}
+	node = next(t, node, plan(node, nics("ens19")))
+
+	bonded := plan(node, nics("ens19", "ens20"))
+	check(bonded, map[string]string{"ens19": labBond + ";", "ens20": labBond + ";", labBond: "brlab;", "stor7": "brlab;"}, nil)
+	if nic := desiredIface(t, bonded, "ens19", nmstateEthernet); nic["controller"] != nil {
+		t.Errorf("a NIC in a port list names no controller of its own: %v", nic)
+	}
+	node = next(t, node, bonded)
+
+	renamed := plan(node, &k4allv1alpha1.BridgeUplink{Interfaces: []string{"ens19", "ens20"}, Bond: &k4allv1alpha1.BridgeBond{Name: "bond1"}})
+	check(renamed, map[string]string{"ens19": "bond1;", "ens20": "bond1;", "bond1": "brlab;", "stor7": "brlab;"}, []string{"bond/" + labBond})
+	node = next(t, node, renamed)
+
+	single := plan(node, nics("ens20"))
+	check(single, map[string]string{"ens20": "brlab;", "stor7": "brlab;"}, []string{"bond/bond1"})
+	freed := desiredIface(t, single, "ens19", nmstateEthernet)
+	if freed["state"] != nmstateUp || freed["controller"] != "" || !reflect.DeepEqual(freed["ipv4"], ipOff()) {
+		t.Errorf("the NIC left behind: %v", freed)
+	}
+	node = next(t, node, single)
+	check(plan(node, nics("ens20")), map[string]string{"ens20": "brlab;", "stor7": "brlab;"}, nil)
+
+	// The bridge that has the node's address keeps its uplink.
+	b := mainBridge()
+	carrying := planNode{name: "n1", kind: nodeTypeWorker, state: plainNode()}
+	first := planOf([]k4allv1alpha1.NetworkBridge{b}, nil, carrying)
+	carrying = next(t, carrying, first)
+	b.Spec.Uplink = nics(labNIC, "ens20")
+	if on := planOf([]k4allv1alpha1.NetworkBridge{b}, nil, carrying).bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(on.message, "carries the node's addresses, so its uplink") {
+		t.Errorf("a bridge that carries the address: %+v", on)
 	}
 }
