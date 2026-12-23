@@ -390,6 +390,9 @@ spec:
                       - KeepsCurrent
                       - NameTaken
                       - Stuck
+                      - VIPRefused
+                      - MovesVIP
+                      - VIPNotMoved
                       type: string
                     uplink:
                       description: The NICs of the uplink on this node.

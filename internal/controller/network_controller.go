@@ -85,7 +85,9 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups=nmstate.io,resources=nodenetworkconfigurationenactments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
 
@@ -102,6 +104,9 @@ type NetworkReconciler struct {
 	// Recorder writes the Events of the rollout and of the confirmation;
 	// none when nil.
 	Recorder events.EventRecorder
+	// Runner runs the host's own tool on a control plane whose address
+	// moves (network_vip.go).
+	Runner *NodeRunner
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
 
@@ -184,6 +189,9 @@ type nodeNNCP struct {
 	made           []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
+	// vip is the move of the node's address that the API VIP has still to
+	// follow; nil when there is none.
+	vip *vipMove
 	// written is what the NNCP was written for; nil when it does not say
 	// (an NNCP of an older operator).
 	written *nodeIntent
@@ -206,6 +214,10 @@ type networkWorld struct {
 	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
 	// bridge takes a node's addresses once its agent knows it.
 	cilium *hooks.CiliumAgents
+	// vip is the API VIP of an HA cluster, nil without one; vipPods are the
+	// pods that follow it, by node.
+	vip     *apiVIP
+	vipPods map[string]*corev1.Pod
 }
 
 // Reconcile moves the node network one step on.
@@ -236,7 +248,10 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	decision := decideRollout(r.rolloutNodes(w, plan), busy)
+	decision, err := r.decide(ctx, w, plan, busy)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.act(ctx, w, plan, decision); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -254,28 +269,66 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
-	if !watching && (requeue == 0 || requeue > nmstatePoll) {
-		requeue = nmstatePoll
+	if !watching {
+		requeue = sooner(requeue, nmstatePoll)
 	}
-	for _, step := range decision.nodes {
-		// A node at work, or one nmstate has not reported: their timeouts
-		// are watched by the clock.
-		if (step.step == rolloutApplying || step.step == rolloutWaiting) && (requeue == 0 || requeue > networkApplyingPoll) {
-			requeue = networkApplyingPoll
-		}
-	}
-	// A bridge that waits for Cilium: its agents' restarts are watched,
-	// cilium-config by the clock.
-	if (decision.held != "" || plan.waitsForCNI()) && (requeue == 0 || requeue > nmstatePoll) {
-		requeue = nmstatePoll
-	}
+	requeue = sooner(requeue, rolloutPoll(decision, plan))
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
+// decide is the rollout's next step. A node whose address moves with the
+// API VIP keeps its turn, and its NNCP is not written, until the node is
+// ready to move the VIP (armVIP).
+func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan networkPlan, busy string) (rolloutDecision, error) {
+	vips, err := r.followVIP(ctx, w, plan)
+	if err != nil {
+		return rolloutDecision{}, err
+	}
+	d := decideRollout(r.rolloutNodes(w, plan, vips), busy)
+	p := plan.nodes[d.apply]
+	if p == nil || p.vip == nil {
+		return d, nil
+	}
+	ready, err := r.armVIP(ctx, w, d.apply, p.vip)
+	if err != nil {
+		return rolloutDecision{}, err
+	}
+	if !ready {
+		d.nodes[d.apply] = rolloutStep{step: rolloutApplying, message: vipPreparesMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+		d.apply = ""
+	}
+	return d, nil
+}
+
+// rolloutPoll is how soon to look at the rollout again; 0 for not before
+// something changes.
+func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
+	var next time.Duration
+	for _, step := range d.nodes {
+		switch {
+		case step.reason == k4allv1alpha1.NetworkReasonMovesVIP:
+			next = sooner(next, vipPoll)
+		case step.reason == k4allv1alpha1.NetworkReasonVIPRefused || step.reason == k4allv1alpha1.NetworkReasonVIPNotMoved:
+			// The node is checked again, or the VIP may follow still.
+			next = sooner(next, nmstatePoll)
+		case step.step == rolloutApplying || step.step == rolloutWaiting:
+			// A node at work, or one nmstate has not reported: their timeouts
+			// are watched by the clock.
+			next = sooner(next, networkApplyingPoll)
+		}
+	}
+	// A bridge that waits for Cilium: its agents' restarts are watched,
+	// cilium-config by the clock.
+	if d.held != "" || plan.waitsForCNI() {
+		next = sooner(next, nmstatePoll)
+	}
+	return next
+}
+
 // rolloutNodes are the nodes as the rollout sees them: their plan, their
 // NNCP, whether they are ready, and whether nmstate is late with them.
-func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []rolloutNode {
+func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips map[string]vipState) []rolloutNode {
 	now := r.now()
 	reverting := revertingInterfaces(w)
 	out := make([]rolloutNode, 0, len(w.nodes))
@@ -293,6 +346,13 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan) []ro
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
 			}
+		}
+		if vip := vips[node.Name]; vip.pending {
+			// nmstate is done, the node is not: its step ends with the VIP.
+			rn.nncpState, rn.vipSays, rn.vipTo = nncpProgressing, vip.says, vip.to
+			rn.overdue = rn.overdue || now.Sub(w.nncps[node.Name].writtenAt) > networkApplyTimeout
+		} else if vip.refused != "" {
+			rn.refused = vipRefusedPrefix + vip.refused + vipKeepsTrying
 		}
 		out = append(out, rn)
 	}
@@ -387,6 +447,9 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn 
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied = nncp.made, nncp.applied
 		}
+		if pn.kind != nodeTypeWorker {
+			pn.vip = w.vip
+		}
 		if w.cilium != nil {
 			node := n.Name
 			pn.addressWait = func(bridge string) string { return w.cilium.BridgeWaits(bridge, node) }
@@ -414,11 +477,19 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	}
 	w.bridges, w.networks, w.nodes = bridges.Items, networks.Items, nodes.Items
 	sort.Slice(w.nodes, func(a, b int) bool { return w.nodes[a].Name < w.nodes[b].Name })
-	cilium, err := r.readCilium(ctx)
+	config, err := r.readClusterConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	w.cilium = cilium
+	if w.cilium, err = r.readCilium(ctx, config); err != nil {
+		return nil, err
+	}
+	if w.vip, err = r.readAPIVIP(ctx, config); err != nil {
+		return nil, err
+	}
+	if err := r.readVIPPods(ctx, w); err != nil {
+		return nil, err
+	}
 
 	list := func(gvk schema.GroupVersionKind, opts ...client.ListOption) ([]unstructured.Unstructured, error) {
 		l := &unstructured.UnstructuredList{}
@@ -439,7 +510,9 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	}
 	for i := range states {
 		if current, found, _ := unstructured.NestedMap(states[i].Object, "status", "currentState"); found {
-			w.states[states[i].GetName()] = &networkState{current: current}
+			state := &networkState{current: current}
+			state.withoutAnnounced(w.vip)
+			w.states[states[i].GetName()] = state
 		}
 	}
 	policies, err := list(nncpGVK, client.MatchingLabels{k4allv1alpha1.NetworkManagedByLabel: labelTrue})
@@ -463,7 +536,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				continue
 			}
 			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation],
-				writtenAt: policy.GetCreationTimestamp().Time}
+				writtenAt: policy.GetCreationTimestamp().Time, vip: vipMoveOfNNCP(policy)}
 			if at, err := time.Parse(time.RFC3339, policy.GetAnnotations()[networkWrittenAtAnnotation]); err == nil {
 				nncp.writtenAt = at
 			}
@@ -482,10 +555,9 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	return w, nil
 }
 
-// readCilium is what the Cilium agents run with, when Cilium is the CNI of
-// the cluster's ClusterConfig (the first by name, as the ReleaseReconciler
-// takes it); nil otherwise.
-func (r *NetworkReconciler) readCilium(ctx context.Context) (*hooks.CiliumAgents, error) {
+// readClusterConfig is the cluster's ClusterConfig (the first by name, as
+// the ReleaseReconciler takes it); nil when it has none.
+func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
 	configs := &k4allv1alpha1.ClusterConfigList{}
 	if err := r.reader().List(ctx, configs); err != nil {
 		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
@@ -494,7 +566,13 @@ func (r *NetworkReconciler) readCilium(ctx context.Context) (*hooks.CiliumAgents
 		return nil, nil
 	}
 	sort.Slice(configs.Items, func(a, b int) bool { return configs.Items[a].Name < configs.Items[b].Name })
-	if configs.Items[0].Spec.Networking.CNI.Type != ciliumCNI {
+	return &configs.Items[0], nil
+}
+
+// readCilium is what the Cilium agents run with, when Cilium is the CNI of
+// the ClusterConfig; nil otherwise.
+func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (*hooks.CiliumAgents, error) {
+	if config == nil || config.Spec.Networking.CNI.Type != ciliumCNI {
 		return nil, nil
 	}
 	releases := &k4allv1alpha1.ReleaseManifestList{}
@@ -645,6 +723,11 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		annotations[networkMadeAnnotation] = string(made)
 		annotations[networkIntentAnnotation] = string(intent)
 		annotations[networkWrittenAtAnnotation] = r.now().UTC().Format(time.RFC3339)
+		// Without a move of its own, one the VIP has not followed yet stays.
+		if p.vip != nil {
+			move, _ := json.Marshal(p.vip)
+			annotations[networkVIPAnnotation] = string(move)
+		}
 		obj.SetAnnotations(annotations)
 		return unstructured.SetNestedMap(obj.Object, map[string]interface{}{
 			"nodeSelector": map[string]interface{}{corev1.LabelHostname: hostname},
@@ -661,7 +744,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		applied = old.applied
 	}
 	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, written: &p.intent,
-		writtenAt: r.now()}
+		writtenAt: r.now(), vip: vipMoveOfNNCP(obj)}
 	return nil
 }
 

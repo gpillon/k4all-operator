@@ -49,7 +49,7 @@ func (v networkView) piecePhase(node string, same bool) (nodeView, bool) {
 	case rolloutDone:
 		return nodeView{phase: k4allv1alpha1.NetworkPhaseReady}, false
 	case rolloutApplying:
-		return nodeView{phase: k4allv1alpha1.NetworkPhaseApplying, reason: step.reason}, true
+		return nodeView{phase: k4allv1alpha1.NetworkPhaseApplying, message: step.message, reason: step.reason}, true
 	case rolloutFailed:
 		return nodeView{phase: failedPhase(step.message), message: step.message, reason: step.reason}, false
 	}
@@ -96,7 +96,8 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 	}
 	same := false
 	if nncp, intent := v.world.nncps[node], p.intent.bridge(bridge); nncp != nil && intent != nil {
-		same = nncp.applied.hasBridge(*intent)
+		// nmstate moved the address: the bridge is done when the API VIP is.
+		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge)
 	}
 	view, moving := v.piecePhase(node, same)
 	entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
@@ -106,6 +107,11 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 // remembered tells whether a node still has an interface k4all made:
 // its plan, or without one its NNCP, remembers it.
 func (v networkView) remembered(node, key string) bool {
+	if nncp := v.world.nncps[node]; nncp != nil && nncp.vip != nil && key == ifaceKey(nmstateOVSBridge, nncp.vip.From) {
+		// It gave the node's address back, and the API VIP has not followed:
+		// its removal is not over.
+		return true
+	}
 	if p := v.plan.nodes[node]; p != nil && p.waiting == "" {
 		return slices.Contains(p.made, key)
 	}

@@ -126,6 +126,15 @@ const (
 	// The bridge carries the node's addresses and has no single uplink to
 	// give them back to: it stays until they are moved by hand (Failed).
 	NetworkReasonStuck = "Stuck"
+	// The API VIP of this control plane cannot follow the node's address, so
+	// the address does not move: nothing changed on the node (Failed).
+	NetworkReasonVIPRefused = "VIPRefused"
+	// The node's address moves, and the API VIP with it: the operator checks
+	// that it can before, and waits until it did after (Applying).
+	NetworkReasonMovesVIP = "MovesVIP"
+	// The node's address moved, and the API VIP did not follow in time
+	// (Failed).
+	NetworkReasonVIPNotMoved = "VIPNotMoved"
 )
 
 // NetworkNodeReasons are the reasons a node's entry can have, each once.
@@ -135,6 +144,7 @@ var NetworkNodeReasons = []string{
 	NetworkReasonWaitsForBridge, NetworkReasonWaitsForTurn, NetworkReasonNodesBusy, NetworkReasonStoppedByFailure,
 	NetworkReasonApplying, NetworkReasonApplyFailed, NetworkReasonLost, NetworkReasonTimeout,
 	NetworkReasonUnplannable, NetworkReasonKeepsCurrent, NetworkReasonNameTaken, NetworkReasonStuck,
+	NetworkReasonVIPRefused, NetworkReasonMovesVIP, NetworkReasonVIPNotMoved,
 }
 
 // Known roles of a ClusterNetwork. A consumer looks for the role it needs.
@@ -274,7 +284,7 @@ type BridgeNodeStatus struct {
 	// Why the node is in its phase (NetworkNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
@@ -465,7 +475,7 @@ type NetworkNodeStatus struct {
 	// Why the node is in its phase (NetworkNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`

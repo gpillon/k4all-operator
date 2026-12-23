@@ -330,6 +330,9 @@ spec:
                       - KeepsCurrent
                       - NameTaken
                       - Stuck
+                      - VIPRefused
+                      - MovesVIP
+                      - VIPNotMoved
                       type: string
                   required:
                   - name

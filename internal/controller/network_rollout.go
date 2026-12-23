@@ -81,6 +81,12 @@ type rolloutNode struct {
 	// revertOnly: all the node's change puts back what nobody confirmed. It
 	// goes past a failure on another node, one node at a time.
 	revertOnly bool
+	// refused says why the node's change was not made at all: the API VIP
+	// could not follow the node's address.
+	refused string
+	// vipTo: nmstate is done, and the API VIP has still to follow the
+	// node's address to this interface; vipSays is where it is.
+	vipTo, vipSays string
 }
 
 // The steps of a node in the rollout.
@@ -218,6 +224,8 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		return ro.fail(n, n.message, "where the change failed", k4allv1alpha1.NetworkReasonApplyFailed)
 	case !n.ready:
 		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
+	case n.refused != "":
+		return ro.fail(n, n.refused, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)
 	}
 	return ro.turn(n)
 }
@@ -246,11 +254,17 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	switch {
 	case !n.ready:
 		return ro.fail(n, lostMessage, "which stopped answering during its apply", k4allv1alpha1.NetworkReasonLost)
+	case n.overdue && n.vipTo != "":
+		return ro.fail(n, fmt.Sprintf(vipNotMovedMessage, n.vipTo, networkApplyTimeout, n.vipSays), "whose API VIP has not followed its address",
+			k4allv1alpha1.NetworkReasonVIPNotMoved)
 	case n.overdue:
 		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished",
 			k4allv1alpha1.NetworkReasonTimeout)
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	if n.vipTo != "" {
+		return rolloutStep{step: rolloutApplying, message: vipFollowsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+	}
 	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
 }
 

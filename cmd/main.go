@@ -80,7 +80,7 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "Metrics key file name.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "Enable HTTP/2 for metrics and webhook servers.")
 	flag.StringVar(&nodeRunnerImage, "node-runner-image", controller.DefaultNodeRunnerImage,
-		"Image of the pods that run a script on a node (network tests, node firewall): "+
+		"Image of the pods that run a script on a node (network tests, node firewall, API VIP): "+
 			"it needs only a shell and nsenter, the tools are the node's own.")
 	flag.StringVar(&toolsImage, "tools-image", "ghcr.io/gpillon/k4all-tools:latest",
 		"Container image used for node-level operations (binary install, static pods).")
@@ -218,14 +218,6 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "NodeSettings")
 		os.Exit(1)
 	}
-	if err := (&controller.NetworkReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Recorder:  mgr.GetEventRecorder("k4all-operator"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "Network")
-		os.Exit(1)
-	}
 	// The pods that run a script on a node live next to the operator.
 	runnerNamespace := self.Namespace
 	if runnerNamespace == "" {
@@ -241,6 +233,15 @@ func main() {
 		Namespace: runnerNamespace,
 		Image:     nodeRunnerImage,
 		Logs:      podLogs,
+	}
+	if err := (&controller.NetworkReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("k4all-operator"),
+		Runner:    nodeRunner,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "Network")
+		os.Exit(1)
 	}
 	if err := (&controller.NetworkTestReconciler{
 		Client:    mgr.GetClient(),

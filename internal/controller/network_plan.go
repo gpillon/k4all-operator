@@ -47,6 +47,9 @@ type planNode struct {
 	// that needs it is Cilium: the bridge must be among the devices of the
 	// node's agent first (hooks.CiliumAgents).
 	addressWait func(bridge string) string
+	// vip is the API VIP the node announces, on the control planes of an HA
+	// cluster; nil on the other nodes.
+	vip *apiVIP
 }
 
 // networkPlan is the plan of every node, and what is wrong with a network
@@ -92,7 +95,10 @@ type nodePlan struct {
 	removing []string
 	// stuck are the bridges that should go and cannot: they carry the
 	// node's addresses and have no single uplink to give them back to.
-	stuck    []string
+	stuck []string
+	// vip is the move of the node's main address that the API VIP must
+	// follow; nil when the plan has none.
+	vip      *vipMove
 	bridges  map[string]bridgeOnNode
 	networks map[string]networkOnNode
 }
@@ -243,7 +249,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		return p
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
-		applied: node.applied, addressWait: node.addressWait}
+		applied: node.applied, addressWait: node.addressWait, vip: node.vip}
 	for _, key := range node.made {
 		r.made[key] = true
 	}
@@ -305,6 +311,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	sort.Slice(p.intent.Ports, func(a, b int) bool { return p.intent.Ports[a].Name < p.intent.Ports[b].Name })
 	p.hash = p.intent.hash()
 	r.render(p)
+	p.vip = r.vipMoveOf(p)
 	return p
 }
 
@@ -335,9 +342,13 @@ type nodeRender struct {
 	// takes them from (the uplink, a NIC of the bond, or its own internal
 	// interface when it has them already).
 	sources map[string]string
-	// applied and addressWait are the node's (planNode).
+	// given: for each bridge that goes and carries the node's addresses, the
+	// uplink that gets them back.
+	given map[string]string
+	// applied, addressWait and vip are the node's (planNode).
 	applied     nodeIntent
 	addressWait func(bridge string) string
+	vip         *apiVIP
 }
 
 func failedBridge(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
@@ -422,6 +433,11 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	source, failed, ok := r.addressSource(intent, existing != nil, current)
 	if !ok {
 		return failed, nil
+	}
+	if why := r.vipRefuses(intent, source, current); why != "" {
+		on, _ := failedBridge("%s", why)
+		on.reason = k4allv1alpha1.NetworkReasonVIPRefused
+		return on, nil
 	}
 	if source != "" && source != b.Name && r.addressWait != nil {
 		if why := r.addressWait(b.Name); why != "" {
@@ -1021,6 +1037,10 @@ func (r *nodeRender) giveBack(doc *nmstateDoc, p *nodePlan) map[string]bool {
 		uplink := uplinks[0]
 		if i := s.uplinkIface(uplink); i != nil {
 			kept[ifaceKey(str(i, "type"), uplink)] = true
+			if r.given == nil {
+				r.given = map[string]string{}
+			}
+			r.given[name] = uplink
 			doc.ifaces = append(doc.ifaces, map[string]interface{}{
 				"name": uplink, "type": str(i, "type"), "state": nmstateUp,
 				"ipv4": ipConfig(internal, "ipv4"), "ipv6": ipConfig(internal, "ipv6"),

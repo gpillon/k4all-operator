@@ -1,0 +1,591 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+const (
+	vipCP     = "vip-cp1"
+	vipWorker = "vip-w1"
+	labVIP    = "192.0.2.234"
+)
+
+func haOf(kind, iface string) k4allv1alpha1.HAConfig {
+	return k4allv1alpha1.HAConfig{Type: kind, Interface: iface, ApiControlEndpoint: labVIP}
+}
+
+func mainBridge() k4allv1alpha1.NetworkBridge {
+	return testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+}
+
+// A bridge takes the address of a control plane only where the host moves
+// the API VIP: kube-vip with the automatic interface.
+func TestPlan_APIVIPRefusesWhatItCannotFollow(t *testing.T) {
+	tests := []struct {
+		name   string
+		ha     k4allv1alpha1.HAConfig
+		bridge k4allv1alpha1.NetworkBridge
+		refuse string
+		move   *vipMove
+	}{
+		{name: "no HA", ha: k4allv1alpha1.HAConfig{Type: "none"}, bridge: mainBridge()},
+		{name: "kube-vip, automatic", ha: haOf(haKubeVIP, "auto"), bridge: mainBridge(), move: &vipMove{From: labNIC, To: labBridge, Follow: true}},
+		{name: "kube-vip, interface not said", ha: haOf(haKubeVIP, ""), bridge: mainBridge(), move: &vipMove{From: labNIC, To: labBridge, Follow: true}},
+		{name: "the main NIC by its name", ha: haOf(haKubeVIP, ""), bridge: testBridge(labBridge, nics(labNIC)), move: &vipMove{From: labNIC, To: labBridge, Follow: true}},
+		{name: "kube-vip set by hand", ha: haOf(haKubeVIP, labNIC), bridge: mainBridge(), refuse: "ha.interface of the ClusterConfig keeps the API VIP on ens18"},
+		{name: "keepalived", ha: haOf(haKeepalived, "auto"), bridge: mainBridge(), refuse: "keepalived announces the API VIP"},
+		{name: "the VIP's own NIC, without the main address", ha: haOf(haKubeVIP, "ens19"), bridge: testBridge(labBridge, nics("ens19")),
+			refuse: "ens19 announces the API VIP"},
+		{name: "a VIP that is no address", ha: k4allv1alpha1.HAConfig{Type: haKubeVIP, ApiControlEndpoint: "x;reboot"}, bridge: mainBridge(),
+			refuse: "is not an address"},
+		{name: "keepalived, another NIC", ha: haOf(haKeepalived, "auto"), bridge: testBridge(labBridge, nics("ens19"))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := planOf([]k4allv1alpha1.NetworkBridge{tt.bridge}, nil,
+				planNode{name: "n1", kind: nodeTypeControl, state: plainNode(), vip: apiVIPOf(tt.ha)})
+			on := p.bridges[labBridge]
+			if tt.refuse != "" {
+				if on.phase != k4allv1alpha1.NetworkPhaseFailed || on.reason != k4allv1alpha1.NetworkReasonVIPRefused ||
+					!strings.Contains(on.message, tt.refuse) || p.desired != nil {
+					t.Fatalf("not refused: %+v, %v", on, p.desired)
+				}
+				return
+			}
+			if on.phase != "" {
+				t.Fatalf("refused: %+v", on)
+			}
+			if p.vip != nil {
+				p.vip.Key = ""
+			}
+			if !reflect.DeepEqual(p.vip, tt.move) {
+				t.Errorf("move %+v, want %+v", p.vip, tt.move)
+			}
+		})
+	}
+}
+
+// A bridge that has the address already is not refused, and gives it back
+// with the VIP: to a NIC, or by a check that it is announced there.
+func TestPlan_APIVIPOfABridgeThatGoes(t *testing.T) {
+	first := planOne(t, []k4allv1alpha1.NetworkBridge{mainBridge()}, nil, plainNode())
+	node := planNode{name: "n1", kind: nodeTypeControl, state: carryingNode(), made: first.made, applied: first.intent}
+	for kind, follow := range map[string]bool{haKubeVIP: true, haKeepalived: false} {
+		node.vip = apiVIPOf(haOf(kind, ""))
+		stays := planOf([]k4allv1alpha1.NetworkBridge{mainBridge()}, nil, node)
+		if on := stays.bridges[labBridge]; on.phase != "" || stays.vip != nil {
+			t.Errorf("%s: the bridge that has the address: %+v, move %+v", kind, on, stays.vip)
+		}
+		goes := planOf(nil, nil, node)
+		if goes.vip == nil || goes.vip.From != labBridge || goes.vip.To != labNIC || goes.vip.Follow != follow {
+			t.Errorf("%s: the move back: %+v", kind, goes.vip)
+		}
+	}
+}
+
+// The control plane that holds the VIP has it on its NIC, next to its own
+// address: a bridge must not take it as one of the node's.
+func TestNetworkState_WithoutAnnouncedAddresses(t *testing.T) {
+	address := func(ip string, prefix int64) interface{} {
+		return map[string]interface{}{"ip": ip, "prefix-length": prefix}
+	}
+	state := plainNode(ethernet("ens21", map[string]interface{}{"enabled": true, "dhcp": false,
+		"address": []interface{}{address(labVIP, 32)}}, off))
+	main := state.uplinkIface(labNIC)
+	main["ipv4"].(map[string]interface{})["address"] = []interface{}{address("192.0.2.10", 24), address(labVIP, 32)}
+	state.current["interfaces"].([]interface{})[0] = main
+	state.withoutAnnounced(apiVIPOf(haOf(haKubeVIP, "auto")))
+	if got := addresses(state.uplinkIface(labNIC)); !reflect.DeepEqual(got, []string{"192.0.2.10/24"}) {
+		t.Errorf("the NIC's addresses: %v", got)
+	}
+	if got := addresses(state.uplinkIface("ens21")); len(got) != 1 {
+		t.Errorf("the only address of an interface went: %v", got)
+	}
+}
+
+// vipHost is a node for the script: its files, and stubs of its tools.
+type vipHost struct {
+	t   *testing.T
+	dir string
+}
+
+func newVIPHost(t *testing.T, route, held string) *vipHost {
+	t.Helper()
+	h := &vipHost{t: t, dir: t.TempDir()}
+	h.file("route", route)
+	h.file("manifest", "vip_interface="+held+"\n")
+	h.file("config", "type=kubevip\ninterface=auto\napiControlEndpoint="+labVIP+"\n")
+	h.file("keepalived", "vrrp_instance VI_1 {\n  state MASTER\n  interface "+held+"\n}\n")
+	h.tool("ip", `echo "default via 192.0.2.1 dev $(cat D/route) proto dhcp metric 100"`)
+	// What the script asks yq: vip_interface of a manifest on stdin, or a
+	// setting of the configuration.
+	h.tool("yq", `case "$2" in
+*vip_interface*) sed -n 's/^vip_interface=//p' ;;
+*) key=$(printf '%s' "$2" | sed 's/.*\.ha\.\([A-Za-z]*\).*/\1/'); sed -n "s/^$key=//p" "$3" ;;
+esac`)
+	h.tool("curl", `[ ! -e D/dead ]`)
+	h.tool("sleep", `exec /bin/sleep 0.02`)
+	h.tool("k4all-upgrade", `[ "$1" = kube-vip-manifest ] || exit 9
+[ "${2:-}" = --write ] || { echo "vip_interface=$(cat D/route)"; exit 0; }
+echo written >>D/writes
+echo "vip_interface=$(cat D/route)" >D/manifest`)
+	return h
+}
+
+func (h *vipHost) file(name, content string) {
+	h.t.Helper()
+	// Whole at once: the script reads it meanwhile.
+	tmp := filepath.Join(h.dir, name+".new")
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(h.dir, name)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *vipHost) tool(name, body string) {
+	h.t.Helper()
+	path := filepath.Join(h.dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+strings.ReplaceAll(body, "D/", h.dir+"/")+"\n"), 0o700); err != nil { //nolint:gosec // a stub to run
+		h.t.Fatal(err)
+	}
+}
+
+// run runs the script; then is called once it said it is ready, and the
+// script is ended when done accepts its last report.
+func (h *vipHost) run(v *apiVIP, m *vipMove, resume bool, then func(), done func(vipReport) bool) vipReport {
+	h.t.Helper()
+	script := vipScript(v, m, resume)
+	for from, to := range map[string]string{
+		"TOOL=/usr/local/bin/k4all-upgrade":                "TOOL=" + h.dir + "/k4all-upgrade",
+		"MANIFEST=/etc/kubernetes/manifests/kube-vip.yaml": "MANIFEST=" + h.dir + "/manifest",
+		"CONFIG=/etc/k4all-config.yaml":                    "CONFIG=" + h.dir + "/config",
+		"KEEPALIVED=/etc/keepalived/keepalived.conf":       "KEEPALIVED=" + h.dir + "/keepalived",
+		`export PATH="`: `export PATH="` + h.dir + ":",
+	} {
+		if strings.Count(script, from) != 1 {
+			h.t.Fatalf("the script has %q %d times", from, strings.Count(script, from))
+		}
+		script = strings.Replace(script, from, to, 1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	log := filepath.Join(h.dir, "log")
+	out, err := os.Create(log)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer func() { _ = out.Close() }()
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = out, &stderr
+	if err := cmd.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(ended) }()
+	defer func() { cancel(); <-ended }()
+	report := func() vipReport {
+		raw, _ := os.ReadFile(log)
+		text, _ := runnerResult(string(raw))
+		return parsedVIPReport(h.t, text)
+	}
+	for {
+		over := false
+		select {
+		case <-ended:
+			over = true
+		case <-time.After(10 * time.Millisecond):
+		}
+		rep := report()
+		if rep.State == vipRefused {
+			return rep
+		}
+		if rep.State == vipReady {
+			if then != nil {
+				then()
+				then = nil
+			} else if done(rep) {
+				return rep
+			}
+		}
+		if over {
+			h.t.Fatalf("the script ended: %+v\n%s", rep, stderr.String())
+		}
+	}
+}
+
+// The script follows the default route in both directions, with the host's
+// own tool, and says so once the VIP answers.
+func TestVIPScript_FollowsTheAddress(t *testing.T) {
+	v := apiVIPOf(haOf(haKubeVIP, "auto"))
+	m := &vipMove{From: labNIC, To: labBridge, Follow: true}
+	t.Run("to the bridge", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		h.run(v, m, false, func() { h.file("route", labBridge) }, func(r vipReport) bool { return r.followed(m, labBridge) })
+	})
+	t.Run("and back, when nmstate takes the node back", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		h.run(v, m, false, func() { h.file("route", labBridge) }, func(r vipReport) bool {
+			if r.followed(m, labBridge) {
+				h.file("route", labNIC)
+			}
+			return r.followed(m, labNIC) && fileLines(t, filepath.Join(h.dir, "writes")) == 2
+		})
+	})
+	t.Run("the address moved before the script started", func(t *testing.T) {
+		h := newVIPHost(t, labBridge, labNIC)
+		h.run(v, m, true, nil, func(r vipReport) bool { return r.followed(m, labBridge) })
+	})
+	t.Run("another default route in between is not followed", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		h.run(v, m, false, func() { h.file("route", "ens20") }, func(r vipReport) bool { return r.Default == "ens20" && r.Interface == labNIC && r.Answers })
+	})
+	t.Run("a VIP that does not answer has not followed", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		rep := h.run(v, m, false, func() { h.file("dead", ""); h.file("route", labBridge) },
+			func(r vipReport) bool { return r.Interface == labBridge && !r.Answers })
+		if rep.followed(m, labBridge) || !strings.Contains(rep.text(), "does not answer") {
+			t.Errorf("%+v: %s", rep, rep.text())
+		}
+	})
+	t.Run("a VIP on the dead NIC is saved by giving the address back", func(t *testing.T) {
+		h := newVIPHost(t, labBridge, labNIC)
+		h.file("dead", "")
+		back := &vipMove{From: labBridge, To: labNIC, Follow: true}
+		h.run(v, back, false, func() { h.file("route", labNIC); _ = os.Remove(filepath.Join(h.dir, "dead")) },
+			func(r vipReport) bool { return r.followed(back, labNIC) })
+	})
+}
+
+func fileLines(t *testing.T, path string) int {
+	t.Helper()
+	raw, _ := os.ReadFile(path)
+	return strings.Count(string(raw), "\n")
+}
+
+// Before the address moves, whatever would leave the VIP behind is refused.
+func TestVIPScript_Refuses(t *testing.T) {
+	auto := apiVIPOf(haOf(haKubeVIP, "auto"))
+	move := &vipMove{From: labNIC, To: labBridge, Follow: true}
+	back := &vipMove{From: labBridge, To: labNIC}
+	tests := []struct {
+		name  string
+		v     *apiVIP
+		m     *vipMove
+		held  string
+		spoil func(h *vipHost)
+		want  string
+	}{
+		{name: "no host tool", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { _ = os.Remove(h.dir + "/k4all-upgrade") }, want: "no k4all-upgrade"},
+		{name: "a tool without the command", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.tool("k4all-upgrade", "exit 2") }, want: "fails on the node"},
+		{name: "a tool that says another interface", v: auto, m: move, held: labNIC,
+			spoil: func(h *vipHost) { h.tool("k4all-upgrade", "echo vip_interface=ens20") }, want: "says ens20 for the VIP"},
+		{name: "the node's own file keeps the interface", v: auto, m: move, held: labNIC,
+			spoil: func(h *vipHost) { h.file("config", "type=kubevip\ninterface=ens18\napiControlEndpoint=x\n") }, want: "must have type kubevip, interface auto"},
+		{name: "the node's own file knows no VIP", v: auto, m: move, held: labNIC,
+			spoil: func(h *vipHost) { h.file("config", "type=none\n") }, want: "must have type kubevip, interface auto"},
+		{name: "no manifest", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { _ = os.Remove(h.dir + "/manifest") }, want: "run k4all-upgrade kube-vip-manifest --write"},
+		{name: "a VIP on a third interface", v: auto, m: move, held: "ens20", want: "announces the VIP on ens20"},
+		{name: "another default route", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.file("route", "ens20") }, want: "goes through ens20"},
+		{name: "a VIP that does not answer", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.file("dead", "") }, want: "does not answer from the node already"},
+		{name: "keepalived on the bridge that goes", v: apiVIPOf(haOf(haKeepalived, "")), m: back, held: labBridge,
+			spoil: func(h *vipHost) { h.file("route", labBridge) }, want: "set interface ens18 in"},
+		{name: "a kube-vip set by hand to the bridge that goes", v: apiVIPOf(haOf(haKubeVIP, labBridge)), m: back, held: labBridge,
+			spoil: func(h *vipHost) { h.file("route", labBridge) }, want: "set ha.interface to auto"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newVIPHost(t, labNIC, tt.held)
+			if tt.spoil != nil {
+				tt.spoil(h)
+			}
+			rep := h.run(tt.v, tt.m, false, nil, func(vipReport) bool { return true })
+			if rep.State != vipRefused || !strings.Contains(rep.Why, tt.want) {
+				t.Errorf("%+v, want refused: %q", rep, tt.want)
+			}
+			if fileLines(t, filepath.Join(h.dir, "writes")) != 0 {
+				t.Error("the manifest was written")
+			}
+		})
+	}
+}
+
+// vipLab is a networkLab on an HA cluster, whose nodes answer for the VIP.
+type vipLab struct {
+	*networkLab
+	// says is what each pod's script printed last, by node.
+	says map[string]string
+}
+
+func newVIPLab(t *testing.T, ha k4allv1alpha1.HAConfig, nodes ...*corev1.Node) *vipLab {
+	t.Helper()
+	lab := &vipLab{networkLab: newNetworkLab(t, true, nodes...), says: map[string]string{}}
+	lab.now = time.Now().Truncate(time.Second)
+	config := &k4allv1alpha1.ClusterConfig{ObjectMeta: metav1.ObjectMeta{Name: "a-network-vip"}}
+	config.Spec.Cluster.HA = ha
+	config.Spec.Networking.CNI.Type = calicoCNI
+	lab.create(config)
+	lab.r.Runner = &NodeRunner{Client: lab.c, Namespace: metav1.NamespaceDefault, Logs: func(ctx context.Context, namespace, name string) (string, error) {
+		pod := &corev1.Pod{}
+		if err := lab.c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
+			return "", err
+		}
+		return lab.says[pod.Spec.NodeName], nil
+	}}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_ = lab.c.Delete(ctx, config)
+		_ = lab.c.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(metav1.NamespaceDefault), client.HasLabels{vipLabel}, client.GracePeriodSeconds(0))
+	})
+	for _, n := range nodes {
+		lab.reports(n.Name, plainNode())
+	}
+	return lab
+}
+
+// pod is the pod that follows the VIP on a node; nil without one. Its
+// kubelet runs it.
+func (l *vipLab) pod(node string) *corev1.Pod {
+	l.t.Helper()
+	pods := &corev1.PodList{}
+	if err := l.c.List(context.Background(), pods, client.InNamespace(metav1.NamespaceDefault), client.HasLabels{vipLabel}); err != nil {
+		l.t.Fatal(err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName != node || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodRunning {
+			pod.Status.Phase = corev1.PodRunning
+			if err := l.c.Status().Update(context.Background(), pod); err != nil {
+				l.t.Fatal(err)
+			}
+		}
+		return pod
+	}
+	return nil
+}
+
+// gone plays the kubelet ending the deleted pods.
+func (l *vipLab) gone() {
+	l.t.Helper()
+	pods := &corev1.PodList{}
+	if err := l.c.List(context.Background(), pods, client.InNamespace(metav1.NamespaceDefault), client.HasLabels{vipLabel}); err != nil {
+		l.t.Fatal(err)
+	}
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp != nil {
+			_ = l.c.Delete(context.Background(), &pods.Items[i], client.GracePeriodSeconds(0))
+		}
+	}
+}
+
+// say is what the script on vipCP prints, once its pod runs.
+func (l *vipLab) say(state, dev, iface string, answers bool, why string) {
+	l.t.Helper()
+	l.pod(vipCP)
+	l.says[vipCP] = fmt.Sprintf("%s{\"state\":%q,\"default\":%q,\"interface\":%q,\"answers\":%t,\"why\":%q}\n", runnerResultMarker, state, dev, iface, answers, why)
+}
+
+func vipAnnotation(nncp *unstructured.Unstructured) string {
+	return nncp.GetAnnotations()[networkVIPAnnotation]
+}
+
+// The address of a control plane moves only once its pod is ready to move
+// the VIP, and the node is done only once the VIP answers where the address
+// is; a new operator goes on from what the cluster says.
+func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipWorker, false), labNode(vipCP, true), labNode("vip-cp2", true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	if lab.nncp(vipWorker) == nil || lab.pod(vipWorker) != nil {
+		t.Fatal("a worker announces no VIP: its NNCP is written at once")
+	}
+	lab.enacts(vipWorker, "Available", "")
+	if after := lab.reconcile(); after > vipPoll {
+		t.Errorf("looked at again after %s", after)
+	}
+	if lab.pod(vipCP) == nil || lab.nncp(vipCP) != nil {
+		t.Fatal("the pod starts before the address moves")
+	}
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		s.Reason != k4allv1alpha1.NetworkReasonMovesVIP || s.Message != vipPreparesMessage {
+		t.Errorf("while it is checked: %+v", s)
+	}
+	lab.reconcile()
+	if lab.nncp(vipCP) != nil {
+		t.Fatal("the address moved before the pod was ready")
+	}
+
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	if nncp := lab.nncp(vipCP); nncp == nil || !strings.Contains(vipAnnotation(nncp), `"to":"br0"`) {
+		t.Fatalf("the NNCP of the control plane: %v", nncp)
+	}
+	lab.enacts(vipCP, "Available", "")
+	lab.reports(vipCP, carryingNode())
+	lab.say(vipReady, labBridge, labNIC, false, "")
+	// A new operator.
+	lab.r = &NetworkReconciler{Client: lab.c, APIReader: lab.c, Now: lab.r.Now, Runner: lab.r.Runner}
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		s.Reason != k4allv1alpha1.NetworkReasonMovesVIP || s.Message != vipFollowsMessage {
+		t.Errorf("while the VIP follows: %+v", s)
+	}
+	if lab.pod("vip-cp2") != nil || lab.nncp("vip-cp2") != nil {
+		t.Fatal("the next control plane started before the VIP followed on this one")
+	}
+
+	lab.say(vipReady, labBridge, labBridge, true, "")
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseReady || s.Reason != "" {
+		t.Errorf("once the VIP followed: %+v", s)
+	}
+	if lab.pod(vipCP) != nil || vipAnnotation(lab.nncp(vipCP)) != "" {
+		t.Error("the pod or the move stays")
+	}
+	if lab.pod("vip-cp2") == nil {
+		t.Error("the next control plane was not started")
+	}
+}
+
+// The way back: the bridge is not gone before the VIP is on the NIC again,
+// and a VIP that does not follow is a failure that says what to do.
+func TestNetwork_APIVIPFollowsTheAddressBack(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipCP, true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	lab.enacts(vipCP, "Available", "")
+	lab.reports(vipCP, carryingNode())
+	lab.say(vipReady, labBridge, labBridge, true, "")
+	lab.reconcile()
+	lab.gone()
+
+	if err := lab.c.Delete(context.Background(), lab.bridge(labBridge)); err != nil {
+		t.Fatal(err)
+	}
+	written := lab.nncp(vipCP).GetGeneration()
+	lab.reconcile()
+	if lab.pod(vipCP) == nil || lab.nncp(vipCP).GetGeneration() != written {
+		t.Fatal("the address goes back before the VIP can follow")
+	}
+	lab.reconcile()
+	if lab.nncp(vipCP).GetGeneration() == written {
+		t.Fatal("ready, and the address does not go back")
+	}
+	lab.enacts(vipCP, "Available", "")
+	lab.reports(vipCP, plainNode())
+	lab.say(vipReady, labNIC, labBridge, false, "the tool is locked")
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseApplying {
+		t.Errorf("while the VIP goes back: %+v", s)
+	}
+	lab.now = lab.now.Add(networkApplyTimeout + time.Minute)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(s.Message, "the tool is locked") || !strings.Contains(s.Message, "k4all-upgrade kube-vip-manifest --write") {
+		t.Errorf("a VIP that did not go back: %+v", s)
+	}
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	lab.reconcile()
+	bridges := &k4allv1alpha1.NetworkBridgeList{}
+	if err := lab.c.List(context.Background(), bridges); err != nil || len(bridges.Items) != 0 {
+		t.Errorf("the bridge stays once the VIP is back: %v, %v", bridges.Items, err)
+	}
+	if lab.nncp(vipCP) != nil {
+		t.Error("the NNCP stays with nothing to say")
+	}
+}
+
+// nmstate took the node back: the step ends once the VIP is back too.
+func TestNetwork_APIVIPAfterNmstateTookTheNodeBack(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipCP, true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	lab.enacts(vipCP, "Failing", "no gateway, rolling back")
+	lab.say(vipReady, labNIC, labBridge, false, "")
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseApplying || s.Reason != k4allv1alpha1.NetworkReasonMovesVIP {
+		t.Errorf("before the VIP is back: %+v", s)
+	}
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhaseRolledBack || s.Reason != k4allv1alpha1.NetworkReasonApplyFailed {
+		t.Errorf("after: %+v", s)
+	}
+}
+
+// A node that cannot move the VIP keeps its address: nothing is written, the
+// rollout stops there, and the node is checked again later.
+func TestNetwork_APIVIPRefusedOnTheNode(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipCP, true), labNode("vip-cp2", true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	lab.say(vipRefused, labNIC, labNIC, false, "the node has no k4all-upgrade: upgrade k4all on it first")
+	lab.pod(vipCP)
+	lab.reconcile()
+	got := lab.bridge(labBridge)
+	if s := bridgeNode(got, vipCP); s.Phase != k4allv1alpha1.NetworkPhaseFailed || s.Reason != k4allv1alpha1.NetworkReasonVIPRefused ||
+		!strings.Contains(s.Message, "nothing was changed on this node: the node has no k4all-upgrade") {
+		t.Errorf("refused: %+v", s)
+	}
+	if s := bridgeNode(got, "vip-cp2"); s.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure {
+		t.Errorf("the next control plane: %+v", s)
+	}
+	if lab.nncp(vipCP) != nil || lab.nncp("vip-cp2") != nil {
+		t.Fatal("an address moved")
+	}
+
+	lab.now = lab.now.Add(vipRetry + time.Minute)
+	lab.reconcile()
+	lab.gone()
+	delete(lab.says, vipCP)
+	// The API server gives a pod its real time of creation.
+	lab.now = time.Now()
+	lab.reconcile()
+	if lab.pod(vipCP) == nil {
+		t.Error("the node was not checked again")
+	}
+}
+
+func parsedVIPReport(t *testing.T, text string) vipReport {
+	t.Helper()
+	rep := vipReport{}
+	if text == "" {
+		return rep
+	}
+	if err := json.Unmarshal([]byte(text), &rep); err != nil {
+		t.Fatalf("the report %q: %v", text, err)
+	}
+	return rep
+}
