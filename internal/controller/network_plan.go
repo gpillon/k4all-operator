@@ -114,6 +114,8 @@ type nodePlan struct {
 	mtus nicMTUs
 	// takes: a bridge takes the node's addresses from a NIC in this plan.
 	takes bool
+	// gives: a bridge gives the node's addresses back in this plan.
+	gives bool
 	// vipLater is the move of a bridge that waits for the CNI before it
 	// takes the addresses (addressWait), as vip will be.
 	vipLater *vipMove
@@ -344,6 +346,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	for bridge, source := range r.sources {
 		p.takes = p.takes || (source != "" && source != bridge)
 	}
+	p.gives = len(r.given) > 0
 	return p
 }
 

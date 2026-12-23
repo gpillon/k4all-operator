@@ -434,11 +434,8 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
-			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes,
+			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes, gives: p.gives,
 			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name)}
-		if rn.cilium.Step == hooks.CiliumToRestart {
-			rn.agentsAway = w.cilium.NotReadyBut(node.Name, ready)
-		}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
@@ -449,6 +446,8 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
 			}
 		}
+		// An address that goes back does not wait for good.
+		rn.agentsAway = w.cilium.Away(ready, rn.cilium.Step != hooks.CiliumToRestart && (!p.takes || rn.revertOnly))
 		if vip := vips[node.Name]; vip.pending {
 			// nmstate is done, the node is not: its step ends with the VIP.
 			rn.nncpState, rn.vipSays, rn.vipTo = nncpProgressing, vip.says, vip.to

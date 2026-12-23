@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -716,6 +717,80 @@ func TestNetwork_CiliumAgentsRestartInTheNodesTurn(t *testing.T) {
 	}
 	if lab.nncp(vipCP) == nil || lab.nncp(vipCP2) != nil {
 		t.Error("the rollout did not go on with the first control plane alone")
+	}
+}
+
+// Who restarts an agent does not matter: no node's address moves while one is
+// away or the DaemonSet is rolled out, by an admin too. An address that goes
+// back is not held for good.
+func TestNetwork_NoAddressMovesWhileACiliumAgentIsAway(t *testing.T) {
+	ctx := context.Background()
+	lab := ciliumAgentsLab(t, labNode(vipWorker, false), labNode(vipCP, true))
+	read := lab.now.Add(time.Minute)
+	lab.agentReady(vipWorker, "a", read, true)
+	lab.agentReady(vipCP, "a", read, false)
+	labels := map[string]string{"k8s-app": "cilium"}
+	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "cilium", Namespace: "kube-system"}, Spec: appsv1.DaemonSetSpec{
+		Selector: &metav1.LabelSelector{MatchLabels: labels}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cilium-agent", Image: "cilium"}}}}}}
+	lab.create(ds)
+	t.Cleanup(func() { _ = lab.c.Delete(ctx, ds) })
+	rolledOut := func(updated int32) {
+		t.Helper()
+		ds.Status = appsv1.DaemonSetStatus{ObservedGeneration: ds.Generation, DesiredNumberScheduled: 2, CurrentNumberScheduled: 2, UpdatedNumberScheduled: updated}
+		if err := lab.c.Status().Update(ctx, ds); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps := func() {
+		t.Helper()
+		for range 3 {
+			lab.reconcile()
+			lab.sayOn(vipCP, vipReady, labNIC, labNIC, true, "")
+		}
+	}
+	waits := func(step string, want ...string) {
+		t.Helper()
+		steps()
+		if lab.nncp(vipWorker) != nil || lab.nncp(vipCP) != nil {
+			t.Fatalf("%s: an address moved", step)
+		}
+		lab.expect(step, vipWorker, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForCilium)
+		for _, text := range want {
+			if s := bridgeNode(lab.bridge(labBridge), vipWorker); !strings.Contains(s.Message, text) {
+				t.Errorf("%s: %q, want %q", step, s.Message, text)
+			}
+		}
+	}
+	rolledOut(1)
+	b := mainBridge()
+	lab.create(&b)
+	waits("an agent is away", "the agent of node vip-cp1 is not ready", "is being rolled out (1 of 2 agents are up to date)")
+	lab.agentReady(vipCP, "a", read, true)
+	waits("between two agents", "is being rolled out (1 of 2 agents are up to date)")
+	rolledOut(2)
+	steps()
+	if lab.nncp(vipWorker) == nil {
+		t.Fatalf("the rollout is over, and the address did not move: %+v", bridgeNode(lab.bridge(labBridge), vipWorker))
+	}
+
+	lab.agentReady(vipCP, "a", read, false)
+	lab.enacts(vipWorker, "Available", "")
+	lab.reports(vipWorker, carryingNode())
+	steps()
+	lab.expect("the next node", vipCP, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForCilium)
+	if err := lab.c.Delete(ctx, lab.bridge(labBridge)); err != nil {
+		t.Fatal(err)
+	}
+	written := lab.nncp(vipWorker).GetGeneration()
+	steps()
+	if s := bridgeNode(lab.bridge(labBridge), vipWorker); lab.nncp(vipWorker).GetGeneration() != written || !strings.Contains(s.Message, "the agent of node vip-cp1 is not ready") {
+		t.Errorf("the address went back while an agent starts: %+v", s)
+	}
+	lab.now = lab.now.Add(hooks.CiliumAgentTimeout + time.Minute)
+	steps()
+	if lab.nncp(vipWorker).GetGeneration() == written {
+		t.Error("an agent that does not come back holds the undoing for good")
 	}
 }
 

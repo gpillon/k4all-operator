@@ -231,15 +231,57 @@ func (a *CiliumAgents) RestartGoesOn(node string) bool {
 	return a != nil && a.managed && a.replaced(node) && !agentReady(a.pods[node]) && a.now.Sub(a.restarts[node].At) < CiliumAgentTimeout
 }
 
-// NotReadyBut names a node, of those given and other than node, whose agent
-// is not ready; "" when all are.
-func (a *CiliumAgents) NotReadyBut(node string, nodes []string) string {
-	for _, other := range nodes {
-		if other != node && !agentReady(a.pods[other]) {
-			return other
+// Away says why no node's address moves now, and k4all restarts no agent: an
+// agent of nodes, the ones that are ready, is not ready, or the DaemonSet is
+// being rolled out, whoever restarts them. An agent that starts while an
+// address moves, its own or the one it reaches the API server at, may not come
+// back. "" when nothing is away, or when k4all sees neither the agents nor
+// their DaemonSet.
+//
+// back: the address goes back, which an agent that does not come back must not
+// hold for good: that counts for as long as one of k4all's own may take
+// (CiliumAgentTimeout), and a rollout for as long after its last new agent.
+func (a *CiliumAgents) Away(nodes []string, back bool) string {
+	if a == nil || (len(a.pods) == 0 && !a.daemonSet) {
+		return ""
+	}
+	recent := func(at time.Time) bool { return !back || a.now.Sub(at) < CiliumAgentTimeout }
+	var why []string
+	for _, node := range nodes {
+		if pod := a.pods[node]; !agentReady(pod) && recent(awaySince(pod)) {
+			why = append(why, fmt.Sprintf("the agent of node %s is not ready", node))
+			break
 		}
 	}
-	return ""
+	if a.rolling != "" {
+		var last time.Time
+		for _, pod := range a.pods {
+			if pod.CreationTimestamp.After(last) {
+				last = pod.CreationTimestamp.Time
+			}
+		}
+		if recent(last) {
+			why = append(why, a.rolling)
+		}
+	}
+	return strings.Join(why, "; ")
+}
+
+// awaySince is when an agent that is not ready last was, or came; zero
+// without a pod.
+func awaySince(pod *corev1.Pod) time.Time {
+	if pod == nil {
+		return time.Time{}
+	}
+	if pod.DeletionTimestamp != nil {
+		return pod.DeletionTimestamp.Time
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.LastTransitionTime.After(pod.CreationTimestamp.Time) {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return pod.CreationTimestamp.Time
 }
 
 // podAddress is the address of the pod network a node is registered with; ""

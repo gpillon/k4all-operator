@@ -228,7 +228,8 @@ func TestCiliumAgents_RestartOfAnAgent(t *testing.T) {
 	l.writtenAt = agentsStart.Add(-time.Hour)
 	l.writes(onBridge, "br0")
 	l.records()
-	if got := l.agents().NotReadyBut("n1", []string{"n1", "n2"}); got != "" {
+	both := []string{"n1", "n2"}
+	if got := l.agents().Away(both, false); got != "" {
 		t.Errorf("not ready: %q", got)
 	}
 	if err := l.agents().RestartAgent(ctx, l.c, "n1"); err != nil {
@@ -250,7 +251,7 @@ func TestCiliumAgents_RestartOfAnAgent(t *testing.T) {
 	if got := l.wait("n1"); got.Step != CiliumRestarting || !l.agents().RestartGoesOn("n1") {
 		t.Errorf("without a pod: %+v", got)
 	}
-	if got := l.agents().NotReadyBut("n2", []string{"n1", "n2"}); got != "n1" {
+	if got := l.agents().Away(both, false); got != "the agent of node n1 is not ready" {
 		t.Errorf("not ready: %q", got)
 	}
 	if got := l.wait("n2"); got.Step != CiliumToRestart {
@@ -343,6 +344,61 @@ func TestWhyNotReady(t *testing.T) {
 	}
 	if got := whyNotReady("kube-system", nil); !strings.Contains(got, "`kubectl -n kube-system describe ds/cilium`") {
 		t.Errorf("without a pod: %q", got)
+	}
+}
+
+// What keeps the addresses where they are: the agents and their DaemonSet,
+// whoever restarts them, with or without k4all managing Cilium.
+func TestCiliumAgents_Away(t *testing.T) {
+	const notReady, rolling = "the agent of node n2 is not ready", "the DaemonSet kube-system/cilium is being rolled out (1 of 2 agents are up to date)"
+	now := configChange.Add(time.Hour)
+	ds := func(updated int32) *appsv1.DaemonSet {
+		return &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium"},
+			Status: appsv1.DaemonSetStatus{DesiredNumberScheduled: 2, UpdatedNumberScheduled: updated}}
+	}
+	agent := func(node string, ready bool, since time.Duration) *corev1.Pod {
+		pod := agentOn(node, node, agentsStart)
+		pod.CreationTimestamp = metav1.NewTime(now.Add(-since))
+		if !ready {
+			pod.Status.Conditions[0].Status, pod.Status.Conditions[0].LastTransitionTime = corev1.ConditionFalse, pod.CreationTimestamp
+		}
+		return pod
+	}
+	const short, long = time.Minute, CiliumAgentTimeout + time.Minute
+	tests := []struct {
+		name string
+		objs []client.Object
+		// want is what an address that moves waits for, back what one that goes
+		// back does.
+		want, back string
+	}{
+		{name: "all ready", objs: []client.Object{ds(2), agent("n1", true, short), agent("n2", true, short)}},
+		{name: "one starts", objs: []client.Object{ds(2), agent("n1", true, long), agent("n2", false, short)}, want: notReady, back: notReady},
+		{name: "one does not come back", objs: []client.Object{ds(2), agent("n1", true, long), agent("n2", false, long)}, want: notReady},
+		{name: "one starts in a rollout", objs: []client.Object{ds(1), agent("n1", true, long), agent("n2", false, short)},
+			want: notReady + "; " + rolling, back: notReady + "; " + rolling},
+		{name: "a rollout between two agents", objs: []client.Object{ds(1), agent("n1", true, long), agent("n2", true, short)}, want: rolling, back: rolling},
+		{name: "a rollout that does not go on", objs: []client.Object{ds(1), agent("n1", true, long), agent("n2", true, long)}, want: rolling},
+		{name: "no pod on a node", objs: []client.Object{ds(2), agent("n1", true, long)}, want: notReady},
+		{name: "Cilium under other names"},
+	}
+	for _, tt := range tests {
+		c := fake.NewClientBuilder().WithScheme(operatorscheme.New()).WithObjects(tt.objs...).Build()
+		for _, managed := range []bool{true, false} {
+			a, err := ReadCiliumAgents(context.Background(), c, "", managed, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := a.Away([]string{"n1", "n2"}, false); got != tt.want {
+				t.Errorf("%s, managed %t: %q, want %q", tt.name, managed, got, tt.want)
+			}
+			if got := a.Away([]string{"n1", "n2"}, true); got != tt.back {
+				t.Errorf("%s, managed %t, back: %q, want %q", tt.name, managed, got, tt.back)
+			}
+		}
+	}
+	if got := (*CiliumAgents)(nil).Away([]string{"n1"}, false); got != "" {
+		t.Errorf("without Cilium: %q", got)
 	}
 }
 

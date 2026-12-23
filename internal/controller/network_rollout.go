@@ -46,10 +46,15 @@ import (
 // Under Cilium, a bridge takes a node's address once the node's agent knows
 // the bridge (hooks/cilium_restart.go). That is a step of the node's own turn
 // (ciliumTurn), after the node's other changes: k4all restarts the agent, and
-// the address moves once the new one is ready. No two agents are away at
-// once, and none while a node's network changes. A node that waits for Cilium
-// holds the nodes after it, whoever must act; an agent that does not come
-// back stops the rollout, with the address where it was.
+// the address moves once the new one is ready. No node's address begins to
+// move, and k4all restarts no agent, while the agent of a node that is ready
+// is away or their DaemonSet is rolled out, whoever does that
+// (hooks.CiliumAgents.Away): the node waits, and goes on by itself. (k4all
+// cannot keep somebody else from restarting an agent once an address moves.)
+// An address that goes back waits for that too, but not for good. A node that
+// waits for Cilium holds the nodes after it, whoever must act; an agent k4all
+// restarted that does not come back stops the rollout, with the address where
+// it was.
 //
 // A failure does not hold the undoing of a change nobody confirmed: a node
 // whose whole change is that goes past it, one node at a time. It goes past a
@@ -111,6 +116,8 @@ type rolloutNode struct {
 	refused string
 	// takes: a bridge takes the node's addresses in this change.
 	takes bool
+	// gives: a bridge gives them back.
+	gives bool
 	// vipStays says why the API VIP could not follow the node's address to a
 	// bridge, now or once the bridge can take it: then no node gives its
 	// address to a bridge.
@@ -120,8 +127,8 @@ type rolloutNode struct {
 	cilium hooks.CiliumWait
 	// agentAway: k4all restarted the node's agent, and it is not ready yet.
 	agentAway bool
-	// agentsAway names another node whose agent is not ready: no agent is
-	// restarted meanwhile.
+	// agentsAway says which agent is not ready, or that the agents are being
+	// rolled out: no address moves and no agent is restarted meanwhile.
 	agentsAway string
 	// vipTo: nmstate is done, and the API VIP has still to follow the
 	// node's address to this interface; vipSays is where it is.
@@ -356,9 +363,20 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	if step, waits := ro.waits(n, n.takes); waits {
 		return step
 	}
+	if (n.takes || n.gives) && n.agentsAway != "" {
+		return ro.waitForCilium(n, fmt.Sprintf("waits for Cilium: %s, and no node's address moves meanwhile", n.agentsAway))
+	}
 	ro.d.apply, ro.inProgress = n.name, n.name
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
 	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
+}
+
+// waitForCilium is the step of a node that waits for Cilium in its turn, and
+// holds the nodes after it.
+func (ro *rollout) waitForCilium(n rolloutNode, why string) rolloutStep {
+	ro.stop(fmt.Sprintf("waits for node %s, which waits for Cilium", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	ro.forCilium = true
+	return rolloutStep{step: rolloutPending, message: why, reason: k4allv1alpha1.NetworkReasonWaitsForCilium}
 }
 
 // waits is why it is not the turn of a ready node; moves: its address is to
@@ -420,12 +438,11 @@ func (ro *rollout) ciliumTurn(n rolloutNode, other rolloutStep) rolloutStep {
 		ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
 		return rolloutStep{step: rolloutApplying, message: hooks.CiliumRestartingMessage, reason: k4allv1alpha1.NetworkReasonRestartsCilium}
 	}
+	why := n.cilium.Message
 	if n.cilium.Step == hooks.CiliumToRestart {
-		waits.message = fmt.Sprintf("waits for Cilium: the agent of node %s is not ready, and k4all restarts one at a time", n.agentsAway)
+		why = fmt.Sprintf("waits for Cilium: %s, and k4all restarts one agent at a time", n.agentsAway)
 	}
-	ro.stop(fmt.Sprintf("waits for node %s, which waits for Cilium", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
-	ro.forCilium = true
-	return waits
+	return ro.waitForCilium(n, why)
 }
 
 // readySince is when a node last became ready, or when it registered when
