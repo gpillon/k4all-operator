@@ -24,6 +24,7 @@ import (
 
 const (
 	vipCP     = "vip-cp1"
+	vipCP2    = "vip-cp2"
 	vipWorker = "vip-w1"
 	labVIP    = "192.0.2.234"
 )
@@ -457,8 +458,13 @@ func (l *vipLab) gone() {
 // say is what the script on vipCP prints, once its pod runs.
 func (l *vipLab) say(state, dev, iface string, answers bool, why string) {
 	l.t.Helper()
-	l.pod(vipCP)
-	l.says[vipCP] = fmt.Sprintf("%s{\"state\":%q,\"default\":%q,\"interface\":%q,\"answers\":%t,\"why\":%q}\n", runnerResultMarker, state, dev, iface, answers, why)
+	l.sayOn(vipCP, state, dev, iface, answers, why)
+}
+
+func (l *vipLab) sayOn(node, state, dev, iface string, answers bool, why string) {
+	l.t.Helper()
+	l.pod(node)
+	l.says[node] = fmt.Sprintf("%s{\"state\":%q,\"default\":%q,\"interface\":%q,\"answers\":%t,\"why\":%q}\n", runnerResultMarker, state, dev, iface, answers, why)
 }
 
 func vipAnnotation(nncp *unstructured.Unstructured) string {
@@ -469,14 +475,33 @@ func vipAnnotation(nncp *unstructured.Unstructured) string {
 // the VIP, and the node is done only once the VIP answers where the address
 // is; a new operator goes on from what the cluster says.
 func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
-	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipWorker, false), labNode(vipCP, true), labNode("vip-cp2", true))
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipWorker, false), labNode(vipCP, true), labNode(vipCP2, true))
 	b := mainBridge()
 	lab.create(&b)
 	lab.reconcile()
+	if lab.nncp(vipWorker) != nil || lab.pod(vipWorker) != nil || lab.pod(vipCP) == nil || lab.pod(vipCP2) == nil {
+		t.Fatal("the control planes are checked before the first address moves, a worker's too")
+	}
+	if s := bridgeNode(lab.bridge(labBridge), vipWorker); s.Reason != k4allv1alpha1.NetworkReasonMovesVIP || s.Message != vipPreparesAllMessage {
+		t.Errorf("the worker meanwhile: %+v", s)
+	}
+	lab.sayOn(vipCP2, vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	if lab.nncp(vipWorker) != nil {
+		t.Fatal("the worker's address moved with a control plane unchecked")
+	}
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
 	if lab.nncp(vipWorker) == nil || lab.pod(vipWorker) != nil {
-		t.Fatal("a worker announces no VIP: its NNCP is written at once")
+		t.Fatal("a worker announces no VIP: its NNCP is written once the control planes are checked")
 	}
 	lab.enacts(vipWorker, "Available", "")
+	// The pods of the check may be too old at the node's turn.
+	lab.says = map[string]string{}
+	lab.now = lab.now.Add(vipReadyFor + time.Minute)
+	lab.reconcile()
+	lab.gone()
+	lab.now = time.Now()
 	if after := lab.reconcile(); after > vipPoll {
 		t.Errorf("looked at again after %s", after)
 	}
@@ -492,6 +517,7 @@ func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
 		t.Fatal("the address moved before the pod was ready")
 	}
 
+	lab.sayOn(vipCP2, vipReady, labNIC, labNIC, true, "")
 	lab.say(vipReady, labNIC, labNIC, true, "")
 	lab.reconcile()
 	if nncp := lab.nncp(vipCP); nncp == nil || !strings.Contains(vipAnnotation(nncp), `"to":"br0"`) {
@@ -507,7 +533,7 @@ func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
 		s.Reason != k4allv1alpha1.NetworkReasonMovesVIP || s.Message != vipFollowsMessage {
 		t.Errorf("while the VIP follows: %+v", s)
 	}
-	if lab.pod("vip-cp2") != nil || lab.nncp("vip-cp2") != nil {
+	if lab.nncp(vipCP2) != nil {
 		t.Fatal("the next control plane started before the VIP followed on this one")
 	}
 
@@ -519,7 +545,7 @@ func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
 	if lab.pod(vipCP) != nil || vipAnnotation(lab.nncp(vipCP)) != "" {
 		t.Error("the pod or the move stays")
 	}
-	if lab.pod("vip-cp2") == nil {
+	if lab.pod(vipCP2) == nil {
 		t.Error("the next control plane was not started")
 	}
 }
@@ -600,7 +626,7 @@ func TestNetwork_APIVIPAfterNmstateTookTheNodeBack(t *testing.T) {
 // A node that cannot move the VIP keeps its address: nothing is written, the
 // rollout stops there, and the node is checked again later.
 func TestNetwork_APIVIPRefusedOnTheNode(t *testing.T) {
-	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipCP, true), labNode("vip-cp2", true))
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipCP, true), labNode(vipCP2, true))
 	b := mainBridge()
 	lab.create(&b)
 	lab.reconcile()
@@ -612,10 +638,10 @@ func TestNetwork_APIVIPRefusedOnTheNode(t *testing.T) {
 		!strings.Contains(s.Message, "nothing was changed on this node: the node has no k4all-upgrade") {
 		t.Errorf("refused: %+v", s)
 	}
-	if s := bridgeNode(got, "vip-cp2"); s.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure {
+	if s := bridgeNode(got, vipCP2); s.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure {
 		t.Errorf("the next control plane: %+v", s)
 	}
-	if lab.nncp(vipCP) != nil || lab.nncp("vip-cp2") != nil {
+	if lab.nncp(vipCP) != nil || lab.nncp(vipCP2) != nil {
 		t.Fatal("an address moved")
 	}
 
@@ -628,6 +654,46 @@ func TestNetwork_APIVIPRefusedOnTheNode(t *testing.T) {
 	lab.reconcile()
 	if lab.pod(vipCP) == nil {
 		t.Error("the node was not checked again")
+	}
+}
+
+// A control plane that cannot move the VIP keeps the address of every node
+// where it is, also while its bridge waits for Cilium.
+func TestNetwork_APIVIPRefusedOnTheLastControlPlane(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode(vipWorker, false), labNode(vipCP, true), labNode(vipCP2, true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	lab.sayOn(vipCP2, vipRefused, labNIC, labNIC, false, "no unshare")
+	lab.reconcile()
+	lab.reconcile()
+	got := lab.bridge(labBridge)
+	for _, node := range []string{vipWorker, vipCP} {
+		if lab.nncp(node) != nil {
+			t.Errorf("the address of %s moved", node)
+		}
+		if s := bridgeNode(got, node); s.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure || !strings.Contains(s.Message, "of node vip-cp2: no unshare") {
+			t.Errorf("%s: %+v", node, s)
+		}
+	}
+	if s := bridgeNode(got, vipCP2); s.Reason != k4allv1alpha1.NetworkReasonVIPRefused {
+		t.Errorf("the node that refuses: %+v", s)
+	}
+}
+
+// The move a bridge makes once Cilium knows it is checked with the others.
+func TestPlan_VIPMoveLater(t *testing.T) {
+	node := planNode{name: "a", kind: nodeTypeControl, state: plainNode(), vip: apiVIPOf(haOf(haKubeVIP, "auto")),
+		addressWait: func(string) string { return "waits for Cilium" }}
+	later := planNetwork([]k4allv1alpha1.NetworkBridge{mainBridge()}, nil, []planNode{node}).nodes["a"]
+	if later.vip != nil || later.takes || later.vipLater == nil || later.vipLater.From != labNIC || later.vipLater.To != labBridge || !later.vipLater.Follow {
+		t.Errorf("while the bridge waits: %+v, %+v", later.vip, later.vipLater)
+	}
+	node.addressWait = nil
+	now := planNetwork([]k4allv1alpha1.NetworkBridge{mainBridge()}, nil, []planNode{node}).nodes["a"]
+	if now.vip == nil || !now.takes || now.vipLater != nil || now.vip.Key == later.vipLater.Key {
+		t.Errorf("once it can: %+v, %+v", now.vip, now.vipLater)
 	}
 }
 

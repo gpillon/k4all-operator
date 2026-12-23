@@ -38,6 +38,10 @@ import (
 // turn; holding the others until it is back could hold them for ever.) An
 // NNCP that is up to date stays as it is: run again, it changes nothing.
 //
+// No node gives its address to a bridge while the API VIP could not follow
+// the address of a control plane that is to do the same (vipStays): half of
+// the nodes moved is worse than none. Other changes go on.
+//
 // A failure does not hold the undoing of a change nobody confirmed: a node
 // whose whole change is that goes past it, one node at a time.
 
@@ -95,6 +99,12 @@ type rolloutNode struct {
 	// refused says why the node's change was not made at all: the API VIP
 	// could not follow the node's address.
 	refused string
+	// takes: a bridge takes the node's addresses in this change.
+	takes bool
+	// vipStays says why the API VIP could not follow the node's address to a
+	// bridge, now or once the bridge can take it: then no node gives its
+	// address to a bridge.
+	vipStays string
 	// vipTo: nmstate is done, and the API VIP has still to follow the
 	// node's address to this interface; vipSays is where it is.
 	vipTo, vipSays string
@@ -126,7 +136,8 @@ const (
 		"the rollout goes on without it"
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
-	overdueMessage = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
+	addressesStayMessage = "no node's address moves, because the API VIP could not follow the address of node %s: %s"
+	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
 )
 
@@ -194,6 +205,8 @@ type rollout struct {
 	stopped       string
 	stoppedReason string
 	failed        bool
+	// addressesStay says why no node gives its address to a bridge now.
+	addressesStay string
 }
 
 // decideRollout is the rollout's next step. busy, when not empty, says
@@ -205,6 +218,12 @@ func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
 	for _, n := range ordered {
 		if n.nncpState == nncpProgressing && n.ready && !n.overdue {
 			ro.inProgress = n.name
+			break
+		}
+	}
+	for _, n := range ordered {
+		if n.vipStays != "" && n.ready && !n.revertOnly {
+			ro.addressesStay = fmt.Sprintf(addressesStayMessage, n.name, n.vipStays) + vipKeepsTrying
 			break
 		}
 	}
@@ -309,6 +328,9 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	case ro.inProgress != "":
 		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress),
 			reason: k4allv1alpha1.NetworkReasonWaitsForTurn}
+	case ro.addressesStay != "" && n.takes && !n.revertOnly:
+		// The nodes after it whose address stays go on.
+		return rolloutStep{step: rolloutPending, message: ro.addressesStay, reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}
 	case ro.busy != "":
 		ro.d.held = ro.busy
 		ro.stop("waits: "+ro.busy, false, k4allv1alpha1.NetworkReasonNodesBusy)

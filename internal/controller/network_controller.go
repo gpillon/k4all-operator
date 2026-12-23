@@ -282,23 +282,40 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 
 // decide is the rollout's next step. A node whose address moves with the
 // API VIP keeps its turn, and its NNCP is not written, until the node is
-// ready to move the VIP (armVIP).
+// ready to move the VIP (armVIP); one that gives its address to a bridge,
+// until every control plane is that is to do the same (checkAllVIPs).
 func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan networkPlan, busy string) (rolloutDecision, error) {
 	vips, err := r.followVIP(ctx, w, plan)
 	if err != nil {
 		return rolloutDecision{}, err
 	}
-	d := decideRollout(r.rolloutNodes(w, plan, vips), busy)
+	nodes := r.rolloutNodes(w, plan, vips)
+	d := decideRollout(nodes, busy)
 	p := plan.nodes[d.apply]
-	if p == nil || p.vip == nil {
+	if p == nil {
 		return d, nil
 	}
-	ready, err := r.armVIP(ctx, w, d.apply, p.vip)
-	if err != nil {
-		return rolloutDecision{}, err
+	wait := ""
+	if p.takes && !slices.ContainsFunc(nodes, func(n rolloutNode) bool { return n.name == d.apply && n.revertOnly }) {
+		ready, err := r.checkAllVIPs(ctx, w, plan, d.apply)
+		if err != nil {
+			return rolloutDecision{}, err
+		}
+		if !ready {
+			wait = vipPreparesAllMessage
+		}
 	}
-	if !ready {
-		d.nodes[d.apply] = rolloutStep{step: rolloutApplying, message: vipPreparesMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+	if p.vip != nil {
+		ready, err := r.armVIP(ctx, w, d.apply, p.vip)
+		if err != nil {
+			return rolloutDecision{}, err
+		}
+		if !ready {
+			wait = vipPreparesMessage
+		}
+	}
+	if wait != "" {
+		d.nodes[d.apply] = rolloutStep{step: rolloutApplying, message: wait, reason: k4allv1alpha1.NetworkReasonMovesVIP}
 		d.apply = ""
 	}
 	return d, nil
@@ -339,7 +356,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
-			wantHash: p.hash, wanted: p.desired != nil}
+			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
@@ -355,7 +372,12 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			rn.nncpState, rn.vipSays, rn.vipTo = nncpProgressing, vip.says, vip.to
 			rn.overdue = rn.overdue || now.Sub(w.nncps[node.Name].writtenAt) > networkApplyTimeout
 		} else if vip.refused != "" {
-			rn.refused = vipRefusedPrefix + vip.refused + vipKeepsTrying
+			if !vip.later {
+				rn.refused = vipRefusedPrefix + vip.refused + vipKeepsTrying
+			}
+			if p.takes || vip.later {
+				rn.vipStays = vip.refused
+			}
 		}
 		out = append(out, rn)
 	}

@@ -98,7 +98,12 @@ type nodePlan struct {
 	stuck []string
 	// vip is the move of the node's main address that the API VIP must
 	// follow; nil when the plan has none.
-	vip      *vipMove
+	vip *vipMove
+	// takes: a bridge takes the node's addresses from a NIC in this plan.
+	takes bool
+	// vipLater is the move of a bridge that waits for the CNI before it
+	// takes the addresses (addressWait), as vip will be.
+	vipLater *vipMove
 	bridges  map[string]bridgeOnNode
 	networks map[string]networkOnNode
 }
@@ -314,6 +319,10 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	r.releaseUnplanned(p)
 	r.render(p)
 	p.vip = r.vipMoveOf(p)
+	p.vipLater = r.vipLater
+	for bridge, source := range r.sources {
+		p.takes = p.takes || (source != "" && source != bridge)
+	}
 	return p
 }
 
@@ -354,6 +363,8 @@ type nodeRender struct {
 	applied     nodeIntent
 	addressWait func(bridge string) string
 	vip         *apiVIP
+	// vipLater is nodePlan.vipLater.
+	vipLater *vipMove
 }
 
 func failedBridge(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
@@ -446,6 +457,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	}
 	if source != "" && source != b.Name && r.addressWait != nil {
 		if why := r.addressWait(b.Name); why != "" {
+			r.vipLater = r.vipMoveLater(source, b.Name)
 			return r.waitForAddresses(b.Name, intent.nics(), why)
 		}
 	}

@@ -61,6 +61,26 @@ func TestResolveNodeType(t *testing.T) {
 	}
 }
 
+// A control plane whose VIP could not follow holds the addresses of all
+// nodes, and nothing else.
+func TestDecideRollout_AddressesStay(t *testing.T) {
+	worker := rolloutNode{name: "w", kind: nodeTypeWorker, ready: true, wanted: true, wantHash: "new", takes: true}
+	later := rolloutNode{name: "cp", kind: nodeTypeControl, ready: true, vipStays: "why"}
+	other := rolloutNode{name: "z", kind: nodeTypeWorker, ready: true, wanted: true, wantHash: "new"}
+	d := decideRollout([]rolloutNode{worker, later, other}, "")
+	if d.apply != "z" || d.nodes["w"].reason != k4allv1alpha1.NetworkReasonStoppedByFailure || !d.nodes["w"].ended {
+		t.Errorf("apply %q, the worker %+v", d.apply, d.nodes["w"])
+	}
+	worker.revertOnly = true
+	if d := decideRollout([]rolloutNode{worker, later}, ""); d.apply != "w" {
+		t.Errorf("an undoing is held: %+v", d.nodes["w"])
+	}
+	worker.revertOnly, later.ready = false, false
+	if d := decideRollout([]rolloutNode{worker, later}, ""); d.apply != "w" {
+		t.Errorf("a node that is away holds the others: %+v", d.nodes["w"])
+	}
+}
+
 func TestDecideRollout(t *testing.T) {
 	want := func(name, kind, nncpHash, nncpState string) rolloutNode {
 		return rolloutNode{name: name, kind: kind, ready: true, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncpState: nncpState, message: "boom"}

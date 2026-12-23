@@ -56,6 +56,13 @@ import (
 // of its own, where that file has the ClusterConfig's settings: nothing is
 // written on the host but kube-vip's manifest, by the tool itself.
 //
+// Before the first node's address moves, a worker's too, every ready control
+// plane whose address is to move is checked in the same way (checkAllVIPs),
+// also one whose bridge still waits for Cilium: a node that cannot do it
+// keeps the addresses of all nodes where they are, and the cluster is not
+// left with half of its nodes moved. A control plane that is not ready
+// cannot be asked: it is checked at its own turn, as all of them are again.
+//
 // Nothing moves the VIP of keepalived, or of a kube-vip whose ha.interface
 // is set by hand: there a bridge cannot take the address (vipRefuses), and
 // it gives the address back only to the interface that announces the VIP
@@ -91,9 +98,12 @@ const (
 
 const (
 	vipPreparesMessage = "checks that the API VIP can follow the node's address, before the address moves"
-	vipFollowsMessage  = "the node's address moved; the API VIP follows it"
-	vipRefusedPrefix   = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
-	vipNotMovedMessage = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
+	// vipPreparesAllMessage is said of the first node whose address moves,
+	// while the control planes after it are checked.
+	vipPreparesAllMessage = "checks that the API VIP can follow the address of every control plane, before the first address moves"
+	vipFollowsMessage     = "the node's address moved; the API VIP follows it"
+	vipRefusedPrefix      = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
+	vipNotMovedMessage    = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
 		"`k4all-upgrade kube-vip-manifest --write` on the node (while the API server does not answer, it needs the " +
 		"ClusterConfig's spec.cluster.ha in the node's /etc/k4all-config.yaml); the rollout stopped here"
 	// vipKeepsTrying is said of a refusal: the node is checked again.
@@ -271,6 +281,21 @@ func (r *nodeRender) vipMoveOf(p *nodePlan) *vipMove {
 	}
 	m := &vipMove{From: from, To: to, Follow: r.vip.follows()}
 	m.Key = hashHex([]byte(fmt.Sprintf("%s|%s|%s|%t|%s", p.hash, from, to, m.Follow, r.vip.address)), 16)
+	return m
+}
+
+// vipMoveLater is the move of a bridge that will take the node's addresses
+// from source, once the CNI knows it; nil when it does not concern the VIP.
+// The plan that makes it is not there yet, so its key names the move alone.
+func (r *nodeRender) vipMoveLater(source, bridge string) *vipMove {
+	if r.vip == nil {
+		return nil
+	}
+	if from := r.state.defaultRouteInterface(); from != "" && from != source {
+		return nil
+	}
+	m := &vipMove{From: source, To: bridge, Follow: r.vip.follows()}
+	m.Key = hashHex([]byte(fmt.Sprintf("later|%s|%s|%t|%s", source, bridge, m.Follow, r.vip.address)), 16)
 	return m
 }
 
@@ -492,9 +517,11 @@ type vipState struct {
 	pending bool
 	says    string
 	to      string
-	// refused says why the VIP cannot follow the move the plan asks for;
-	// nothing was changed on the node.
+	// refused says why the VIP cannot follow the move the plan asks for, or
+	// will ask for (nodePlan.vipLater, later); nothing was changed on the
+	// node.
 	refused string
+	later   bool
 }
 
 // readVIPPods reads the pods that follow the VIP, by node.
@@ -518,6 +545,7 @@ func (r *NetworkReconciler) readVIPPods(ctx context.Context, w *networkWorld) er
 func (r *NetworkReconciler) followVIP(ctx context.Context, w *networkWorld, plan networkPlan) (map[string]vipState, error) {
 	out := map[string]vipState{}
 	kept := map[string]bool{}
+	taking := addressesToTake(w, plan)
 	for i := range w.nodes {
 		node := &w.nodes[i]
 		nncp, pod := w.nncps[node.Name], w.vipPods[node.Name]
@@ -534,16 +562,15 @@ func (r *NetworkReconciler) followVIP(ctx context.Context, w *networkWorld, plan
 				continue
 			}
 		}
-		p := plan.nodes[node.Name]
-		if pod != nil && pod.DeletionTimestamp == nil && p != nil && p.vip != nil && p.vip.Key == pod.Labels[vipLabel] &&
-			(nncp == nil || nncp.hash != p.hash) {
-			why := r.refusal(ctx, pod)
-			if why == "" || r.now().Sub(pod.CreationTimestamp.Time) < vipRetry {
-				kept[node.Name] = true
-				state := out[node.Name]
-				state.refused = why
-				out[node.Name] = state
-			}
+		if pod == nil || pod.DeletionTimestamp != nil || r.now().Sub(pod.CreationTimestamp.Time) >= vipRetry {
+			continue
+		}
+		move, later := plan.nodes[node.Name].nextMove(nncp)
+		if move != nil && move.Key == pod.Labels[vipLabel] && (!later || taking) {
+			kept[node.Name] = true
+			state := out[node.Name]
+			state.refused, state.later = r.refusal(ctx, pod), later
+			out[node.Name] = state
 		}
 	}
 	for node, pod := range w.vipPods {
@@ -554,6 +581,61 @@ func (r *NetworkReconciler) followVIP(ctx context.Context, w *networkWorld, plan
 		}
 	}
 	return out, nil
+}
+
+// nextMove is the move the VIP of a node is to follow and that is not
+// written yet: the plan's, or (later) the one it makes once the CNI knows
+// the bridge.
+func (p *nodePlan) nextMove(nncp *nodeNNCP) (move *vipMove, later bool) {
+	switch {
+	case p == nil:
+		return nil, false
+	case p.vip != nil && (nncp == nil || nncp.hash != p.hash):
+		return p.vip, false
+	case p.vip == nil && p.vipLater != nil:
+		return p.vipLater, true
+	}
+	return nil, false
+}
+
+// addressesToTake tells whether a node that is ready waits for its turn to
+// give its addresses to a bridge.
+func addressesToTake(w *networkWorld, plan networkPlan) bool {
+	return slices.ContainsFunc(w.nodes, func(n corev1.Node) bool {
+		p, nncp := plan.nodes[n.Name], w.nncps[n.Name]
+		return p != nil && p.takes && nodeReady(&n) && (nncp == nil || nncp.hash != p.hash)
+	})
+}
+
+// checkAllVIPs asks every ready control plane whose address a bridge is to
+// take, but the one whose turn it is, whether the VIP can follow it. ready:
+// all of them can. One that cannot is in followVIP's answer.
+func (r *NetworkReconciler) checkAllVIPs(ctx context.Context, w *networkWorld, plan networkPlan, turn string) (ready bool, err error) {
+	ready = true
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		p := plan.nodes[node.Name]
+		move, later := p.nextMove(w.nncps[node.Name])
+		if node.Name == turn || move == nil || !nodeReady(node) || (!later && !p.takes) {
+			continue
+		}
+		pod := w.vipPods[node.Name]
+		switch {
+		case pod == nil:
+			ready, err = false, r.startVIPPod(ctx, w, node.Name, move, false)
+		case pod.Labels[vipLabel] != move.Key:
+			ready, err = false, r.endVIPPod(ctx, w, pod)
+		case pod.DeletionTimestamp != nil:
+			ready = false
+		default:
+			report, out := r.vipReport(ctx, pod)
+			ready = ready && !out.ended && report.State == vipReady
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return ready, nil
 }
 
 // pendingVIP is the state of a move whose NNCP is written. keep: the pod on
