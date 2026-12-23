@@ -206,6 +206,16 @@ type nodeNNCP struct {
 	writtenAt time.Time
 }
 
+// asked is what nmstate was asked for, while the node's state may be from the
+// middle of its apply: until it is done, and a moment longer, as nmstate
+// reports the node after it says so. nil otherwise.
+func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
+	if n.state == nncpProgressing || (n.state == nncpAvailable && now.Sub(n.writtenAt) < networkApplyTimeout) {
+		return n.written
+	}
+	return nil
+}
+
 // networkWorld is the cluster as one reconcile reads it.
 type networkWorld struct {
 	bridges  []k4allv1alpha1.NetworkBridge
@@ -249,7 +259,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
-	plan, _, networksOn := planWorld(w)
+	plan, _, networksOn := planWorld(w, r.now())
 	busy, err := r.nodesBusy(ctx, w.nodes)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -454,7 +464,7 @@ func differing[T any](a, b []T, name func(T) string) []string {
 // on the nodes as they are; networksOn are the networks on each bridge. A
 // network being deleted is gone from the plan at once; a bridge being
 // deleted stays while networks that are not are on it.
-func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn map[string][]string) {
+func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNode, networksOn map[string][]string) {
 	var bridges []k4allv1alpha1.NetworkBridge
 	var networks []k4allv1alpha1.ClusterNetwork
 	networksOn = map[string][]string{}
@@ -478,7 +488,7 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn 
 	for _, n := range w.nodes {
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
-			pn.made, pn.applied = nncp.made, nncp.applied
+			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			// Of a change that failed, only what the node has counts.
 			if nncp.state != nncpFailing {
 				pn.mtus, pn.mtusApplied = nncp.mtus, nncp.mtus != nil && nncp.state == nncpAvailable

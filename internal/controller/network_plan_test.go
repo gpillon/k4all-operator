@@ -1335,3 +1335,55 @@ func TestPlan_NICsGetTheirMTUBack(t *testing.T) {
 		}
 	})
 }
+
+// While nmstate applies a bridge, the node's state may be read half done: the
+// bridge has the node's addresses, and its uplink is not among its ports yet.
+// Nobody changed the uplink, so the plan stays as it is; an edit that does
+// change it is still refused, and so is such a state that no apply explains.
+func TestPlan_HalfAppliedBridgeIsNotRefused(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{mainBridge()}
+	first := planOne(t, bridges, nil, plainNode())
+	halfDone := func() *networkState {
+		s := carryingNode()
+		for _, i := range s.current["interfaces"].([]interface{}) {
+			iface := i.(map[string]interface{})
+			switch {
+			case str(iface, "name") == labNIC:
+				delete(iface, "controller")
+			case str(iface, "type") == nmstateOVSBridge:
+				iface["bridge"].(map[string]interface{})["port"] = []interface{}{map[string]interface{}{"name": labBridge}}
+			}
+		}
+		return s
+	}
+	oldRoute := halfDone()
+	oldRoute.current["routes"] = plainNode().current["routes"]
+	noBridge := halfDone()
+	noBridge.current["interfaces"] = slices.DeleteFunc(noBridge.current["interfaces"].([]interface{}), func(i interface{}) bool {
+		return str(i.(map[string]interface{}), "type") == nmstateOVSBridge
+	})
+	noAddress := halfDone()
+	for _, i := range noAddress.current["interfaces"].([]interface{}) {
+		if iface := i.(map[string]interface{}); str(iface, "type") == nmstateOVSInterface {
+			iface["ipv4"], iface["ipv6"] = off, off
+		}
+	}
+	for name, state := range map[string]*networkState{"the route on the bridge": halfDone(), "the route still on the NIC": oldRoute,
+		"the bridge not listed yet": noBridge, "the addresses nowhere": noAddress} {
+		node := planNode{name: "n1", kind: nodeTypeWorker, state: state, made: first.made, asked: &first.intent}
+		p := planOf(bridges, nil, node)
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || p.hash != first.hash {
+			t.Errorf("%s: %+v, hash %s, want %s", name, on, p.hash, first.hash)
+		}
+	}
+
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: halfDone(), made: first.made, asked: &first.intent}
+	other := planOf([]k4allv1alpha1.NetworkBridge{testBridge(labBridge, nics("ens19"))}, nil, node)
+	if on := other.bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, "its uplink (ens18) cannot change") {
+		t.Errorf("another uplink meanwhile: %+v", on)
+	}
+	node.asked = nil
+	if on := planOf(bridges, nil, node).bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("with no apply that explains it: %+v", on)
+	}
+}

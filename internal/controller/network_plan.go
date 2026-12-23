@@ -42,6 +42,9 @@ type planNode struct {
 	// applied is what nmstate last applied on the node, as the node's NNCP
 	// remembers it.
 	applied nodeIntent
+	// asked is what nmstate applies on the node now, or applied a moment ago:
+	// the state may be from the middle of it. nil at any other time.
+	asked *nodeIntent
 	// mtus are the MTUs the node's NICs had, as the node's NNCP remembers
 	// them; mtusApplied: nmstate applied that NNCP, so the markers on the
 	// node have nothing to add.
@@ -262,6 +265,9 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
 		applied: node.applied, addressWait: node.addressWait, vip: node.vip}
+	if node.asked != nil {
+		r.asked = *node.asked
+	}
 	for _, key := range node.made {
 		r.made[key] = true
 	}
@@ -368,8 +374,9 @@ type nodeRender struct {
 	// given: for each bridge that goes and carries the node's addresses, the
 	// uplink that gets them back.
 	given map[string]string
-	// applied, addressWait and vip are the node's (planNode).
+	// applied, asked, addressWait and vip are the node's (planNode).
 	applied     nodeIntent
+	asked       nodeIntent
 	addressWait func(bridge string) string
 	vip         *apiVIP
 	// ownMTUs are the MTUs the NICs had before k4all changed them.
@@ -437,7 +444,8 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	if existing != nil && !r.made[ifaceKey(nmstateOVSBridge, b.Name)] {
 		return r.adopt(b.Name, existing), nil
 	}
-	if named := s.named(b.Name); existing == nil && len(named) > 0 {
+	asked := r.asked.bridge(b.Name)
+	if named := s.named(b.Name); existing == nil && len(named) > 0 && (asked == nil || s.iface(b.Name, nmstateOVSInterface) == nil) {
 		return nameTaken("the node has an interface named %s already (%s): give the bridge another name",
 			b.Name, str(named[0], "type"))
 	}
@@ -449,6 +457,11 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	if existing != nil {
 		current = s.uplinkPorts(existing)
 	}
+	if len(current) == 0 && asked != nil && asked.Port != "" && s.iface(b.Name, nmstateOVSInterface) != nil {
+		// Read in the middle of the apply that gives the bridge this uplink:
+		// that nmstate does not list it yet is no change of it.
+		current = []string{asked.Port}
+	}
 	if failed, ok := r.uplinkOf(b, uplinkOn(b, node), current, intent); !ok {
 		return failed, nil
 	}
@@ -457,7 +470,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 			return failedBridge("%s is the uplink of the bridge %s already", nic, owner)
 		}
 	}
-	source, failed, ok := r.addressSource(intent, existing != nil, current)
+	source, failed, ok := r.addressSource(intent, existing != nil || asked != nil, current)
 	if !ok {
 		return failed, nil
 	}
@@ -472,7 +485,10 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 			return r.waitForAddresses(b.Name, intent.nics(), why)
 		}
 	}
-	return r.claim(intent, source), intent
+	on := r.claim(intent, source)
+	// Between the NIC and the bridge the addresses may be on neither.
+	on.carries = on.carries || (asked != nil && r.made[ifaceKey(nmstateOVSInterface, b.Name)])
+	return on, intent
 }
 
 // adopt is a bridge the node had before k4all managed it: k4all leaves it
