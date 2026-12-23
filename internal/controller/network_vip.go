@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,15 +38,23 @@ import (
 // BEFORE the address moves: the kubelet of a control plane talks to the API
 // server through the VIP, and once the VIP is gone it may start no pod
 // (kubeadm's controlPlaneEndpoint is the VIP). The script (vipBody) checks
-// that the tool can do it and that the VIP answers, says it is ready, and
-// only then the NNCP is written. From there on the script needs nothing of
-// the cluster: it runs the tool whenever the default route moves between
-// the two interfaces, in either direction, so also when nmstate takes a
-// node back.
+// that the tool can do it, also with no API server to ask, and that the VIP
+// answers, says it is ready, and only then the NNCP is written. From there
+// on the script needs nothing of the cluster: it runs the tool whenever the
+// default route moves between the two interfaces, in either direction, so
+// also when nmstate takes a node back.
 //
 // The node's step ends when the VIP is announced on the interface that has
 // the address and answers from the node. What still has to follow is on the
 // node's NNCP (networkVIPAnnotation), so a new operator goes on with it.
+//
+// The tool reads ha.* from the ClusterConfig, and from the node's
+// /etc/k4all-config.yaml when the API does not answer. On a control plane
+// that joined, that file knows of no HA (the installer asks for it on the
+// bootstrap node only), so the tool would leave the VIP where it is just
+// when it matters. The script therefore runs the tool in a mount namespace
+// of its own, where that file has the ClusterConfig's settings: nothing is
+// written on the host but kube-vip's manifest, by the tool itself.
 //
 // Nothing moves the VIP of keepalived, or of a kube-vip whose ha.interface
 // is set by hand: there a bridge cannot take the address (vipRefuses), and
@@ -85,7 +94,8 @@ const (
 	vipFollowsMessage  = "the node's address moved; the API VIP follows it"
 	vipRefusedPrefix   = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
 	vipNotMovedMessage = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
-		"`k4all-upgrade kube-vip-manifest --write` on the node; the rollout stopped here"
+		"`k4all-upgrade kube-vip-manifest --write` on the node (while the API server does not answer, it needs the " +
+		"ClusterConfig's spec.cluster.ha in the node's /etc/k4all-config.yaml); the rollout stopped here"
 	// vipKeepsTrying is said of a refusal: the node is checked again.
 	vipKeepsTrying = "; it is checked again every few minutes"
 )
@@ -208,8 +218,8 @@ func (r *nodeRender) vipRefuses(intent *bridgeIntent, source string, current []s
 			"take the address of a control plane here; " + instead
 	case takes:
 		return fmt.Sprintf("ha.interface of the ClusterConfig keeps the API VIP on %s, so it would not follow the node's "+
-			"address: a bridge cannot take the address of a control plane here; set ha.interface to auto (in the "+
-			"ClusterConfig, and in /etc/k4all-config.yaml on each control plane), or %s", v.iface, instead)
+			"address: a bridge cannot take the address of a control plane here; set ha.interface to auto in the "+
+			"ClusterConfig, or %s", v.iface, instead)
 	case v.iface != "" && !slices.Contains(current, v.iface) && (slices.Contains(intent.nics(), v.iface) || intent.Port == v.iface):
 		return fmt.Sprintf("%s announces the API VIP (ha.interface of the ClusterConfig), and an uplink has no addresses: %s",
 			v.iface, instead)
@@ -309,7 +319,7 @@ var vipHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])
 // already, and there is nothing to check first.
 func vipScript(v *apiVIP, m *vipMove, resume bool) string {
 	vars := "KIND=" + shQuote(v.kind) + "\nVIP=" + shQuote(v.host()) + "\nFROM=" + shQuote(m.From) + "\nTO=" + shQuote(m.To) +
-		fmt.Sprintf("\nFOLLOW=%d\nRESUME=%d\n", boolInt(m.Follow), boolInt(resume))
+		"\nADDRESS=" + shQuote(strings.Trim(v.host(), "[]")) + fmt.Sprintf("\nFOLLOW=%d\nRESUME=%d\n", boolInt(m.Follow), boolInt(resume))
 	return vars + "MARK=" + shQuote(runnerResultMarker) + "\n" + vipBody
 }
 
@@ -342,15 +352,16 @@ func boolInt(b bool) int {
 //     when ha.interface is auto. It exits 0 also when it writes nothing, so
 //     the manifest is read, not its exit code.
 //   - it reads ha.* from the ClusterConfig, and when the API does not
-//     answer (the VIP is gone) from /etc/k4all-config.yaml: that file must
-//     say the same, or the tool would leave the VIP where it is just when
-//     it matters.
+//     answer (the VIP is gone) from /etc/k4all-config.yaml, of which it reads
+//     nothing else here; it asks the API with /etc/kubernetes/admin.conf.
 const vipBody = `set -u
 export LC_ALL=C
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 TOOL=/usr/local/bin/k4all-upgrade
 MANIFEST=/etc/kubernetes/manifests/kube-vip.yaml
 CONFIG=/etc/k4all-config.yaml
+ADMIN=/etc/kubernetes/admin.conf
+SCRATCH=/tmp
 KEEPALIVED=/etc/keepalived/keepalived.conf
 last=""
 
@@ -386,6 +397,36 @@ held() {
 # Without an address to ask, nothing can tell.
 answers() { [ -z "$VIP" ] || curl -sk -o /dev/null --max-time 3 "https://$VIP:6443/healthz"; }
 
+# with_ha HOW ARGS...: the host's tool, where $CONFIG has the ha settings of
+# the ClusterConfig. The mounts are in a namespace of this one run (unshare
+# makes them private): the host's files stay as they are, and nothing is
+# left, whatever ends the run. HOW offline: also without an API server, for
+# a rehearsal; never to write.
+with_ha() {
+	unshare -m /bin/sh -c '
+umask 077
+how=$1 config=$2 admin=$3 scratch=$4 address=$5
+shift 5
+mount -t tmpfs tmpfs "$scratch" || exit 1
+printf "spec:\n  cluster:\n    ha:\n      type: kubevip\n      interface: auto\n      apiControlEndpoint: \"%s\"\n" "$address" >"$scratch/config" &&
+	mount --bind "$scratch/config" "$config" || exit 1
+if [ "$how" = offline ]; then
+	printf "apiVersion: v1\nkind: Config\nclusters:\n- name: none\n  cluster: {server: \"https://127.0.0.1:1\"}\ncontexts:\n- name: none\n  context: {cluster: none}\ncurrent-context: none\n" >"$scratch/admin" &&
+		mount --bind "$scratch/admin" "$admin" || exit 1
+fi
+umask 022
+exec "$@"' sh "$1" "$CONFIG" "$ADMIN" "$SCRATCH" "$ADDRESS" "$TOOL" kube-vip-manifest ${2:+"$2"}
+}
+
+# The tool must put the VIP on the interface of the default route: asked now,
+# and when the API server does not answer.
+rehearse() {
+	want=$(with_ha "$1" 2>/dev/null) ||
+		refuse "k4all-upgrade kube-vip-manifest fails on the node$2: $(with_ha "$1" 2>&1 >/dev/null | tail -n 1)"
+	want=$(printf '%s\n' "$want" | vip_interface)
+	[ "$want" = "$dev" ] || refuse "k4all-upgrade kube-vip-manifest on the node$2 says ${want:-no interface} for the VIP, and not $dev"
+}
+
 preflight() {
 	dev=$(route)
 	[ "$dev" = "$FROM" ] || refuse "the node's default route goes through ${dev:-no interface}, and not through $FROM"
@@ -397,20 +438,15 @@ preflight() {
 	now=$(held)
 	if [ "$FOLLOW" = 1 ]; then
 		[ -x "$TOOL" ] || refuse "the node has no k4all-upgrade: upgrade k4all on it first"
-		kind=$(yq e '.spec.cluster.ha.type // "none"' "$CONFIG" 2>/dev/null)
-		iface=$(yq e '.spec.cluster.ha.interface // "auto"' "$CONFIG" 2>/dev/null)
-		vip=$(yq e '.spec.cluster.ha.apiControlEndpoint // ""' "$CONFIG" 2>/dev/null)
-		[ "$kind" = kubevip ] && [ -n "$vip" ] && { [ "$iface" = auto ] || [ -z "$iface" ]; } ||
-			refuse "spec.cluster.ha of $CONFIG on the node must have type kubevip, interface auto and the apiControlEndpoint, as the ClusterConfig: k4all-upgrade reads it when the VIP does not answer"
-		want=$("$TOOL" kube-vip-manifest 2>/dev/null) || refuse "k4all-upgrade kube-vip-manifest fails on the node: run it there to see why"
-		want=$(printf '%s\n' "$want" | vip_interface)
-		[ "$want" = "$dev" ] || refuse "k4all-upgrade kube-vip-manifest on the node says ${want:-no interface} for the VIP, and not $dev"
+		command -v unshare >/dev/null 2>&1 || refuse "the node has no unshare to run k4all-upgrade with the settings of the ClusterConfig"
+		rehearse online ""
+		rehearse offline ", with no API server to ask,"
 		[ "$now" = "$FROM" ] || [ "$now" = "$TO" ] ||
 			refuse "kube-vip announces the VIP on ${now:-no interface}, and not on $FROM: run k4all-upgrade kube-vip-manifest --write on the node"
 	elif [ "$KIND" = keepalived ]; then
 		[ "$now" = "$TO" ] || refuse "keepalived announces the VIP on ${now:-no interface}, and the address goes to $TO: set interface $TO in $KEEPALIVED on the node, and restart keepalived once the address is there"
 	else
-		[ "$now" = "$TO" ] || refuse "kube-vip announces the VIP on ${now:-no interface}, and the address goes to $TO: set ha.interface to auto in the ClusterConfig and in $CONFIG on the node"
+		[ "$now" = "$TO" ] || refuse "kube-vip announces the VIP on ${now:-no interface}, and the address goes to $TO: set ha.interface to auto in the ClusterConfig"
 	fi
 	# Announced where the address goes, it answers only once that is there.
 	[ "$now" = "$FROM" ] || return 0
@@ -433,7 +469,7 @@ while :; do
 	if [ "$FOLLOW" = 1 ] && [ "$dev" != "$now" ] && { [ "$dev" = "$FROM" ] || [ "$dev" = "$TO" ]; }; then
 		say ready "$dev" "$now" false "$why"
 		why=""
-		out=$("$TOOL" kube-vip-manifest --write 2>&1) || why="k4all-upgrade kube-vip-manifest: $(printf '%s\n' "$out" | tail -n 1)"
+		out=$(with_ha online --write 2>&1) || out=$("$TOOL" kube-vip-manifest --write 2>&1) || why="k4all-upgrade kube-vip-manifest: $(printf '%s\n' "$out" | tail -n 1)"
 		now=$(held)
 	fi
 	if [ "$dev/$now" != "$key" ]; then

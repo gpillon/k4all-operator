@@ -132,22 +132,59 @@ func newVIPHost(t *testing.T, route, held string) *vipHost {
 	h := &vipHost{t: t, dir: t.TempDir()}
 	h.file("route", route)
 	h.file("manifest", "vip_interface="+held+"\n")
-	h.file("config", "type=kubevip\ninterface=auto\napiControlEndpoint="+labVIP+"\n")
+	// A control plane that joined: its own file knows of no HA.
+	h.file("config", "spec:\n  cluster:\n    ha:\n      type: none\n")
+	h.file("admin.conf", "the cluster's\n")
+	if err := os.Mkdir(filepath.Join(h.dir, "scratch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	h.file("keepalived", "vrrp_instance VI_1 {\n  state MASTER\n  interface "+held+"\n}\n")
 	h.tool("ip", `echo "default via 192.0.2.1 dev $(cat D/route) proto dhcp metric 100"`)
-	// What the script asks yq: vip_interface of a manifest on stdin, or a
-	// setting of the configuration.
-	h.tool("yq", `case "$2" in
-*vip_interface*) sed -n 's/^vip_interface=//p' ;;
-*) key=$(printf '%s' "$2" | sed 's/.*\.ha\.\([A-Za-z]*\).*/\1/'); sed -n "s/^$key=//p" "$3" ;;
-esac`)
+	// vip_interface of a manifest on stdin.
+	h.tool("yq", `sed -n 's/^vip_interface=//p'`)
 	h.tool("curl", `[ ! -e D/dead ]`)
 	h.tool("sleep", `exec /bin/sleep 0.02`)
+	// The tool of v2.7.6: ha.* of the ClusterConfig, of the node's own file
+	// when the API does not answer.
 	h.tool("k4all-upgrade", `[ "$1" = kube-vip-manifest ] || exit 9
+[ ! -s D/broken ] || { cat D/broken >&2; exit 2; }
+if [ -e D/api-down ] || ! grep -q "the cluster's" D/admin.conf; then
+	grep -q 'type: kubevip' D/config && grep -q 'interface: auto' D/config && grep -q '"`+labVIP+`"' D/config || { echo "nothing to write" >&2; exit 0; }
+fi
 [ "${2:-}" = --write ] || { echo "vip_interface=$(cat D/route)"; exit 0; }
 echo written >>D/writes
 echo "vip_interface=$(cat D/route)" >D/manifest`)
+	h.fakeMounts()
 	return h
+}
+
+// fakeMounts stands for unshare and mount, which need root: a bind mount is a
+// copy, undone at the end of the "namespace". withRealMounts has the real
+// ones.
+func (h *vipHost) fakeMounts() {
+	h.tool("unshare", `[ "$1" = -m ] || exit 9
+shift
+"$@"
+rc=$?
+for f in config admin.conf; do [ ! -e D/$f.host ] || mv D/$f.host D/$f; done
+rm -rf D/scratch/*
+exit $rc`)
+	h.tool("mount", `case "$1" in
+-t) exit 0 ;;
+--bind) mv "$3" "$3.host" && cp "$2" "$3" ;;
+esac`)
+}
+
+func (h *vipHost) withRealMounts() {
+	h.t.Helper()
+	if out, err := exec.Command("unshare", "-m", "mount", "-t", "tmpfs", "tmpfs", h.dir+"/scratch").CombinedOutput(); err != nil {
+		h.t.Skipf("no mount namespaces here: %v: %s", err, out)
+	}
+	for _, name := range []string{"unshare", "mount"} {
+		if err := os.Remove(filepath.Join(h.dir, name)); err != nil {
+			h.t.Fatal(err)
+		}
+	}
 }
 
 func (h *vipHost) file(name, content string) {
@@ -179,8 +216,10 @@ func (h *vipHost) run(v *apiVIP, m *vipMove, resume bool, then func(), done func
 		"TOOL=/usr/local/bin/k4all-upgrade":                "TOOL=" + h.dir + "/k4all-upgrade",
 		"MANIFEST=/etc/kubernetes/manifests/kube-vip.yaml": "MANIFEST=" + h.dir + "/manifest",
 		"CONFIG=/etc/k4all-config.yaml":                    "CONFIG=" + h.dir + "/config",
+		"ADMIN=/etc/kubernetes/admin.conf":                 "ADMIN=" + h.dir + "/admin.conf",
+		"SCRATCH=/tmp":                                     "SCRATCH=" + h.dir + "/scratch",
 		"KEEPALIVED=/etc/keepalived/keepalived.conf":       "KEEPALIVED=" + h.dir + "/keepalived",
-		`export PATH="`: `export PATH="` + h.dir + ":",
+		`export PATH="`:                                    `export PATH="` + h.dir + ":",
 	} {
 		if strings.Count(script, from) != 1 {
 			h.t.Fatalf("the script has %q %d times", from, strings.Count(script, from))
@@ -256,6 +295,18 @@ func TestVIPScript_FollowsTheAddress(t *testing.T) {
 		h := newVIPHost(t, labBridge, labNIC)
 		h.run(v, m, true, nil, func(r vipReport) bool { return r.followed(m, labBridge) })
 	})
+	for name, prepare := range map[string]func(h *vipHost){"": func(*vipHost) {}, ", with real mounts": (*vipHost).withRealMounts} {
+		t.Run("with the API server gone while the address moves"+name, func(t *testing.T) {
+			h := newVIPHost(t, labNIC, labNIC)
+			prepare(h)
+			before, _ := os.ReadFile(filepath.Join(h.dir, "config"))
+			h.run(v, m, false, func() { h.file("api-down", ""); h.file("route", labBridge) }, func(r vipReport) bool { return r.followed(m, labBridge) })
+			after, _ := os.ReadFile(filepath.Join(h.dir, "config"))
+			if left, _ := os.ReadDir(filepath.Join(h.dir, "scratch")); !bytes.Equal(before, after) || len(left) != 0 {
+				t.Errorf("the host's file %q, and %d files left", after, len(left))
+			}
+		})
+	}
 	t.Run("another default route in between is not followed", func(t *testing.T) {
 		h := newVIPHost(t, labNIC, labNIC)
 		h.run(v, m, false, func() { h.file("route", "ens20") }, func(r vipReport) bool { return r.Default == "ens20" && r.Interface == labNIC && r.Answers })
@@ -297,13 +348,15 @@ func TestVIPScript_Refuses(t *testing.T) {
 		want  string
 	}{
 		{name: "no host tool", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { _ = os.Remove(h.dir + "/k4all-upgrade") }, want: "no k4all-upgrade"},
-		{name: "a tool without the command", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.tool("k4all-upgrade", "exit 2") }, want: "fails on the node"},
+		{name: "a tool without the command", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.file("broken", "no such command\n") }, want: "fails on the node: no such command"},
 		{name: "a tool that says another interface", v: auto, m: move, held: labNIC,
 			spoil: func(h *vipHost) { h.tool("k4all-upgrade", "echo vip_interface=ens20") }, want: "says ens20 for the VIP"},
-		{name: "the node's own file keeps the interface", v: auto, m: move, held: labNIC,
-			spoil: func(h *vipHost) { h.file("config", "type=kubevip\ninterface=ens18\napiControlEndpoint=x\n") }, want: "must have type kubevip, interface auto"},
-		{name: "the node's own file knows no VIP", v: auto, m: move, held: labNIC,
-			spoil: func(h *vipHost) { h.file("config", "type=none\n") }, want: "must have type kubevip, interface auto"},
+		{name: "a tool that says nothing without the API", v: auto, m: move, held: labNIC,
+			spoil: func(h *vipHost) {
+				h.tool("k4all-upgrade", `grep -q "the cluster's" D/admin.conf && echo "vip_interface=$(cat D/route)"; exit 0`)
+			}, want: "with no API server to ask, says no interface for the VIP"},
+		{name: "a node that takes no mounts", v: auto, m: move, held: labNIC,
+			spoil: func(h *vipHost) { h.tool("mount", "echo mount: permission denied >&2; exit 32") }, want: "permission denied"},
 		{name: "no manifest", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { _ = os.Remove(h.dir + "/manifest") }, want: "run k4all-upgrade kube-vip-manifest --write"},
 		{name: "a VIP on a third interface", v: auto, m: move, held: "ens20", want: "announces the VIP on ens20"},
 		{name: "another default route", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.file("route", "ens20") }, want: "goes through ens20"},
