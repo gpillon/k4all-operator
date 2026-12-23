@@ -135,8 +135,7 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 	case replaced:
 		return CiliumWait{Step: CiliumFailed, Message: fmt.Sprintf("the Cilium agent of this node, which k4all restarted at %s, is not ready "+
 			"after %s: the rollout stopped here, and goes on once it is ready. The node's address has not moved; new pods may get no "+
-			"network there. See why with `kubectl -n %s logs %s -c %s`", a.restarts[node].At.UTC().Format(time.RFC3339), CiliumAgentTimeout,
-			a.namespace, podName(pod), ciliumAgentContainer)}
+			"network there. The agent: %s", a.restarts[node].At.UTC().Format(time.RFC3339), CiliumAgentTimeout, whyNotReady(a.namespace, pod))}
 	case pod == nil:
 		return waitsForCilium("waits for Cilium: no Cilium agent runs on this node")
 	case !agentReady(pod):
@@ -160,12 +159,41 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 	return CiliumWait{Step: CiliumToRestart, Message: "k4all restarts the Cilium agent of this node when the node's turn comes, then moves the address"}
 }
 
-// podName is the name of a pod for a command, the agents' label without one.
-func podName(pod *corev1.Pod) string {
+// whyNotReady says which container keeps an agent's pod from being ready, and
+// the command that shows why: the logs of that container, or the pod's events
+// when it has not started, as there are no logs. It names no state that comes
+// and goes between two tries (CrashLoopBackOff): it is part of a status.
+func whyNotReady(namespace string, pod *corev1.Pod) string {
 	if pod == nil {
-		return "ds/" + ciliumDaemonSet
+		return fmt.Sprintf("its pod is not there: see why with `kubectl -n %s describe ds/%s`", namespace, ciliumDaemonSet)
 	}
-	return pod.Name
+	describe := fmt.Sprintf("see why with `kubectl -n %s describe pod %s`", namespace, pod.Name)
+	for _, list := range []struct {
+		what, runs string
+		containers []corev1.ContainerStatus
+	}{
+		{"init container", "has not finished", pod.Status.InitContainerStatuses},
+		{"container", "runs and is not ready", pod.Status.ContainerStatuses},
+	} {
+		for _, c := range list.containers {
+			ended := c.State.Terminated
+			if c.Ready || (ended != nil && ended.ExitCode == 0 && list.what != "container") {
+				continue
+			}
+			if ended == nil {
+				ended = c.LastTerminationState.Terminated
+			}
+			does := list.runs
+			switch {
+			case ended != nil:
+				does = fmt.Sprintf("fails (exit code %d)", ended.ExitCode)
+			case c.State.Running == nil:
+				return fmt.Sprintf("its %s %s has not started: %s", list.what, c.Name, describe)
+			}
+			return fmt.Sprintf("its %s %s %s: see why with `kubectl -n %s logs %s -c %s`", list.what, c.Name, does, namespace, pod.Name, c.Name)
+		}
+	}
+	return "its pod is not ready: " + describe
 }
 
 // maxKeysInMessage is how many keys of cilium-config a message names.

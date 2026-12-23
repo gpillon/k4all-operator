@@ -293,6 +293,59 @@ func TestCiliumAgents_RestartOfAnAgent(t *testing.T) {
 	}
 }
 
+// The message of an agent that did not come back names the container that
+// stops it, and a command that answers.
+func TestWhyNotReady(t *testing.T) {
+	status := func(name string, state corev1.ContainerState, last ...int32) corev1.ContainerStatus {
+		c := corev1.ContainerStatus{Name: name, State: state}
+		if len(last) > 0 {
+			c.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ExitCode: last[0]}
+		}
+		return c
+	}
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	exited := func(code int32) corev1.ContainerState {
+		return corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code}}
+	}
+	waiting := func(reason string) corev1.ContainerState {
+		return corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}
+	}
+	const describe, logs = "`kubectl -n kube-system describe pod cilium-x`", "`kubectl -n kube-system logs cilium-x -c "
+	agent := status(ciliumAgentContainer, waiting("PodInitializing"))
+	failing := "its init container mount-cgroup fails (exit code 1): see why with " + logs + "mount-cgroup`"
+	tests := []struct {
+		name       string
+		init, main []corev1.ContainerStatus
+		want       string
+	}{
+		{name: "an init container just failed", init: []corev1.ContainerStatus{status("config", exited(0)), status("mount-cgroup", exited(1)),
+			status("clean", waiting("PodInitializing"))}, main: []corev1.ContainerStatus{agent}, want: failing},
+		{name: "the same, before the next try", init: []corev1.ContainerStatus{status("config", exited(0)),
+			status("mount-cgroup", waiting("CrashLoopBackOff"), 1)}, main: []corev1.ContainerStatus{agent}, want: failing},
+		{name: "the same, at the next try", init: []corev1.ContainerStatus{status("config", exited(0)), status("mount-cgroup", running, 1)},
+			main: []corev1.ContainerStatus{agent}, want: failing},
+		{name: "an init container does not end", init: []corev1.ContainerStatus{status("config", running)}, main: []corev1.ContainerStatus{agent},
+			want: "its init container config has not finished: see why with " + logs + "config`"},
+		{name: "nothing has started", init: []corev1.ContainerStatus{status("config", waiting("ImagePullBackOff"))}, main: []corev1.ContainerStatus{agent},
+			want: "its init container config has not started: see why with " + describe},
+		{name: "no word of the kubelet", want: "its pod is not ready: see why with " + describe},
+		{name: "the agent fails", init: []corev1.ContainerStatus{status("config", exited(0))},
+			main: []corev1.ContainerStatus{status(ciliumAgentContainer, waiting("CrashLoopBackOff"), 2)},
+			want: "its container cilium-agent fails (exit code 2): see why with " + logs + "cilium-agent`"},
+		{name: "the agent runs", init: []corev1.ContainerStatus{status("config", exited(0))}, main: []corev1.ContainerStatus{status(ciliumAgentContainer, running)},
+			want: "its container cilium-agent runs and is not ready: see why with " + logs + "cilium-agent`"},
+	}
+	for _, tt := range tests {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-x"}, Status: corev1.PodStatus{InitContainerStatuses: tt.init, ContainerStatuses: tt.main}}
+		if got := whyNotReady("kube-system", pod); got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+	if got := whyNotReady("kube-system", nil); !strings.Contains(got, "`kubectl -n kube-system describe ds/cilium`") {
+		t.Errorf("without a pod: %q", got)
+	}
+}
+
 // cilium-config changed after it was read, or the pod is another: nothing is
 // restarted on what is no longer so.
 func TestCiliumAgents_RestartOnWhatWasRead(t *testing.T) {
