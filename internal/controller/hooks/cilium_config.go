@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -30,6 +33,10 @@ import (
 // #97). The advice restarts the operator first. The release reconciler
 // watches the agents' pods (CiliumAgentChange), so the message goes once
 // they run the new configuration.
+//
+// Which values changed is recorded too, each with its time: the network
+// rollout restarts an agent by itself only when all the agent has not read is
+// the bridges k4all put among the devices (cilium_restart.go).
 const (
 	// ciliumConfigHashAnnotation on cilium-config is the hash of its data the
 	// operator last saw after an apply.
@@ -37,11 +44,24 @@ const (
 	// ciliumConfigChangedAtAnnotation is when an apply last changed that
 	// data (RFC 3339, UTC).
 	ciliumConfigChangedAtAnnotation = "k4all.magesgate.com/config-changed-at"
+	// ciliumConfigChangedKeysAnnotation is when an apply last changed each key
+	// of that data (JSON, key to RFC 3339): of the devices, ciliumBridgeKey
+	// when only NetworkBridges came or went; ciliumUnknownKey for changes
+	// nobody recorded.
+	ciliumConfigChangedKeysAnnotation = "k4all.magesgate.com/config-changed-keys"
+	ciliumBridgeKey                   = "bridge-devices"
+	ciliumUnknownKey                  = "unknown"
+	// ciliumBridgeDevicesAnnotation are the NetworkBridges k4all put among
+	// the devices at the last recorded change, joined by spaces.
+	ciliumBridgeDevicesAnnotation = "k4all.magesgate.com/bridge-devices"
 
 	// ciliumAgentLabel and ciliumAgentContainer select the agents: the pods
 	// of DaemonSet cilium, the container that reads the configuration.
 	ciliumAgentLabel     = "k8s-app"
 	ciliumAgentContainer = "cilium-agent"
+	// ciliumConfigContainer is the agent's init container that reads
+	// cilium-config, for the whole life of the pod.
+	ciliumConfigContainer = "config"
 
 	ciliumConfigChangedReason = "CiliumConfigChanged"
 	ciliumApplyAction         = "ApplyComponent"
@@ -62,6 +82,28 @@ func (h *CiliumHook) ValuesSetting(path string) string {
 	return ciliumSettings[path]
 }
 
+// ciliumConfigBefore is cilium-config as it was before an apply.
+type ciliumConfigBefore struct {
+	data map[string]string
+	// writtenAt is when the data was last written, as the API server says.
+	writtenAt time.Time
+}
+
+// remember keeps cilium-config as it is before an apply. An apply that
+// changed it and failed was not recorded: the one tried after it still
+// compares with what was recorded.
+func (h *CiliumHook) remember(cm *corev1.ConfigMap, err error) {
+	if err != nil || cm == nil {
+		h.before = nil
+		return
+	}
+	recorded := cm.Annotations[ciliumConfigHashAnnotation]
+	if h.before != nil && recorded != "" && recorded != configHash(cm.Data) && recorded == configHash(h.before.data) {
+		return
+	}
+	h.before = &ciliumConfigBefore{data: cm.Data, writtenAt: dataWrittenAt(cm)}
+}
+
 func (h *CiliumHook) clock() time.Time {
 	if h.now != nil {
 		return h.now()
@@ -72,7 +114,11 @@ func (h *CiliumHook) clock() time.Time {
 // ciliumConfig is the component's cilium-config; nil when there is none.
 func (h *CiliumHook) ciliumConfig(ctx context.Context, spec k4allv1alpha1.ComponentSpec) (*corev1.ConfigMap, error) {
 	cm := &corev1.ConfigMap{}
-	err := h.client.Get(ctx, types.NamespacedName{Namespace: ciliumNamespaceOf(spec), Name: ciliumConfigName}, cm)
+	var reader client.Reader = h.client
+	if h.reader != nil {
+		reader = h.reader
+	}
+	err := reader.Get(ctx, types.NamespacedName{Namespace: ciliumNamespaceOf(spec), Name: ciliumConfigName}, cm)
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
@@ -102,8 +148,8 @@ func configHash(data map[string]string) string {
 // with its time and an Event; a ConfigMap seen for the first time without a
 // change gets its hash only.
 func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
-	before := h.preApply
-	h.preApply = ""
+	before := h.before
+	h.before = nil
 	cm, err := h.ciliumConfig(ctx, spec)
 	if err != nil || cm == nil {
 		return err
@@ -114,11 +160,14 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 		return nil
 	}
 	annotations := map[string]interface{}{ciliumConfigHashAnnotation: sum}
-	changed := recorded != "" || (before != "" && before != sum)
+	changed := recorded != "" || (before != nil && configHash(before.data) != sum)
 	var changedAt time.Time
 	if changed {
 		changedAt = h.clock().UTC().Truncate(time.Second)
 		annotations[ciliumConfigChangedAtAnnotation] = changedAt.Format(time.RFC3339)
+		keys, _ := json.Marshal(h.changedKeys(cm, before, changedAt))
+		annotations[ciliumConfigChangedKeysAnnotation] = string(keys)
+		annotations[ciliumBridgeDevicesAnnotation] = strings.Join(h.bridges, " ")
 	}
 	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": annotations}})
 	if err != nil {
@@ -130,9 +179,12 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 	if !changed {
 		return nil
 	}
+	for k, v := range annotations {
+		metav1.SetMetaDataAnnotation(&cm.ObjectMeta, k, v.(string))
+	}
 	note := fmt.Sprintf("%s/%s changed", cm.Namespace, cm.Name)
-	if stale, total, err := h.staleAgents(ctx, spec, changedAt); err == nil && stale > 0 {
-		note += ": " + staleAgentsMessage(stale, total, changedAt, ciliumNamespaceOf(spec))
+	if stale, _, err := h.staleMessage(ctx, spec, cm); err == nil && stale != "" {
+		note += ": " + stale
 	}
 	h.log.Info("cilium-config changed: the agents take it at their next restart", "configMap", cm.Namespace+"/"+cm.Name,
 		"changedAt", changedAt.Format(time.RFC3339))
@@ -140,6 +192,85 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 		h.recorder.Eventf(cm, nil, corev1.EventTypeNormal, ciliumConfigChangedReason, ciliumApplyAction, "%s", note)
 	}
 	return nil
+}
+
+// changedKeys is when each key of cilium-config last changed, after an apply
+// at changedAt that found it as before.
+func (h *CiliumHook) changedKeys(cm *corev1.ConfigMap, before *ciliumConfigBefore, changedAt time.Time) map[string]string {
+	at := changedAt.Format(time.RFC3339)
+	recorded := cm.Annotations[ciliumConfigHashAnnotation]
+	if before == nil || (recorded != "" && recorded != configHash(before.data)) {
+		// Somebody else changed it too, or this operator did not see it before.
+		return map[string]string{ciliumUnknownKey: at}
+	}
+	keys := map[string]string{}
+	for key, last := range changesOf(cm) {
+		keys[key] = last.UTC().Format(time.RFC3339)
+	}
+	if len(keys) == 0 {
+		// The first change recorded: an agent from before the data was last
+		// written may have not read more than this one.
+		keys[ciliumUnknownKey] = at
+		if !before.writtenAt.IsZero() {
+			keys[ciliumUnknownKey] = before.writtenAt.UTC().Format(time.RFC3339)
+		}
+	}
+	devices := false
+	for _, key := range differentKeys(before.data, cm.Data) {
+		if key == ciliumDevicesKey || key == ciliumForceDetectionKey {
+			devices = true
+			continue
+		}
+		keys[key] = at
+	}
+	switch {
+	case !devices:
+	case onlyBridges(deviceNames(before.data), deviceNames(cm.Data), append(strings.Fields(cm.Annotations[ciliumBridgeDevicesAnnotation]), h.bridges...)):
+		keys[ciliumBridgeKey] = at
+	default:
+		keys[ciliumDevicesKey] = at
+	}
+	return keys
+}
+
+// differentKeys are the keys that are in one map and not the other, or not
+// the same in both.
+func differentKeys(a, b map[string]string) []string {
+	var out []string
+	for k, v := range a {
+		if w, ok := b[k]; !ok || v != w {
+			out = append(out, k)
+		}
+	}
+	for k := range b {
+		if _, ok := a[k]; !ok {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// deviceNames are the devices cilium-config names.
+func deviceNames(data map[string]string) []string {
+	return strings.FieldsFunc(data[ciliumDevicesKey], func(r rune) bool { return r == ' ' || r == ',' })
+}
+
+// onlyBridges tells whether some names came or went between two lists of
+// devices, and all of them are bridges.
+func onlyBridges(before, after, bridges []string) bool {
+	moved := 0
+	for _, lists := range [][2][]string{{before, after}, {after, before}} {
+		for _, name := range lists[0] {
+			if slices.Contains(lists[1], name) {
+				continue
+			}
+			if !slices.Contains(bridges, name) {
+				return false
+			}
+			moved++
+		}
+	}
+	return moved > 0
 }
 
 // Sync implements Syncer: while an agent started before the last change of
@@ -151,44 +282,110 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 	if err != nil || cm == nil {
 		return 0, err
 	}
-	at, ok := cm.Annotations[ciliumConfigChangedAtAnnotation]
-	if !ok {
-		return 0, nil
-	}
-	changedAt, err := time.Parse(time.RFC3339, at)
-	if err != nil {
-		h.log.Info("cannot read when cilium-config changed", "annotation", ciliumConfigChangedAtAnnotation, "value", at)
-		return 0, nil
-	}
-	stale, total, err := h.staleAgents(ctx, spec, changedAt)
-	if err != nil {
+	stale, asks, err := h.staleMessage(ctx, spec, cm)
+	if err != nil || !asks {
 		return 0, err
 	}
-	if stale == 0 {
-		return 0, nil
-	}
-	return 0, Waiting{Reason: staleAgentsMessage(stale, total, changedAt, ciliumNamespaceOf(spec))}
+	return 0, Waiting{Reason: stale}
 }
 
-// staleAgents counts the Cilium agents, and those whose agent container
-// started before changedAt: they run the configuration from before. An
-// agent not running yet takes the new one when it starts.
-func (h *CiliumHook) staleAgents(ctx context.Context, spec k4allv1alpha1.ComponentSpec, changedAt time.Time) (stale, total int, err error) {
+// staleMessage says how many Cilium agents run a configuration from before
+// the changes cilium-config records, and who restarts them; "" when none
+// does, or when what they have not read is only that bridges are gone, which
+// changes nothing for them. asks: the admin is to restart them. What waits
+// only for a bridge's turn is said by the bridge, and an agent whose node no
+// bridge touches may never restart for it: the component does not wait on
+// that. An agent not running yet takes the new one when
+// it starts.
+func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.ComponentSpec, cm *corev1.ConfigMap) (message string, asks bool, err error) {
+	changes := changesOf(cm)
+	if len(changes) == 0 {
+		return "", false, nil
+	}
 	pods := &corev1.PodList{}
 	if err := h.client.List(ctx, pods, client.InNamespace(ciliumNamespaceOf(spec)),
 		client.MatchingLabels{ciliumAgentLabel: "cilium"}); err != nil {
-		return 0, 0, fmt.Errorf("list the Cilium agents: %w", err)
+		return "", false, fmt.Errorf("list the Cilium agents: %w", err)
 	}
-	for _, pod := range pods.Items {
-		if pod.DeletionTimestamp != nil {
+	total, behind, onBridges := 0, 0, 0
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp != nil {
 			continue
 		}
 		total++
-		if started := agentStarted(&pod); !started.IsZero() && started.Before(changedAt) {
-			stale++
+		read := configRead(&pods.Items[i])
+		if read.IsZero() {
+			continue
+		}
+		bridges, others := changes.notReadBy(read)
+		switch {
+		case len(others) > 0:
+			behind++
+		case bridges:
+			onBridges++
 		}
 	}
-	return stale, total, nil
+	switch {
+	case behind > 0:
+		return staleAgentsMessage(behind, total, changes.last(), ciliumNamespaceOf(spec)), true, nil
+	case onBridges > 0 && cm.Annotations[ciliumBridgeDevicesAnnotation] != "":
+		return fmt.Sprintf("%d of %d Cilium agents started before %s, when the bridges among Cilium's devices last changed: k4all restarts "+
+			"the agent of a node itself, before a bridge takes that node's address; the others need nothing, and read it at their next start",
+			onBridges, total, changes[ciliumBridgeKey].UTC().Format(time.RFC3339)), false, nil
+	}
+	return "", false, nil
+}
+
+// ciliumChanges is when the keys of cilium-config last changed
+// (ciliumConfigChangedKeysAnnotation).
+type ciliumChanges map[string]time.Time
+
+// changesOf are the changes cilium-config records; none when it records none.
+func changesOf(cm *corev1.ConfigMap) ciliumChanges {
+	out := ciliumChanges{}
+	at, err := time.Parse(time.RFC3339, cm.Annotations[ciliumConfigChangedAtAnnotation])
+	if err != nil {
+		return out
+	}
+	keys := map[string]string{}
+	if json.Unmarshal([]byte(cm.Annotations[ciliumConfigChangedKeysAnnotation]), &keys) == nil {
+		for key, text := range keys {
+			if when, err := time.Parse(time.RFC3339, text); err == nil {
+				out[key] = when
+			}
+		}
+	}
+	if len(out) == 0 || out.last().Before(at) {
+		// Recorded by an operator that knew no keys.
+		out[ciliumUnknownKey] = at
+	}
+	return out
+}
+
+func (c ciliumChanges) last() time.Time {
+	var last time.Time
+	for _, at := range c {
+		if at.After(last) {
+			last = at
+		}
+	}
+	return last
+}
+
+// notReadBy is what an agent that read cilium-config at read does not have:
+// a change of the bridges among the devices, and the other keys, sorted.
+func (c ciliumChanges) notReadBy(read time.Time) (bridges bool, others []string) {
+	for key, at := range c {
+		switch {
+		case !read.Before(at):
+		case key == ciliumBridgeKey:
+			bridges = true
+		default:
+			others = append(others, key)
+		}
+	}
+	slices.Sort(others)
+	return bridges, others
 }
 
 // staleAgentsMessage says that stale of total agents run the configuration
@@ -213,32 +410,46 @@ func CiliumRestartCommand(namespace string) string {
 // the stale-agents wait: an agent created or deleted, its agent container
 // started again. Not the other status updates of the agents, nor any event
 // of another pod.
-var CiliumAgentChange = predicate.Funcs{
-	CreateFunc:  func(e event.CreateEvent) bool { return isCiliumAgent(e.Object) },
-	DeleteFunc:  func(e event.DeleteEvent) bool { return isCiliumAgent(e.Object) },
-	GenericFunc: func(event.GenericEvent) bool { return false },
-	UpdateFunc: func(e event.UpdateEvent) bool {
-		before, okBefore := e.ObjectOld.(*corev1.Pod)
-		after, okAfter := e.ObjectNew.(*corev1.Pod)
-		if !okBefore || !okAfter || !isCiliumAgent(after) {
-			return false
-		}
-		return !agentStarted(before).Equal(agentStarted(after)) ||
-			(before.DeletionTimestamp == nil) != (after.DeletionTimestamp == nil)
-	},
+var CiliumAgentChange = agentChange(func(before, after *corev1.Pod) bool {
+	return !configRead(before).Equal(configRead(after)) || (before.DeletionTimestamp == nil) != (after.DeletionTimestamp == nil)
+})
+
+// CiliumAgentReady passes the Pod events of a Cilium agent that becomes ready,
+// or is no longer: the network rollout waits for the agent it restarted.
+var CiliumAgentReady = agentChange(func(before, after *corev1.Pod) bool { return podReady(before) != podReady(after) })
+
+func agentChange(changed func(before, after *corev1.Pod) bool) predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return isCiliumAgent(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isCiliumAgent(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, okBefore := e.ObjectOld.(*corev1.Pod)
+			after, okAfter := e.ObjectNew.(*corev1.Pod)
+			return okBefore && okAfter && isCiliumAgent(after) && changed(before, after)
+		},
+	}
 }
 
 func isCiliumAgent(obj client.Object) bool {
 	return obj != nil && obj.GetLabels()[ciliumAgentLabel] == "cilium"
 }
 
-// agentStarted is when the pod's agent container started running; zero
-// when it does not run.
-func agentStarted(pod *corev1.Pod) time.Time {
+// configRead is when the agent of a pod read cilium-config; zero when it does
+// not run. The init container "config" reads it into a volume of the pod: an
+// agent container that starts again in the same pod runs what was read then.
+// Without that container, the agent reads it at its own start.
+func configRead(pod *corev1.Pod) time.Time {
+	var started time.Time
 	for _, c := range pod.Status.ContainerStatuses {
 		if c.Name == ciliumAgentContainer && c.State.Running != nil {
-			return c.State.Running.StartedAt.Time
+			started = c.State.Running.StartedAt.Time
 		}
 	}
-	return time.Time{}
+	for _, c := range pod.Status.InitContainerStatuses {
+		if c.Name == ciliumConfigContainer && c.State.Terminated != nil && !started.IsZero() && !c.State.Terminated.StartedAt.IsZero() {
+			return c.State.Terminated.StartedAt.Time
+		}
+	}
+	return started
 }

@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 )
 
 // The rollout takes workers first, then control planes, the bootstrap
@@ -78,6 +79,106 @@ func TestDecideRollout_AddressesStay(t *testing.T) {
 	worker.revertOnly, later.ready = false, false
 	if d := decideRollout([]rolloutNode{worker, later}, ""); d.apply != "w" {
 		t.Errorf("a node that is away holds the others: %+v", d.nodes["w"])
+	}
+}
+
+// A bridge that waits for the node's Cilium agent, in the node's own turn.
+func TestDecideRollout_Cilium(t *testing.T) {
+	const (
+		waitsForCilium = k4allv1alpha1.NetworkReasonWaitsForCilium
+		restarts       = k4allv1alpha1.NetworkReasonRestartsCilium
+		turn           = k4allv1alpha1.NetworkReasonWaitsForTurn
+		stopped        = k4allv1alpha1.NetworkReasonStoppedByFailure
+	)
+	node := func(name, kind string, step hooks.CiliumStep, edits ...func(n *rolloutNode)) rolloutNode {
+		n := rolloutNode{name: name, kind: kind, ready: true, cilium: hooks.CiliumWait{Step: step}}
+		if step != hooks.CiliumKnows {
+			n.cilium.Message = "cilium of " + name
+		}
+		for _, edit := range edits {
+			edit(&n)
+		}
+		return n
+	}
+	other := func(n *rolloutNode) { n.wanted, n.wantHash = true, "new" }
+	moves := func(n *rolloutNode) { other(n); n.takes = true }
+	at := func(state string) func(n *rolloutNode) {
+		return func(n *rolloutNode) { other(n); n.nncpHash, n.nncpState = "new", state }
+	}
+	away := func(n *rolloutNode) { n.ready = false }
+	agentAway := func(n *rolloutNode) { n.agentAway = true }
+	const toRestart, waits, restarting, failed = hooks.CiliumToRestart, hooks.CiliumWaits, hooks.CiliumRestarting, hooks.CiliumFailed
+	tests := []struct {
+		name           string
+		nodes          []rolloutNode
+		busy           string
+		restart, apply string
+		// want is the reason of each node: of its bridge that waits, or else of
+		// its other changes.
+		want map[string]string
+		// ended are the nodes whose step is over for now.
+		ended string
+	}{
+		{name: "the agents in the order of the nodes", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, toRestart),
+			node("cp", nodeTypeControl, toRestart), node("w", nodeTypeWorker, toRestart)},
+			restart: "w", want: map[string]string{"w": restarts, "cp": turn, "boot": turn}},
+		{name: "while the agent restarts", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, hooks.CiliumKnows, moves),
+			node("cp", nodeTypeControl, restarting, agentAway)},
+			want: map[string]string{"cp": restarts, "boot": turn}},
+		{name: "its address goes next", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, toRestart), node("cp", nodeTypeControl, hooks.CiliumKnows, moves)},
+			apply: "cp", want: map[string]string{"cp": k4allv1alpha1.NetworkReasonApplying, "boot": turn}},
+		{name: "not while nmstate is at the node before", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, toRestart),
+			node("cp", nodeTypeControl, hooks.CiliumKnows, at(nncpProgressing))},
+			want: map[string]string{"cp": k4allv1alpha1.NetworkReasonApplying, "boot": turn}},
+		{name: "nor at a later one", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, hooks.CiliumKnows, at(nncpProgressing)), node("cp", nodeTypeControl, toRestart)},
+			want: map[string]string{"cp": turn, "boot": k4allv1alpha1.NetworkReasonApplying}},
+		{name: "an agent that did not come back", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, toRestart), node("cp", nodeTypeControl, failed)},
+			want: map[string]string{"cp": k4allv1alpha1.NetworkReasonCiliumNotReady, "boot": stopped}, ended: "boot"},
+		{name: "a node that waits holds the later ones, whose agents know the bridge", nodes: []rolloutNode{
+			node("boot", nodeTypeBootstrap, hooks.CiliumKnows, moves), node("cp", nodeTypeControl, waits)},
+			want: map[string]string{"cp": waitsForCilium, "boot": turn}, ended: "boot"},
+		{name: "each says what it waits for", nodes: []rolloutNode{node("boot", nodeTypeBootstrap, waits), node("cp", nodeTypeControl, waits)},
+			want: map[string]string{"cp": waitsForCilium, "boot": waitsForCilium}},
+		{name: "an undoing goes past it", nodes: []rolloutNode{node("cp", nodeTypeControl, waits),
+			node("boot", nodeTypeBootstrap, hooks.CiliumKnows, other, func(n *rolloutNode) { n.revertOnly = true })},
+			apply: "boot", want: map[string]string{"cp": waitsForCilium, "boot": k4allv1alpha1.NetworkReasonApplying}},
+		{name: "and not past an agent that restarts", nodes: []rolloutNode{node("cp", nodeTypeControl, restarting, agentAway),
+			node("boot", nodeTypeBootstrap, hooks.CiliumKnows, other, func(n *rolloutNode) { n.revertOnly = true })},
+			want: map[string]string{"cp": restarts, "boot": turn}},
+		{name: "an agent restarts for a bridge that is gone", nodes: []rolloutNode{node("cp", nodeTypeControl, hooks.CiliumKnows, agentAway),
+			node("w", nodeTypeWorker, hooks.CiliumKnows, other)}, want: map[string]string{"w": turn, "cp": ""}},
+		{name: "the node's other change goes first", nodes: []rolloutNode{node("cp", nodeTypeControl, toRestart, other)},
+			apply: "cp", want: map[string]string{"cp": waitsForCilium}},
+		{name: "its other change failed", nodes: []rolloutNode{node("cp", nodeTypeControl, toRestart, at(nncpFailing))},
+			want: map[string]string{"cp": stopped}, ended: "cp"},
+		{name: "a node that is away is passed by", nodes: []rolloutNode{node("cp", nodeTypeControl, toRestart, away), node("boot", nodeTypeBootstrap, toRestart)},
+			restart: "boot", want: map[string]string{"cp": k4allv1alpha1.NetworkReasonNotReady, "boot": restarts}, ended: "cp"},
+		{name: "not one whose agent k4all restarted", nodes: []rolloutNode{node("cp", nodeTypeControl, restarting, away, agentAway), node("boot", nodeTypeBootstrap, toRestart)},
+			want: map[string]string{"cp": restarts, "boot": turn}},
+		{name: "another agent is not ready", nodes: []rolloutNode{node("cp", nodeTypeControl, toRestart, func(n *rolloutNode) { n.agentsAway = "w" }),
+			node("boot", nodeTypeBootstrap, toRestart)}, want: map[string]string{"cp": waitsForCilium, "boot": turn}},
+		{name: "an upgrade", nodes: []rolloutNode{node("cp", nodeTypeControl, toRestart), node("boot", nodeTypeBootstrap, toRestart)}, busy: "a hop",
+			want: map[string]string{"cp": k4allv1alpha1.NetworkReasonNodesBusy, "boot": k4allv1alpha1.NetworkReasonNodesBusy}},
+		{name: "a VIP that cannot follow, on the last node", nodes: []rolloutNode{node("cp", nodeTypeControl, toRestart),
+			node("boot", nodeTypeBootstrap, toRestart, func(n *rolloutNode) { n.vipStays = "why" })},
+			want: map[string]string{"cp": stopped, "boot": k4allv1alpha1.NetworkReasonVIPRefused}, ended: "cp"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := decideRollout(tt.nodes, tt.busy)
+			if d.restart != tt.restart || d.apply != tt.apply {
+				t.Errorf("restart %q, apply %q, want %q, %q", d.restart, d.apply, tt.restart, tt.apply)
+			}
+			for name, reason := range tt.want {
+				step, waits := d.cilium[name]
+				if !waits {
+					step = d.nodes[name]
+				}
+				if step.reason != reason || step.ended != (tt.ended == name) || (reason != "" && reason != k4allv1alpha1.NetworkReasonApplying && step.message == "") {
+					t.Errorf("node %s: %+v, want %s", name, step, reason)
+				}
+			}
+		})
 	}
 }
 

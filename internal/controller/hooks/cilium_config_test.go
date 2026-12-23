@@ -125,6 +125,9 @@ func TestCiliumHook_AChangeOfCiliumConfigIsRecordedOnce(t *testing.T) {
 	want := map[string]string{
 		ciliumConfigHashAnnotation:      configHash(hubbleOn),
 		ciliumConfigChangedAtAnnotation: "2026-11-28T10:30:00Z",
+		// No PreInstall: what the apply changed is not known.
+		ciliumConfigChangedKeysAnnotation: `{"unknown":"2026-11-28T10:30:00Z"}`,
+		ciliumBridgeDevicesAnnotation:     "",
 	}
 	if !reflect.DeepEqual(cm.Annotations, want) {
 		t.Errorf("annotations = %v, want %v", cm.Annotations, want)

@@ -44,7 +44,12 @@ func (v networkView) piecePhase(node string, same bool) (nodeView, bool) {
 	if same {
 		return nodeView{phase: k4allv1alpha1.NetworkPhaseReady}, false
 	}
-	step := v.decision.nodes[node]
+	return stepView(v.decision.nodes[node])
+}
+
+// stepView is a step of the rollout as a status says it; moving as
+// piecePhase's.
+func stepView(step rolloutStep) (nodeView, bool) {
 	switch step.step {
 	case rolloutDone:
 		return nodeView{phase: k4allv1alpha1.NetworkPhaseReady}, false
@@ -89,6 +94,11 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 		entry.Message = "outside the nodeSelector: " + entry.Message
 		return entry, moving
 	case on.phase == k4allv1alpha1.NetworkPhasePending:
+		if step, waits := v.decision.cilium[node]; waits && on.reason == k4allv1alpha1.NetworkReasonWaitsForCilium {
+			view, moving := stepView(step)
+			entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
+			return entry, moving
+		}
 		entry.Message, entry.Reason, moving = v.pendingOn(node, on.message, on.reason)
 		return entry, moving
 	case on.phase != "":
@@ -353,6 +363,9 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		entry.Message, entry.Reason = v.waitingMessage(on.message, on.reason)
 		if bridge := p.bridges[n.Spec.Bridge]; p.waiting != "" || bridge.phase == k4allv1alpha1.NetworkPhasePending {
 			entry.Message, entry.Reason, moving = v.pendingOn(node, on.message, on.reason)
+			if step, waits := v.decision.cilium[node]; waits && bridge.reason == k4allv1alpha1.NetworkReasonWaitsForCilium {
+				entry.Message, moving = waitsForBridgeMessage(n.Spec.Bridge, step.message), !step.ended && step.step != rolloutFailed
+			}
 		}
 	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
 		// The node no longer gets the network's interface (it left the

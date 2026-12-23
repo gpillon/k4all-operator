@@ -67,6 +67,9 @@ const (
 	// networkApplyingPoll is how soon a rollout in progress is looked at
 	// again, should a watch miss nmstate's answer.
 	networkApplyingPoll = 15 * time.Second
+	// ciliumAgentPoll is how soon a node whose Cilium agent restarts is looked
+	// at again.
+	ciliumAgentPoll = 5 * time.Second
 )
 
 var (
@@ -91,7 +94,10 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+// The Cilium agents: their DaemonSet is read, one pod at a time is deleted
+// (pods, above), which is recorded on cilium-config.
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;patch
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
 
 // NetworkReconciler turns the NetworkBridges and the ClusterNetworks into
@@ -139,8 +145,10 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
 			predicate.Or(predicate.LabelChangedPredicate{}, predicate.AnnotationChangedPredicate{}, nodeReadyChanged))).
 		// A bridge that is to take a node's addresses waits for the node's
-		// Cilium agent to restart on a configuration that names it.
-		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all, hooks.CiliumAgentChange)).
+		// Cilium agent to restart on a configuration that names it, and to be
+		// ready.
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all,
+			predicate.Or(hooks.CiliumAgentChange, hooks.CiliumAgentReady))).
 		Build(r)
 	if err != nil {
 		return err
@@ -236,6 +244,35 @@ type networkWorld struct {
 	vipPods map[string]*corev1.Pod
 }
 
+// ciliumWait is what a bridge waits for with the Cilium agent of a node,
+// before it takes the node's addresses there.
+func (w *networkWorld) ciliumWait(bridge, node string) hooks.CiliumWait {
+	if w.cilium == nil {
+		return hooks.CiliumWait{}
+	}
+	// declared: the admin says that a Cilium of his own knows the bridge.
+	declared := slices.ContainsFunc(w.bridges, func(b k4allv1alpha1.NetworkBridge) bool {
+		return b.Name == bridge && b.Annotations[k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation] == labelTrue
+	})
+	return w.cilium.BridgeWait(bridge, node, declared)
+}
+
+// ciliumWaitOf is what the bridges that wait on a node wait for, by its plan:
+// the agent is restarted when that is all any of them needs.
+func (w *networkWorld) ciliumWaitOf(p *nodePlan, node string) hooks.CiliumWait {
+	out := hooks.CiliumWait{}
+	order := []hooks.CiliumStep{hooks.CiliumKnows, hooks.CiliumToRestart, hooks.CiliumWaits, hooks.CiliumRestarting, hooks.CiliumFailed}
+	for _, name := range sortedKeys(p.bridges) {
+		if p.bridges[name].reason != k4allv1alpha1.NetworkReasonWaitsForCilium {
+			continue
+		}
+		if wait := w.ciliumWait(name, node); slices.Index(order, wait.Step) > slices.Index(order, out.Step) {
+			out = wait
+		}
+	}
+	return out
+}
+
 // Reconcile moves the node network one step on.
 func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -296,7 +333,8 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 // decide is the rollout's next step. A node whose address moves with the
 // API VIP keeps its turn, and its NNCP is not written, until the node is
 // ready to move the VIP (armVIP); one that gives its address to a bridge,
-// until every control plane is that is to do the same (checkAllVIPs).
+// until every control plane is that is to do the same (checkAllVIPs). So does
+// one whose Cilium agent is to be restarted for such a bridge.
 func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan networkPlan, busy string) (rolloutDecision, error) {
 	vips, err := r.followVIP(ctx, w, plan)
 	if err != nil {
@@ -304,6 +342,18 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 	}
 	nodes := r.rolloutNodes(w, plan, vips)
 	d := decideRollout(nodes, busy)
+	if d.restart != "" {
+		// The address moves right after: every control plane is asked before.
+		ready, err := r.checkAllVIPs(ctx, w, plan, "")
+		if err != nil {
+			return rolloutDecision{}, err
+		}
+		if !ready {
+			d.cilium[d.restart] = rolloutStep{step: rolloutApplying, message: vipPreparesRestartMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+			d.restart = ""
+		}
+		return d, nil
+	}
 	p := plan.nodes[d.apply]
 	if p == nil {
 		return d, nil
@@ -338,16 +388,25 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 // something changes.
 func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
 	var next time.Duration
-	for _, step := range d.nodes {
+	steps := make([]rolloutStep, 0, len(d.nodes)+len(d.cilium))
+	for _, of := range []map[string]rolloutStep{d.nodes, d.cilium} {
+		for _, step := range of {
+			steps = append(steps, step)
+		}
+	}
+	for _, step := range steps {
 		switch {
+		case step.reason == k4allv1alpha1.NetworkReasonRestartsCilium:
+			next = sooner(next, ciliumAgentPoll)
 		case step.reason == k4allv1alpha1.NetworkReasonMovesVIP:
 			next = sooner(next, vipPoll)
 		case step.reason == k4allv1alpha1.NetworkReasonVIPRefused || step.reason == k4allv1alpha1.NetworkReasonVIPNotMoved:
 			// The node is checked again, or the VIP may follow still.
 			next = sooner(next, nmstatePoll)
-		case step.step == rolloutApplying || step.step == rolloutWaiting:
+		case step.step == rolloutApplying || step.step == rolloutWaiting || step.reason == k4allv1alpha1.NetworkReasonWaitsForCilium:
 			// A node at work, or one nmstate has not reported: their timeouts
-			// are watched by the clock.
+			// are watched by the clock. So is cilium-config, for a bridge that
+			// waits for Cilium.
 			next = sooner(next, networkApplyingPoll)
 		}
 	}
@@ -365,11 +424,21 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 	now := r.now()
 	reverting := revertingInterfaces(w)
 	out := make([]rolloutNode, 0, len(w.nodes))
+	var ready []string
+	for i := range w.nodes {
+		if nodeReady(&w.nodes[i]) {
+			ready = append(ready, w.nodes[i].Name)
+		}
+	}
 	for i := range w.nodes {
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
-			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes}
+			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes,
+			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name)}
+		if rn.cilium.Step == hooks.CiliumToRestart {
+			rn.agentsAway = w.cilium.NotReadyBut(node.Name, ready)
+		}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
@@ -479,16 +548,14 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 			bridges = append(bridges, b)
 		}
 	}
-	// The bridges the admin says a Cilium of his own knows.
-	declared := map[string]bool{}
-	for _, b := range bridges {
-		declared[b.Name] = b.Annotations[k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation] == labelTrue
-	}
 	nodes = make([]planNode, 0, len(w.nodes))
 	for _, n := range w.nodes {
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
+			if nncp.state != nncpParked {
+				pn.written = nncp.written
+			}
 			// Of a change that failed, only what the node has counts.
 			if nncp.state != nncpFailing {
 				pn.mtus, pn.mtusApplied = nncp.mtus, nncp.mtus != nil && nncp.state == nncpAvailable
@@ -499,7 +566,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		}
 		if w.cilium != nil {
 			node := n.Name
-			pn.addressWait = func(bridge string) string { return w.cilium.BridgeWaits(bridge, node, declared[bridge]) }
+			pn.addressWait = func(bridge string) string { return w.ciliumWait(bridge, node).Message }
 		}
 		nodes = append(nodes, pn)
 	}
@@ -630,11 +697,15 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 	if err := r.reader().List(ctx, releases); err != nil {
 		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
 	}
-	namespace := ""
+	namespace, managed := "", false
 	if len(releases.Items) > 0 {
-		namespace = releases.Items[0].Spec.Components["cilium"].Namespace
+		spec, listed := releases.Items[0].Spec.Components[ciliumCNI]
+		status := releases.Items[0].Status.Components[ciliumCNI]
+		namespace = spec.Namespace
+		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
+			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	return hooks.ReadCiliumAgents(ctx, r.reader(), namespace)
+	return hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
@@ -733,7 +804,8 @@ func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) 
 
 // act does what the rollout decided: it removes the NNCPs with nothing
 // left to say, parks those of an old spec on nodes that cannot take the
-// current one, and writes one node's NNCP.
+// current one, and writes one node's NNCP, or restarts one node's Cilium
+// agent.
 func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan networkPlan, d rolloutDecision) error {
 	log := logf.FromContext(ctx)
 	for _, node := range d.remove {
@@ -753,6 +825,12 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		}
 		log.Info("parked the network NNCP of a node that is away: the node gets the current one in its turn", "node", node)
 		nncp.state, nncp.message = nncpParked, ""
+	}
+	if d.restart != "" {
+		if err := w.cilium.RestartAgent(ctx, r.Client, d.restart); err != nil {
+			return err
+		}
+		log.Info("restarted a node's Cilium agent: a bridge takes the node's address next", "node", d.restart)
 	}
 	if d.apply == "" {
 		return nil

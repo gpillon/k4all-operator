@@ -378,6 +378,8 @@ spec:
                       - NoNmstate
                       - NotReady
                       - WaitsForCilium
+                      - RestartsCilium
+                      - CiliumNotReady
                       - WaitsForBridge
                       - WaitsForTurn
                       - NodesBusy

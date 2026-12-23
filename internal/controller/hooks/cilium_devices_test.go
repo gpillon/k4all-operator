@@ -120,10 +120,11 @@ func TestCarryingBridgesChange(t *testing.T) {
 	}
 }
 
-// A bridge takes a node's addresses once cilium-config names it among its
+// Where k4all does not manage Cilium (now, or never did), a bridge takes a
+// node's addresses once cilium-config names it among its
 // devices and the node's agent started after cilium-config last changed;
 // a node without a running agent reads it when its agent starts.
-func TestCiliumAgents_BridgeWaits(t *testing.T) {
+func TestCiliumAgents_BridgeWaitUnmanaged(t *testing.T) {
 	changed := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	config := func(devices string) *corev1.ConfigMap {
 		data := map[string]string{"devices": devices}
@@ -191,25 +192,25 @@ func TestCiliumAgents_BridgeWaits(t *testing.T) {
 			want: "the `devices` of kube-system/cilium-config do not name it"},
 		{name: "declared, and the agent did not restart", objs: []client.Object{written(unmanaged, changed), agent("n1", changed.Add(-time.Minute))},
 			node: "n1", declared: true, want: "the agent on this node started before the last change of kube-system/cilium-config"},
-		{name: "declared where k4all manages Cilium", objs: []client.Object{config("ovs-bridge brlab"), agent("n1", changed.Add(-time.Hour))},
+		{name: "declared where k4all recorded the last change", objs: []client.Object{config("ovs-bridge brlab"), agent("n1", changed.Add(-time.Hour))},
 			node: "n1", declared: true, want: "the agent on this node started before kube-system/cilium-config named the bridge"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(operatorscheme.New()).WithReturnManagedFields().WithObjects(tt.objs...).Build()
-			agents, err := ReadCiliumAgents(context.Background(), c, "")
+			agents, err := ReadCiliumAgents(context.Background(), c, "", false, changed)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := agents.BridgeWaits("brlab", tt.node, tt.declared)
+			got := agents.BridgeWait("brlab", tt.node, tt.declared).Message
 			if (tt.want == "") != (got == "") || !strings.Contains(got, tt.want) {
-				t.Errorf("BridgeWaits = %q, want %q", got, tt.want)
+				t.Errorf("BridgeWait = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-// What PostInstall records is what BridgeWaits reads: between the apply
+// What PostInstall records is what BridgeWait reads: between the apply
 // that names the bridge and the record, the bridge waits; after it, it
 // waits for an agent that started before the change, and not for one that
 // started after.
@@ -222,11 +223,11 @@ func TestCiliumAgents_BridgeWaitsForWhatPostInstallRecords(t *testing.T) {
 	setData(t, c, map[string]string{"devices": "ovs-bridge brlab"})
 	waits := func(node string) string {
 		t.Helper()
-		agents, err := ReadCiliumAgents(ctx, c, "kube-system")
+		agents, err := ReadCiliumAgents(ctx, c, "kube-system", false, configChange)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return agents.BridgeWaits("brlab", node, false)
+		return agents.BridgeWait("brlab", node, false).Message
 	}
 
 	if got := waits("n2"); !strings.Contains(got, "k4all has not recorded the last change") {

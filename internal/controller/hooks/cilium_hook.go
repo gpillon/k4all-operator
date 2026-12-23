@@ -20,12 +20,18 @@ type CiliumHook struct {
 	BaseHook
 	client client.Client
 	log    logr.Logger
+	// reader reads cilium-config past the cache, which may not have an apply's
+	// write yet; client when nil.
+	reader client.Reader
 	// recorder writes the Event of a cilium-config change; none when nil.
 	recorder events.EventRecorder
-	// preApply is the hash of cilium-config's data before the apply under
-	// way (PreInstall), "" when unknown: the first apply of an operator
-	// that never annotated it can still tell a change.
-	preApply string
+	// before is cilium-config before the apply under way (PreInstall), nil
+	// when unknown: what the apply changed, also at the first apply of an
+	// operator that never annotated it.
+	before *ciliumConfigBefore
+	// bridges are the NetworkBridges the apply under way names among the
+	// devices.
+	bridges []string
 	// now is the clock; time.Now when nil (tests set it).
 	now func() time.Time
 }
@@ -69,10 +75,8 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 	for k, v := range extra {
 		values[k] = v
 	}
-	h.preApply = ""
-	if cm, err := h.ciliumConfig(ctx, spec); err == nil && cm != nil {
-		h.preApply = configHash(cm.Data)
-	}
+	h.bridges = bridges
+	h.remember(h.ciliumConfig(ctx, spec))
 	return values, nil
 }
 
@@ -157,7 +161,9 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 	// not roll them (rollOutCiliumPods): a node still registered with a
 	// pod-network InternalIP, or still without the devices above, would
 	// crash-loop. k4all-upgrade restarts the agent of each node once the
-	// node runs the release that pins this operator.
+	// node runs the release that pins this operator, and the network
+	// rollout that of a node whose address a bridge is to take
+	// (cilium_restart.go).
 
 	if cilium.GatewayAPI {
 		values["gatewayAPI"] = map[string]interface{}{"enabled": true}

@@ -3,12 +3,15 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 )
 
 const (
@@ -547,6 +551,191 @@ func TestNetwork_APIVIPFollowsTheAddress(t *testing.T) {
 	}
 	if lab.pod(vipCP2) == nil {
 		t.Error("the next control plane was not started")
+	}
+}
+
+// ciliumAgentsLab is a vipLab whose Cilium k4all manages: cilium-config names
+// labBridge, and every agent started before that.
+func ciliumAgentsLab(t *testing.T, nodes ...*corev1.Node) *vipLab {
+	t.Helper()
+	ctx := context.Background()
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), nodes...)
+	config := &k4allv1alpha1.ClusterConfig{}
+	if err := lab.c.Get(ctx, types.NamespacedName{Name: "a-network-vip"}, config); err != nil {
+		t.Fatal(err)
+	}
+	config.Spec.Networking.CNI.Type = ciliumCNI
+	if err := lab.c.Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	release := &k4allv1alpha1.ReleaseManifest{ObjectMeta: metav1.ObjectMeta{Name: "network-cilium"}}
+	release.Spec.Components = map[string]k4allv1alpha1.ComponentSpec{ciliumCNI: {Type: k4allv1alpha1.ComponentTypeHelm, Namespace: "kube-system"}}
+	lab.create(release)
+	data := map[string]string{"devices": labBridge, "force-device-detection": "true"}
+	raw, _ := json.Marshal(data)
+	sum := sha256.Sum256(raw)
+	at := lab.now.UTC().Format(time.RFC3339)
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system", Annotations: map[string]string{
+		"k4all.magesgate.com/config-hash":         hex.EncodeToString(sum[:]),
+		"k4all.magesgate.com/config-changed-at":   at,
+		"k4all.magesgate.com/config-changed-keys": `{"bridge-devices":"` + at + `"}`,
+		"k4all.magesgate.com/bridge-devices":      labBridge,
+	}}, Data: data}
+	lab.create(cm)
+	t.Cleanup(func() {
+		_ = lab.c.Delete(ctx, release)
+		_ = lab.c.Delete(ctx, cm)
+		_ = lab.c.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace("kube-system"), client.MatchingLabels{"k8s-app": "cilium"}, client.GracePeriodSeconds(0))
+	})
+	for _, n := range nodes {
+		lab.startsAgent(n.Name, "a", lab.now.Add(-time.Hour), true)
+	}
+	return lab
+}
+
+// startsAgent plays the DaemonSet and the kubelet: an agent on a node.
+func (l *vipLab) startsAgent(node, id string, at time.Time, ready bool) {
+	l.t.Helper()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-" + node + "-" + id, Namespace: "kube-system", Labels: map[string]string{"k8s-app": "cilium"}},
+		Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "cilium-agent", Image: "cilium"}}}}
+	l.create(pod)
+	l.agentReady(node, id, at, ready)
+}
+
+func (l *vipLab) agentReady(node, id string, at time.Time, ready bool) {
+	l.t.Helper()
+	pod := &corev1.Pod{}
+	if err := l.c.Get(context.Background(), types.NamespacedName{Namespace: "kube-system", Name: "cilium-" + node + "-" + id}, pod); err != nil {
+		l.t.Fatal(err)
+	}
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "cilium-agent",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
+	if err := l.c.Status().Update(context.Background(), pod); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// restarted are the nodes whose first agent k4all deleted, whose kubelet ends
+// it.
+func (l *vipLab) restarted() []string {
+	l.t.Helper()
+	pods := &corev1.PodList{}
+	if err := l.c.List(context.Background(), pods, client.InNamespace("kube-system"), client.MatchingLabels{"k8s-app": "cilium"}); err != nil {
+		l.t.Fatal(err)
+	}
+	var out []string
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp != nil {
+			out = append(out, pods.Items[i].Spec.NodeName)
+			_ = l.c.Delete(context.Background(), &pods.Items[i], client.GracePeriodSeconds(0))
+		}
+	}
+	return out
+}
+
+func (l *vipLab) expect(step, node, phase, reason string) {
+	l.t.Helper()
+	if s := bridgeNode(l.bridge(labBridge), node); s.Phase != phase || s.Reason != reason || !s.CarriesNodeAddress {
+		l.t.Errorf("%s: node %s: %+v, want %s %s", step, node, s, phase, reason)
+	}
+}
+
+// Where k4all manages Cilium, each node's agent is restarted in the node's
+// turn, once every control plane said that the API VIP can follow; its
+// address moves once the new agent is ready, and only then is the next
+// node's agent restarted.
+func TestNetwork_CiliumAgentsRestartInTheNodesTurn(t *testing.T) {
+	const applying, pending, restarts, turn = k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkPhasePending,
+		k4allv1alpha1.NetworkReasonRestartsCilium, k4allv1alpha1.NetworkReasonWaitsForTurn
+	lab := ciliumAgentsLab(t, labNode(vipWorker, false), labNode(vipCP, true), labNode(vipCP2, true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	if got := lab.restarted(); got != nil || lab.pod(vipCP) == nil || lab.pod(vipCP2) == nil {
+		t.Fatalf("the agents of %v restarted before the control planes were checked", got)
+	}
+	lab.expect("the check", vipWorker, applying, k4allv1alpha1.NetworkReasonMovesVIP)
+	lab.sayOn(vipCP, vipReady, labNIC, labNIC, true, "")
+	lab.sayOn(vipCP2, vipReady, labNIC, labNIC, true, "")
+	lab.reconcile()
+	if got := lab.restarted(); !slices.Equal(got, []string{vipWorker}) {
+		t.Fatalf("the agents of %v restarted, want the worker's", got)
+	}
+	for _, step := range []string{"without a pod", "the new pod starts"} {
+		lab.expect(step, vipWorker, applying, restarts)
+		lab.expect(step, vipCP, pending, turn)
+		if step == "without a pod" {
+			lab.startsAgent(vipWorker, "b", lab.now, false)
+		}
+		// A new operator.
+		lab.r = &NetworkReconciler{Client: lab.c, APIReader: lab.c, Now: lab.r.Now, Runner: lab.r.Runner}
+		lab.reconcile()
+		if got := lab.restarted(); got != nil || lab.nncp(vipWorker) != nil {
+			t.Fatalf("%s: restarted %v, NNCP %v", step, got, lab.nncp(vipWorker))
+		}
+	}
+	lab.agentReady(vipWorker, "b", lab.now, true)
+	lab.reconcile()
+	if got := lab.restarted(); got != nil || lab.nncp(vipWorker) == nil {
+		t.Fatalf("the agent is ready: restarted %v, NNCP %v", got, lab.nncp(vipWorker))
+	}
+	lab.enacts(vipWorker, "Progressing", "")
+	lab.reconcile()
+	if got := lab.restarted(); got != nil {
+		t.Fatalf("the agents of %v restarted while nmstate is at the worker", got)
+	}
+	lab.enacts(vipWorker, "Available", "")
+	lab.reports(vipWorker, carryingNode())
+	lab.reconcile()
+	if got := lab.restarted(); !slices.Equal(got, []string{vipCP}) {
+		t.Fatalf("the agents of %v restarted, want the first control plane's", got)
+	}
+	lab.expect("the worker is done", vipWorker, k4allv1alpha1.NetworkPhaseReady, "")
+
+	// It does not come back.
+	lab.now = lab.now.Add(hooks.CiliumAgentTimeout + time.Second)
+	lab.reconcile()
+	lab.expect("the agent is late", vipCP, k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonCiliumNotReady)
+	lab.expect("the agent is late", vipCP2, pending, k4allv1alpha1.NetworkReasonStoppedByFailure)
+	if got := lab.restarted(); got != nil || lab.nncp(vipCP) != nil || lab.nncp(vipCP2) != nil {
+		t.Fatalf("after the failure: restarted %v, or an address moved", got)
+	}
+	// It does after all.
+	lab.startsAgent(vipCP, "b", lab.now, true)
+	// The pods of the check are too old meanwhile, and are made again.
+	for range 3 {
+		lab.reconcile()
+		lab.gone()
+		lab.sayOn(vipCP, vipReady, labNIC, labNIC, true, "")
+		lab.sayOn(vipCP2, vipReady, labNIC, labNIC, true, "")
+	}
+	if lab.nncp(vipCP) == nil || lab.nncp(vipCP2) != nil {
+		t.Error("the rollout did not go on with the first control plane alone")
+	}
+}
+
+// A control plane whose VIP cannot follow keeps every agent as it is.
+func TestNetwork_NoCiliumAgentRestartsWhenAVIPCannotFollow(t *testing.T) {
+	lab := ciliumAgentsLab(t, labNode(vipCP, true), labNode(vipCP2, true))
+	b := mainBridge()
+	lab.create(&b)
+	lab.reconcile()
+	lab.sayOn(vipCP, vipReady, labNIC, labNIC, true, "")
+	lab.sayOn(vipCP2, vipRefused, labNIC, labNIC, false, "no unshare")
+	for range 2 {
+		lab.reconcile()
+		if got := lab.restarted(); got != nil {
+			t.Fatalf("the agents of %v restarted", got)
+		}
+	}
+	if s := bridgeNode(lab.bridge(labBridge), vipCP); s.Phase != k4allv1alpha1.NetworkPhasePending ||
+		s.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure || !strings.Contains(s.Message, "of node vip-cp2: no unshare") {
+		t.Errorf("the first control plane: %+v", s)
 	}
 }
 

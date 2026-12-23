@@ -64,7 +64,7 @@ func ciliumDevices(config k4allv1alpha1.ClusterConfigSpec, bridges []string) (de
 // carryingBridges are the NetworkBridges whose status says they carry the
 // node's address on some node. The network reconciler says so as soon as
 // it plans the move, and moves the addresses (writes the node's NNCP) only
-// once Cilium on the node knows the bridge (CiliumAgents.BridgeWaits).
+// once Cilium on the node knows the bridge (CiliumAgents.BridgeWait).
 func carryingBridges(bridges []k4allv1alpha1.NetworkBridge) []string {
 	var out []string
 	for _, b := range bridges {
@@ -146,38 +146,55 @@ var CarryingBridgesChange = predicate.Funcs{
 // the chart renders `devices` (joined by spaces).
 const ciliumDevicesKey = "devices"
 
+// ciliumForceDetectionKey is the key of cilium-config of
+// forceDeviceDetection.
+const ciliumForceDetectionKey = "force-device-detection"
+
 // CiliumAgents is what the Cilium agents run with, as far as a bridge that
 // takes a node's addresses needs it: the devices cilium-config names, when
-// it last changed, and when the agent of each node started. An agent reads
-// cilium-config at its start only, and k4all does not restart the agents:
-// a bridge that takes the node's addresses before its node's agent knows
-// it as a device leaves the agent with no device at its next restart.
+// it last changed, and the agent of each node. An agent reads cilium-config
+// at its start only: a bridge that takes the node's addresses before its
+// node's agent knows it as a device leaves the agent with no device at its
+// next restart.
 type CiliumAgents struct {
 	namespace string
-	// found: cilium-config is there.
-	found   bool
+	// managed: k4all manages Cilium here, and restarts the agents when their
+	// node's turn comes (cilium_restart.go).
+	managed bool
+	now     time.Time
+	// config is cilium-config; nil when it is not there.
+	config  *corev1.ConfigMap
 	devices []string
 	// recorded: the hash k4all recorded of cilium-config after its last
 	// apply ("" when k4all never did: it does not manage Cilium here);
-	// current: it is the hash of the data cilium-config has, so changedAt
-	// is when that data came.
-	recorded  string
-	current   bool
-	changedAt time.Time
+	// current: it is the hash of the data cilium-config has, so changes says
+	// when that data came.
+	recorded string
+	current  bool
+	changes  ciliumChanges
 	// writtenAt is when anybody last wrote the data of cilium-config, as the
 	// API server says; zero when it does not.
 	writtenAt time.Time
-	// started is when the agent of each node started; a node without a
-	// running agent is not in it.
+	// started is when the running agent of each node read cilium-config; a
+	// node without one is not in it.
 	started map[string]time.Time
+	// pods are the agents' pods by node, one that is being deleted only when
+	// the node has no other.
+	pods map[string]*corev1.Pod
+	// rolling says that the agents' DaemonSet is being rolled out.
+	rolling string
+	// restarts are the agents k4all restarted, by node.
+	restarts map[string]agentRestart
 }
 
-// ReadCiliumAgents reads <namespace>/cilium-config and the agents.
-func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*CiliumAgents, error) {
+// ReadCiliumAgents reads <namespace>/cilium-config and the agents. managed:
+// k4all manages Cilium on this cluster.
+func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string, managed bool, now time.Time) (*CiliumAgents, error) {
 	if namespace == "" {
 		namespace = ciliumNamespace
 	}
-	a := &CiliumAgents{namespace: namespace, started: map[string]time.Time{}}
+	a := &CiliumAgents{namespace: namespace, managed: managed, now: now, started: map[string]time.Time{}, pods: map[string]*corev1.Pod{},
+		restarts: map[string]agentRestart{}}
 	cm := &corev1.ConfigMap{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ciliumConfigName}, cm)
 	switch {
@@ -185,14 +202,13 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*
 	case err != nil:
 		return nil, fmt.Errorf("read %s/%s: %w", namespace, ciliumConfigName, err)
 	default:
-		a.found = true
-		a.devices = strings.FieldsFunc(cm.Data[ciliumDevicesKey], func(r rune) bool { return r == ' ' || r == ',' })
+		a.config = cm
+		a.devices = deviceNames(cm.Data)
 		a.recorded = cm.Annotations[ciliumConfigHashAnnotation]
 		a.current = a.recorded == configHash(cm.Data)
-		if at, err := time.Parse(time.RFC3339, cm.Annotations[ciliumConfigChangedAtAnnotation]); err == nil {
-			a.changedAt = at
-		}
+		a.changes = changesOf(cm)
 		a.writtenAt = dataWrittenAt(cm)
+		a.restarts = restartsOf(cm)
 	}
 	pods := &corev1.PodList{}
 	if err := c.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{ciliumAgentLabel: "cilium"}); err != nil {
@@ -200,11 +216,22 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if started := agentStarted(pod); pod.DeletionTimestamp == nil && !started.IsZero() && pod.Spec.NodeName != "" {
-			a.started[pod.Spec.NodeName] = started
+		node := pod.Spec.NodeName
+		if node == "" {
+			continue
+		}
+		if old := a.pods[node]; old == nil || old.DeletionTimestamp != nil {
+			a.pods[node] = pod
+		}
+		if read := configRead(pod); pod.DeletionTimestamp == nil && !read.IsZero() {
+			a.started[node] = read
 		}
 	}
-	return a, nil
+	if !managed {
+		return a, nil
+	}
+	a.rolling, err = agentsRolling(ctx, c, namespace)
+	return a, err
 }
 
 // What the admin of a Cilium that k4all does not manage does before a bridge
@@ -217,24 +244,32 @@ const (
 		"in cilium-config `force-device-detection: \"true\"`)"
 )
 
-// BridgeWaits says why bridge cannot take the node's addresses on node yet;
-// "" when it can: cilium-config names it among its devices, k4all recorded
-// when its data last changed, and the node's agent started after that (or
-// runs no more: it reads the configuration with the bridge when it starts).
-// Without k4all's record (it does not manage Cilium here) nothing tells
-// what the agents run: the bridge waits, until the admin says that they
-// know it (declared, NetworkCiliumDeviceAddedAnnotation).
-func (a *CiliumAgents) BridgeWaits(bridge, node string, declared bool) string {
-	if declared && (a.recorded == "" || !a.current) {
-		return a.declaredBridgeWaits(bridge, node)
+// BridgeWait says whether bridge can take the node's addresses on node, and
+// what it waits for. Where k4all manages Cilium, managedWait. Elsewhere it
+// can once cilium-config names it among its devices, k4all recorded (while it
+// managed Cilium) when its data last changed, and the node's agent started
+// after that (or runs no more: it reads the configuration with the bridge
+// when it starts). Without k4all's record nothing tells what the agents run:
+// the bridge waits, until the admin says that they know it (declared,
+// NetworkCiliumDeviceAddedAnnotation).
+func (a *CiliumAgents) BridgeWait(bridge, node string, declared bool) CiliumWait {
+	switch {
+	case a.managed:
+		return a.managedWait(bridge, node)
+	case declared && (a.recorded == "" || !a.current):
+		return waitsForCilium(a.declaredBridgeWaits(bridge, node))
 	}
-	unmanaged := fmt.Sprintf("if k4all does not manage Cilium here, %s, %s, restart cilium-operator, then the agents (`%s`), "+
+	return waitsForCilium(a.unmanagedBridgeWaits(bridge, node))
+}
+
+func (a *CiliumAgents) unmanagedBridgeWaits(bridge, node string) string {
+	unmanaged := fmt.Sprintf("k4all does not manage Cilium here: %s, %s, restart cilium-operator, then the agents (`%s`), "+
 		"then set the annotation %s=true on the NetworkBridge", ciliumAddDevice, ciliumKeepDetection, CiliumRestartCommand(a.namespace),
 		k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation)
 	switch {
-	case !a.found || !slices.Contains(a.devices, bridge):
+	case a.config == nil || !slices.Contains(a.devices, bridge):
 		return fmt.Sprintf("waits for Cilium: %s/%s does not name the bridge among its devices yet, which it must "+
-			"before the bridge takes the node's addresses (k4all adds it when it manages Cilium); %s", a.namespace, ciliumConfigName, unmanaged)
+			"before the bridge takes the node's addresses; %s", a.namespace, ciliumConfigName, unmanaged)
 	case a.recorded == "":
 		return fmt.Sprintf("waits for Cilium: %s/%s has no %s, so k4all cannot tell whether the agents run a "+
 			"configuration that names the bridge (k4all does not manage Cilium here): the bridge does not take the "+
@@ -244,7 +279,7 @@ func (a *CiliumAgents) BridgeWaits(bridge, node string, declared bool) string {
 	case !a.current:
 		return fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s/%s yet; %s", a.namespace, ciliumConfigName, unmanaged)
 	}
-	if started, runs := a.started[node]; runs && started.Before(a.changedAt) {
+	if started, runs := a.started[node]; runs && started.Before(a.changes.last()) {
 		return fmt.Sprintf("waits for Cilium: the agent on this node started before %s/%s named the bridge among its "+
 			"devices, and must restart before the bridge takes the node's addresses: `%s`",
 			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
@@ -258,7 +293,7 @@ func (a *CiliumAgents) BridgeWaits(bridge, node string, declared bool) string {
 // at the agent's next start.
 func (a *CiliumAgents) declaredBridgeWaits(bridge, node string) string {
 	switch {
-	case !a.found:
+	case a.config == nil:
 		// Cilium keeps its configuration elsewhere: the admin's word stands.
 		return ""
 	case !namesDevice(a.devices, bridge):

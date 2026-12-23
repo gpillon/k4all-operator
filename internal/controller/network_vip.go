@@ -19,6 +19,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 )
 
 // The API VIP, when a bridge takes a control plane's main address or gives
@@ -56,8 +57,8 @@ import (
 // of its own, where that file has the ClusterConfig's settings: nothing is
 // written on the host but kube-vip's manifest, by the tool itself.
 //
-// Before the first node's address moves, a worker's too, every ready control
-// plane whose address is to move is checked in the same way (checkAllVIPs),
+// Before a node's address moves, a worker's too, and before its Cilium agent
+// is restarted for that, every ready control plane whose address is to move is checked in the same way (checkAllVIPs),
 // also one whose bridge still waits for Cilium: a node that cannot do it
 // keeps the addresses of all nodes where they are, and the cluster is not
 // left with half of its nodes moved. A control plane that is not ready
@@ -102,6 +103,10 @@ const (
 	// while the control planes after it are checked.
 	vipPreparesAllMessage = "checks that the API VIP can follow the address of every control plane that is still to move, " +
 		"before this node's address does"
+	// vipPreparesRestartMessage is the same, when the node's Cilium agent is
+	// to be restarted first.
+	vipPreparesRestartMessage = "checks that the API VIP can follow the address of every control plane that is still to move, " +
+		"before this node's Cilium agent restarts and its address moves"
 	vipFollowsMessage  = "the node's address moved; the API VIP follows it"
 	vipRefusedPrefix   = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
 	vipNotMovedMessage = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
@@ -600,17 +605,22 @@ func (p *nodePlan) nextMove(nncp *nodeNNCP) (move *vipMove, later bool) {
 }
 
 // addressesToTake tells whether a node that is ready waits for its turn to
-// give its addresses to a bridge.
+// give its addresses to a bridge, or to have its Cilium agent restarted by
+// k4all for that.
 func addressesToTake(w *networkWorld, plan networkPlan) bool {
 	return slices.ContainsFunc(w.nodes, func(n corev1.Node) bool {
 		p, nncp := plan.nodes[n.Name], w.nncps[n.Name]
-		return p != nil && p.takes && nodeReady(&n) && (nncp == nil || nncp.hash != p.hash)
+		if p == nil || !nodeReady(&n) {
+			return false
+		}
+		step := w.ciliumWaitOf(p, n.Name).Step
+		return step == hooks.CiliumToRestart || step == hooks.CiliumRestarting || (p.takes && (nncp == nil || nncp.hash != p.hash))
 	})
 }
 
 // checkAllVIPs asks every ready control plane whose address a bridge is to
-// take, but the one whose turn it is, whether the VIP can follow it. ready:
-// all of them can. One that cannot is in followVIP's answer.
+// take, but the one whose turn it is ("" for none), whether the VIP can
+// follow it. ready: all of them can. One that cannot is in followVIP's answer.
 func (r *NetworkReconciler) checkAllVIPs(ctx context.Context, w *networkWorld, plan networkPlan, turn string) (ready bool, err error) {
 	ready = true
 	for i := range w.nodes {

@@ -101,8 +101,16 @@ const (
 	// The node is not ready (Pending): the rollout goes on without it, and
 	// it gets its configuration in its turn once it is back.
 	NetworkReasonNotReady = "NotReady"
-	// The bridge takes the node's addresses once the CNI knows it (Pending).
+	// The bridge takes the node's addresses once the CNI knows it, and k4all
+	// cannot see to that yet, or at all: the message says what is missing
+	// (Pending). The nodes after it wait too.
 	NetworkReasonWaitsForCilium = "WaitsForCilium"
+	// k4all restarts the Cilium agent of the node, which then knows the
+	// bridge: the node's address has not moved yet (Applying).
+	NetworkReasonRestartsCilium = "RestartsCilium"
+	// The Cilium agent k4all restarted was not ready in time: the rollout
+	// stopped, and the node's address has not moved (Failed).
+	NetworkReasonCiliumNotReady = "CiliumNotReady"
 	// The network waits for its bridge on the node (Pending).
 	NetworkReasonWaitsForBridge = "WaitsForBridge"
 	// Another node goes first: one node at a time (Pending).
@@ -147,6 +155,7 @@ const (
 var NetworkNodeReasons = []string{
 	NetworkReasonOutsideSelector, NetworkReasonNoAddress, NetworkReasonRemoving, NetworkReasonAdopted,
 	NetworkReasonUnreported, NetworkReasonNoNmstate, NetworkReasonNotReady, NetworkReasonWaitsForCilium,
+	NetworkReasonRestartsCilium, NetworkReasonCiliumNotReady,
 	NetworkReasonWaitsForBridge, NetworkReasonWaitsForTurn, NetworkReasonNodesBusy, NetworkReasonStoppedByFailure,
 	NetworkReasonApplying, NetworkReasonApplyFailed, NetworkReasonLost, NetworkReasonTimeout,
 	NetworkReasonUnplannable, NetworkReasonKeepsCurrent, NetworkReasonNameTaken, NetworkReasonStuck,
@@ -290,7 +299,7 @@ type BridgeNodeStatus struct {
 	// Why the node is in its phase (NetworkNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
@@ -481,7 +490,7 @@ type NetworkNodeStatus struct {
 	// Why the node is in its phase (NetworkNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`

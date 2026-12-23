@@ -220,7 +220,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if r.hookReg == nil {
 		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
-			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage))
+			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage), hooks.WithAPIReader(r.APIReader))
 	}
 
 	// The release may need the ClusterConfig in a new shape before its

@@ -45,6 +45,9 @@ type planNode struct {
 	// asked is what nmstate applies on the node now, or applied a moment ago:
 	// the state may be from the middle of it. nil at any other time.
 	asked *nodeIntent
+	// written is what the node's NNCP says, applied or failed: a bridge that
+	// takes the addresses in it has waited for them already (addressWait).
+	written *nodeIntent
 	// mtus are the MTUs the node's NICs had, as the node's NNCP remembers
 	// them; mtusApplied: nmstate applied that NNCP, so the markers on the
 	// node have nothing to add.
@@ -268,6 +271,9 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
+	if node.written != nil {
+		r.written = *node.written
+	}
 	for _, key := range node.made {
 		r.made[key] = true
 	}
@@ -374,9 +380,10 @@ type nodeRender struct {
 	// given: for each bridge that goes and carries the node's addresses, the
 	// uplink that gets them back.
 	given map[string]string
-	// applied, asked, addressWait and vip are the node's (planNode).
+	// applied, asked, written, addressWait and vip are the node's (planNode).
 	applied     nodeIntent
 	asked       nodeIntent
+	written     nodeIntent
 	addressWait func(bridge string) string
 	vip         *apiVIP
 	// ownMTUs are the MTUs the NICs had before k4all changed them.
@@ -479,7 +486,8 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 		on.reason = k4allv1alpha1.NetworkReasonVIPRefused
 		return on, nil
 	}
-	if source != "" && source != b.Name && r.addressWait != nil {
+	written := r.written.bridge(b.Name)
+	if source != "" && source != b.Name && r.addressWait != nil && (written == nil || !slices.Contains(written.nics(), source)) {
 		if why := r.addressWait(b.Name); why != "" {
 			r.vipLater = r.vipMoveLater(source, b.Name)
 			return r.waitForAddresses(b.Name, intent.nics(), why)
@@ -762,6 +770,10 @@ func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1
 	return bridgeOnNode{}, true
 }
 
+func waitsForBridgeMessage(bridge, why string) string {
+	return fmt.Sprintf("waits for the bridge %s on this node: %s", bridge, why)
+}
+
 // network plans a ClusterNetwork on the node.
 func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck, bridges map[string]bridgeOnNode,
 	node string) (networkOnNode, *portIntent) {
@@ -775,7 +787,7 @@ func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck
 			message: fmt.Sprintf("the bridge %s is not on this node", n.Spec.Bridge)}, nil
 	case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhasePending:
 		return networkOnNode{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForBridge,
-			message: fmt.Sprintf("waits for the bridge %s on this node: %s", n.Spec.Bridge, bridge.message)}, nil
+			message: waitsForBridgeMessage(n.Spec.Bridge, bridge.message)}, nil
 	}
 	access := n.Spec.NodeAccess
 	if access == nil {

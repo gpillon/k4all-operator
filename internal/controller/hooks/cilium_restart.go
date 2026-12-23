@@ -1,0 +1,276 @@
+package hooks
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// The restart of a node's Cilium agent, before a bridge takes the node's
+// address there.
+//
+// Where k4all manages Cilium it adds the bridge to cilium-config's devices,
+// and an agent reads them at its start only. The network rollout restarts the
+// agent of a node at the node's own turn, one at a time, and moves the
+// address once the new agent is ready. An agent that starts takes all of
+// cilium-config, so k4all restarts one only when all it has not read is the
+// bridges k4all itself put there (ciliumBridgeKey): any other change is
+// activated by who made it, and the bridge waits meanwhile. Nor does it
+// restart an agent that is not ready, that is of a DaemonSet being rolled
+// out, or of a node that is registered with a pod address: one that could
+// not come back.
+//
+// cilium-operator is not restarted: it registers the CRDs that settings need
+// (k4all-operator#97), and the devices need none. The agent restarted has
+// run with every other setting already, so their CRDs are there.
+//
+// Nothing is restarted when a bridge goes: the address goes back to a NIC,
+// which the running agents find by themselves (force-device-detection), and
+// a name of a bridge that is gone does nothing.
+//
+// What k4all restarted is recorded on cilium-config before the pod is
+// deleted, so an operator that starts goes on with it.
+
+const (
+	// ciliumAgentRestartsAnnotation on cilium-config is the last restart of
+	// each node's agent by k4all (agentRestart by node, JSON).
+	ciliumAgentRestartsAnnotation = "k4all.magesgate.com/agent-restarts"
+	ciliumDaemonSet               = "cilium"
+	// ciliumPoolKey is the key of cilium-config of the pod network.
+	ciliumPoolKey = "cluster-pool-ipv4-cidr"
+
+	// CiliumAgentTimeout is how long an agent k4all restarted may take to be
+	// ready.
+	CiliumAgentTimeout = 5 * time.Minute
+)
+
+// agentRestart is the restart of an agent by k4all.
+type agentRestart struct {
+	// UID is of the pod that was deleted.
+	UID types.UID `json:"uid"`
+	At  time.Time `json:"at"`
+	// Hash is of the cilium-config the agent was restarted for, ChangedAt
+	// when that came: the same data may come, go and come back.
+	Hash      string `json:"hash"`
+	ChangedAt string `json:"changedAt"`
+}
+
+// forThis tells whether an agent was restarted for cilium-config as it is.
+func (a *CiliumAgents) forThis(r agentRestart) bool {
+	return a.config != nil && r.Hash == a.recorded && r.ChangedAt == a.config.Annotations[ciliumConfigChangedAtAnnotation]
+}
+
+func restartsOf(cm *corev1.ConfigMap) map[string]agentRestart {
+	out := map[string]agentRestart{}
+	if json.Unmarshal([]byte(cm.Annotations[ciliumAgentRestartsAnnotation]), &out) != nil || out == nil {
+		return map[string]agentRestart{}
+	}
+	return out
+}
+
+// CiliumStep is where a bridge that is to take a node's addresses is with the
+// node's Cilium agent.
+type CiliumStep string
+
+const (
+	// CiliumKnows: the agent knows the bridge.
+	CiliumKnows CiliumStep = ""
+	// CiliumToRestart: k4all restarts the agent when the node's turn comes.
+	CiliumToRestart CiliumStep = "ToRestart"
+	// CiliumWaits: something else must happen first.
+	CiliumWaits CiliumStep = "Waits"
+	// CiliumRestarting: k4all restarted the agent, which is not ready yet.
+	CiliumRestarting CiliumStep = "Restarting"
+	// CiliumFailed: the agent k4all restarted was not ready in time.
+	CiliumFailed CiliumStep = "Failed"
+)
+
+// CiliumWait is what a bridge waits for before it takes a node's addresses.
+type CiliumWait struct {
+	Step    CiliumStep
+	Message string
+}
+
+func waitsForCilium(why string) CiliumWait {
+	if why == "" {
+		return CiliumWait{}
+	}
+	return CiliumWait{Step: CiliumWaits, Message: why}
+}
+
+// CiliumRestartingMessage is said of a node whose agent k4all restarts.
+const CiliumRestartingMessage = "k4all restarts the Cilium agent of this node, which then knows the bridge; " +
+	"the node's address has not moved, and does once the agent is ready"
+
+// managedWait is BridgeWait where k4all manages Cilium.
+func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
+	pod := a.pods[node]
+	if a.RestartGoesOn(node) {
+		return CiliumWait{Step: CiliumRestarting, Message: CiliumRestartingMessage}
+	}
+	name := a.namespace + "/" + ciliumConfigName
+	switch {
+	case a.config == nil || !slices.Contains(a.devices, bridge):
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: k4all adds the bridge to the devices of %s first (`devices` in "+
+			"componentOverrides.cilium of the ClusterConfig replaces k4all's list: then name the bridge there)", name))
+	case !a.current:
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s yet, and restarts no agent "+
+			"on a change that is not its own: undo one made by hand", name))
+	}
+	replaced := a.replaced(node) && a.forThis(a.restarts[node])
+	switch {
+	case replaced && agentReady(pod):
+		// The clock of the node does not matter: this agent came after.
+		return CiliumWait{}
+	case replaced:
+		return CiliumWait{Step: CiliumFailed, Message: fmt.Sprintf("the Cilium agent of this node, which k4all restarted at %s, is not ready "+
+			"after %s: the rollout stopped here, and goes on once it is ready. The node's address has not moved; new pods may get no "+
+			"network there. See why with `kubectl -n %s logs %s -c %s`", a.restarts[node].At.UTC().Format(time.RFC3339), CiliumAgentTimeout,
+			a.namespace, podName(pod), ciliumAgentContainer)}
+	case pod == nil:
+		return waitsForCilium("waits for Cilium: no Cilium agent runs on this node")
+	case !agentReady(pod):
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node (pod %s/%s) is not ready; k4all does not restart it, "+
+			"and goes on once it is ready", a.namespace, pod.Name))
+	}
+	bridges, others := a.changes.notReadBy(a.started[node])
+	switch {
+	case len(others) > 0:
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
+			"restart would activate: k4all does not do that by itself. Restart Cilium when these changes may take effect: `%s`",
+			name, keysText(others), CiliumRestartCommand(a.namespace)))
+	case !bridges:
+		return CiliumWait{}
+	case a.podAddress(pod) != "":
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the node is registered with the address %s of the pod network, and its agent would "+
+			"not start again: give the kubelet the node's own address (--node-ip) first", a.podAddress(pod)))
+	case a.rolling != "":
+		return waitsForCilium("waits for Cilium: " + a.rolling)
+	}
+	return CiliumWait{Step: CiliumToRestart, Message: "k4all restarts the Cilium agent of this node when the node's turn comes, then moves the address"}
+}
+
+// podName is the name of a pod for a command, the agents' label without one.
+func podName(pod *corev1.Pod) string {
+	if pod == nil {
+		return "ds/" + ciliumDaemonSet
+	}
+	return pod.Name
+}
+
+// maxKeysInMessage is how many keys of cilium-config a message names.
+const maxKeysInMessage = 6
+
+// keysText names the keys an agent has not read.
+func keysText(keys []string) string {
+	named := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key == ciliumUnknownKey {
+			key = "some that k4all has no record of"
+		}
+		named = append(named, key)
+	}
+	if more := len(named) - maxKeysInMessage; more > 0 {
+		named = append(named[:maxKeysInMessage], fmt.Sprintf("%d more", more))
+	}
+	return strings.Join(named, ", ")
+}
+
+func agentReady(pod *corev1.Pod) bool {
+	return pod != nil && pod.DeletionTimestamp == nil && podReady(pod) && !configRead(pod).IsZero()
+}
+
+// replaced tells whether the pod k4all deleted on a node is gone, or going.
+func (a *CiliumAgents) replaced(node string) bool {
+	r, ok := a.restarts[node]
+	pod := a.pods[node]
+	return ok && (pod == nil || pod.UID != r.UID || pod.DeletionTimestamp != nil)
+}
+
+// RestartGoesOn tells whether k4all restarted the agent of a node, and it is
+// neither ready nor late.
+func (a *CiliumAgents) RestartGoesOn(node string) bool {
+	return a != nil && a.managed && a.replaced(node) && !agentReady(a.pods[node]) && a.now.Sub(a.restarts[node].At) < CiliumAgentTimeout
+}
+
+// NotReadyBut names a node, of those given and other than node, whose agent
+// is not ready; "" when all are.
+func (a *CiliumAgents) NotReadyBut(node string, nodes []string) string {
+	for _, other := range nodes {
+		if other != node && !agentReady(a.pods[other]) {
+			return other
+		}
+	}
+	return ""
+}
+
+// podAddress is the address of the pod network a node is registered with; ""
+// for a node with one of its own.
+func (a *CiliumAgents) podAddress(pod *corev1.Pod) string {
+	addr, err := netip.ParseAddr(pod.Status.HostIP)
+	if err != nil || a.config == nil {
+		return ""
+	}
+	for _, text := range strings.FieldsFunc(a.config.Data[ciliumPoolKey], func(r rune) bool { return r == ' ' || r == ',' }) {
+		if pool, err := netip.ParsePrefix(text); err == nil && pool.Contains(addr) {
+			return addr.String()
+		}
+	}
+	return ""
+}
+
+// agentsRolling says that the DaemonSet of the agents is being rolled out: its
+// own controller restarts agents then, and a new agent has more that is new
+// than its configuration. "" when it is not.
+func agentsRolling(ctx context.Context, c client.Reader, namespace string) (string, error) {
+	ds := &appsv1.DaemonSet{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ciliumDaemonSet}, ds); apierrors.IsNotFound(err) {
+		return "", nil
+	} else if err != nil {
+		return "", fmt.Errorf("read the DaemonSet %s/%s: %w", namespace, ciliumDaemonSet, err)
+	}
+	if ds.Status.ObservedGeneration == ds.Generation && ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled {
+		return "", nil
+	}
+	return fmt.Sprintf("the DaemonSet %s/%s is being rolled out (%d of %d agents are up to date)", namespace, ciliumDaemonSet,
+		ds.Status.UpdatedNumberScheduled, ds.Status.DesiredNumberScheduled), nil
+}
+
+// RestartAgent restarts the agent of a node: it records it on cilium-config,
+// provided that is still as it was read, then deletes the very pod that was
+// read. The DaemonSet makes the new one.
+func (a *CiliumAgents) RestartAgent(ctx context.Context, c client.Client, node string) error {
+	pod := a.pods[node]
+	if pod == nil || a.config == nil {
+		return fmt.Errorf("restart the Cilium agent of node %s: there is none", node)
+	}
+	restarts := map[string]agentRestart{node: {UID: pod.UID, At: a.now.UTC().Truncate(time.Second), Hash: a.recorded,
+		ChangedAt: a.config.Annotations[ciliumConfigChangedAtAnnotation]}}
+	for other, r := range a.restarts {
+		if other != node && a.forThis(r) && a.pods[other] != nil {
+			restarts[other] = r
+		}
+	}
+	raw, _ := json.Marshal(restarts)
+	patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
+		"resourceVersion": a.config.ResourceVersion,
+		"annotations":     map[string]interface{}{ciliumAgentRestartsAnnotation: string(raw)}}})
+	if err := c.Patch(ctx, a.config, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return fmt.Errorf("record the restart of the Cilium agent of node %s: %w", node, err)
+	}
+	a.restarts = restarts
+	if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("restart the Cilium agent %s/%s of node %s: %w", pod.Namespace, pod.Name, node, err)
+	}
+	return nil
+}
