@@ -764,6 +764,7 @@ func TestNetwork_NoAddressMovesWhileACiliumAgentIsAway(t *testing.T) {
 	}
 	rolledOut(1)
 	b := mainBridge()
+	b.Annotations = confirmTimeout("2m")
 	lab.create(&b)
 	waits("an agent is away", "the agent of node vip-cp1 is not ready", "is being rolled out (1 of 2 agents are up to date)")
 	lab.agentReady(vipCP, "a", read, true)
@@ -779,6 +780,9 @@ func TestNetwork_NoAddressMovesWhileACiliumAgentIsAway(t *testing.T) {
 	lab.reports(vipWorker, carryingNode())
 	steps()
 	lab.expect("the next node", vipCP, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForCilium)
+	if c := lab.bridge(labBridge).Status.Confirmation; c == nil || c.StoppedAt == nil || c.Deadline == nil || c.Deadline.Sub(c.StoppedAt.Time) != networkRepairTimeout {
+		t.Errorf("half of the nodes moved, and nothing ends the wait: %+v", c)
+	}
 	if err := lab.c.Delete(ctx, lab.bridge(labBridge)); err != nil {
 		t.Fatal(err)
 	}

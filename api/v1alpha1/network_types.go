@@ -41,10 +41,12 @@ import (
 // Annotations of a NetworkBridge or a ClusterNetwork.
 const (
 	// NetworkConfirmTimeoutAnnotation, set together with a create or a spec
-	// change: once the change is on the nodes, it must be confirmed within
+	// change: once the change is on every node, it must be confirmed within
 	// this duration (a Go duration, 30s to 30m), or the operator puts the
 	// spec back as it was at the last confirmed change (and deletes an
-	// object that was never confirmed).
+	// object that was never confirmed). It does the same when the rollout
+	// stops before that and stands still for 15 minutes, or for this duration
+	// when it is longer.
 	NetworkConfirmTimeoutAnnotation = "network.k4all.magesgate.com/confirm-timeout"
 	// NetworkConfirmedGenerationAnnotation confirms a change: the
 	// metadata.generation that is kept.
@@ -315,10 +317,19 @@ type NetworkConfirmation struct {
 	// the last confirmed configuration again).
 	// +kubebuilder:validation:Enum=Waiting;Confirmed;Reverting;Reverted
 	State string `json:"state"`
-	// When the operator undoes the change, unless it is confirmed. Set
-	// once the change is on the nodes, or failed on one.
+	// When the operator undoes the change, unless it is confirmed. Set once
+	// every node has the change (but those that are away), a confirm timeout
+	// ahead; or, with stoppedAt, while its rollout stands still: then it is
+	// also undone only if the rollout does not go on. Not set while the
+	// change goes to the nodes.
 	// +optional
 	Deadline *metav1.Time `json:"deadline,omitempty"`
+	// When the rollout of the change stopped before every node had it: a node
+	// failed, or some have it and another waits for Cilium. It stays while the
+	// rollout goes on, until one more node has the change: if it stops again
+	// before, the time until the deadline counts from here.
+	// +optional
+	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

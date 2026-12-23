@@ -537,3 +537,98 @@ func TestDecideConfirmation_SaysWhereTheChangeIs(t *testing.T) {
 		}
 	}
 }
+
+// A rollout that stops with the change on some nodes, by the clock: the
+// confirm timeout counts from when every node has it, and nothing stays half
+// done for ever.
+func TestDecideConfirmation_AStoppedRollout(t *testing.T) {
+	start := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	const one = "1 of 3"
+	travels := changeReach{has: 1, of: 3}
+	stopped := changeReach{has: 1, of: 3, stopped: "is on 1 of 3 nodes, and the rollout stopped at node b"}
+	parked := changeReach{has: 1, of: 3, stopped: stopped.stopped, waits: true}
+	further := changeReach{has: 2, of: 3, stopped: "is on 2 of 3 nodes, and the rollout stopped at node c"}
+	there := changeReach{has: 3, of: 3, there: true}
+	type step struct {
+		at      time.Duration
+		settled bool
+		reach   changeReach
+		// deadline is after start; 0 for none. undone: the change goes back.
+		deadline time.Duration
+		undone   bool
+		reason   string
+		message  string
+	}
+	tests := []struct {
+		name, timeout string
+		steps         []step
+	}{
+		{name: "repaired, and all there", timeout: "2m", steps: []step{
+			{reach: travels, message: "going to the nodes"},
+			{at: time.Minute, settled: true, reach: stopped, deadline: 16 * time.Minute, reason: rolloutStoppedReason, message: "is undone at 2026-12-19T10:16:00Z"},
+			{at: 5 * time.Minute, settled: true, reach: stopped, deadline: 16 * time.Minute},
+			{at: 6 * time.Minute, reach: travels, message: "goes on"},
+			{at: 7 * time.Minute, settled: true, reach: there, deadline: 9 * time.Minute, reason: "WaitingForConfirmation", message: "confirm the change within 2m0s"},
+			{at: 8 * time.Minute, reach: travels, deadline: 9 * time.Minute},
+			{at: 9 * time.Minute, settled: true, reach: there, undone: true, reason: confirmationReverted, message: "was not confirmed within 2m0s"}}},
+		{name: "not repaired", timeout: "2m", steps: []step{
+			{settled: true, reach: stopped, deadline: 15 * time.Minute, reason: rolloutStoppedReason},
+			{at: 15 * time.Minute, settled: true, reach: stopped, undone: true, reason: confirmationReverted, message: "was on " + one + " nodes"}}},
+		{name: "a longer confirm timeout", timeout: "30m", steps: []step{
+			{settled: true, reach: stopped, deadline: 30 * time.Minute, reason: rolloutStoppedReason}}},
+		{name: "tried again and again: a node that refuses is checked every 10 minutes", timeout: "30m", steps: []step{
+			{settled: true, reach: stopped, deadline: 30 * time.Minute, reason: rolloutStoppedReason},
+			{at: 10 * time.Minute, reach: travels},
+			{at: 11 * time.Minute, settled: true, reach: stopped, deadline: 30 * time.Minute},
+			{at: 21 * time.Minute, reach: travels},
+			{at: 22 * time.Minute, settled: true, reach: stopped, deadline: 30 * time.Minute},
+			{at: 30 * time.Minute, settled: true, reach: stopped, undone: true, reason: confirmationReverted}}},
+		{name: "not undone while it goes on, at once when it stops again", timeout: "2m", steps: []step{
+			{settled: true, reach: stopped, deadline: 15 * time.Minute, reason: rolloutStoppedReason},
+			{at: 14 * time.Minute, reach: travels},
+			{at: 16 * time.Minute, reach: travels, message: "at once"},
+			{at: 17 * time.Minute, settled: true, reach: stopped, undone: true, reason: confirmationReverted}}},
+		{name: "one more node, then another failure", timeout: "2m", steps: []step{
+			{settled: true, reach: stopped, deadline: 15 * time.Minute, reason: rolloutStoppedReason},
+			{at: 10 * time.Minute, reach: travels},
+			{at: 12 * time.Minute, settled: true, reach: further, deadline: 27 * time.Minute, reason: rolloutStoppedReason}}},
+		{name: "it waits for Cilium with a node done", timeout: "2m", steps: []step{
+			{reach: parked, deadline: 15 * time.Minute, reason: rolloutWaitsReason, message: "is undone at 2026-12-19T10:15:00Z"},
+			{at: 15 * time.Minute, reach: parked, undone: true, reason: confirmationReverted}}},
+		{name: "it waits for Cilium with no node done", timeout: "2m", steps: []step{
+			{reach: changeReach{of: 3, waits: true}, message: "going to the nodes"},
+			{at: 24 * time.Hour, reach: changeReach{of: 3, waits: true}, message: "going to the nodes"}}},
+	}
+	for _, tt := range tests {
+		var status *k4allv1alpha1.NetworkConfirmation
+		had := 0
+		for i, st := range tt.steps {
+			d := decideConfirmation(confirmInput{generation: 3, annotations: confirmTimeout(tt.timeout), everConfirmed: true, status: status,
+				settled: st.settled, reach: st.reach, further: st.reach.has > had, now: start.Add(st.at)})
+			if d.revert != st.undone || d.reason != st.reason || !strings.Contains(d.status.Message, st.message) {
+				t.Errorf("%s, step %d: revert %t, event %q, message %q", tt.name, i, d.revert, d.reason, d.status.Message)
+			}
+			if want := start.Add(st.deadline); !st.undone && ((st.deadline == 0) != (d.status.Deadline == nil) || (st.deadline != 0 && !d.status.Deadline.Time.Equal(want))) {
+				t.Errorf("%s, step %d: deadline %v, want %s", tt.name, i, d.status.Deadline, want)
+			}
+			if !st.undone && (d.requeue > 0) != (st.deadline != 0) {
+				t.Errorf("%s, step %d: looked at again after %s", tt.name, i, d.requeue)
+			}
+			status, had = d.status, st.reach.has
+		}
+	}
+}
+
+func TestReachOf_WaitsForCilium(t *testing.T) {
+	ready := nodePhase{phase: k4allv1alpha1.NetworkPhaseReady}
+	waits := nodePhase{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForCilium, message: "waits for Cilium: why"}
+	behind := nodePhase{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForTurn, message: "waits for node b, which waits for Cilium"}
+	applying := nodePhase{phase: k4allv1alpha1.NetworkPhaseApplying, reason: k4allv1alpha1.NetworkReasonApplying}
+	r := reachOf(map[string]nodePhase{"a": ready, "aa": behind, "b": waits}, k4allv1alpha1.NetworkPhasePending)
+	if !r.waits || r.there || !strings.Contains(r.stopped, "1 of 3 nodes") || !strings.Contains(r.stopped, "node b: waits for Cilium: why") {
+		t.Errorf("%+v", r)
+	}
+	if r := reachOf(map[string]nodePhase{"a": applying, "b": waits}, k4allv1alpha1.NetworkPhaseApplying); r.waits {
+		t.Errorf("while another node applies: %+v", r)
+	}
+}

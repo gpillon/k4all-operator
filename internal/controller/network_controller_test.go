@@ -995,7 +995,7 @@ func TestNetwork_UnplannableEditIsReverted(t *testing.T) {
 	}
 	lab.untouched("the failed edit", before)
 
-	lab.now = lab.now.Add(2 * time.Minute)
+	lab.now = lab.now.Add(networkRepairTimeout + time.Minute)
 	lab.reconcile()
 	got = lab.bridge("brlab")
 	if got.Spec.Uplink == nil || !slices.Equal(got.Spec.Uplink.Interfaces, []string{"ens19"}) ||
@@ -1150,7 +1150,7 @@ func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
 
 // A node that stops answering while nmstate applies its change stops the
 // rollout, as a failure does: the change may have cut it off. The bridge
-// settles there, the deadline starts, and a change nobody confirms goes.
+// settles there, the time to repair it starts, and then the change goes.
 // An apply nmstate never finishes on a ready node stops it too.
 func TestNetwork_NodeLostDuringItsApplyStopsTheRollout(t *testing.T) {
 	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-cp1", true))
@@ -1176,7 +1176,12 @@ func TestNetwork_NodeLostDuringItsApplyStopsTheRollout(t *testing.T) {
 	if c := got.Status.Confirmation; c == nil || c.Deadline == nil {
 		t.Fatalf("the rollout stopped and the deadline did not start: %+v", c)
 	}
-	lab.now = lab.now.Add(3 * time.Minute)
+	lab.now = lab.now.Add(networkRepairTimeout - time.Minute)
+	lab.reconcile()
+	if got := lab.bridge("brlab"); !got.DeletionTimestamp.IsZero() {
+		t.Fatal("the bridge went before anybody could repair it")
+	}
+	lab.now = lab.now.Add(2 * time.Minute)
 	lab.reconcile()
 	lab.reconcile()
 	gone := &k4allv1alpha1.NetworkBridge{}

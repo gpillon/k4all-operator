@@ -498,8 +498,11 @@ type changeReach struct {
 	there bool
 	away  []string
 	// stopped says where the rollout of a change that is not there stopped,
-	// when it ended.
+	// when it ended or waits for Cilium.
 	stopped string
+	// waits: a node waits for Cilium, and none is at work: that may take an
+	// admin.
+	waits bool
 }
 
 // reachOf is how far a change has come, from what the object's status says of
@@ -512,6 +515,7 @@ func reachOf(nodes map[string]nodePhase, phase string) changeReach {
 		return r
 	}
 	var failed, pending []string
+	cilium, working := "", false
 	for _, name := range sortedKeys(nodes) {
 		n := nodes[name]
 		if n.phase == k4allv1alpha1.NetworkPhaseSkipped {
@@ -528,10 +532,17 @@ func reachOf(nodes map[string]nodePhase, phase string) changeReach {
 			if n.reason == k4allv1alpha1.NetworkReasonNotReady || n.reason == k4allv1alpha1.NetworkReasonUnreported {
 				r.away = append(r.away, name)
 			}
+			if n.reason == k4allv1alpha1.NetworkReasonWaitsForCilium && cilium == "" {
+				cilium = name
+			}
+			working = working || n.phase == k4allv1alpha1.NetworkPhaseApplying
 		}
 	}
 	r.there = len(failed) == 0 && len(pending) == len(r.away) && (r.has > 0 || r.of == 0)
+	r.waits = cilium != "" && !working && len(failed) == 0
 	switch {
+	case r.waits:
+		r.stopped = fmt.Sprintf("is on %d of %d nodes, and the rollout waits (node %s: %.200s)", r.has, r.of, cilium, nodes[cilium].message)
 	case len(failed) > 0:
 		r.stopped = fmt.Sprintf("is on %d of %d nodes, and the rollout stopped at node %s", r.has, r.of, strings.Join(failed, ", "))
 	case !r.there:
@@ -644,9 +655,10 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 	var d confirmDecision
 	confirmation := removing(o.confirmation, o.message, o.gone)
 	if o.obj.GetDeletionTimestamp().IsZero() {
+		reach := reachOf(o.nodes, o.phase)
 		d = decideConfirmation(confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(),
 			everConfirmed: last != "", sameAsConfirmed: sameSpec(last, o.spec), status: o.confirmation,
-			settled: o.settled, reach: reachOf(o.nodes, o.phase), onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now()})
+			settled: o.settled, reach: reach, further: reach.has > reachOf(o.wasNodes, "").has, onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now()})
 		if confirmAnnotations(o.obj, d, *o.spec) {
 			if err := r.Update(ctx, o.obj); err != nil {
 				return 0, err
