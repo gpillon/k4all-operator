@@ -74,6 +74,10 @@ const (
 	// The running firewall has changes its permanent configuration lacks,
 	// which the one reload k4all needs would drop: nothing changed (Failed).
 	FirewallReasonUnsaved = "Unsaved"
+	// Another change of the node's firewall ran meanwhile, that of a pod
+	// k4all had let go of: this one did not start, or its result is not
+	// what it should be (Failed). It is tried again.
+	FirewallReasonBusy = "Busy"
 	// firewalld refused the change, which was taken back (Failed).
 	FirewallReasonRefused = "Refused"
 )
@@ -82,7 +86,8 @@ const (
 var FirewallNodeReasons = []string{
 	FirewallReasonOutsideSelector, FirewallReasonNotReady, FirewallReasonUnread, FirewallReasonReadFailed,
 	FirewallReasonNotEnforced, FirewallReasonApplying, FirewallReasonNotPermanent, FirewallReasonWaitsForTurn,
-	FirewallReasonCheckFailed, FirewallReasonUnchecked, FirewallReasonUnsaved, FirewallReasonRefused,
+	FirewallReasonCheckFailed, FirewallReasonUnchecked, FirewallReasonUnsaved, FirewallReasonBusy,
+	FirewallReasonRefused,
 }
 
 // FirewallPolicyName is the firewalld policy the operator makes of the
@@ -166,7 +171,7 @@ type FirewallNodeStatus struct {
 	// Why the node is in its phase (FirewallNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NotReady;Unread;ReadFailed;NotEnforced;Applying;NotPermanent;WaitsForTurn;CheckFailed;Unchecked;Unsaved;Refused
+	// +kubebuilder:validation:Enum=OutsideSelector;NotReady;Unread;ReadFailed;NotEnforced;Applying;NotPermanent;WaitsForTurn;CheckFailed;Unchecked;Unsaved;Busy;Refused
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`

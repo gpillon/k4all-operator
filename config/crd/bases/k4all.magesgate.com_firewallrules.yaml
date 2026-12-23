@@ -253,6 +253,7 @@ spec:
                       - CheckFailed
                       - Unchecked
                       - Unsaved
+                      - Busy
                       - Refused
                       type: string
                   required:
