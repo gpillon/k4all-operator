@@ -192,6 +192,9 @@ type nodeNNCP struct {
 	made           []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
+	// mtus are the MTUs the NICs had, as the NNCP remembers them; nil when it
+	// does not say (an NNCP of an older operator).
+	mtus nicMTUs
 	// vip is the move of the node's address that the API VIP has still to
 	// follow; nil when there is none.
 	vip *vipMove
@@ -476,6 +479,10 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn 
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied = nncp.made, nncp.applied
+			// Of a change that failed, only what the node has counts.
+			if nncp.state != nncpFailing {
+				pn.mtus, pn.mtusApplied = nncp.mtus, nncp.mtus != nil && nncp.state == nncpAvailable
+			}
 		}
 		if pn.kind != nodeTypeWorker {
 			pn.vip = w.vip
@@ -572,6 +579,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 			}
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMadeAnnotation]), &nncp.made)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
+			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMTUAnnotation]), &nncp.mtus)
 			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
 				written := nodeIntent{}
 				if json.Unmarshal([]byte(raw), &written) == nil {
@@ -748,6 +756,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	}
 	made, _ := json.Marshal(p.made)
 	intent, _ := json.Marshal(p.intent)
+	mtus, _ := json.Marshal(p.mtus)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(nncpGVK)
 	obj.SetName(networkNNCPName(d.apply))
@@ -766,6 +775,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		annotations[networkHashAnnotation] = p.hash
 		annotations[networkMadeAnnotation] = string(made)
 		annotations[networkIntentAnnotation] = string(intent)
+		annotations[networkMTUAnnotation] = string(mtus)
 		annotations[networkWrittenAtAnnotation] = r.now().UTC().Format(time.RFC3339)
 		// Without a move of its own, one the VIP has not followed yet stays.
 		if p.vip != nil {
@@ -787,7 +797,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	if old := w.nncps[d.apply]; old != nil {
 		applied = old.applied
 	}
-	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, written: &p.intent,
+	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, mtus: p.mtus, written: &p.intent,
 		writtenAt: r.now(), vip: vipMoveOfNNCP(obj)}
 	return nil
 }

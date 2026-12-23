@@ -26,10 +26,22 @@ const (
 )
 
 // ovsMarker is the ovs-db section of an interface k4all makes.
-func ovsMarker(made, bond string) map[string]interface{} {
-	ids := map[string]interface{}{ovsMadeKey: made}
-	if bond != "" {
-		ids[ovsBondKey] = bond
+func ovsMarker(made string) map[string]interface{} {
+	return map[string]interface{}{"external_ids": map[string]interface{}{ovsMadeKey: made}}
+}
+
+// bridgeMarker is the ovs-db section of a bridge: with its bond, and the
+// MTUs its NICs had (network_mtu.go). What the bridge on the node (nil when
+// there is none) says and is over is overwritten.
+func bridgeMarker(existing map[string]interface{}, bond string, mtus map[string]int32) map[string]interface{} {
+	ids := map[string]interface{}{ovsMadeKey: ovsMadeBridge}
+	for key, value := range map[string]string{ovsBondKey: bond, ovsMTUKey: mtuMark(mtus)} {
+		if value == "" && ovsMark(existing, key) != "" {
+			value = ovsNoMark
+		}
+		if value != "" {
+			ids[key] = value
+		}
 	}
 	return map[string]interface{}{"external_ids": ids}
 }

@@ -42,6 +42,11 @@ type planNode struct {
 	// applied is what nmstate last applied on the node, as the node's NNCP
 	// remembers it.
 	applied nodeIntent
+	// mtus are the MTUs the node's NICs had, as the node's NNCP remembers
+	// them; mtusApplied: nmstate applied that NNCP, so the markers on the
+	// node have nothing to add.
+	mtus        nicMTUs
+	mtusApplied bool
 	// addressWait says why a bridge cannot take the node's addresses from a
 	// NIC yet ("" when it can); nil when nothing makes it wait. The one CNI
 	// that needs it is Cilium: the bridge must be among the devices of the
@@ -99,6 +104,8 @@ type nodePlan struct {
 	// vip is the move of the node's main address that the API VIP must
 	// follow; nil when the plan has none.
 	vip *vipMove
+	// mtus is what the NNCP remembers of the MTUs the NICs had.
+	mtus nicMTUs
 	// takes: a bridge takes the node's addresses from a NIC in this plan.
 	takes bool
 	// vipLater is the move of a bridge that waits for the CNI before it
@@ -259,6 +266,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		r.made[key] = true
 	}
 	r.claimMarked(bridges, networks)
+	r.readMTUs(node)
 	// The NICs of the node's bridges, as nmstate applied them, stay theirs
 	// while they are wanted, even before nmstate reports them as their
 	// ports: a bridge whose plan fails keeps them (keep).
@@ -317,6 +325,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	sort.Slice(p.intent.Ports, func(a, b int) bool { return p.intent.Ports[a].Name < p.intent.Ports[b].Name })
 	p.hash = p.intent.hash()
 	r.releaseUnplanned(p)
+	p.mtus = r.recordMTUs(p)
 	r.render(p)
 	p.vip = r.vipMoveOf(p)
 	p.vipLater = r.vipLater
@@ -363,6 +372,8 @@ type nodeRender struct {
 	applied     nodeIntent
 	addressWait func(bridge string) string
 	vip         *apiVIP
+	// ownMTUs are the MTUs the NICs had before k4all changed them.
+	ownMTUs nicMTUs
 	// vipLater is nodePlan.vipLater.
 	vipLater *vipMove
 }
@@ -869,7 +880,7 @@ func (r *nodeRender) render(p *nodePlan) {
 		ports[port.Bridge] = append(ports[port.Bridge], port)
 	}
 	for _, b := range p.intent.Bridges {
-		r.renderBridge(doc, b, ports[b.Name])
+		r.renderBridge(doc, b, ports[b.Name], p.mtus[b.Name])
 	}
 	// A bridge k4all did not make gets the networks' ports next to the
 	// ports it has: nmstate takes a bridge's port list whole.
@@ -879,9 +890,10 @@ func (r *nodeRender) render(p *nodePlan) {
 		}
 	}
 	for _, port := range p.intent.Ports {
-		renderPort(doc, port)
+		renderPort(doc, port, r.portMTU(p, port))
 	}
 	p.made, p.removing = r.renderRemovals(doc, p)
+	r.freeNICs(doc, p)
 	if len(doc.ifaces) == 0 {
 		return
 	}
@@ -896,8 +908,9 @@ func (r *nodeRender) render(p *nodePlan) {
 
 // renderBridge writes a bridge k4all makes: its uplink (a NIC, or a bond
 // and its NICs), its internal interface when it carries the node's
-// addresses, and its networks' ports.
-func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portIntent) {
+// addresses, and its networks' ports. mtus are the MTUs its NICs had, when it
+// changes them.
+func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portIntent, mtus map[string]int32) {
 	s := r.state
 	doc.wanted[ifaceKey(nmstateOVSBridge, b.Name)] = true
 	var brPorts []interface{}
@@ -912,7 +925,7 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 		for _, m := range b.Members {
 			members = append(members, m)
 			doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
-				"name": m, "type": s.uplinkKind(m), "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}, b.MTU))
+				"name": m, "type": s.uplinkKind(m), "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}, r.uplinkMTU(&b, m)))
 		}
 		doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
 			"name": b.Port, "type": nmstateBond, "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff(),
@@ -921,20 +934,20 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 				// Without link monitoring a bond never leaves a dead NIC.
 				"options": map[string]interface{}{"miimon": int64(100)},
 				"port":    members,
-			}}, b.MTU))
+			}}, r.bridgeMTU(&b)))
 	case b.Port != "":
 		doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
-			"name": b.Port, "type": s.uplinkKind(b.Port), "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}, b.MTU))
+			"name": b.Port, "type": s.uplinkKind(b.Port), "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}, r.uplinkMTU(&b, b.Port)))
 	}
 	if source := r.sources[b.Name]; source != "" {
 		// The bridge's own internal interface has the node's addresses.
 		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
-		doc.ifaces = append(doc.ifaces, withMTU(r.internalWithAddresses(doc, b.Name, source), b.MTU))
+		doc.ifaces = append(doc.ifaces, withMTU(r.internalWithAddresses(doc, b.Name, source), r.bridgeMTU(&b)))
 	}
 	brPorts = append(brPorts, portEntries(ports)...)
 	doc.ifaces = append(doc.ifaces, map[string]interface{}{
-		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeBridge, bond),
+		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp, "ovs-db": bridgeMarker(s.iface(b.Name, nmstateOVSBridge), bond, mtus),
 		"bridge": map[string]interface{}{
 			"options": map[string]interface{}{"stp": false},
 			"port":    brPorts,
@@ -947,7 +960,7 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 // the NIC it takes them from, with the routes and the DNS.
 func (r *nodeRender) internalWithAddresses(doc *nmstateDoc, name, source string) map[string]interface{} {
 	s := r.state
-	internal := map[string]interface{}{"name": name, "type": nmstateOVSInterface, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeBridge, "")}
+	internal := map[string]interface{}{"name": name, "type": nmstateOVSInterface, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeBridge)}
 	if source == name {
 		// It has them already: they stay, with its MAC (a DHCP lease follows
 		// the MAC).
@@ -987,10 +1000,10 @@ func (r *nodeRender) renderAdopted(doc *nmstateDoc, bridge string, ports []portI
 	})
 }
 
-// renderPort writes a network's interface on the node.
-func renderPort(doc *nmstateDoc, port portIntent) {
+// renderPort writes a network's interface on the node, with mtu.
+func renderPort(doc *nmstateDoc, port portIntent, mtu int32) {
 	doc.wanted[ifaceKey(nmstateOVSInterface, port.Name)] = true
-	entry := map[string]interface{}{"name": port.Name, "type": nmstateOVSInterface, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeNetwork, "")}
+	entry := map[string]interface{}{"name": port.Name, "type": nmstateOVSInterface, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeNetwork)}
 	v4, v6 := ipOff(), ipOff()
 	switch {
 	case port.DHCP:
@@ -1011,7 +1024,7 @@ func renderPort(doc *nmstateDoc, port portIntent) {
 		}
 	}
 	entry["ipv4"], entry["ipv6"] = v4, v6
-	doc.ifaces = append(doc.ifaces, withMTU(entry, port.MTU))
+	doc.ifaces = append(doc.ifaces, withMTU(entry, mtu))
 }
 
 // renderRemovals writes the removal of what k4all made earlier and no
@@ -1041,29 +1054,7 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 		removing = append(removing, key)
 		doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": name, "type": kind, "state": nmstateAbsent})
 	}
-	r.freeMembers(doc, p, removing)
 	return sortedKeys(ours), removing
-}
-
-// freeMembers writes the NICs that a bridge which stays leaves behind with
-// the bond it no longer has: in no controller, up and without addresses, as
-// they were in the bond. nmstate moves the NICs that the bridge still uses
-// by the port list they are in now.
-func (r *nodeRender) freeMembers(doc *nmstateDoc, p *nodePlan, removing []string) {
-	s := r.state
-	for _, b := range p.intent.Bridges {
-		for _, bond := range s.uplinkPorts(s.iface(b.Name, nmstateOVSBridge)) {
-			if !slices.Contains(removing, ifaceKey(nmstateBond, bond)) {
-				continue
-			}
-			for _, nic := range ifacePorts(s.iface(bond, nmstateBond)) {
-				if !doc.has(nic) && s.uplinkIface(nic) != nil {
-					doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": nic, "type": s.uplinkKind(nic), "state": nmstateUp,
-						"controller": "", "ipv4": ipOff(), "ipv6": ipOff()})
-				}
-			}
-		}
-	}
 }
 
 // giveBack writes, for each bridge k4all made that goes and carries the
@@ -1096,10 +1087,14 @@ func (r *nodeRender) giveBack(doc *nmstateDoc, p *nodePlan) map[string]bool {
 				r.given = map[string]string{}
 			}
 			r.given[name] = uplink
-			doc.ifaces = append(doc.ifaces, map[string]interface{}{
+			mtu := r.ownMTU(uplink)
+			if r.made[ifaceKey(nmstateBond, uplink)] && r.dropsMTU(name) {
+				mtu = r.overlayMTU(ifacePorts(i))
+			}
+			doc.ifaces = append(doc.ifaces, withMTU(map[string]interface{}{
 				"name": uplink, "type": str(i, "type"), "state": nmstateUp,
 				"ipv4": ipConfig(internal, "ipv4"), "ipv6": ipConfig(internal, "ipv6"),
-			})
+			}, mtu))
 		}
 		doc.routes = append(doc.routes, s.movedRoutes(name, uplink)...)
 		doc.dns = s.dnsConfig()

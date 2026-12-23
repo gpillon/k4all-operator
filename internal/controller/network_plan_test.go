@@ -1223,3 +1223,115 @@ func TestPlan_UplinkFromANICToABondAndBack(t *testing.T) {
 		t.Errorf("a bridge that carries the address: %+v", on)
 	}
 }
+
+// jumbo is a bridge with an MTU of 9000, or without one.
+func jumbo(uplink *k4allv1alpha1.BridgeUplink, on bool) []k4allv1alpha1.NetworkBridge {
+	b := testBridge(labBrlab, uplink)
+	if on {
+		mtu := int32(9000)
+		b.Spec.MTU = &mtu
+	}
+	return []k4allv1alpha1.NetworkBridge{b}
+}
+
+// withMTUs gives the node's NICs their MTU, as nmstate reports it.
+func withMTUs(s *networkState, mtus map[string]int64) *networkState {
+	for _, i := range s.current["interfaces"].([]interface{}) {
+		iface := i.(map[string]interface{})
+		if mtu := mtus[str(iface, "name")]; mtu > 0 {
+			iface["mtu"] = mtu
+		}
+	}
+	return s
+}
+
+// mtusOf are the MTUs the node has once a plan is applied, or the
+// desiredState names.
+func mtusOf(s *networkState, names ...string) map[string]int64 {
+	out := map[string]int64{}
+	for _, name := range names {
+		for _, i := range s.named(name) {
+			if mtu, ok := num(i, "mtu"); ok {
+				out[name] = mtu
+			}
+		}
+	}
+	return out
+}
+
+// A NIC gets back the MTU it had, when the bridge drops its MTU (or the
+// change is undone) and when it goes, however the operator knows of it: from
+// the NNCP, or from the node alone when the NNCP went with the Node.
+func TestPlan_NICsGetTheirMTUBack(t *testing.T) {
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))}
+	fresh := func() planNode {
+		return planNode{name: "n1", kind: nodeTypeWorker, state: withMTUs(plainNode(), map[string]int64{"ens18": 1500, "ens19": 1500, "ens20": 1400})}
+	}
+	apply := func(node planNode, bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) planNode {
+		t.Helper()
+		p := planOf(bridges, networks, node)
+		node = next(t, node, p)
+		node.mtus, node.mtusApplied = p.mtus, true
+		return node
+	}
+	want := func(node planNode, mtus map[string]int64) {
+		t.Helper()
+		if got := mtusOf(node.state, sortedKeys(mtus)...); !reflect.DeepEqual(got, mtus) {
+			t.Errorf("MTUs %v, want %v", got, mtus)
+		}
+	}
+	bond := nics("ens19", "ens20")
+	big := map[string]int64{"ens19": 9000, "ens20": 9000, labBond: 9000, "stor7": 9000}
+	own := map[string]int64{"ens19": 1500, "ens20": 1400}
+	for name, forget := range map[string]func(planNode) planNode{
+		"as the NNCP says": func(n planNode) planNode { return n },
+		"as the node says": func(n planNode) planNode {
+			return planNode{name: n.name, kind: n.kind, state: n.state}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			made := apply(fresh(), jumbo(bond, true), networks)
+			want(made, big)
+			// Planned again, the record is what it was.
+			made = apply(made, jumbo(bond, true), networks)
+
+			dropped := apply(forget(made), jumbo(bond, false), networks)
+			want(dropped, map[string]int64{"ens19": 1500, "ens20": 1400, labBond: 1400, "stor7": 1400})
+			if p := planOf(jumbo(bond, false), networks, dropped); len(p.mtus) != 0 || desiredIface(t, p, "ens19", nmstateEthernet)["mtu"] != nil {
+				t.Errorf("k4all still sets the MTU: %v", toJSON(p.desired))
+			}
+			// It can be set again, from what the NIC has.
+			want(apply(apply(dropped, jumbo(bond, true), networks), jumbo(bond, false), networks), own)
+
+			single := apply(forget(made), jumbo(nics("ens19"), true), networks)
+			want(single, map[string]int64{"ens19": 9000, "ens20": 1400, "stor7": 9000})
+
+			// Out of the nodeSelector, as deleted.
+			gone := jumbo(bond, true)
+			gone[0].Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"storage": "yes"}}
+			want(apply(forget(made), gone, nil), own)
+		})
+	}
+
+	t.Run("a bridge that carries the node's address", func(t *testing.T) {
+		b := mainBridge()
+		mtu := int32(9000)
+		b.Spec.MTU = &mtu
+		node := apply(fresh(), []k4allv1alpha1.NetworkBridge{b}, nil)
+		want(node, map[string]int64{labNIC: 9000, labBridge: 9000})
+		want(apply(node, nil, nil), map[string]int64{labNIC: 1500})
+		b.Spec.MTU = nil
+		want(apply(node, []k4allv1alpha1.NetworkBridge{b}, nil), map[string]int64{labNIC: 1500, labBridge: 1500})
+	})
+	t.Run("a NIC whose MTU nobody recorded is left alone", func(t *testing.T) {
+		node := apply(fresh(), jumbo(nics("ens19"), true), nil)
+		node.mtus = nil
+		p := planOf(jumbo(nics("ens19"), true), nil, node)
+		if len(p.mtus) != 0 {
+			t.Errorf("k4all's own MTU is recorded as the NIC's: %v", p.mtus)
+		}
+		if p := planOf(jumbo(nics("ens19"), false), nil, node); desiredIface(t, p, "ens19", nmstateEthernet)["mtu"] != nil {
+			t.Errorf("an MTU is made up: %v", toJSON(p.desired))
+		}
+	})
+}

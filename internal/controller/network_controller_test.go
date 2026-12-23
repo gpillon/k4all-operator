@@ -1626,3 +1626,44 @@ func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
 		t.Errorf("the bridge is still there: %v, %+v", err, gone.Status)
 	}
 }
+
+// The NNCP remembers the MTU a NIC had, also while nmstate has not reported
+// the bridge, and the deletion of the bridge puts it back.
+func TestNetwork_MTUIsPutBack(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("mtu-n1", false))
+	before := withMTUs(plainNode(), map[string]int64{"ens19": 1500})
+	lab.reports("mtu-n1", before)
+	b := jumbo(nics("ens19"), true)[0]
+	lab.create(&b)
+	lab.reconcile()
+	recorded := func(want string) {
+		t.Helper()
+		if got := lab.nncp("mtu-n1").GetAnnotations()[networkMTUAnnotation]; got != want {
+			t.Errorf("recorded %s, want %s", got, want)
+		}
+	}
+	recorded(`{"brlab":{"ens19":1500}}`)
+	lab.enacts("mtu-n1", "Available", "")
+	lab.reconcile()
+
+	// Changed again before the node is reported with the bridge.
+	mtu := int32(8000)
+	got := lab.bridge(labBrlab)
+	got.Spec.MTU = &mtu
+	if err := lab.c.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	lab.reports("mtu-n1", withMTUs(plainNode(ovsBridgeIface(labBrlab, "up", "ens19")), map[string]int64{"ens19": 9000}))
+	lab.reconcile()
+	recorded(`{"brlab":{"ens19":1500}}`)
+	lab.enacts("mtu-n1", "Available", "")
+
+	if err := lab.c.Delete(context.Background(), lab.bridge(labBrlab)); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	recorded(`{}`)
+	if raw := toJSON(lab.nncp("mtu-n1").Object["spec"]); !strings.Contains(raw, `"mtu":1500`) || !strings.Contains(raw, `"state":"absent"`) {
+		t.Errorf("the change that removes the bridge: %s", raw)
+	}
+}
