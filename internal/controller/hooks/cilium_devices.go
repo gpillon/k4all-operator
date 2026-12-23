@@ -164,6 +164,9 @@ type CiliumAgents struct {
 	recorded  string
 	current   bool
 	changedAt time.Time
+	// writtenAt is when anybody last wrote the data of cilium-config, as the
+	// API server says; zero when it does not.
+	writtenAt time.Time
 	// started is when the agent of each node started; a node without a
 	// running agent is not in it.
 	started map[string]time.Time
@@ -189,6 +192,7 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*
 		if at, err := time.Parse(time.RFC3339, cm.Annotations[ciliumConfigChangedAtAnnotation]); err == nil {
 			a.changedAt = at
 		}
+		a.writtenAt = dataWrittenAt(cm)
 	}
 	pods := &corev1.PodList{}
 	if err := c.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{ciliumAgentLabel: "cilium"}); err != nil {
@@ -208,18 +212,27 @@ func ReadCiliumAgents(ctx context.Context, c client.Reader, namespace string) (*
 // when its data last changed, and the node's agent started after that (or
 // runs no more: it reads the configuration with the bridge when it starts).
 // Without k4all's record (it does not manage Cilium here) nothing tells
-// what the agents run: the bridge waits.
-func (a *CiliumAgents) BridgeWaits(bridge, node string) string {
+// what the agents run: the bridge waits, until the admin says that they
+// know it (declared, NetworkCiliumDeviceAddedAnnotation).
+func (a *CiliumAgents) BridgeWaits(bridge, node string, declared bool) string {
+	if declared && (a.recorded == "" || !a.current) {
+		return a.declaredBridgeWaits(bridge, node)
+	}
+	unmanaged := fmt.Sprintf("if k4all does not manage Cilium here, add the bridge to Cilium's `devices`, restart the agents (`%s`), "+
+		"then set the annotation %s=true on the NetworkBridge", CiliumRestartCommand(a.namespace),
+		k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation)
 	switch {
 	case !a.found || !slices.Contains(a.devices, bridge):
 		return fmt.Sprintf("waits for Cilium: %s/%s does not name the bridge among its devices yet, which it must "+
-			"before the bridge takes the node's addresses (k4all adds it when it manages Cilium)", a.namespace, ciliumConfigName)
+			"before the bridge takes the node's addresses (k4all adds it when it manages Cilium); %s", a.namespace, ciliumConfigName, unmanaged)
 	case a.recorded == "":
 		return fmt.Sprintf("waits for Cilium: %s/%s has no %s, so k4all cannot tell whether the agents run a "+
 			"configuration that names the bridge (k4all does not manage Cilium here): the bridge does not take the "+
-			"node's addresses", a.namespace, ciliumConfigName, ciliumConfigHashAnnotation)
+			"node's addresses; restart the agents (`%s`), then set the annotation %s=true on the NetworkBridge",
+			a.namespace, ciliumConfigName, ciliumConfigHashAnnotation, CiliumRestartCommand(a.namespace),
+			k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation)
 	case !a.current:
-		return fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s/%s yet", a.namespace, ciliumConfigName)
+		return fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s/%s yet; %s", a.namespace, ciliumConfigName, unmanaged)
 	}
 	if started, runs := a.started[node]; runs && started.Before(a.changedAt) {
 		return fmt.Sprintf("waits for Cilium: the agent on this node started before %s/%s named the bridge among its "+
@@ -227,4 +240,46 @@ func (a *CiliumAgents) BridgeWaits(bridge, node string) string {
 			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
 	}
 	return ""
+}
+
+// declaredBridgeWaits says why bridge waits on node although the admin says
+// that Cilium knows it: what cilium-config, when there is one, and the
+// node's agent say against it. A wrong word here costs the node its network
+// at the agent's next start.
+func (a *CiliumAgents) declaredBridgeWaits(bridge, node string) string {
+	switch {
+	case !a.found:
+		// Cilium keeps its configuration elsewhere: the admin's word stands.
+		return ""
+	case !namesDevice(a.devices, bridge):
+		return fmt.Sprintf("waits for Cilium: the annotation %s says that Cilium knows the bridge, and the `devices` of %s/%s "+
+			"do not name it: add it there and restart the agents (`%s`)", k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation,
+			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
+	}
+	if started, runs := a.started[node]; runs && started.Before(a.writtenAt) {
+		return fmt.Sprintf("waits for Cilium: the agent on this node started before the last change of %s/%s, and must restart "+
+			"before the bridge takes the node's addresses: `%s`", a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
+	}
+	return ""
+}
+
+// namesDevice tells whether Cilium's devices name an interface: by its name,
+// or by a prefix with a + after it.
+func namesDevice(devices []string, name string) bool {
+	return slices.ContainsFunc(devices, func(d string) bool {
+		prefix, wildcard := strings.CutSuffix(d, "+")
+		return d == name || (wildcard && strings.HasPrefix(name, prefix))
+	})
+}
+
+// dataWrittenAt is when the data of a ConfigMap was last written, as its
+// managedFields say; zero when they do not.
+func dataWrittenAt(cm *corev1.ConfigMap) time.Time {
+	var last time.Time
+	for _, m := range cm.ManagedFields {
+		if m.Time != nil && m.FieldsV1 != nil && strings.Contains(m.FieldsV1.GetRawString(), `"f:data"`) && m.Time.After(last) {
+			last = m.Time.Time
+		}
+	}
+	return last
 }

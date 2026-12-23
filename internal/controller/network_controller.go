@@ -441,6 +441,11 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn 
 			bridges = append(bridges, b)
 		}
 	}
+	// The bridges the admin says a Cilium of his own knows.
+	declared := map[string]bool{}
+	for _, b := range bridges {
+		declared[b.Name] = b.Annotations[k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation] == labelTrue
+	}
 	nodes = make([]planNode, 0, len(w.nodes))
 	for _, n := range w.nodes {
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
@@ -452,7 +457,7 @@ func planWorld(w *networkWorld) (plan networkPlan, nodes []planNode, networksOn 
 		}
 		if w.cilium != nil {
 			node := n.Name
-			pn.addressWait = func(bridge string) string { return w.cilium.BridgeWaits(bridge, node) }
+			pn.addressWait = func(bridge string) string { return w.cilium.BridgeWaits(bridge, node, declared[bridge]) }
 		}
 		nodes = append(nodes, pn)
 	}

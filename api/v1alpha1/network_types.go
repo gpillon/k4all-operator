@@ -52,6 +52,12 @@ const (
 	// NetworkLastConfirmedSpecAnnotation is the operator's: the spec, as
 	// JSON, of the last confirmed generation.
 	NetworkLastConfirmedSpecAnnotation = "network.k4all.magesgate.com/last-confirmed-spec"
+	// NetworkCiliumDeviceAddedAnnotation, "true" on a NetworkBridge, is for a
+	// Cilium that k4all does not manage: the admin added the bridge to
+	// Cilium's devices and restarted its agents, so the bridge may take the
+	// nodes' addresses. The operator still checks what it can read. It
+	// changes nothing where k4all manages Cilium. Any other value is as none.
+	NetworkCiliumDeviceAddedAnnotation = "network.k4all.magesgate.com/cilium-device-added"
 	// NetworkManagedByLabel marks the objects the operator makes from
 	// bridges and networks (NNCPs, NetworkAttachmentDefinitions, test pods).
 	NetworkManagedByLabel = "network.k4all.magesgate.com/managed"

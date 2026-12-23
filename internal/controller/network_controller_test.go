@@ -1474,6 +1474,34 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 	}
 }
 
+// A Cilium that k4all does not manage: the bridge waits until its
+// annotation says that Cilium knows it.
+func TestNetwork_BridgeTakesTheAddressesOnceTheAdminSaysSo(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	config := &k4allv1alpha1.ClusterConfig{ObjectMeta: metav1.ObjectMeta{Name: "a-network-cilium"},
+		Spec: k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: ciliumCNI}}}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system"}, Data: map[string]string{"devices": "brlab"}}
+	for _, obj := range []client.Object{config, cm} {
+		lab.create(obj)
+		t.Cleanup(func() { _ = lab.c.Delete(context.Background(), obj) })
+	}
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	lab.create(&b)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Reason != k4allv1alpha1.NetworkReasonWaitsForCilium ||
+		!strings.Contains(s.Message, k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation+"=true") || lab.nncp("net-w1") != nil {
+		t.Errorf("before the annotation: %+v", s)
+	}
+	got := lab.bridge("brlab")
+	metav1.SetMetaDataAnnotation(&got.ObjectMeta, k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation, "true")
+	lab.update(got)
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Errorf("after it: %+v", bridgeNode(lab.bridge("brlab"), "net-w1"))
+	}
+}
+
 // A new bridge nobody confirmed is deleted: until it is gone from every
 // node, its confirmation says Reverting, and where it still is.
 func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
