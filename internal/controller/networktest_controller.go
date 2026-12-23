@@ -203,9 +203,12 @@ func (r *NetworkTestReconciler) start(ctx context.Context, test *k4allv1alpha1.N
 			r.fail(test, err.Error())
 			return 0, nil
 		}
-		pod := r.Runner.pod(networkTestPodName(test, part.node), part.node, script,
+		pod := r.Runner.pod(networkTestPodName(test, part.node), &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: part.node}}, script,
 			map[string]string{networkTestLabel: shortName(test.Name), runnerNodeLabel: shortName(part.node)}, networkTestPodDeadline)
-		if err := controllerutil.SetOwnerReference(test, pod, r.Scheme()); err != nil {
+		// The test is the pod's controller, in place of the node: a pod with
+		// both would outlive the test, until its node goes.
+		pod.OwnerReferences = nil
+		if err := controllerutil.SetControllerReference(test, pod, r.Scheme(), controllerutil.WithBlockOwnerDeletion(false)); err != nil {
 			return 0, err
 		}
 		if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {

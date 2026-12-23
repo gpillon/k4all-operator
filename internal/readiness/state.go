@@ -384,6 +384,12 @@ func (st *state) newSimPod(pod *corev1.Pod, self string) *simPod {
 	p.self = p.key == self
 	p.finished = pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 	_, mirror := pod.Annotations[corev1.MirrorPodAnnotationKey]
+	// A Node as controller, on a pod that is not static: a script the
+	// operator runs there (NodeRunner). It ends by itself and is wanted
+	// nowhere else, so the drain changes nothing for it.
+	if c := metav1.GetControllerOf(pod); c != nil && !mirror && c.APIVersion == "v1" && c.Kind == "Node" {
+		p.finished = true
+	}
 	p.stays = mirror
 	for _, o := range pod.OwnerReferences {
 		if o.Kind == "DaemonSet" {

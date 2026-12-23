@@ -21,7 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// The node network API (k4all v2.8.0): three cluster-scoped kinds, and the
+// The node network API (k4all v2.7.7): three cluster-scoped kinds, and the
 // interface inventory in the NodeConfig status.
 //
 //   - NetworkBridge: an OVS bridge on the nodes, with its uplink (a NIC, a

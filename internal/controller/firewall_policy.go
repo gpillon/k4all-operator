@@ -316,6 +316,8 @@ func firewallScript(node string, apply *firewallApply, apiServer string) (string
 // flock, or whose /run cannot be written, changes without it.
 const firewallBody = `set -u
 export LC_ALL=C
+# A change is not left halfway: when its pod is ended, it ends first.
+[ "$APPLY" = 1 ] && trap '' TERM
 LOCK=/run/k4all-firewall.lock
 applied=""
 checked="none"
