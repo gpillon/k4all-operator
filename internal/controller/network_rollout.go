@@ -136,7 +136,8 @@ const (
 		"the rollout goes on without it"
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
-	addressesStayMessage = "no node's address moves, because the API VIP could not follow the address of node %s: %s"
+	// Said also when some nodes have moved.
+	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
 )

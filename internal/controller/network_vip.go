@@ -98,12 +98,13 @@ const (
 
 const (
 	vipPreparesMessage = "checks that the API VIP can follow the node's address, before the address moves"
-	// vipPreparesAllMessage is said of the first node whose address moves,
+	// vipPreparesAllMessage is said of a node whose address is to move,
 	// while the control planes after it are checked.
-	vipPreparesAllMessage = "checks that the API VIP can follow the address of every control plane, before the first address moves"
-	vipFollowsMessage     = "the node's address moved; the API VIP follows it"
-	vipRefusedPrefix      = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
-	vipNotMovedMessage    = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
+	vipPreparesAllMessage = "checks that the API VIP can follow the address of every control plane that is still to move, " +
+		"before this node's address does"
+	vipFollowsMessage  = "the node's address moved; the API VIP follows it"
+	vipRefusedPrefix   = "the API VIP cannot follow the node's address, so nothing was changed on this node: "
+	vipNotMovedMessage = "the node's address is on %s, and the API VIP has not followed it in %s (%s): run " +
 		"`k4all-upgrade kube-vip-manifest --write` on the node (while the API server does not answer, it needs the " +
 		"ClusterConfig's spec.cluster.ha in the node's /etc/k4all-config.yaml); the rollout stopped here"
 	// vipKeepsTrying is said of a refusal: the node is checked again.
