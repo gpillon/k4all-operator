@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -292,7 +293,7 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 		wanted[node.Name] = firewallPolicy(entries)
 	}
 
-	active, requeue, err := r.step(ctx, nodes.Items, wanted, firewallRulesKey(rules.Items))
+	active, requeue, err := r.step(ctx, firewallOrder(nodes.Items), wanted, firewallRulesKey(rules.Items))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -317,6 +318,19 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 		}
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// firewallOrder are the nodes in the order their firewalls change, the node
+// network's (rolloutRank): the bootstrap node last.
+func firewallOrder(nodes []corev1.Node) []corev1.Node {
+	out := slices.Clone(nodes)
+	sort.SliceStable(out, func(a, b int) bool {
+		if ra, rb := rolloutRank(resolveNodeType(&out[a])), rolloutRank(resolveNodeType(&out[b])); ra != rb {
+			return ra < rb
+		}
+		return out[a].Name < out[b].Name
+	})
+	return out
 }
 
 // step reads the firewall pod that runs, or starts the next one: never two

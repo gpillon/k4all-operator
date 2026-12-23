@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -24,6 +25,39 @@ func TestRolloutOrder(t *testing.T) {
 	}
 	if want := []string{"w1", "w2", "cp1", "cp2", "boot"}; !reflect.DeepEqual(names, want) {
 		t.Errorf("order = %v, want %v", names, want)
+	}
+}
+
+// The type of a node is what its host published; the labels stand in for it,
+// and either is enough to make it a control plane.
+func TestResolveNodeType(t *testing.T) {
+	const controlPlane, worker = "node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/worker"
+	tests := []struct {
+		name, published string
+		labels          []string
+		want            string
+	}{
+		{name: "the bootstrap node, as k4all installs it", published: "bootstrap", labels: []string{controlPlane}, want: "bootstrap"},
+		{name: "a control plane that joined", published: "control", labels: []string{controlPlane}, want: "control"},
+		{name: "a control plane that also has the worker label", published: "control", labels: []string{controlPlane, worker}, want: "control"},
+		{name: "a control plane that registered again, without labels", published: "control", want: "control"},
+		{name: "a worker", published: "worker", labels: []string{worker}, want: "worker"},
+		{name: "a control plane whose host says worker", published: "worker", labels: []string{controlPlane}, want: "control"},
+		{name: "nothing published, a control plane", labels: []string{controlPlane}, want: "control"},
+		{name: "nothing published, both labels", labels: []string{controlPlane, worker}, want: "bootstrap"},
+		{name: "nothing published, no label", want: "worker"},
+	}
+	for _, tt := range tests {
+		n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{}, Annotations: map[string]string{}}}
+		for _, l := range tt.labels {
+			n.Labels[l] = ""
+		}
+		if tt.published != "" {
+			n.Annotations[k4allv1alpha1.NodeTypeAnnotation] = tt.published
+		}
+		if got := resolveNodeType(n); got != tt.want {
+			t.Errorf("%s: %s, want %s", tt.name, got, tt.want)
+		}
 	}
 }
 

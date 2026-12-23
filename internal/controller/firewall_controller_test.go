@@ -695,3 +695,16 @@ func TestFirewall_ANodeBackIsReadAtOnce(t *testing.T) {
 		t.Errorf("the node back: %v, %+v", got, lab.rule("web").Status)
 	}
 }
+
+// The nodes' firewalls change in the node network's order.
+func TestFirewallOrder(t *testing.T) {
+	boot, control, worker := labNode("a-boot", true), labNode("b-control", true), labNode("c-worker", false)
+	boot.Annotations = map[string]string{k4allv1alpha1.NodeTypeAnnotation: nodeTypeBootstrap}
+	got := make([]string, 0, 3)
+	for _, n := range firewallOrder([]corev1.Node{*boot, *control, *worker}) {
+		got = append(got, n.Name)
+	}
+	if strings.Join(got, " ") != "c-worker b-control a-boot" {
+		t.Errorf("order: %v", got)
+	}
+}

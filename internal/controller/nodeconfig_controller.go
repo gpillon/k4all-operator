@@ -421,14 +421,23 @@ const (
 	nodeTypeBootstrap = "bootstrap"
 )
 
+// resolveNodeType is the type of a node, as k4all-upgrade publishes it on the
+// Node (NodeTypeAnnotation, from /etc/node-type). The labels stand in for it
+// on a node that has none yet (just registered, or a host before v2.2.4), and
+// they and the annotation are each enough to make a node a control plane: a
+// Node that registered again has lost its labels, and is one still.
 func resolveNodeType(node *corev1.Node) string {
-	if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; ok {
-		if _, hasWorker := node.Labels["node-role.kubernetes.io/worker"]; hasWorker {
-			return nodeTypeBootstrap
-		}
-		return nodeTypeControl
+	published := node.Annotations[k4allv1alpha1.NodeTypeAnnotation]
+	if published == nodeTypeBootstrap || published == nodeTypeControl {
+		return published
 	}
-	return nodeTypeWorker
+	if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; !ok {
+		return nodeTypeWorker
+	}
+	if _, hasWorker := node.Labels["node-role.kubernetes.io/worker"]; hasWorker && published == "" {
+		return nodeTypeBootstrap
+	}
+	return nodeTypeControl
 }
 
 func extractInterfaces(node *corev1.Node) []k4allv1alpha1.AvailableInterface {
