@@ -201,11 +201,12 @@ func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string)
 }
 
 // CiliumRestartCommand restarts Cilium in namespace on its configuration:
-// cilium-operator, once it runs, then the agents.
+// cilium-operator, once it runs, then the agents, and waits for them.
 func CiliumRestartCommand(namespace string) string {
 	return fmt.Sprintf("kubectl -n %[1]s rollout restart deploy/cilium-operator && "+
 		"kubectl -n %[1]s rollout status deploy/cilium-operator && "+
-		"kubectl -n %[1]s rollout restart ds/cilium", namespace)
+		"kubectl -n %[1]s rollout restart ds/cilium && "+
+		"kubectl -n %[1]s rollout status ds/cilium", namespace)
 }
 
 // CiliumAgentChange passes the Pod events of the Cilium agents that can end

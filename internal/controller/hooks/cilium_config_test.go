@@ -98,7 +98,8 @@ var (
 // then the agents (k4all-operator#97).
 const restartCilium = "kubectl -n kube-system rollout restart deploy/cilium-operator && " +
 	"kubectl -n kube-system rollout status deploy/cilium-operator && " +
-	"kubectl -n kube-system rollout restart ds/cilium"
+	"kubectl -n kube-system rollout restart ds/cilium && " +
+	"kubectl -n kube-system rollout status ds/cilium"
 
 // staleTwoOfTwo is the message while both agents of a cluster run the
 // configuration from before configChange.
@@ -262,7 +263,7 @@ func TestCiliumRestartCommand(t *testing.T) {
 	if got := CiliumRestartCommand("kube-system"); got != restartCilium {
 		t.Errorf("command %q, want %q", got, restartCilium)
 	}
-	if got := CiliumRestartCommand("cilium"); strings.Count(got, "kubectl -n cilium ") != 3 || strings.Contains(got, "kube-system") {
+	if got := CiliumRestartCommand("cilium"); strings.Count(got, "kubectl -n cilium ") != 4 || strings.Contains(got, "kube-system") {
 		t.Errorf("command %q", got)
 	}
 }

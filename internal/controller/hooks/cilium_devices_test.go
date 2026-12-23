@@ -177,6 +177,11 @@ func TestCiliumAgents_BridgeWaits(t *testing.T) {
 			node: "n1", want: "k4all cannot tell whether the agents run a configuration that names the bridge"},
 		{name: "it says which annotation to set", objs: []client.Object{unmanaged}, node: "n1",
 			want: "set the annotation network.k4all.magesgate.com/cilium-device-added=true on the NetworkBridge"},
+		{name: "it says to keep the detection of the others", objs: []client.Object{unmanaged}, node: "n1",
+			want: `force-device-detection: "true"`},
+		{name: "the steps without the bridge", objs: []client.Object{unnamed}, node: "n1",
+			want: "add the bridge to Cilium's `devices`, keeping the ones it has, keep the automatic detection of the other devices " +
+				"(the Helm value `forceDeviceDetection: true`"},
 		{name: "declared", objs: []client.Object{written(unmanaged, changed), agent("n1", changed.Add(time.Minute))}, node: "n1", declared: true},
 		{name: "declared, after k4all managed Cilium once", objs: []client.Object{written(unrecorded, changed), agent("n1", changed.Add(time.Minute))},
 			node: "n1", declared: true},
