@@ -1534,6 +1534,28 @@ func TestNetwork_StaleNNCPOfAnAbsentNodeIsParked(t *testing.T) {
 	if lab.nncp("net-w1").GetAnnotations()[networkHashAnnotation] != lab.nncp("net-w2").GetAnnotations()[networkHashAnnotation] {
 		t.Error("in its turn the node does not get the current spec")
 	}
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+
+	// Away again, and the spec changes and changes back meanwhile: the
+	// parked NNCP says the current spec, and still selects no node.
+	lab.setReady("net-w1", false)
+	for _, to := range []int32{1500, 9000} {
+		got := lab.bridge("brlab")
+		got.Spec.MTU = &to
+		lab.update(got)
+		lab.reconcile()
+		lab.enacts("net-w2", "Available", "")
+		lab.reconcile()
+	}
+	if selector("net-w1")[networkParkedKey] == "" {
+		t.Fatal("the old NNCP was not parked")
+	}
+	lab.setReady("net-w1", true)
+	lab.reconcile()
+	if got := selector("net-w1"); !equality.Semantic.DeepEqual(got, current) {
+		t.Errorf("back, with the spec it had: %v", got)
+	}
 }
 
 // A Cilium that k4all does not manage: the bridge waits until its
