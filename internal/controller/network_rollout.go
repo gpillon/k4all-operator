@@ -29,6 +29,15 @@ import (
 //     rollout as a failure does: the change may have cut it off. The rollout
 //     settles there, and a change nobody confirms is undone.
 //
+// nmstate runs a node's NNCP again when its handler starts, so a node that
+// was passed by would come back with the NNCP of an old spec, outside the
+// order and maybe while another node applies. Such an NNCP is parked: its
+// nodeSelector matches no node, which changes nothing anywhere, and what it
+// remembers stays. The node gets the current one in its turn, as any other.
+// (Writing the current one at once would have the node apply it outside its
+// turn; holding the others until it is back could hold them for ever.) An
+// NNCP that is up to date stays as it is: run again, it changes nothing.
+//
 // A failure does not hold the undoing of a change nobody confirmed: a node
 // whose whole change is that goes past it, one node at a time.
 
@@ -41,6 +50,8 @@ const (
 	nncpProgressing = "Progressing"
 	nncpAvailable   = "Available"
 	nncpFailing     = "Failing"
+	// nncpParked: the NNCP matches no node, until the node's turn comes.
+	nncpParked = "Parked"
 )
 
 // How long nmstate may take on a node before the rollout stops waiting for
@@ -126,6 +137,9 @@ type rolloutDecision struct {
 	// remove are the nodes whose NNCP goes: it has nothing left to say.
 	// Deleting a policy leaves the node as it is.
 	remove []string
+	// park are the nodes that cannot take the current spec now, and whose
+	// NNCP is of an old one.
+	park []string
 	// nodes is each node's step, and why a pending node waits.
 	nodes map[string]rolloutStep
 	// held says what holds the whole rollout, when something does.
@@ -223,6 +237,9 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 	case upToDate && n.nncpState == nncpFailing:
 		return ro.fail(n, n.message, "where the change failed", k4allv1alpha1.NetworkReasonApplyFailed)
 	case !n.ready:
+		if n.nncpState != nncpNone && n.nncpState != nncpParked {
+			ro.d.park = append(ro.d.park, n.name)
+		}
 		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	case n.refused != "":
 		return ro.fail(n, n.refused, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)

@@ -1474,6 +1474,68 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 	}
 }
 
+// A node that is away when the spec changes does not come back with the old
+// NNCP, which nmstate would run again when its handler starts: the NNCP
+// matches no node until the node's turn, and then says the current spec.
+func TestNetwork_StaleNNCPOfAnAbsentNodeIsParked(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.reports(node, plainNode())
+	}
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.reconcile()
+		lab.enacts(node, "Available", "")
+	}
+	lab.reconcile()
+	selector := func(node string) map[string]string {
+		t.Helper()
+		s, _, _ := unstructured.NestedStringMap(lab.nncp(node).Object, "spec", "nodeSelector")
+		return s
+	}
+	current := map[string]string{corev1.LabelHostname: "net-w1"}
+	lab.setReady("net-w1", false)
+	lab.reconcile()
+	if got := selector("net-w1"); !equality.Semantic.DeepEqual(got, current) {
+		t.Fatalf("the NNCP of the current spec was parked: %v", got)
+	}
+
+	got := lab.bridge("brlab")
+	mtu := int32(9000)
+	got.Spec.MTU = &mtu
+	lab.update(got)
+	lab.reconcile()
+	if selector("net-w1")[networkParkedKey] == "" {
+		t.Fatalf("the old NNCP of the node that is away still selects it: %v", selector("net-w1"))
+	}
+	parked := lab.nncp("net-w1")
+	if parked.GetAnnotations()[networkMadeAnnotation] == "" || parked.GetAnnotations()[networkAppliedAnnotation] == "" {
+		t.Errorf("a parked NNCP forgot what the node has: %v", parked.GetAnnotations())
+	}
+	if lab.nncp("net-w2").GetAnnotations()[networkHashAnnotation] == parked.GetAnnotations()[networkHashAnnotation] {
+		t.Error("the other node does not go on")
+	}
+
+	// Back while the other node applies: it waits for its turn.
+	lab.setReady("net-w1", true)
+	lab.reconcile()
+	if selector("net-w1")[networkParkedKey] == "" {
+		t.Error("the node that is back applies while another does")
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Reason != k4allv1alpha1.NetworkReasonWaitsForTurn {
+		t.Errorf("the node that is back: %+v", s)
+	}
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	if got := selector("net-w1"); !equality.Semantic.DeepEqual(got, current) {
+		t.Errorf("in its turn: %v", got)
+	}
+	if lab.nncp("net-w1").GetAnnotations()[networkHashAnnotation] != lab.nncp("net-w2").GetAnnotations()[networkHashAnnotation] {
+		t.Error("in its turn the node does not get the current spec")
+	}
+}
+
 // A Cilium that k4all does not manage: the bridge waits until its
 // annotation says that Cilium knows it.
 func TestNetwork_BridgeTakesTheAddressesOnceTheAdminSaysSo(t *testing.T) {

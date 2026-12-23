@@ -53,6 +53,9 @@ const (
 	// networkWrittenAtAnnotation on a node's NNCP is when the operator last
 	// wrote it (RFC 3339): how long nmstate has been at it.
 	networkWrittenAtAnnotation = "network.k4all.magesgate.com/written-at"
+	// networkParkedKey in the nodeSelector of a node's NNCP matches no node:
+	// the NNCP is parked (nncpParked).
+	networkParkedKey = "network.k4all.magesgate.com/parked"
 	// networkNameLabel on a NetworkAttachmentDefinition names its
 	// ClusterNetwork.
 	networkNameLabel = "network.k4all.magesgate.com/network"
@@ -182,7 +185,7 @@ func (r *NetworkReconciler) watchLate(ctx context.Context) bool {
 // nodeNNCP is a node's NNCP of k4all, as the reconcile reads it.
 type nodeNNCP struct {
 	obj *unstructured.Unstructured
-	// state is nncpNone, nncpProgressing, nncpAvailable or nncpFailing;
+	// state is one of the nncp* states;
 	// message is nmstate's when it failed.
 	state, message string
 	hash           string
@@ -554,6 +557,9 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				}
 			}
 			nncp.state, nncp.message = enactmentState(policy, enactments, node.Name)
+			if _, parked, _ := unstructured.NestedString(policy.Object, "spec", "nodeSelector", networkParkedKey); parked {
+				nncp.state, nncp.message = nncpParked, ""
+			}
 			w.nncps[node.Name] = nncp
 		}
 	}
@@ -686,7 +692,8 @@ func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) 
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing
-// left to say, and writes one node's NNCP.
+// left to say, parks those of an old spec on nodes that cannot take the
+// current one, and writes one node's NNCP.
 func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan networkPlan, d rolloutDecision) error {
 	log := logf.FromContext(ctx)
 	for _, node := range d.remove {
@@ -696,6 +703,16 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		}
 		log.Info("deleted a node's network NNCP: nothing of k4all is left on the node", "node", node)
 		delete(w.nncps, node)
+	}
+	for _, node := range d.park {
+		nncp := w.nncps[node]
+		patch, _ := json.Marshal(map[string]interface{}{"spec": map[string]interface{}{
+			"nodeSelector": map[string]interface{}{networkParkedKey: labelTrue}}})
+		if err := r.Patch(ctx, nncp.obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			return fmt.Errorf("park the NNCP %s: %w", nncp.obj.GetName(), err)
+		}
+		log.Info("parked the network NNCP of a node that is away: the node gets the current one in its turn", "node", node)
+		nncp.state, nncp.message = nncpParked, ""
 	}
 	if d.apply == "" {
 		return nil
