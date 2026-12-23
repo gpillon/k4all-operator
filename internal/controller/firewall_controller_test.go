@@ -317,14 +317,16 @@ func firewallRulesApplied(t *testing.T, lab *firewallLab) {
 		!strings.Contains(got.Status.Message, "firewalld does not run on 1") {
 		t.Errorf("ceph: %s %q", got.Status.Phase, got.Status.Message)
 	}
-	if n := lab.onNode(got, "fw-open"); n.Phase != k4allv1alpha1.FirewallPhaseNotEnforced || n.Message != notEnforced {
+	if n := lab.onNode(got, "fw-open"); n.Phase != k4allv1alpha1.FirewallPhaseNotEnforced || n.Message != notEnforced ||
+		n.Reason != k4allv1alpha1.FirewallReasonNotEnforced {
 		t.Errorf("ceph on a node without firewalld: %+v", n)
 	}
 	if n := lab.onNode(got, "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseReady {
 		t.Errorf("ceph on fw-a: %+v", n)
 	}
 	got = lab.rule("web")
-	if got.Status.Phase != k4allv1alpha1.FirewallPhaseReady || lab.onNode(got, "fw-b").Phase != k4allv1alpha1.FirewallPhaseSkipped {
+	if got.Status.Phase != k4allv1alpha1.FirewallPhaseReady || lab.onNode(got, "fw-b").Phase != k4allv1alpha1.FirewallPhaseSkipped ||
+		lab.onNode(got, "fw-b").Reason != k4allv1alpha1.FirewallReasonOutsideSelector {
 		t.Errorf("web: %+v", got.Status)
 	}
 	fw := lab.nodeFirewall("fw-a")
@@ -462,9 +464,19 @@ func TestFirewall_UnresolvableRuleKeepsItsOpenings(t *testing.T) {
 		}
 	}
 
-	edit(func(r *k4allv1alpha1.FirewallRule) { r.Spec.Sources, r.Spec.Network = nil, "nope" })
+	noNetwork := func(r *k4allv1alpha1.FirewallRule) { r.Spec.Sources, r.Spec.Network = nil, "nope" }
+	edit(noNetwork)
 	lab.settle()
 	kept("a network that does not exist")
+
+	// Sources edited in the same change: what the rule says now is not what
+	// the opening was made with, which stays.
+	edit(func(r *k4allv1alpha1.FirewallRule) {
+		r.Spec.Sources, r.Spec.Network = []string{"10.2.0.0/16", "not-a-subnet"}, ""
+	})
+	lab.settle()
+	kept("another source, and one that is not valid")
+	edit(noNetwork)
 
 	// The operator restarts: it reads the nodes again before it changes one.
 	lab.r = &FirewallReconciler{Client: lab.c, APIReader: lab.c, Now: lab.r.Now, Runner: lab.r.Runner}
@@ -553,7 +565,8 @@ func TestFirewall_AChangeThatDidNotStartIsTriedAgainSoon(t *testing.T) {
 		t.Fatal(err)
 	}
 	lab.settle()
-	if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(n.Message, "--runtime-to-permanent") {
+	if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(n.Message, "--runtime-to-permanent") ||
+		n.Reason != k4allv1alpha1.FirewallReasonUnsaved {
 		t.Fatalf("an unsaved firewall: %+v", n)
 	}
 	tries := len(lab.applies)
@@ -562,10 +575,102 @@ func TestFirewall_AChangeThatDidNotStartIsTriedAgainSoon(t *testing.T) {
 		t.Errorf("tried again at once: %v", lab.applies)
 	}
 	delete(lab.answer, "fw-a")
-	lab.now = lab.now.Add(firewallRetry + time.Second)
+	lab.now = lab.now.Add(firewallRetries[0] + time.Second)
 	lab.settle()
 	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 1 || lab.rule("web").Status.Phase != k4allv1alpha1.FirewallPhaseReady {
 		t.Errorf("after the retry: %v, %+v", got, lab.rule("web").Status)
+	}
+}
+
+// A change that never starts is tried less and less often, then no more,
+// and says so; an edited rule, or the node coming back, starts again.
+func TestFirewall_AChangeThatNeverStartsIsGivenUp(t *testing.T) {
+	lab := newFirewallLab(t, []string{"fw-a"})
+	ctx := context.Background()
+	lab.answer["fw-a"] = firewallUnchecked
+	if err := lab.c.Create(ctx, fwRule("web", []k4allv1alpha1.FirewallPort{fwPort(8080, 0, "TCP")})); err != nil {
+		t.Fatal(err)
+	}
+	lab.settle()
+	giveUp := func(step string) {
+		t.Helper()
+		from := len(lab.applies)
+		for i, wait := range firewallRetries {
+			if n := lab.onNode(lab.rule("web"), "fw-a"); n.Reason != k4allv1alpha1.FirewallReasonUnchecked ||
+				!strings.HasSuffix(n.Message, fmt.Sprintf("; tried again in %d minutes", int(wait.Minutes()))) {
+				t.Errorf("%s, try %d: %+v", step, i+1, n)
+			}
+			lab.now = lab.now.Add(wait - time.Minute)
+			lab.settle()
+			if len(lab.applies) != from+i {
+				t.Fatalf("%s: tried again before %s", step, wait)
+			}
+			lab.now = lab.now.Add(2 * time.Minute)
+			lab.settle()
+			if len(lab.applies) != from+i+1 {
+				t.Fatalf("%s: %d tries after %s, want %d", step, len(lab.applies)-from, wait, i+1)
+			}
+		}
+		// The firewall is read as ever, and nothing is tried.
+		for range 3 {
+			lab.now = lab.now.Add(firewallReread + time.Minute)
+			lab.settle()
+		}
+		if len(lab.applies) != from+len(firewallRetries) {
+			t.Errorf("%s: tried after it gave up", step)
+		}
+		if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed || n.Reason != k4allv1alpha1.FirewallReasonUnchecked ||
+			!strings.HasSuffix(n.Message, "; tried 6 times: k4all does not try again until a FirewallRule changes or the node comes back") {
+			t.Errorf("%s: given up: %+v", step, n)
+		}
+		if fw := lab.nodeFirewall("fw-a"); !fw.ObservedAt.Time.Equal(lab.now) {
+			t.Errorf("%s: a node given up is not read: %v", step, fw.ObservedAt)
+		}
+	}
+	giveUp("a new rule")
+
+	// An edit that asks the same of the node.
+	rule := lab.rule("web")
+	rule.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{corev1.LabelHostname: "fw-a"}}
+	if err := lab.c.Update(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	tries := len(lab.applies)
+	lab.settle()
+	if len(lab.applies) != tries+1 {
+		t.Fatalf("an edited rule: %d tries", len(lab.applies)-tries)
+	}
+	giveUp("an edited rule")
+
+	setNodeReady(t, lab.c, "fw-a", false, lab.now)
+	lab.settle()
+	delete(lab.answer, "fw-a")
+	setNodeReady(t, lab.c, "fw-a", true, lab.now)
+	lab.settle()
+	if got := lab.rule("web"); got.Status.Phase != k4allv1alpha1.FirewallPhaseReady {
+		t.Errorf("the node back: %+v", got.Status)
+	}
+}
+
+// A change that went well, and left the node with another policy: a change
+// of a pod that was let go ran over it. It is tried again soon.
+func TestFirewallNode_AppliedAndNotThere(t *testing.T) {
+	want := firewallHash([]firewallEntry{{ports: "80", protocol: "tcp"}})
+	there := firewallReport{Applied: firewallApplied, Ports: []string{"80/tcp"}, PermanentPorts: []string{"80/tcp"}}
+	for name, tt := range map[string]struct {
+		tried  triedPolicy
+		report firewallReport
+		again  bool
+	}{
+		"there":                          {tried: triedFor(want), report: there},
+		"not there":                      {tried: triedFor(want), report: firewallReport{Applied: firewallApplied, Ports: []string{"81/tcp"}}, again: true},
+		"of an operator before this one": {report: firewallReport{Applied: firewallApplied, Ports: []string{"81/tcp"}}},
+	} {
+		state := &nodeFirewall{tried: tt.tried}
+		state.applied(tt.report)
+		if again := state.reread() == firewallRetries[0]; again != tt.again || (state.failureReason == k4allv1alpha1.FirewallReasonBusy) != tt.again {
+			t.Errorf("%s: %+v", name, state)
+		}
 	}
 }
 
@@ -588,5 +693,18 @@ func TestFirewall_ANodeBackIsReadAtOnce(t *testing.T) {
 	lab.settle()
 	if got := firewallTexts(lab.firewalls["fw-a"]); len(got) != 1 {
 		t.Errorf("the node back: %v, %+v", got, lab.rule("web").Status)
+	}
+}
+
+// The nodes' firewalls change in the node network's order.
+func TestFirewallOrder(t *testing.T) {
+	boot, control, worker := labNode("a-boot", true), labNode("b-control", true), labNode("c-worker", false)
+	boot.Annotations = map[string]string{k4allv1alpha1.NodeTypeAnnotation: nodeTypeBootstrap}
+	got := make([]string, 0, 3)
+	for _, n := range firewallOrder([]corev1.Node{*boot, *control, *worker}) {
+		got = append(got, n.Name)
+	}
+	if strings.Join(got, " ") != "c-worker b-control a-boot" {
+		t.Errorf("order: %v", got)
 	}
 }

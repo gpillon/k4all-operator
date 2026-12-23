@@ -316,8 +316,11 @@ spec:
                 properties:
                   deadline:
                     description: |-
-                      When the operator undoes the change, unless it is confirmed. Set
-                      once the change is on the nodes, or failed on one.
+                      When the operator undoes the change, unless it is confirmed. Set once
+                      every node has the change (but those that are away), a confirm timeout
+                      ahead; or, with stoppedAt, while its rollout stands still: then it is
+                      also undone only if the rollout does not go on. Not set while the
+                      change goes to the nodes.
                     format: date-time
                     type: string
                   generation:
@@ -337,6 +340,14 @@ spec:
                     - Confirmed
                     - Reverting
                     - Reverted
+                    type: string
+                  stoppedAt:
+                    description: |-
+                      When the rollout of the change stopped before every node had it: a node
+                      failed, or some have it and another waits for Cilium. It stays while the
+                      rollout goes on, until one more node has the change: if it stops again
+                      before, the time until the deadline counts from here.
+                    format: date-time
                     type: string
                 required:
                 - generation
@@ -364,6 +375,37 @@ spec:
                     phase:
                       description: Pending, Applying, Ready, Failed, RolledBack, Skipped
                         or Adopted.
+                      type: string
+                    reason:
+                      description: |-
+                        Why the node is in its phase (NetworkNodeReasons); empty when there
+                        is nothing to say.
+                      enum:
+                      - OutsideSelector
+                      - NoAddress
+                      - Removing
+                      - Adopted
+                      - Unreported
+                      - NoNmstate
+                      - NotReady
+                      - WaitsForCilium
+                      - RestartsCilium
+                      - CiliumNotReady
+                      - WaitsForBridge
+                      - WaitsForTurn
+                      - NodesBusy
+                      - StoppedByFailure
+                      - Applying
+                      - ApplyFailed
+                      - Lost
+                      - Timeout
+                      - Unplannable
+                      - KeepsCurrent
+                      - NameTaken
+                      - Stuck
+                      - VIPRefused
+                      - MovesVIP
+                      - VIPNotMoved
                       type: string
                     uplink:
                       description: The NICs of the uplink on this node.

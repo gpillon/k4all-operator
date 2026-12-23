@@ -32,7 +32,7 @@ func inventoryState() *networkState {
 			map[string]interface{}{"ip": "fe80::1", "prefix-length": int64(64)},
 			map[string]interface{}{"ip": "2001:db8::10", "prefix-length": int64(64)}}}}
 	member := func(name string) map[string]interface{} {
-		return map[string]interface{}{"name": name, "type": "ethernet", "state": "down", "controller": "bond-brlab",
+		return map[string]interface{}{"name": name, "type": "ethernet", "state": "down", "controller": "bond-brlab", "mac-address": "52:54:00:aa:bb:02",
 			"ethernet": map[string]interface{}{"speed": int64(-1)}}
 	}
 	bond := map[string]interface{}{"name": "bond-brlab", "type": "bond", "state": "up",
@@ -92,7 +92,7 @@ func TestNodeNetworkInventory(t *testing.T) {
 		"ovs-bridge/br0": {Name: "br0", Type: "ovs-bridge", State: "up", Ports: []string{"ens18", "br0"}, Bridge: "br0"},
 		"ovs-interface/br0": {Name: "br0", Type: "ovs-interface", State: "up", MAC: "52:54:00:AA:BB:01", DHCP: true,
 			Addresses: []string{"192.0.2.10/24", "2001:db8::10/64"}, Controller: "br0", Bridge: "br0", Management: true},
-		"ethernet/ens19":  {Name: "ens19", Type: "ethernet", State: "down", Controller: "bond-brlab", Bridge: "brlab"},
+		"ethernet/ens19":  {Name: "ens19", Type: "ethernet", State: "down", MAC: "52:54:00:AA:BB:02", Controller: "bond-brlab", Bridge: "brlab"},
 		"bond/bond-brlab": {Name: "bond-brlab", Type: "bond", State: "up", Ports: []string{"ens19", "ens20"}, BondMode: "802.3ad", Controller: "brlab", Bridge: "brlab"},
 		"ovs-interface/stor7": {Name: "stor7", Type: "ovs-interface", State: "up", Addresses: []string{"192.168.77.10/24"},
 			Controller: "brlab", VLAN: &seven, Network: "stor7"},
@@ -130,5 +130,63 @@ func TestKeepObservedAt(t *testing.T) {
 	after.NetworkInterface.LastUpdateTime = metav1.NewTime(time.Unix(3000, 0))
 	if nodeConfigStatusChanged(&before, &after) {
 		t.Error("a status that differs in its timestamp only is written")
+	}
+}
+
+// "DHCP" is said of addresses that DHCP gave, not of a static IPv4 address
+// next to an automatic IPv6 that found nothing: what NetworkManager reports
+// of a node installed with a static address.
+func TestInventory_DHCP(t *testing.T) {
+	ip := func(dhcp, autoconf bool, addresses ...string) map[string]interface{} {
+		out := map[string]interface{}{"enabled": true, "dhcp": dhcp, "autoconf": autoconf}
+		list := make([]interface{}, 0, len(addresses))
+		for _, a := range addresses {
+			list = append(list, map[string]interface{}{"ip": a, "prefix-length": int64(64)})
+		}
+		out["address"] = list
+		return out
+	}
+	for name, tt := range map[string]struct {
+		v4, v6 map[string]interface{}
+		want   bool
+	}{
+		"static, IPv6 automatic without an address": {v4: ip(false, false, "192.0.2.10"), v6: ip(true, true, "fe80::1")},
+		"static, IPv6 from the router":              {v4: ip(false, false, "192.0.2.10"), v6: ip(true, true, "2001:db8::1")},
+		"DHCP":                                      {v4: ip(true, false, "192.0.2.10"), v6: ip(true, true), want: true},
+		"DHCP that has not answered":                {v4: ip(true, false), v6: off, want: true},
+		"IPv6 only, from the router":                {v4: off, v6: ip(true, true, "2001:db8::1"), want: true},
+		"no address at all":                         {v4: off, v6: ip(true, true, "fe80::1")},
+	} {
+		got := nodeNetworkInventory(&networkState{current: currentState([]interface{}{ethernet("ens18", tt.v4, tt.v6)}, nil, nil, nil)},
+			&corev1.Node{}, nil, nil)
+		if len(got.Interfaces) != 1 || got.Interfaces[0].DHCP != tt.want {
+			t.Errorf("%s: %+v, want DHCP %t", name, got.Interfaces, tt.want)
+		}
+	}
+}
+
+// What NetworkManager remembers of a pod's veth is no NIC of the node: not
+// in the inventory, and no uplink. A NIC that is down, or that
+// NetworkManager does not manage, is one.
+func TestInventory_PhantomNICs(t *testing.T) {
+	nic := func(name, state, mac string) map[string]interface{} {
+		out := map[string]interface{}{"name": name, "type": nmstateEthernet, "state": state}
+		if mac != "" {
+			out["mac-address"] = mac
+		}
+		return out
+	}
+	state := &networkState{current: currentState([]interface{}{nic("eth0", "ignore", ""), nic("tmp19bf9", "down", ""),
+		nic("ens19", "down", "52:54:00:AA:BB:02"), nic("ens20", "ignore", "52:54:00:AA:BB:03")}, nil, nil, nil)}
+	got := make([]string, 0, 4)
+	for _, i := range nodeNetworkInventory(state, &corev1.Node{}, nil, nil).Interfaces {
+		got = append(got, i.Name)
+	}
+	if !reflect.DeepEqual(got, []string{"ens19", "ens20"}) {
+		t.Errorf("the node's NICs: %v", got)
+	}
+	p := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nics("eth0"))}, nil, state)
+	if on := p.bridges[labBrlab]; on.message != "the node has no interface named eth0" {
+		t.Errorf("a bridge on it: %+v", on)
 	}
 }

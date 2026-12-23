@@ -41,10 +41,12 @@ import (
 // Annotations of a NetworkBridge or a ClusterNetwork.
 const (
 	// NetworkConfirmTimeoutAnnotation, set together with a create or a spec
-	// change: once the change is on the nodes, it must be confirmed within
+	// change: once the change is on every node, it must be confirmed within
 	// this duration (a Go duration, 30s to 30m), or the operator puts the
 	// spec back as it was at the last confirmed change (and deletes an
-	// object that was never confirmed).
+	// object that was never confirmed). It does the same when the rollout
+	// stops before that and stands still for 15 minutes, or for this duration
+	// when it is longer.
 	NetworkConfirmTimeoutAnnotation = "network.k4all.magesgate.com/confirm-timeout"
 	// NetworkConfirmedGenerationAnnotation confirms a change: the
 	// metadata.generation that is kept.
@@ -52,6 +54,12 @@ const (
 	// NetworkLastConfirmedSpecAnnotation is the operator's: the spec, as
 	// JSON, of the last confirmed generation.
 	NetworkLastConfirmedSpecAnnotation = "network.k4all.magesgate.com/last-confirmed-spec"
+	// NetworkCiliumDeviceAddedAnnotation, "true" on a NetworkBridge, is for a
+	// Cilium that k4all does not manage: the admin added the bridge to
+	// Cilium's devices and restarted its agents, so the bridge may take the
+	// nodes' addresses. The operator still checks what it can read. It
+	// changes nothing where k4all manages Cilium. Any other value is as none.
+	NetworkCiliumDeviceAddedAnnotation = "network.k4all.magesgate.com/cilium-device-added"
 	// NetworkManagedByLabel marks the objects the operator makes from
 	// bridges and networks (NNCPs, NetworkAttachmentDefinitions, test pods).
 	NetworkManagedByLabel = "network.k4all.magesgate.com/managed"
@@ -69,6 +77,92 @@ const (
 	// A bridge the node had already, which k4all did not make.
 	NetworkPhaseAdopted = "Adopted"
 )
+
+// Reasons of a node's entry in the status of a NetworkBridge or of a
+// ClusterNetwork (status.nodes[].reason): why the node is in its phase, for
+// a console to act on without reading the message. Empty when there is
+// nothing to say (Ready). The message stays the text for people.
+const (
+	// The node is not concerned (Skipped): outside the bridge's
+	// nodeSelector (for a network, its bridge is not on the node); or, in
+	// phase Applying or Failed, it left the selection and what k4all made
+	// there is being removed.
+	NetworkReasonOutsideSelector = "OutsideSelector"
+	// A network with nodeAccess has no address for the node (Skipped); or
+	// it lost it, and its interface is being removed.
+	NetworkReasonNoAddress = "NoAddress"
+	// The object is being deleted, and is being removed from the node.
+	NetworkReasonRemoving = "Removing"
+	// The bridge was on the node before k4all managed it (Adopted).
+	NetworkReasonAdopted = "Adopted"
+	// nmstate has not reported the node's network (Pending). Once it had the
+	// time to and did not, the rollout goes on without the node.
+	NetworkReasonUnreported = "Unreported"
+	// nmstate is not installed on the cluster (Pending).
+	NetworkReasonNoNmstate = "NoNmstate"
+	// The node is not ready (Pending): the rollout goes on without it, and
+	// it gets its configuration in its turn once it is back.
+	NetworkReasonNotReady = "NotReady"
+	// The bridge takes the node's addresses once the CNI knows it, and k4all
+	// cannot see to that yet, or at all: the message says what is missing
+	// (Pending). The nodes after it wait too.
+	NetworkReasonWaitsForCilium = "WaitsForCilium"
+	// k4all restarts the Cilium agent of the node, which then knows the
+	// bridge: the node's address has not moved yet (Applying).
+	NetworkReasonRestartsCilium = "RestartsCilium"
+	// The Cilium agent k4all restarted was not ready in time: the rollout
+	// stopped, and the node's address has not moved (Failed).
+	NetworkReasonCiliumNotReady = "CiliumNotReady"
+	// The network waits for its bridge on the node (Pending).
+	NetworkReasonWaitsForBridge = "WaitsForBridge"
+	// Another node goes first: one node at a time (Pending).
+	NetworkReasonWaitsForTurn = "WaitsForTurn"
+	// An upgrade hop or a node-settings step changes a node now (Pending).
+	NetworkReasonNodesBusy = "NodesBusy"
+	// The rollout stopped at a node where the change failed (Pending): it
+	// goes on once the bridges or the networks change.
+	NetworkReasonStoppedByFailure = "StoppedByFailure"
+	// nmstate applies the node's change now (Applying).
+	NetworkReasonApplying = "Applying"
+	// nmstate failed the node's change, or rolled the node back (Failed or
+	// RolledBack); the message is nmstate's.
+	NetworkReasonApplyFailed = "ApplyFailed"
+	// The node stopped answering while nmstate applied its change (Failed).
+	NetworkReasonLost = "Lost"
+	// nmstate did not finish the node's change in time (Failed).
+	NetworkReasonTimeout = "Timeout"
+	// The spec cannot be made on the node, which never had it (Failed).
+	NetworkReasonUnplannable = "Unplannable"
+	// The spec cannot be made on the node, which keeps what it has of the
+	// object as it was last applied (Failed).
+	NetworkReasonKeepsCurrent = "KeepsCurrent"
+	// The node has an interface of the name already, which k4all did not
+	// make (Failed).
+	NetworkReasonNameTaken = "NameTaken"
+	// The bridge carries the node's addresses and has no single uplink to
+	// give them back to: it stays until they are moved by hand (Failed).
+	NetworkReasonStuck = "Stuck"
+	// The API VIP of this control plane cannot follow the node's address, so
+	// the address does not move: nothing changed on the node (Failed).
+	NetworkReasonVIPRefused = "VIPRefused"
+	// The node's address moves, and the API VIP with it: the operator checks
+	// that it can before, and waits until it did after (Applying).
+	NetworkReasonMovesVIP = "MovesVIP"
+	// The node's address moved, and the API VIP did not follow in time, or
+	// the node's kube-vip did not run again (Failed).
+	NetworkReasonVIPNotMoved = "VIPNotMoved"
+)
+
+// NetworkNodeReasons are the reasons a node's entry can have, each once.
+var NetworkNodeReasons = []string{
+	NetworkReasonOutsideSelector, NetworkReasonNoAddress, NetworkReasonRemoving, NetworkReasonAdopted,
+	NetworkReasonUnreported, NetworkReasonNoNmstate, NetworkReasonNotReady, NetworkReasonWaitsForCilium,
+	NetworkReasonRestartsCilium, NetworkReasonCiliumNotReady,
+	NetworkReasonWaitsForBridge, NetworkReasonWaitsForTurn, NetworkReasonNodesBusy, NetworkReasonStoppedByFailure,
+	NetworkReasonApplying, NetworkReasonApplyFailed, NetworkReasonLost, NetworkReasonTimeout,
+	NetworkReasonUnplannable, NetworkReasonKeepsCurrent, NetworkReasonNameTaken, NetworkReasonStuck,
+	NetworkReasonVIPRefused, NetworkReasonMovesVIP, NetworkReasonVIPNotMoved,
+}
 
 // Known roles of a ClusterNetwork. A consumer looks for the role it needs.
 const (
@@ -204,6 +298,11 @@ type BridgeNodeStatus struct {
 	// of the default route, or one with addresses).
 	// +optional
 	CarriesNodeAddress bool `json:"carriesNodeAddress,omitempty"`
+	// Why the node is in its phase (NetworkNodeReasons); empty when there
+	// is nothing to say.
+	// +optional
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
+	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }
@@ -218,10 +317,19 @@ type NetworkConfirmation struct {
 	// the last confirmed configuration again).
 	// +kubebuilder:validation:Enum=Waiting;Confirmed;Reverting;Reverted
 	State string `json:"state"`
-	// When the operator undoes the change, unless it is confirmed. Set
-	// once the change is on the nodes, or failed on one.
+	// When the operator undoes the change, unless it is confirmed. Set once
+	// every node has the change (but those that are away), a confirm timeout
+	// ahead; or, with stoppedAt, while its rollout stands still: then it is
+	// also undone only if the rollout does not go on. Not set while the
+	// change goes to the nodes.
 	// +optional
 	Deadline *metav1.Time `json:"deadline,omitempty"`
+	// When the rollout of the change stopped before every node had it: a node
+	// failed, or some have it and another waits for Cilium. It stays while the
+	// rollout goes on, until one more node has the change: if it stops again
+	// before, the time until the deadline counts from here.
+	// +optional
+	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }
@@ -390,6 +498,11 @@ type NetworkNodeStatus struct {
 	// The node's address on the network, as the node reports it.
 	// +optional
 	Address string `json:"address,omitempty"`
+	// Why the node is in its phase (NetworkNodeReasons); empty when there
+	// is nothing to say.
+	// +optional
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
+	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }
@@ -434,8 +547,8 @@ type ClusterNetworkList struct {
 const (
 	NetworkTestPending   = "Pending"
 	NetworkTestRunning   = "Running"
-	NetworkTestSucceeded = "Succeeded" // every probe passed
-	NetworkTestFailed    = "Failed"    // the test ran, and a probe failed
+	NetworkTestSucceeded = "Succeeded" // every ping of the test passed
+	NetworkTestFailed    = "Failed"    // the test ran, and a ping failed
 	NetworkTestError     = "Error"     // the test could not run
 )
 
@@ -449,8 +562,9 @@ type NetworkTestSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Network string `json:"network,omitempty"`
-	// Test a VLAN that is not configured: each node gets a temporary
-	// interface for the time of the test, and nothing stays.
+	// A probe: test a VLAN that is not configured, before it is a
+	// network. Each node gets a temporary interface for the time of the
+	// test, and nothing stays.
 	// +optional
 	Probe *NetworkTestProbe `json:"probe,omitempty"`
 	// The nodes that take part. Absent: every node the network or the
@@ -472,7 +586,7 @@ type NetworkTestSpec struct {
 	MTU *int32 `json:"mtu,omitempty"`
 }
 
-// NetworkTestProbe is where the temporary interfaces of a test go.
+// NetworkTestProbe is where the temporary interfaces of a probe go.
 // +kubebuilder:validation:XValidation:rule="has(self.bridge) != has(self.interface)",message="bridge or interface, one of them"
 type NetworkTestProbe struct {
 	// On a NetworkBridge (a temporary internal port).
@@ -513,7 +627,7 @@ type NetworkTestStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Nodes []NetworkTestNode `json:"nodes,omitempty"`
-	// One entry per probe: a node to another node, or to a target.
+	// One entry per ping: from a node to another node, or to a target.
 	// +optional
 	// +listType=atomic
 	Results []NetworkTestResult `json:"results,omitempty"`
@@ -532,7 +646,9 @@ type NetworkTestNode struct {
 	Message string `json:"message,omitempty"`
 }
 
-// NetworkTestResult is one probe.
+// NetworkTestResult is one ping of a test, between a pair: from a node to
+// another node, or to a target. (A probe is the mode of spec.probe, which
+// tests a VLAN before it is a network.)
 type NetworkTestResult struct {
 	// The node that pinged.
 	From string `json:"from"`

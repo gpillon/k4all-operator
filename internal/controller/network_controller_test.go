@@ -709,7 +709,12 @@ func nodeLosesTheBridge(t *testing.T, lab *networkLab) {
 		!strings.Contains(w2.Message, "outside the nodeSelector: being removed") || bridgeNode(got, "net-w1").Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Errorf("while net-w2 loses the bridge: %+v", got.Status)
 	}
+	// A console tells a node that leaves from its reason, not its message.
+	if w2.Reason != k4allv1alpha1.NetworkReasonOutsideSelector || bridgeNode(got, "net-w1").Reason != "" {
+		t.Errorf("the reasons while net-w2 loses the bridge: %+v", got.Status.Nodes)
+	}
 	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		s.Reason != k4allv1alpha1.NetworkReasonOutsideSelector ||
 		!strings.Contains(s.Message, "the bridge brlab is not on this node; its interface is being removed") {
 		t.Errorf("the network on net-w2 while it goes: %+v", s)
 	}
@@ -990,7 +995,7 @@ func TestNetwork_UnplannableEditIsReverted(t *testing.T) {
 	}
 	lab.untouched("the failed edit", before)
 
-	lab.now = lab.now.Add(2 * time.Minute)
+	lab.now = lab.now.Add(networkRepairTimeout + time.Minute)
 	lab.reconcile()
 	got = lab.bridge("brlab")
 	if got.Spec.Uplink == nil || !slices.Equal(got.Spec.Uplink.Interfaces, []string{"ens19"}) ||
@@ -1117,8 +1122,12 @@ func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
 	if lab.nncp("net-w1") != nil || lab.nncp("net-w2") == nil {
 		t.Fatalf("first step: NNCP of net-w1 %v, of net-w2 %v", lab.nncp("net-w1") != nil, lab.nncp("net-w2") != nil)
 	}
-	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Message != notReadyMessage {
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Message != notReadyMessage ||
+		s.Reason != k4allv1alpha1.NetworkReasonNotReady {
 		t.Errorf("the bridge on the node that is not ready: %+v", s)
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-cp1"); s.Reason != k4allv1alpha1.NetworkReasonWaitsForTurn {
+		t.Errorf("the bridge on the node whose turn has not come: %+v", s)
 	}
 	lab.enacts("net-w2", "Available", "")
 	lab.reconcile()
@@ -1141,7 +1150,7 @@ func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
 
 // A node that stops answering while nmstate applies its change stops the
 // rollout, as a failure does: the change may have cut it off. The bridge
-// settles there, the deadline starts, and a change nobody confirms goes.
+// settles there, the time to repair it starts, and then the change goes.
 // An apply nmstate never finishes on a ready node stops it too.
 func TestNetwork_NodeLostDuringItsApplyStopsTheRollout(t *testing.T) {
 	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-cp1", true))
@@ -1167,7 +1176,12 @@ func TestNetwork_NodeLostDuringItsApplyStopsTheRollout(t *testing.T) {
 	if c := got.Status.Confirmation; c == nil || c.Deadline == nil {
 		t.Fatalf("the rollout stopped and the deadline did not start: %+v", c)
 	}
-	lab.now = lab.now.Add(3 * time.Minute)
+	lab.now = lab.now.Add(networkRepairTimeout - time.Minute)
+	lab.reconcile()
+	if got := lab.bridge("brlab"); !got.DeletionTimestamp.IsZero() {
+		t.Fatal("the bridge went before anybody could repair it")
+	}
+	lab.now = lab.now.Add(2 * time.Minute)
 	lab.reconcile()
 	lab.reconcile()
 	gone := &k4allv1alpha1.NetworkBridge{}
@@ -1442,6 +1456,7 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 	lab.create(agent)
 	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), agent, client.GracePeriodSeconds(0)) })
 	startedAt := func(at time.Time) {
+		agent.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		agent.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "cilium-agent",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
 		if err := lab.c.Status().Update(ctx, agent); err != nil {
@@ -1462,6 +1477,118 @@ func TestNetwork_BridgeTakesTheAddressesOnceCiliumKnowsIt(t *testing.T) {
 	lab.reconcile()
 	if lab.nncp("net-w1") == nil {
 		t.Fatal("the agent knows the bridge, and the addresses did not move")
+	}
+}
+
+// A node that is away when the spec changes does not come back with the old
+// NNCP, which nmstate would run again when its handler starts: the NNCP
+// matches no node until the node's turn, and then says the current spec.
+func TestNetwork_StaleNNCPOfAnAbsentNodeIsParked(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	b := testBridge("brlab", nics("ens19"))
+	lab.create(&b)
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.reports(node, plainNode())
+	}
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.reconcile()
+		lab.enacts(node, "Available", "")
+	}
+	lab.reconcile()
+	selector := func(node string) map[string]string {
+		t.Helper()
+		s, _, _ := unstructured.NestedStringMap(lab.nncp(node).Object, "spec", "nodeSelector")
+		return s
+	}
+	current := map[string]string{corev1.LabelHostname: "net-w1"}
+	lab.setReady("net-w1", false)
+	lab.reconcile()
+	if got := selector("net-w1"); !equality.Semantic.DeepEqual(got, current) {
+		t.Fatalf("the NNCP of the current spec was parked: %v", got)
+	}
+
+	got := lab.bridge("brlab")
+	mtu := int32(9000)
+	got.Spec.MTU = &mtu
+	lab.update(got)
+	lab.reconcile()
+	if selector("net-w1")[networkParkedKey] == "" {
+		t.Fatalf("the old NNCP of the node that is away still selects it: %v", selector("net-w1"))
+	}
+	parked := lab.nncp("net-w1")
+	if parked.GetAnnotations()[networkMadeAnnotation] == "" || parked.GetAnnotations()[networkAppliedAnnotation] == "" {
+		t.Errorf("a parked NNCP forgot what the node has: %v", parked.GetAnnotations())
+	}
+	if lab.nncp("net-w2").GetAnnotations()[networkHashAnnotation] == parked.GetAnnotations()[networkHashAnnotation] {
+		t.Error("the other node does not go on")
+	}
+
+	// Back while the other node applies: it waits for its turn.
+	lab.setReady("net-w1", true)
+	lab.reconcile()
+	if selector("net-w1")[networkParkedKey] == "" {
+		t.Error("the node that is back applies while another does")
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Reason != k4allv1alpha1.NetworkReasonWaitsForTurn {
+		t.Errorf("the node that is back: %+v", s)
+	}
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	if got := selector("net-w1"); !equality.Semantic.DeepEqual(got, current) {
+		t.Errorf("in its turn: %v", got)
+	}
+	if lab.nncp("net-w1").GetAnnotations()[networkHashAnnotation] != lab.nncp("net-w2").GetAnnotations()[networkHashAnnotation] {
+		t.Error("in its turn the node does not get the current spec")
+	}
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+
+	// Away again, and the spec changes and changes back meanwhile: the
+	// parked NNCP says the current spec, and still selects no node.
+	lab.setReady("net-w1", false)
+	for _, to := range []int32{1500, 9000} {
+		got := lab.bridge("brlab")
+		got.Spec.MTU = &to
+		lab.update(got)
+		lab.reconcile()
+		lab.enacts("net-w2", "Available", "")
+		lab.reconcile()
+	}
+	if selector("net-w1")[networkParkedKey] == "" {
+		t.Fatal("the old NNCP was not parked")
+	}
+	lab.setReady("net-w1", true)
+	lab.reconcile()
+	if got := selector("net-w1"); !equality.Semantic.DeepEqual(got, current) {
+		t.Errorf("back, with the spec it had: %v", got)
+	}
+}
+
+// A Cilium that k4all does not manage: the bridge waits until its
+// annotation says that Cilium knows it.
+func TestNetwork_BridgeTakesTheAddressesOnceTheAdminSaysSo(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	config := &k4allv1alpha1.ClusterConfig{ObjectMeta: metav1.ObjectMeta{Name: "a-network-cilium"},
+		Spec: k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: ciliumCNI}}}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system"}, Data: map[string]string{"devices": "brlab"}}
+	for _, obj := range []client.Object{config, cm} {
+		lab.create(obj)
+		t.Cleanup(func() { _ = lab.c.Delete(context.Background(), obj) })
+	}
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	lab.create(&b)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Reason != k4allv1alpha1.NetworkReasonWaitsForCilium ||
+		!strings.Contains(s.Message, k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation+"=true") || lab.nncp("net-w1") != nil {
+		t.Errorf("before the annotation: %+v", s)
+	}
+	got := lab.bridge("brlab")
+	metav1.SetMetaDataAnnotation(&got.ObjectMeta, k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation, "true")
+	lab.update(got)
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Errorf("after it: %+v", bridgeNode(lab.bridge("brlab"), "net-w1"))
 	}
 }
 
@@ -1503,5 +1630,46 @@ func TestNetwork_UnconfirmedBridgeRevertingUntilGone(t *testing.T) {
 	gone := &k4allv1alpha1.NetworkBridge{}
 	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: labBrlab}, gone); !apierrors.IsNotFound(err) {
 		t.Errorf("the bridge is still there: %v, %+v", err, gone.Status)
+	}
+}
+
+// The NNCP remembers the MTU a NIC had, also while nmstate has not reported
+// the bridge, and the deletion of the bridge puts it back.
+func TestNetwork_MTUIsPutBack(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("mtu-n1", false))
+	before := withMTUs(plainNode(), map[string]int64{"ens19": 1500})
+	lab.reports("mtu-n1", before)
+	b := jumbo(nics("ens19"), true)[0]
+	lab.create(&b)
+	lab.reconcile()
+	recorded := func(want string) {
+		t.Helper()
+		if got := lab.nncp("mtu-n1").GetAnnotations()[networkMTUAnnotation]; got != want {
+			t.Errorf("recorded %s, want %s", got, want)
+		}
+	}
+	recorded(`{"brlab":{"ens19":1500}}`)
+	lab.enacts("mtu-n1", "Available", "")
+	lab.reconcile()
+
+	// Changed again before the node is reported with the bridge.
+	mtu := int32(8000)
+	got := lab.bridge(labBrlab)
+	got.Spec.MTU = &mtu
+	if err := lab.c.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	lab.reports("mtu-n1", withMTUs(plainNode(ovsBridgeIface(labBrlab, "up", "ens19")), map[string]int64{"ens19": 9000}))
+	lab.reconcile()
+	recorded(`{"brlab":{"ens19":1500}}`)
+	lab.enacts("mtu-n1", "Available", "")
+
+	if err := lab.c.Delete(context.Background(), lab.bridge(labBrlab)); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	recorded(`{}`)
+	if raw := toJSON(lab.nncp("mtu-n1").Object["spec"]); !strings.Contains(raw, `"mtu":1500`) || !strings.Contains(raw, `"state":"absent"`) {
+		t.Errorf("the change that removes the bridge: %s", raw)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 )
 
 // The rollout of the nodes' NNCPs: one node at a time, workers first, then
@@ -29,8 +30,35 @@ import (
 //     rollout as a failure does: the change may have cut it off. The rollout
 //     settles there, and a change nobody confirms is undone.
 //
+// nmstate runs a node's NNCP again when its handler starts, so a node that
+// was passed by would come back with the NNCP of an old spec, outside the
+// order and maybe while another node applies. Such an NNCP is parked: its
+// nodeSelector matches no node, which changes nothing anywhere, and what it
+// remembers stays. The node gets the current one in its turn, as any other.
+// (Writing the current one at once would have the node apply it outside its
+// turn; holding the others until it is back could hold them for ever.) An
+// NNCP that is up to date stays as it is: run again, it changes nothing.
+//
+// No node gives its address to a bridge while the API VIP could not follow
+// the address of a control plane that is to do the same (vipStays): half of
+// the nodes moved is worse than none. Other changes go on.
+//
+// Under Cilium, a bridge takes a node's address once the node's agent knows
+// the bridge (hooks/cilium_restart.go). That is a step of the node's own turn
+// (ciliumTurn), after the node's other changes: k4all restarts the agent, and
+// the address moves once the new one is ready. No node's address begins to
+// move, and k4all restarts no agent, while the agent of a node that is ready
+// is away or their DaemonSet is rolled out, whoever does that
+// (hooks.CiliumAgents.Away): the node waits, and goes on by itself. (k4all
+// cannot keep somebody else from restarting an agent once an address moves.)
+// An address that goes back waits for that too, but not for good. A node that
+// waits for Cilium holds the nodes after it, whoever must act; an agent k4all
+// restarted that does not come back stops the rollout, with the address where
+// it was.
+//
 // A failure does not hold the undoing of a change nobody confirmed: a node
-// whose whole change is that goes past it, one node at a time.
+// whose whole change is that goes past it, one node at a time. It goes past a
+// node that waits for Cilium too: that may take an admin.
 
 // The state of a node's NNCP, as its enactment says.
 const (
@@ -41,6 +69,8 @@ const (
 	nncpProgressing = "Progressing"
 	nncpAvailable   = "Available"
 	nncpFailing     = "Failing"
+	// nncpParked: the NNCP matches no node, until the node's turn comes.
+	nncpParked = "Parked"
 )
 
 // How long nmstate may take on a node before the rollout stops waiting for
@@ -81,6 +111,31 @@ type rolloutNode struct {
 	// revertOnly: all the node's change puts back what nobody confirmed. It
 	// goes past a failure on another node, one node at a time.
 	revertOnly bool
+	// refused says why the node's change was not made at all: the API VIP
+	// could not follow the node's address.
+	refused string
+	// takes: a bridge takes the node's addresses in this change.
+	takes bool
+	// gives: a bridge gives them back.
+	gives bool
+	// vipStays says why the API VIP could not follow the node's address to a
+	// bridge, now or once the bridge can take it: then no node gives its
+	// address to a bridge.
+	vipStays string
+	// cilium is where the bridges that are to take the node's addresses are
+	// with the node's Cilium agent (hooks.CiliumKnows when none waits).
+	cilium hooks.CiliumWait
+	// agentAway: k4all restarted the node's agent, and it is not ready yet.
+	agentAway bool
+	// agentsAway says which agent is not ready, or that the agents are being
+	// rolled out: no address moves and no agent is restarted meanwhile.
+	agentsAway string
+	// vipTo: nmstate is done, and the API VIP has still to follow the
+	// node's address to this interface; vipSays is where it is.
+	vipTo, vipSays string
+	// kubeVIP names the node's kube-vip pod, when the VIP answers and all that
+	// is missing is that this pod runs again.
+	kubeVIP string
 }
 
 // The steps of a node in the rollout.
@@ -109,7 +164,9 @@ const (
 		"the rollout goes on without it"
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
-	overdueMessage = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
+	// Said also when some nodes have moved.
+	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
+	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
 )
 
@@ -117,11 +174,20 @@ const (
 type rolloutDecision struct {
 	// apply names the node whose NNCP is written now; "" for none.
 	apply string
+	// restart names the node whose Cilium agent is restarted now; "" for
+	// none. Never with apply.
+	restart string
 	// remove are the nodes whose NNCP goes: it has nothing left to say.
 	// Deleting a policy leaves the node as it is.
 	remove []string
+	// park are the nodes that cannot take the current spec now, and whose
+	// NNCP is of an old one.
+	park []string
 	// nodes is each node's step, and why a pending node waits.
 	nodes map[string]rolloutStep
+	// cilium is the step of the bridges that wait for the node's Cilium agent,
+	// on the nodes that have one: nodes is about the node's other changes.
+	cilium map[string]rolloutStep
 	// held says what holds the whole rollout, when something does.
 	held string
 }
@@ -130,6 +196,8 @@ type rolloutDecision struct {
 type rolloutStep struct {
 	step    string
 	message string
+	// reason is the step's NetworkReason* (status.nodes[].reason).
+	reason string
 	// ended: the rollout is over for the node until something changes: it
 	// waits behind a failure, or it is passed by (rolloutAbsent).
 	ended bool
@@ -163,29 +231,45 @@ func rolloutOrder(nodes []rolloutNode) []rolloutNode {
 type rollout struct {
 	d    rolloutDecision
 	busy string
-	// inProgress is the node nmstate works on, wherever it is in the order:
-	// never two nodes at once.
+	// inProgress is the node nmstate works on, or whose Cilium agent k4all
+	// restarted, wherever it is in the order: never two nodes at once.
 	inProgress string
-	// stopped says why the nodes after the one that set it wait; failed:
-	// for good, until something changes (a failure).
-	stopped string
-	failed  bool
+	// stopped says why the nodes after the one that set it wait, and
+	// stoppedReason in a word; failed: for good, until something changes (a
+	// failure).
+	stopped       string
+	stoppedReason string
+	failed        bool
+	// forCilium: they wait behind a node that waits for Cilium.
+	forCilium bool
+	// addressesStay says why no node gives its address to a bridge now.
+	addressesStay string
 }
 
 // decideRollout is the rollout's next step. busy, when not empty, says
 // what else changes a node now (an upgrade, a node-settings step): no NNCP
 // is written meanwhile.
 func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
-	ro := &rollout{d: rolloutDecision{nodes: map[string]rolloutStep{}}, busy: busy}
+	ro := &rollout{d: rolloutDecision{nodes: map[string]rolloutStep{}, cilium: map[string]rolloutStep{}}, busy: busy}
 	ordered := rolloutOrder(nodes)
 	for _, n := range ordered {
-		if n.nncpState == nncpProgressing && n.ready && !n.overdue {
+		if n.agentAway || (n.nncpState == nncpProgressing && n.ready && !n.overdue) {
 			ro.inProgress = n.name
 			break
 		}
 	}
 	for _, n := range ordered {
-		ro.d.nodes[n.name] = ro.take(n)
+		if n.vipStays != "" && n.ready && !n.revertOnly {
+			ro.addressesStay = fmt.Sprintf(addressesStayMessage, n.name, n.vipStays) + vipKeepsTrying
+			break
+		}
+	}
+	for _, n := range ordered {
+		step := ro.take(n)
+		ro.d.nodes[n.name] = step
+		if n.cilium.Step != hooks.CiliumKnows {
+			ro.d.cilium[n.name] = ro.ciliumTurn(n, step)
+		}
 	}
 	return ro.d
 }
@@ -211,9 +295,14 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 	case upToDate && n.nncpState == nncpAvailable:
 		return rolloutStep{step: rolloutDone}
 	case upToDate && n.nncpState == nncpFailing:
-		return ro.fail(n, n.message, "where the change failed")
+		return ro.fail(n, n.message, "where the change failed", k4allv1alpha1.NetworkReasonApplyFailed)
 	case !n.ready:
-		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}
+		if n.nncpState != nncpNone && n.nncpState != nncpParked {
+			ro.d.park = append(ro.d.park, n.name)
+		}
+		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
+	case n.refused != "":
+		return ro.fail(n, n.refused, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)
 	}
 	return ro.turn(n)
 }
@@ -224,55 +313,145 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 func (ro *rollout) unreported(n rolloutNode) rolloutStep {
 	switch {
 	case !n.ready:
-		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}
+		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	case n.overdue:
-		return rolloutStep{step: rolloutAbsent, message: unreportedMessage, ended: true}
+		return absent(unreportedMessage, k4allv1alpha1.NetworkReasonUnreported)
 	}
-	ro.stop(fmt.Sprintf("waits for nmstate to report node %s", n.name), false)
-	return rolloutStep{step: rolloutWaiting}
+	ro.stop(fmt.Sprintf("waits for nmstate to report node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	return rolloutStep{step: rolloutWaiting, reason: k4allv1alpha1.NetworkReasonUnreported}
+}
+
+// absent is the step of a node the rollout passes by.
+func absent(message, reason string) rolloutStep {
+	return rolloutStep{step: rolloutAbsent, message: message, reason: reason, ended: true}
 }
 
 // progressing is the step of a node whose NNCP nmstate has not finished.
 func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	switch {
 	case !n.ready:
-		return ro.fail(n, lostMessage, "which stopped answering during its apply")
+		return ro.fail(n, lostMessage, "which stopped answering during its apply", k4allv1alpha1.NetworkReasonLost)
+	case n.overdue && n.kubeVIP != "":
+		return ro.fail(n, fmt.Sprintf(kubeVIPNotBackMessage, n.vipTo, networkApplyTimeout, n.kubeVIP), "where kube-vip does not run again",
+			k4allv1alpha1.NetworkReasonVIPNotMoved)
+	case n.overdue && n.vipTo != "":
+		return ro.fail(n, fmt.Sprintf(vipNotMovedMessage, n.vipTo, networkApplyTimeout, n.vipSays), "whose API VIP has not followed its address",
+			k4allv1alpha1.NetworkReasonVIPNotMoved)
 	case n.overdue:
-		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished")
+		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished",
+			k4allv1alpha1.NetworkReasonTimeout)
 	}
-	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
-	return rolloutStep{step: rolloutApplying}
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	if n.kubeVIP != "" {
+		return rolloutStep{step: rolloutApplying, message: kubeVIPStartsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+	}
+	if n.vipTo != "" {
+		return rolloutStep{step: rolloutApplying, message: vipFollowsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+	}
+	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
 }
 
-// fail is the step of a node where the rollout stops for good.
-func (ro *rollout) fail(n rolloutNode, message, where string) rolloutStep {
-	ro.stop(fmt.Sprintf("the rollout stopped at node %s, %s", n.name, where), true)
-	return rolloutStep{step: rolloutFailed, message: message}
+// fail is the step of a node where the rollout stops for good; reason says
+// what failed there.
+func (ro *rollout) fail(n rolloutNode, message, where, reason string) rolloutStep {
+	ro.stop(fmt.Sprintf("the rollout stopped at node %s, %s", n.name, where), true, k4allv1alpha1.NetworkReasonStoppedByFailure)
+	return rolloutStep{step: rolloutFailed, message: message, reason: reason}
 }
 
-// stop makes the nodes after this one wait, unless an earlier one does.
-func (ro *rollout) stop(why string, failed bool) {
+// stop makes the nodes after this one wait, unless an earlier one does;
+// reason is theirs.
+func (ro *rollout) stop(why string, failed bool, reason string) {
 	if ro.stopped == "" {
-		ro.stopped, ro.failed = why, failed
+		ro.stopped, ro.failed, ro.stoppedReason = why, failed, reason
 	}
 }
 
 // turn is the step of a ready node that needs a change: its turn, or why
 // it waits.
 func (ro *rollout) turn(n rolloutNode) rolloutStep {
-	switch {
-	case ro.stopped != "" && (!ro.failed || !n.revertOnly):
-		return rolloutStep{step: rolloutPending, message: ro.stopped, ended: ro.failed}
-	case ro.inProgress != "":
-		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress)}
-	case ro.busy != "":
-		ro.d.held = ro.busy
-		ro.stop("waits: "+ro.busy, false)
-		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy}
+	if step, waits := ro.waits(n, n.takes); waits {
+		return step
+	}
+	if (n.takes || n.gives) && n.agentsAway != "" {
+		return ro.waitForCilium(n, fmt.Sprintf("waits for Cilium: %s, and no node's address moves meanwhile", n.agentsAway))
 	}
 	ro.d.apply, ro.inProgress = n.name, n.name
-	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
-	return rolloutStep{step: rolloutApplying}
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
+}
+
+// waitForCilium is the step of a node that waits for Cilium in its turn, and
+// holds the nodes after it.
+func (ro *rollout) waitForCilium(n rolloutNode, why string) rolloutStep {
+	ro.stop(fmt.Sprintf("waits for node %s, which waits for Cilium", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	ro.forCilium = true
+	return rolloutStep{step: rolloutPending, message: why, reason: k4allv1alpha1.NetworkReasonWaitsForCilium}
+}
+
+// waits is why it is not the turn of a ready node; moves: its address is to
+// move.
+func (ro *rollout) waits(n rolloutNode, moves bool) (step rolloutStep, waits bool) {
+	switch {
+	case ro.stopped != "" && ((!ro.failed && !ro.forCilium) || !n.revertOnly):
+		// Behind a node that waits for Cilium the rollout has ended too, for
+		// now: it may take an admin, and the change of another object that
+		// nobody confirms meanwhile is undone.
+		return rolloutStep{step: rolloutPending, message: ro.stopped, reason: ro.stoppedReason, ended: ro.failed || ro.forCilium}, true
+	case ro.inProgress != "":
+		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress),
+			reason: k4allv1alpha1.NetworkReasonWaitsForTurn}, true
+	case ro.addressesStay != "" && moves && !n.revertOnly:
+		// The nodes after it whose address stays go on.
+		return rolloutStep{step: rolloutPending, message: ro.addressesStay, reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}, true
+	case ro.busy != "":
+		ro.d.held = ro.busy
+		ro.stop("waits: "+ro.busy, false, k4allv1alpha1.NetworkReasonNodesBusy)
+		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy, reason: k4allv1alpha1.NetworkReasonNodesBusy}, true
+	}
+	return rolloutStep{}, false
+}
+
+// ciliumTurn is the step of the bridges that wait for the Cilium agent of a
+// node, after the step of the node's other changes.
+func (ro *rollout) ciliumTurn(n rolloutNode, other rolloutStep) rolloutStep {
+	waits := rolloutStep{step: rolloutPending, message: n.cilium.Message, reason: k4allv1alpha1.NetworkReasonWaitsForCilium}
+	switch {
+	case n.cilium.Step == hooks.CiliumFailed:
+		return ro.fail(n, n.cilium.Message, "whose Cilium agent did not come back", k4allv1alpha1.NetworkReasonCiliumNotReady)
+	case n.cilium.Step == hooks.CiliumRestarting:
+		// Also on a node that is not ready: that may be why.
+		ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+		return rolloutStep{step: rolloutApplying, message: n.cilium.Message, reason: k4allv1alpha1.NetworkReasonRestartsCilium}
+	case !n.ready:
+		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
+	case other.step == rolloutFailed:
+		return rolloutStep{step: rolloutPending, message: ro.stopped, reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}
+	case other.step == rolloutPending:
+		return other
+	case other.step != rolloutDone:
+		return waits
+	case ro.stopped != "" && !ro.failed && n.cilium.Step == hooks.CiliumWaits:
+		// It waits for more than its turn.
+		return waits
+	case ro.stopped == "" && ro.inProgress == "" && n.vipStays != "":
+		return ro.fail(n, vipRefusedPrefix+n.vipStays+vipKeepsTrying, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)
+	}
+	n.revertOnly = false // of its other changes, which are done
+	if step, not := ro.waits(n, true); not {
+		// The bridge itself waits: its rollout has not ended behind Cilium.
+		step.ended = step.ended && (ro.failed || !ro.forCilium)
+		return step
+	}
+	if n.cilium.Step == hooks.CiliumToRestart && n.agentsAway == "" {
+		ro.d.restart, ro.inProgress = n.name, n.name
+		ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+		return rolloutStep{step: rolloutApplying, message: hooks.CiliumRestartingMessage, reason: k4allv1alpha1.NetworkReasonRestartsCilium}
+	}
+	why := n.cilium.Message
+	if n.cilium.Step == hooks.CiliumToRestart {
+		why = fmt.Sprintf("waits for Cilium: %s, and k4all restarts one agent at a time", n.agentsAway)
+	}
+	return ro.waitForCilium(n, why)
 }
 
 // readySince is when a node last became ready, or when it registered when

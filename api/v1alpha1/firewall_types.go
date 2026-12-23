@@ -43,6 +43,53 @@ const (
 	FirewallPhaseNotEnforced = "NotEnforced"
 )
 
+// Reasons of a node's entry in the status of a FirewallRule
+// (status.nodes[].reason): why the node is in its phase. Empty when there is
+// nothing to say (Ready). The message stays the text for people.
+const (
+	// The node is outside the rule's nodeSelector (Skipped).
+	FirewallReasonOutsideSelector = "OutsideSelector"
+	// The node is not ready (Pending): its firewall is read and changed
+	// once it is back.
+	FirewallReasonNotReady = "NotReady"
+	// The node's firewall has not been read yet (Pending).
+	FirewallReasonUnread = "Unread"
+	// The node's firewall could not be read (Failed).
+	FirewallReasonReadFailed = "ReadFailed"
+	// firewalld does not run on the node: every port is open (NotEnforced).
+	FirewallReasonNotEnforced = "NotEnforced"
+	// The node's policy is being changed now (Applying).
+	FirewallReasonApplying = "Applying"
+	// Open in the running firewall, not yet in its permanent
+	// configuration (Applying).
+	FirewallReasonNotPermanent = "NotPermanent"
+	// Another node's policy is changed first: one node at a time (Pending).
+	FirewallReasonWaitsForTurn = "WaitsForTurn"
+	// With the change the node no longer reached the API server: the change
+	// was taken back (Failed).
+	FirewallReasonCheckFailed = "CheckFailed"
+	// The node did not reach the API server before the change, or could
+	// not tell: nothing changed (Failed).
+	FirewallReasonUnchecked = "Unchecked"
+	// The running firewall has changes its permanent configuration lacks,
+	// which the one reload k4all needs would drop: nothing changed (Failed).
+	FirewallReasonUnsaved = "Unsaved"
+	// Another change of the node's firewall ran meanwhile, that of a pod
+	// k4all had let go of: this one did not start, or its result is not
+	// what it should be (Failed). It is tried again.
+	FirewallReasonBusy = "Busy"
+	// firewalld refused the change, which was taken back (Failed).
+	FirewallReasonRefused = "Refused"
+)
+
+// FirewallNodeReasons are the reasons a node's entry can have, each once.
+var FirewallNodeReasons = []string{
+	FirewallReasonOutsideSelector, FirewallReasonNotReady, FirewallReasonUnread, FirewallReasonReadFailed,
+	FirewallReasonNotEnforced, FirewallReasonApplying, FirewallReasonNotPermanent, FirewallReasonWaitsForTurn,
+	FirewallReasonCheckFailed, FirewallReasonUnchecked, FirewallReasonUnsaved, FirewallReasonBusy,
+	FirewallReasonRefused,
+}
+
 // FirewallPolicyName is the firewalld policy the operator makes of the
 // rules on each node.
 const FirewallPolicyName = "k4all"
@@ -121,6 +168,11 @@ type FirewallNodeStatus struct {
 	// Pending, Applying, Ready, Failed, Skipped or NotEnforced.
 	// +optional
 	Phase string `json:"phase,omitempty"`
+	// Why the node is in its phase (FirewallNodeReasons); empty when there
+	// is nothing to say.
+	// +optional
+	// +kubebuilder:validation:Enum=OutsideSelector;NotReady;Unread;ReadFailed;NotEnforced;Applying;NotPermanent;WaitsForTurn;CheckFailed;Unchecked;Unsaved;Busy;Refused
+	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

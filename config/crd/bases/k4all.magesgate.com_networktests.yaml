@@ -80,8 +80,9 @@ spec:
                 x-kubernetes-list-type: set
               probe:
                 description: |-
-                  Test a VLAN that is not configured: each node gets a temporary
-                  interface for the time of the test, and nothing stays.
+                  A probe: test a VLAN that is not configured, before it is a
+                  network. Each node gets a temporary interface for the time of the
+                  test, and nothing stays.
                 properties:
                   addresses:
                     description: |-
@@ -176,10 +177,13 @@ spec:
                 description: Pending, Running, Succeeded, Failed or Error.
                 type: string
               results:
-                description: 'One entry per probe: a node to another node, or to a
-                  target.'
+                description: 'One entry per ping: from a node to another node, or
+                  to a target.'
                 items:
-                  description: NetworkTestResult is one probe.
+                  description: |-
+                    NetworkTestResult is one ping of a test, between a pair: from a node to
+                    another node, or to a target. (A probe is the mode of spec.probe, which
+                    tests a VLAN before it is a network.)
                   properties:
                     address:
                       description: The address pinged.

@@ -307,8 +307,16 @@ func firewallScript(node string, apply *firewallApply, apiServer string) (string
 //  5. Only then the permanent policy gets the same change, by its own
 //     commands. Not --runtime-to-permanent: that would also make
 //     permanent whatever others added to the running firewall.
+//
+// Two changes never run at once on a node: the script of a pod that was let
+// go (its kubelet did not answer) may run still, and would mix its commands
+// with those of the next. A lock of the host, held until the script ends,
+// however it ends, says so; the one that finds it held changes nothing
+// (busy), as what it was made from may no longer be so. A host without
+// flock, or whose /run cannot be written, changes without it.
 const firewallBody = `set -u
 export LC_ALL=C
+LOCK=/run/k4all-firewall.lock
 applied=""
 checked="none"
 err=""
@@ -402,7 +410,20 @@ reaches() {
 	done
 }
 
+# This is the only change that runs. The subshell tries the file first: a
+# failed redirection of exec would end the script.
+alone() {
+	command -v flock >/dev/null 2>&1 || return 0
+	(: >>"$LOCK") 2>/dev/null || return 0
+	exec 9>>"$LOCK"
+	flock -n 9
+}
+
 change() {
+	if ! alone; then
+		applied="busy"
+		return
+	fi
 	if ! has_policy "$(firewall-cmd --get-policies 2>/dev/null)" && [ "$WANTED" = 0 ]; then
 		# Nothing to open, and the running firewall has no policy: the
 		# permanent one goes too, which changes nothing that runs.
@@ -500,6 +521,8 @@ const (
 	// had changes its permanent configuration lacks, which the reload
 	// would drop: nothing changed.
 	firewallUnsaved = "unsaved"
+	// firewallBusy: another change ran on the node: nothing changed.
+	firewallBusy = "busy"
 )
 
 // firewallReport is the JSON a node's firewall script prints.

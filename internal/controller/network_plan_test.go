@@ -1006,8 +1006,118 @@ func TestPlan_BridgeTakingTheAddressesWaitsForTheCNI(t *testing.T) {
 	})
 }
 
+// asReported is the node nmstate reports once it applied a plan: what the
+// desiredState has, over what the node had.
+func asReported(t *testing.T, before *networkState, p *nodePlan) *networkState {
+	t.Helper()
+	desired, _ := p.desired["interfaces"].([]interface{})
+	list, _ := before.current["interfaces"].([]interface{})
+	same := func(a, b interface{}) bool {
+		x, y := a.(map[string]interface{}), b.(map[string]interface{})
+		return str(x, "name") == str(y, "name") && str(x, "type") == str(y, "type")
+	}
+	var out []interface{}
+	for _, d := range desired {
+		iface := map[string]interface{}{}
+		for _, old := range list {
+			if same(d, old) {
+				for k, v := range old.(map[string]interface{}) {
+					iface[k] = v
+				}
+			}
+		}
+		for k, v := range d.(map[string]interface{}) {
+			iface[k] = v
+		}
+		if iface["state"] != nmstateAbsent {
+			out = append(out, iface)
+		}
+	}
+	for _, old := range list {
+		if !slices.ContainsFunc(desired, func(d interface{}) bool { return same(d, old) }) {
+			out = append(out, old)
+		}
+	}
+	current := map[string]interface{}{}
+	for k, v := range before.current {
+		current[k] = v
+	}
+	current["interfaces"] = out
+	raw, err := json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reported := &networkState{}
+	if err := json.Unmarshal(raw, &reported.current); err != nil {
+		t.Fatal(err)
+	}
+	return reported
+}
+
+// A node whose Node object was deleted registers again while its host runs:
+// its NNCP is gone, and the markers on the node say what k4all made there.
+func TestPlan_RejoiningNodeIsKnownByItsMarkers(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nics("ens19", "ens20"))}
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))}
+	first := planOne(t, bridges, networks, plainNode())
+	has := asReported(t, plainNode(), first)
+
+	t.Run("it is what it was", func(t *testing.T) {
+		p := planOne(t, bridges, networks, has)
+		if on := p.bridges[labBrlab]; on.phase != "" || on.bond != labBond {
+			t.Errorf("the bridge: %+v", on)
+		}
+		if on := p.networks["stor7"]; on.phase != "" || !on.port {
+			t.Errorf("the network: %+v", on)
+		}
+		if !reflect.DeepEqual(p.made, first.made) || p.hash != first.hash || len(p.removing) != 0 {
+			t.Errorf("made %v, want %v; removing %v", p.made, first.made, p.removing)
+		}
+	})
+	t.Run("a spec that cannot be planned removes nothing", func(t *testing.T) {
+		bad := []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nics("ens99"))}
+		p := planOne(t, bad, networks, has)
+		if on := p.bridges[labBrlab]; on.phase != k4allv1alpha1.NetworkPhaseFailed || on.reason != k4allv1alpha1.NetworkReasonKeepsCurrent {
+			t.Errorf("the bridge: %+v", on)
+		}
+		if p.desired != nil || len(p.removing) != 0 {
+			t.Errorf("the node changes: removing %v", p.removing)
+		}
+	})
+	t.Run("a node out of the nodeSelector loses it", func(t *testing.T) {
+		out := testBridge(labBrlab, nics("ens19", "ens20"))
+		out.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"storage": "yes"}}
+		p := planOne(t, []k4allv1alpha1.NetworkBridge{out}, networks, has)
+		if !reflect.DeepEqual(p.removing, first.made) {
+			t.Errorf("removing %v, want %v", p.removing, first.made)
+		}
+	})
+	t.Run("what no object names stays", func(t *testing.T) {
+		if p := planOne(t, nil, nil, has); p.desired != nil || len(p.removing) != 0 {
+			t.Errorf("the node changes: removing %v", p.removing)
+		}
+	})
+	t.Run("a bridge that has the node's address keeps it", func(t *testing.T) {
+		carrying := asReported(t, plainNode(), planOne(t, []k4allv1alpha1.NetworkBridge{mainBridge()}, nil, plainNode()))
+		carrying.current["routes"] = map[string]interface{}{"running": []interface{}{defaultRoute(labBridge, "192.0.2.1")}}
+		p := planOne(t, []k4allv1alpha1.NetworkBridge{mainBridge()}, nil, carrying)
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || !reflect.DeepEqual(on.uplink, []string{labNIC}) {
+			t.Errorf("the bridge: %+v", on)
+		}
+		if v4 := desiredIface(t, p, labBridge, nmstateOVSInterface)["ipv4"]; !strings.Contains(toJSON(v4), "192.0.2.10") {
+			t.Errorf("the bridge's address: %v", v4)
+		}
+	})
+}
+
+func toJSON(v interface{}) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
 // A node that left the cluster and joins again with what k4all made, but
-// no NNCP (it went with the node): nothing of it changes. Its bridge is
+// no NNCP (it went with the node) and no markers (an older operator made
+// it): nothing of it changes. Its bridge is
 // Adopted, left as it is; its network interface on it is one k4all does
 // not know (it fails, and stays as it is).
 func TestPlan_RejoiningNodeKeepsWhatItHas(t *testing.T) {
@@ -1027,5 +1137,253 @@ func TestPlan_RejoiningNodeKeepsWhatItHas(t *testing.T) {
 	}
 	if len(p.removing) != 0 || !p.intent.empty() || p.desired != nil {
 		t.Errorf("the node changes: removing %v, intent %+v", p.removing, p.intent)
+	}
+}
+
+// portsOf are the uplink and the NICs of each controller in a desiredState,
+// as nmstate reads them: a NIC in two port lists is refused by nmstate.
+func portsOf(p *nodePlan) map[string]string {
+	out := map[string]string{}
+	list, _ := p.desired["interfaces"].([]interface{})
+	for _, i := range list {
+		iface := i.(map[string]interface{})
+		if iface["state"] == nmstateAbsent {
+			continue
+		}
+		for _, port := range ifacePorts(iface) {
+			out[port] += str(iface, "name") + ";"
+		}
+	}
+	return out
+}
+
+// next is the node once nmstate applied p on it.
+func next(t *testing.T, node planNode, p *nodePlan) planNode {
+	t.Helper()
+	node.state, node.made, node.applied = asReported(t, node.state, p), p.made, p.intent
+	return node
+}
+
+// The uplink of a bridge goes from one NIC to a bond of it and another, to
+// another bond, and back: its NICs are its own wherever they are, each in
+// one port list, and the NIC left behind in none.
+func TestPlan_UplinkFromANICToABondAndBack(t *testing.T) {
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))}
+	plan := func(node planNode, uplink *k4allv1alpha1.BridgeUplink) *nodePlan {
+		t.Helper()
+		p := planOf([]k4allv1alpha1.NetworkBridge{testBridge(labBrlab, uplink)}, networks, node)
+		if on := p.bridges[labBrlab]; on.phase != "" {
+			t.Fatalf("the bridge: %+v", on)
+		}
+		if !p.networks["stor7"].port {
+			t.Fatal("the network left the bridge")
+		}
+		return p
+	}
+	check := func(p *nodePlan, ports map[string]string, removing []string) {
+		t.Helper()
+		if got := portsOf(p); !reflect.DeepEqual(got, ports) {
+			t.Errorf("ports %v, want %v", got, ports)
+		}
+		if !slices.Equal(p.removing, removing) {
+			t.Errorf("removing %v, want %v", p.removing, removing)
+		}
+	}
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: plainNode()}
+	node = next(t, node, plan(node, nics("ens19")))
+
+	bonded := plan(node, nics("ens19", "ens20"))
+	check(bonded, map[string]string{"ens19": labBond + ";", "ens20": labBond + ";", labBond: "brlab;", "stor7": "brlab;"}, nil)
+	if nic := desiredIface(t, bonded, "ens19", nmstateEthernet); nic["controller"] != nil {
+		t.Errorf("a NIC in a port list names no controller of its own: %v", nic)
+	}
+	node = next(t, node, bonded)
+
+	renamed := plan(node, &k4allv1alpha1.BridgeUplink{Interfaces: []string{"ens19", "ens20"}, Bond: &k4allv1alpha1.BridgeBond{Name: "bond1"}})
+	check(renamed, map[string]string{"ens19": "bond1;", "ens20": "bond1;", "bond1": "brlab;", "stor7": "brlab;"}, []string{"bond/" + labBond})
+	node = next(t, node, renamed)
+
+	single := plan(node, nics("ens20"))
+	check(single, map[string]string{"ens20": "brlab;", "stor7": "brlab;"}, []string{"bond/bond1"})
+	freed := desiredIface(t, single, "ens19", nmstateEthernet)
+	if freed["state"] != nmstateUp || freed["controller"] != "" || !reflect.DeepEqual(freed["ipv4"], ipOff()) {
+		t.Errorf("the NIC left behind: %v", freed)
+	}
+	node = next(t, node, single)
+	check(plan(node, nics("ens20")), map[string]string{"ens20": "brlab;", "stor7": "brlab;"}, nil)
+
+	// The bridge that has the node's address keeps its uplink.
+	b := mainBridge()
+	carrying := planNode{name: "n1", kind: nodeTypeWorker, state: plainNode()}
+	first := planOf([]k4allv1alpha1.NetworkBridge{b}, nil, carrying)
+	carrying = next(t, carrying, first)
+	b.Spec.Uplink = nics(labNIC, "ens20")
+	if on := planOf([]k4allv1alpha1.NetworkBridge{b}, nil, carrying).bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.Contains(on.message, "carries the node's addresses, so its uplink") {
+		t.Errorf("a bridge that carries the address: %+v", on)
+	}
+}
+
+// jumbo is a bridge with an MTU of 9000, or without one.
+func jumbo(uplink *k4allv1alpha1.BridgeUplink, on bool) []k4allv1alpha1.NetworkBridge {
+	b := testBridge(labBrlab, uplink)
+	if on {
+		mtu := int32(9000)
+		b.Spec.MTU = &mtu
+	}
+	return []k4allv1alpha1.NetworkBridge{b}
+}
+
+// withMTUs gives the node's NICs their MTU, as nmstate reports it.
+func withMTUs(s *networkState, mtus map[string]int64) *networkState {
+	for _, i := range s.current["interfaces"].([]interface{}) {
+		iface := i.(map[string]interface{})
+		if mtu := mtus[str(iface, "name")]; mtu > 0 {
+			iface["mtu"] = mtu
+		}
+	}
+	return s
+}
+
+// mtusOf are the MTUs the node has once a plan is applied, or the
+// desiredState names.
+func mtusOf(s *networkState, names ...string) map[string]int64 {
+	out := map[string]int64{}
+	for _, name := range names {
+		for _, i := range s.named(name) {
+			if mtu, ok := num(i, "mtu"); ok {
+				out[name] = mtu
+			}
+		}
+	}
+	return out
+}
+
+// A NIC gets back the MTU it had, when the bridge drops its MTU (or the
+// change is undone) and when it goes, however the operator knows of it: from
+// the NNCP, or from the node alone when the NNCP went with the Node.
+func TestPlan_NICsGetTheirMTUBack(t *testing.T) {
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))}
+	fresh := func() planNode {
+		return planNode{name: "n1", kind: nodeTypeWorker, state: withMTUs(plainNode(), map[string]int64{"ens18": 1500, "ens19": 1500, "ens20": 1400})}
+	}
+	apply := func(node planNode, bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) planNode {
+		t.Helper()
+		p := planOf(bridges, networks, node)
+		node = next(t, node, p)
+		node.mtus, node.mtusApplied = p.mtus, true
+		return node
+	}
+	want := func(node planNode, mtus map[string]int64) {
+		t.Helper()
+		if got := mtusOf(node.state, sortedKeys(mtus)...); !reflect.DeepEqual(got, mtus) {
+			t.Errorf("MTUs %v, want %v", got, mtus)
+		}
+	}
+	bond := nics("ens19", "ens20")
+	big := map[string]int64{"ens19": 9000, "ens20": 9000, labBond: 9000, "stor7": 9000}
+	own := map[string]int64{"ens19": 1500, "ens20": 1400}
+	for name, forget := range map[string]func(planNode) planNode{
+		"as the NNCP says": func(n planNode) planNode { return n },
+		"as the node says": func(n planNode) planNode {
+			return planNode{name: n.name, kind: n.kind, state: n.state}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			made := apply(fresh(), jumbo(bond, true), networks)
+			want(made, big)
+			// Planned again, the record is what it was.
+			made = apply(made, jumbo(bond, true), networks)
+
+			dropped := apply(forget(made), jumbo(bond, false), networks)
+			want(dropped, map[string]int64{"ens19": 1500, "ens20": 1400, labBond: 1400, "stor7": 1400})
+			if p := planOf(jumbo(bond, false), networks, dropped); len(p.mtus) != 0 || desiredIface(t, p, "ens19", nmstateEthernet)["mtu"] != nil {
+				t.Errorf("k4all still sets the MTU: %v", toJSON(p.desired))
+			}
+			// It can be set again, from what the NIC has.
+			want(apply(apply(dropped, jumbo(bond, true), networks), jumbo(bond, false), networks), own)
+
+			single := apply(forget(made), jumbo(nics("ens19"), true), networks)
+			want(single, map[string]int64{"ens19": 9000, "ens20": 1400, "stor7": 9000})
+
+			// Out of the nodeSelector, as deleted.
+			gone := jumbo(bond, true)
+			gone[0].Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"storage": "yes"}}
+			want(apply(forget(made), gone, nil), own)
+		})
+	}
+
+	t.Run("a bridge that carries the node's address", func(t *testing.T) {
+		b := mainBridge()
+		mtu := int32(9000)
+		b.Spec.MTU = &mtu
+		node := apply(fresh(), []k4allv1alpha1.NetworkBridge{b}, nil)
+		want(node, map[string]int64{labNIC: 9000, labBridge: 9000})
+		want(apply(node, nil, nil), map[string]int64{labNIC: 1500})
+		b.Spec.MTU = nil
+		want(apply(node, []k4allv1alpha1.NetworkBridge{b}, nil), map[string]int64{labNIC: 1500, labBridge: 1500})
+	})
+	t.Run("a NIC whose MTU nobody recorded is left alone", func(t *testing.T) {
+		node := apply(fresh(), jumbo(nics("ens19"), true), nil)
+		node.mtus = nil
+		p := planOf(jumbo(nics("ens19"), true), nil, node)
+		if len(p.mtus) != 0 {
+			t.Errorf("k4all's own MTU is recorded as the NIC's: %v", p.mtus)
+		}
+		if p := planOf(jumbo(nics("ens19"), false), nil, node); desiredIface(t, p, "ens19", nmstateEthernet)["mtu"] != nil {
+			t.Errorf("an MTU is made up: %v", toJSON(p.desired))
+		}
+	})
+}
+
+// While nmstate applies a bridge, the node's state may be read half done: the
+// bridge has the node's addresses, and its uplink is not among its ports yet.
+// Nobody changed the uplink, so the plan stays as it is; an edit that does
+// change it is still refused, and so is such a state that no apply explains.
+func TestPlan_HalfAppliedBridgeIsNotRefused(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{mainBridge()}
+	first := planOne(t, bridges, nil, plainNode())
+	halfDone := func() *networkState {
+		s := carryingNode()
+		for _, i := range s.current["interfaces"].([]interface{}) {
+			iface := i.(map[string]interface{})
+			switch {
+			case str(iface, "name") == labNIC:
+				delete(iface, "controller")
+			case str(iface, "type") == nmstateOVSBridge:
+				iface["bridge"].(map[string]interface{})["port"] = []interface{}{map[string]interface{}{"name": labBridge}}
+			}
+		}
+		return s
+	}
+	oldRoute := halfDone()
+	oldRoute.current["routes"] = plainNode().current["routes"]
+	noBridge := halfDone()
+	noBridge.current["interfaces"] = slices.DeleteFunc(noBridge.current["interfaces"].([]interface{}), func(i interface{}) bool {
+		return str(i.(map[string]interface{}), "type") == nmstateOVSBridge
+	})
+	noAddress := halfDone()
+	for _, i := range noAddress.current["interfaces"].([]interface{}) {
+		if iface := i.(map[string]interface{}); str(iface, "type") == nmstateOVSInterface {
+			iface["ipv4"], iface["ipv6"] = off, off
+		}
+	}
+	for name, state := range map[string]*networkState{"the route on the bridge": halfDone(), "the route still on the NIC": oldRoute,
+		"the bridge not listed yet": noBridge, "the addresses nowhere": noAddress} {
+		node := planNode{name: "n1", kind: nodeTypeWorker, state: state, made: first.made, asked: &first.intent}
+		p := planOf(bridges, nil, node)
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || p.hash != first.hash {
+			t.Errorf("%s: %+v, hash %s, want %s", name, on, p.hash, first.hash)
+		}
+	}
+
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: halfDone(), made: first.made, asked: &first.intent}
+	other := planOf([]k4allv1alpha1.NetworkBridge{testBridge(labBridge, nics("ens19"))}, nil, node)
+	if on := other.bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, "its uplink (ens18) cannot change") {
+		t.Errorf("another uplink meanwhile: %+v", on)
+	}
+	node.asked = nil
+	if on := planOf(bridges, nil, node).bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("with no apply that explains it: %+v", on)
 	}
 }

@@ -237,6 +237,13 @@ type options struct {
 	restConfig *rest.Config
 	recorder   events.EventRecorder
 	toolsImage string
+	apiReader  client.Reader
+}
+
+// WithAPIReader reads past the cache, for a hook that reads what an apply
+// wrote a moment before: Cilium its cilium-config. The client when nil.
+func WithAPIReader(reader client.Reader) Option {
+	return func(o *options) { o.apiReader = reader }
 }
 
 // WithRestConfig lets hooks read the API server directly, e.g. to tell
@@ -268,7 +275,7 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r.hooks["kubevirt"] = NewVirtHook(c, log.WithName("hook-virt"))
 	r.hooks["cdi"] = NewCDIHook(c, log.WithName("hook-cdi"))
 	cilium := NewCiliumHook(c, log.WithName("hook-cilium"))
-	cilium.recorder = o.recorder
+	cilium.recorder, cilium.reader = o.recorder, o.apiReader
 	r.hooks["cilium"] = cilium
 	r.hooks["headlamp"] = NewHeadlampHook(c, log.WithName("hook-headlamp"))
 	nginx := NewIngressNginxHook(c, log.WithName("hook-ingress-nginx"))

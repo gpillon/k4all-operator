@@ -16,6 +16,24 @@ import (
 // the operator puts the spec back as it was when last confirmed. It is for
 // the change that nmstate's own checks let through and that still cuts the
 // admin off: nobody is left to confirm it.
+//
+// When it is undone (status.confirmation.deadline):
+//   - the confirm timeout counts from the moment every node has the change,
+//     but those the rollout passes by; from then on it runs whatever happens;
+//   - a rollout that stops before that, by a failure or with some nodes done
+//     and one that waits for Cilium, leaves the time to repair it:
+//     networkRepairTimeout, or the confirm timeout when that is longer, from
+//     when it stopped (stoppedAt). The change is undone after it;
+//   - when the rollout goes on there is no deadline, and the change is not
+//     undone while it does: every step of it has an end (but an upgrade, which
+//     would hold the undoing too). If it stops again with no further node
+//     done, the time counts from the first stop: a node that is tried again
+//     and again does not put it off. Once one more node has the change, it
+//     starts anew;
+//   - a rollout that waits for Cilium with no node done has no deadline:
+//     nothing has changed.
+//
+// It can be confirmed, or undone by hand, at any time.
 
 // The states of a NetworkConfirmation. A revert is Reverting from the
 // moment the spec is put back until every node has the last confirmed
@@ -29,6 +47,18 @@ const (
 
 // The Event of a revert that reached every node.
 const revertedOnNodesReason = "RevertedOnNodes"
+
+// The Events of a change whose rollout ended before every node has it, or
+// waits for Cilium with some nodes done.
+const (
+	rolloutStoppedReason = "RolloutStopped"
+	rolloutWaitsReason   = "RolloutWaits"
+)
+
+// networkRepairTimeout is the least time a rollout that stopped is left before
+// its change is undone: a node that could not move the API VIP is checked
+// again within it (vipRetry, vipReadyTimeout).
+const networkRepairTimeout = 15 * time.Minute
 
 // The bounds of the confirm-timeout annotation.
 const (
@@ -48,6 +78,10 @@ type confirmInput struct {
 	// settled: the rollout of the spec as it is has ended, on the nodes or
 	// with a failure.
 	settled bool
+	// reach is how far the change has come on the nodes; further: one more has
+	// it than when last looked.
+	reach   changeReach
+	further bool
 	// onNodes: every node the object concerns has it as its spec says;
 	// nodes says which do not, when some do not (the status' message).
 	onNodes bool
@@ -130,19 +164,65 @@ func decideChange(in confirmInput) confirmDecision {
 		d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationWaiting,
 			Message: "the change is going to the nodes; the time to confirm it starts when it is there"}
 	}
-	if d.status.Deadline == nil {
-		if !in.settled {
-			return d
-		}
+	return d.follow(in, timeout)
+}
+
+// follow sets the deadline of a change that waits by where its rollout is, and
+// undoes the change once it passed.
+func (d confirmDecision) follow(in confirmInput, timeout time.Duration) confirmDecision {
+	c := d.status
+	if c.StoppedAt != nil && in.further {
+		c.StoppedAt, c.Deadline = nil, nil
+	}
+	switch {
+	case c.Deadline != nil && c.StoppedAt == nil:
+		// It was on every node: the time to confirm it runs.
+	case in.settled && in.reach.there:
 		deadline := metav1.NewTime(in.now.Add(timeout))
-		d.status.Deadline = &deadline
-		d.status.Message = fmt.Sprintf("confirm the change within %s, or it is undone", timeout)
+		c.StoppedAt, c.Deadline = nil, &deadline
+		c.Message = fmt.Sprintf("confirm the change within %s, or it is undone", timeout)
+		where := "is on the nodes"
+		if len(in.reach.away) > 0 {
+			where = fmt.Sprintf("is on %d of %d nodes, and on the others once they are back (%s)", in.reach.has, in.reach.of, strings.Join(in.reach.away, ", "))
+		}
 		d.reason = "WaitingForConfirmation"
-		d.note = fmt.Sprintf("the change (generation %d) is on the nodes: confirm it before %s, or it is undone",
-			in.generation, deadline.UTC().Format(time.RFC3339))
+		d.note = fmt.Sprintf("the change (generation %d) %s: confirm it before %s, or it is undone", in.generation, where, rfc3339(deadline.Time))
+	case in.settled || (in.reach.waits && in.reach.has > 0):
+		first := c.StoppedAt == nil
+		if first {
+			now := metav1.NewTime(in.now)
+			c.StoppedAt = &now
+		}
+		deadline := metav1.NewTime(c.StoppedAt.Add(repairTime(timeout)))
+		c.Deadline = &deadline
+		until := fmt.Sprintf("unless the rollout goes on, or the change is confirmed, it is undone at %s", rfc3339(deadline.Time))
+		c.Message = fmt.Sprintf("the change %s: %s", in.reach.stopped, until)
+		if first {
+			d.reason = rolloutStoppedReason
+			if !in.settled {
+				d.reason = rolloutWaitsReason
+			}
+			d.note = fmt.Sprintf("the change (generation %d) %s: %s", in.generation, in.reach.stopped, until)
+		}
+	case c.StoppedAt != nil:
+		c.Deadline = nil
+		undone := "at once"
+		if at := c.StoppedAt.Add(repairTime(timeout)); at.After(in.now) {
+			undone = "at " + rfc3339(at)
+		}
+		c.Message = fmt.Sprintf("the rollout goes on, and the time to confirm the change starts when it is on every node: "+
+			"if it stops again before one more node has the change, that is undone %s", undone)
+		return d
+	default:
+		return d
 	}
 	return d.countDown(in, timeout)
 }
+
+// repairTime is how long a rollout that stopped is left.
+func repairTime(timeout time.Duration) time.Duration { return max(timeout, networkRepairTimeout) }
+
+func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 // confirm keeps the spec as it is: it becomes the last confirmed one.
 func (d confirmDecision) confirm(in confirmInput, asked bool) confirmDecision {
@@ -198,29 +278,30 @@ func (d confirmDecision) countDown(in confirmInput, timeout time.Duration) confi
 // undo undoes a change nobody confirmed: the last confirmed spec goes
 // back, or an object never confirmed is deleted.
 func (d confirmDecision) undo(in confirmInput, timeout time.Duration) confirmDecision {
-	within := "before its deadline"
+	change, within := fmt.Sprintf("the change (generation %d)", in.generation), "before its deadline"
+	if !in.everConfirmed {
+		change = "the new object"
+	}
 	if timeout > 0 {
 		within = "within " + timeout.String()
+	}
+	why := fmt.Sprintf("%s was not confirmed %s", change, within)
+	if d.status.StoppedAt != nil {
+		why = fmt.Sprintf("the rollout of %s stopped, and did not go on within %s", change, repairTime(timeout))
+		if in.reach.of > 0 {
+			why += fmt.Sprintf(" (it was on %d of %d nodes)", in.reach.has, in.reach.of)
+		}
 	}
 	d.dropTimeout = true
 	d.reason = confirmationReverted
 	if in.everConfirmed {
 		d.revert = true
-		d.note = fmt.Sprintf("the change (generation %d) was not confirmed %s: the spec was put back as last confirmed",
-			in.generation, within)
+		d.note = why + ": the spec was put back as last confirmed"
 	} else {
 		d.remove = true
-		d.note = fmt.Sprintf("the new object was not confirmed %s: it was deleted", within)
+		d.note = why + ": it was deleted"
 	}
 	d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationReverting,
-		Deadline: deadlineOf(in.status), Message: d.note}
+		Deadline: d.status.Deadline, StoppedAt: d.status.StoppedAt, Message: d.note}
 	return d
-}
-
-// deadlineOf is the deadline of a confirmation, nil when it has none.
-func deadlineOf(c *k4allv1alpha1.NetworkConfirmation) *metav1.Time {
-	if c == nil {
-		return nil
-	}
-	return c.Deadline
 }

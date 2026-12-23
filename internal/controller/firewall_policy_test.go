@@ -6,7 +6,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -218,6 +221,11 @@ func (n *fwNode) run(apply *firewallApply) (firewallReport, []string) {
 	if err != nil {
 		n.t.Fatal(err)
 	}
+	const lock = "LOCK=/run/k4all-firewall.lock"
+	if strings.Count(script, lock) != 1 {
+		n.t.Fatalf("no %q in the script", lock)
+	}
+	script = strings.Replace(script, lock, "LOCK="+shQuote(n.lock()), 1)
 	tools, _ := filepath.Abs(filepath.Join("testdata", "firewalld"))
 	_ = os.Remove(filepath.Join(n.state, "log"))
 	cmd := exec.Command("sh", "-c", script)
@@ -237,6 +245,9 @@ func (n *fwNode) run(apply *firewallApply) (firewallReport, []string) {
 	log, _ := os.ReadFile(filepath.Join(n.state, "log"))
 	return report, strings.Split(strings.TrimSpace(string(log)), "\n")
 }
+
+// lock is the node's lock file.
+func (n *fwNode) lock() string { return filepath.Join(n.state, "lock") }
 
 func called(calls []string, want string) int {
 	n := 0
@@ -425,6 +436,57 @@ func TestFirewallScript_NothingChangesWithoutTheAPIServer(t *testing.T) {
 	}
 }
 
+// A change that finds another one running on the node changes nothing; the
+// lock goes with who holds it. A node that cannot lock changes without.
+func TestFirewallScript_OneChangeAtATime(t *testing.T) {
+	flock, err := exec.LookPath("flock")
+	if err != nil {
+		t.Skip("no flock")
+	}
+	node := newFwNode(t)
+	web := &firewallApply{wanted: []firewallEntry{{ports: "80", protocol: "tcp"}}}
+	held := filepath.Join(node.state, "held")
+	other := exec.Command(flock, node.lock(), "sh", "-c", `: >"$0"; exec sleep 60`, held)
+	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// flock runs its command as a child, which holds the lock too.
+	stop := sync.OnceFunc(func() {
+		_ = syscall.Kill(-other.Process.Pid, syscall.SIGKILL)
+		_ = other.Wait()
+	})
+	defer stop()
+	for i := 0; ; i++ {
+		if _, err := os.Stat(held); err == nil {
+			break
+		}
+		if i > 500 {
+			t.Fatal("the lock is not taken")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	report, calls := node.run(web)
+	if report.Applied != firewallBusy || report.Policy || called(calls, "--new-policy")+called(calls, "--reload")+called(calls, "--add-") != 0 {
+		t.Errorf("while another change runs: %+v\n%v", report, calls)
+	}
+	if report, _ := node.run(nil); report.Applied != "" || !report.Running {
+		t.Errorf("a read while a change runs: %+v", report)
+	}
+	stop()
+	if report, _ := node.run(web); report.Applied != firewallApplied {
+		t.Errorf("once it ended: %+v", report)
+	}
+
+	node = newFwNode(t)
+	if err := os.Mkdir(node.lock(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if report, _ := node.run(web); report.Applied != firewallApplied {
+		t.Errorf("a node that cannot lock: %+v", report)
+	}
+}
+
 // The one reload, that brings the new policy to the running firewall,
 // happens only when it drops nothing: a running firewall with changes its
 // permanent configuration lacks stays as it is. The zones' interfaces,
@@ -484,6 +546,7 @@ func TestApplyFailure(t *testing.T) {
 		firewallCheckFailed:       "no longer reached the API server: the change was taken back",
 		firewallUnchecked:         "did not reach the API server before the change",
 		firewallUnsaved:           "make them permanent (firewall-cmd --runtime-to-permanent) or drop them",
+		firewallBusy:              "another change of the node's firewall was still running: nothing was changed",
 		"error: firewall-cmd ...": "firewalld refused the change, which was taken back: firewall-cmd ...",
 	} {
 		got := applyFailure(firewallReport{Applied: applied})
