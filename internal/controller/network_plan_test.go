@@ -1006,8 +1006,101 @@ func TestPlan_BridgeTakingTheAddressesWaitsForTheCNI(t *testing.T) {
 	})
 }
 
+// asReported is the node nmstate reports once it applied a plan: what the
+// desiredState has, over what the node had.
+func asReported(t *testing.T, before *networkState, p *nodePlan) *networkState {
+	t.Helper()
+	desired, _ := p.desired["interfaces"].([]interface{})
+	list, _ := before.current["interfaces"].([]interface{})
+	out := slices.Clone(desired)
+	for _, i := range list {
+		old := i.(map[string]interface{})
+		if !slices.ContainsFunc(desired, func(d interface{}) bool {
+			return str(d.(map[string]interface{}), "name") == str(old, "name") && str(d.(map[string]interface{}), "type") == str(old, "type")
+		}) {
+			out = append(out, old)
+		}
+	}
+	current := map[string]interface{}{}
+	for k, v := range before.current {
+		current[k] = v
+	}
+	current["interfaces"] = out
+	raw, err := json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reported := &networkState{}
+	if err := json.Unmarshal(raw, &reported.current); err != nil {
+		t.Fatal(err)
+	}
+	return reported
+}
+
+// A node whose Node object was deleted registers again while its host runs:
+// its NNCP is gone, and the markers on the node say what k4all made there.
+func TestPlan_RejoiningNodeIsKnownByItsMarkers(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nics("ens19", "ens20"))}
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBrlab, 7, staticAccess("n1", "192.168.77.10/24"))}
+	first := planOne(t, bridges, networks, plainNode())
+	has := asReported(t, plainNode(), first)
+
+	t.Run("it is what it was", func(t *testing.T) {
+		p := planOne(t, bridges, networks, has)
+		if on := p.bridges[labBrlab]; on.phase != "" || on.bond != labBond {
+			t.Errorf("the bridge: %+v", on)
+		}
+		if on := p.networks["stor7"]; on.phase != "" || !on.port {
+			t.Errorf("the network: %+v", on)
+		}
+		if !reflect.DeepEqual(p.made, first.made) || p.hash != first.hash || len(p.removing) != 0 {
+			t.Errorf("made %v, want %v; removing %v", p.made, first.made, p.removing)
+		}
+	})
+	t.Run("a spec that cannot be planned removes nothing", func(t *testing.T) {
+		bad := []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nics("ens99"))}
+		p := planOne(t, bad, networks, has)
+		if on := p.bridges[labBrlab]; on.phase != k4allv1alpha1.NetworkPhaseFailed || on.reason != k4allv1alpha1.NetworkReasonKeepsCurrent {
+			t.Errorf("the bridge: %+v", on)
+		}
+		if p.desired != nil || len(p.removing) != 0 {
+			t.Errorf("the node changes: removing %v", p.removing)
+		}
+	})
+	t.Run("a node out of the nodeSelector loses it", func(t *testing.T) {
+		out := testBridge(labBrlab, nics("ens19", "ens20"))
+		out.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"storage": "yes"}}
+		p := planOne(t, []k4allv1alpha1.NetworkBridge{out}, networks, has)
+		if !reflect.DeepEqual(p.removing, first.made) {
+			t.Errorf("removing %v, want %v", p.removing, first.made)
+		}
+	})
+	t.Run("what no object names stays", func(t *testing.T) {
+		if p := planOne(t, nil, nil, has); p.desired != nil || len(p.removing) != 0 {
+			t.Errorf("the node changes: removing %v", p.removing)
+		}
+	})
+	t.Run("a bridge that has the node's address keeps it", func(t *testing.T) {
+		carrying := asReported(t, plainNode(), planOne(t, []k4allv1alpha1.NetworkBridge{mainBridge()}, nil, plainNode()))
+		carrying.current["routes"] = map[string]interface{}{"running": []interface{}{defaultRoute(labBridge, "192.0.2.1")}}
+		p := planOne(t, []k4allv1alpha1.NetworkBridge{mainBridge()}, nil, carrying)
+		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || !reflect.DeepEqual(on.uplink, []string{labNIC}) {
+			t.Errorf("the bridge: %+v", on)
+		}
+		if v4 := desiredIface(t, p, labBridge, nmstateOVSInterface)["ipv4"]; !strings.Contains(toJSON(v4), "192.0.2.10") {
+			t.Errorf("the bridge's address: %v", v4)
+		}
+	})
+}
+
+func toJSON(v interface{}) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
+
 // A node that left the cluster and joins again with what k4all made, but
-// no NNCP (it went with the node): nothing of it changes. Its bridge is
+// no NNCP (it went with the node) and no markers (an older operator made
+// it): nothing of it changes. Its bridge is
 // Adopted, left as it is; its network interface on it is one k4all does
 // not know (it fails, and stays as it is).
 func TestPlan_RejoiningNodeKeepsWhatItHas(t *testing.T) {

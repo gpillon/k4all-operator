@@ -600,7 +600,7 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
 // node that joins again with the same name would get one at once, outside
 // the rollout's order. Deleting an NNCP changes nothing on a node; a node
-// that comes back with what k4all made shows it as Adopted.
+// that comes back with what k4all made has its markers (network_marker.go).
 func (r *NetworkReconciler) removeOrphans(ctx context.Context, w *networkWorld) error {
 	for _, nncp := range w.orphans {
 		if err := r.Delete(ctx, nncp); err != nil && !apierrors.IsNotFound(err) {

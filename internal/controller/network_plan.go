@@ -253,6 +253,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	for _, key := range node.made {
 		r.made[key] = true
 	}
+	r.claimMarked(bridges, networks)
 	// The NICs of the node's bridges, as nmstate applied them, stay theirs
 	// while they are wanted, even before nmstate reports them as their
 	// ports: a bridge whose plan fails keeps them (keep).
@@ -310,6 +311,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	sort.Slice(p.intent.Bridges, func(a, b int) bool { return p.intent.Bridges[a].Name < p.intent.Bridges[b].Name })
 	sort.Slice(p.intent.Ports, func(a, b int) bool { return p.intent.Ports[a].Name < p.intent.Ports[b].Name })
 	p.hash = p.intent.hash()
+	r.releaseUnplanned(p)
 	r.render(p)
 	p.vip = r.vipMoveOf(p)
 	return p
@@ -334,6 +336,9 @@ func nodeSelectorOf(selector *metav1.LabelSelector) (labels.Selector, error) {
 type nodeRender struct {
 	state *networkState
 	made  map[string]bool
+	// marked are those of made that only their marker on the node says are
+	// k4all's (claimMarked).
+	marked map[string]markOwner
 	// taken are the NICs an older bridge has, by the bridge's name.
 	taken map[string]string
 	// mtu is the MTU of each bridge that sets one.
@@ -636,6 +641,11 @@ func (r *nodeRender) keep(name string, failed bridgeOnNode, applied nodeIntent) 
 	}
 	was := applied.bridge(name)
 	if was == nil {
+		if _, marked := r.marked[ifaceKey(nmstateOVSBridge, name)]; marked {
+			// Its NNCP went with the Node: the bridge stays as it is
+			// (releaseUnplanned).
+			failed.message, failed.reason = note, k4allv1alpha1.NetworkReasonKeepsCurrent
+		}
 		return failed, nil
 	}
 	intent := *was
@@ -869,12 +879,13 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 	s := r.state
 	doc.wanted[ifaceKey(nmstateOVSBridge, b.Name)] = true
 	var brPorts []interface{}
+	bond := ""
 	if b.Port != "" {
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Port})
 	}
 	switch {
 	case len(b.Members) > 0:
-		doc.wanted[ifaceKey(nmstateBond, b.Port)] = true
+		doc.wanted[ifaceKey(nmstateBond, b.Port)], bond = true, b.Port
 		members := make([]interface{}, 0, len(b.Members))
 		for _, m := range b.Members {
 			members = append(members, m)
@@ -901,7 +912,7 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 	}
 	brPorts = append(brPorts, portEntries(ports)...)
 	doc.ifaces = append(doc.ifaces, map[string]interface{}{
-		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp,
+		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeBridge, bond),
 		"bridge": map[string]interface{}{
 			"options": map[string]interface{}{"stp": false},
 			"port":    brPorts,
@@ -914,7 +925,7 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 // the NIC it takes them from, with the routes and the DNS.
 func (r *nodeRender) internalWithAddresses(doc *nmstateDoc, name, source string) map[string]interface{} {
 	s := r.state
-	internal := map[string]interface{}{"name": name, "type": nmstateOVSInterface, "state": nmstateUp}
+	internal := map[string]interface{}{"name": name, "type": nmstateOVSInterface, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeBridge, "")}
 	if source == name {
 		// It has them already: they stay, with its MAC (a DHCP lease follows
 		// the MAC).
@@ -957,7 +968,7 @@ func (r *nodeRender) renderAdopted(doc *nmstateDoc, bridge string, ports []portI
 // renderPort writes a network's interface on the node.
 func renderPort(doc *nmstateDoc, port portIntent) {
 	doc.wanted[ifaceKey(nmstateOVSInterface, port.Name)] = true
-	entry := map[string]interface{}{"name": port.Name, "type": nmstateOVSInterface, "state": nmstateUp}
+	entry := map[string]interface{}{"name": port.Name, "type": nmstateOVSInterface, "state": nmstateUp, "ovs-db": ovsMarker(ovsMadeNetwork, "")}
 	v4, v6 := ipOff(), ipOff()
 	switch {
 	case port.DHCP:
