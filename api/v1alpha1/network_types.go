@@ -70,6 +70,73 @@ const (
 	NetworkPhaseAdopted = "Adopted"
 )
 
+// Reasons of a node's entry in the status of a NetworkBridge or of a
+// ClusterNetwork (status.nodes[].reason): why the node is in its phase, for
+// a console to act on without reading the message. Empty when there is
+// nothing to say (Ready). The message stays the text for people.
+const (
+	// The node is not concerned (Skipped): outside the bridge's
+	// nodeSelector (for a network, its bridge is not on the node); or, in
+	// phase Applying or Failed, it left the selection and what k4all made
+	// there is being removed.
+	NetworkReasonOutsideSelector = "OutsideSelector"
+	// A network with nodeAccess has no address for the node (Skipped); or
+	// it lost it, and its interface is being removed.
+	NetworkReasonNoAddress = "NoAddress"
+	// The object is being deleted, and is being removed from the node.
+	NetworkReasonRemoving = "Removing"
+	// The bridge was on the node before k4all managed it (Adopted).
+	NetworkReasonAdopted = "Adopted"
+	// nmstate has not reported the node's network (Pending). Once it had the
+	// time to and did not, the rollout goes on without the node.
+	NetworkReasonUnreported = "Unreported"
+	// nmstate is not installed on the cluster (Pending).
+	NetworkReasonNoNmstate = "NoNmstate"
+	// The node is not ready (Pending): the rollout goes on without it, and
+	// it gets its configuration in its turn once it is back.
+	NetworkReasonNotReady = "NotReady"
+	// The bridge takes the node's addresses once the CNI knows it (Pending).
+	NetworkReasonWaitsForCilium = "WaitsForCilium"
+	// The network waits for its bridge on the node (Pending).
+	NetworkReasonWaitsForBridge = "WaitsForBridge"
+	// Another node goes first: one node at a time (Pending).
+	NetworkReasonWaitsForTurn = "WaitsForTurn"
+	// An upgrade hop or a node-settings step changes a node now (Pending).
+	NetworkReasonNodesBusy = "NodesBusy"
+	// The rollout stopped at a node where the change failed (Pending): it
+	// goes on once the bridges or the networks change.
+	NetworkReasonStoppedByFailure = "StoppedByFailure"
+	// nmstate applies the node's change now (Applying).
+	NetworkReasonApplying = "Applying"
+	// nmstate failed the node's change, or rolled the node back (Failed or
+	// RolledBack); the message is nmstate's.
+	NetworkReasonApplyFailed = "ApplyFailed"
+	// The node stopped answering while nmstate applied its change (Failed).
+	NetworkReasonLost = "Lost"
+	// nmstate did not finish the node's change in time (Failed).
+	NetworkReasonTimeout = "Timeout"
+	// The spec cannot be made on the node, which never had it (Failed).
+	NetworkReasonUnplannable = "Unplannable"
+	// The spec cannot be made on the node, which keeps what it has of the
+	// object as it was last applied (Failed).
+	NetworkReasonKeepsCurrent = "KeepsCurrent"
+	// The node has an interface of the name already, which k4all did not
+	// make (Failed).
+	NetworkReasonNameTaken = "NameTaken"
+	// The bridge carries the node's addresses and has no single uplink to
+	// give them back to: it stays until they are moved by hand (Failed).
+	NetworkReasonStuck = "Stuck"
+)
+
+// NetworkNodeReasons are the reasons a node's entry can have, each once.
+var NetworkNodeReasons = []string{
+	NetworkReasonOutsideSelector, NetworkReasonNoAddress, NetworkReasonRemoving, NetworkReasonAdopted,
+	NetworkReasonUnreported, NetworkReasonNoNmstate, NetworkReasonNotReady, NetworkReasonWaitsForCilium,
+	NetworkReasonWaitsForBridge, NetworkReasonWaitsForTurn, NetworkReasonNodesBusy, NetworkReasonStoppedByFailure,
+	NetworkReasonApplying, NetworkReasonApplyFailed, NetworkReasonLost, NetworkReasonTimeout,
+	NetworkReasonUnplannable, NetworkReasonKeepsCurrent, NetworkReasonNameTaken, NetworkReasonStuck,
+}
+
 // Known roles of a ClusterNetwork. A consumer looks for the role it needs.
 const (
 	// NetworkRoleWorkload is a workload network: VMs and pods attach to it.
@@ -204,6 +271,11 @@ type BridgeNodeStatus struct {
 	// of the default route, or one with addresses).
 	// +optional
 	CarriesNodeAddress bool `json:"carriesNodeAddress,omitempty"`
+	// Why the node is in its phase (NetworkNodeReasons); empty when there
+	// is nothing to say.
+	// +optional
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck
+	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }
@@ -390,6 +462,11 @@ type NetworkNodeStatus struct {
 	// The node's address on the network, as the node reports it.
 	// +optional
 	Address string `json:"address,omitempty"`
+	// Why the node is in its phase (NetworkNodeReasons); empty when there
+	// is nothing to say.
+	// +optional
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck
+	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

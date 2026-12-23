@@ -317,14 +317,16 @@ func firewallRulesApplied(t *testing.T, lab *firewallLab) {
 		!strings.Contains(got.Status.Message, "firewalld does not run on 1") {
 		t.Errorf("ceph: %s %q", got.Status.Phase, got.Status.Message)
 	}
-	if n := lab.onNode(got, "fw-open"); n.Phase != k4allv1alpha1.FirewallPhaseNotEnforced || n.Message != notEnforced {
+	if n := lab.onNode(got, "fw-open"); n.Phase != k4allv1alpha1.FirewallPhaseNotEnforced || n.Message != notEnforced ||
+		n.Reason != k4allv1alpha1.FirewallReasonNotEnforced {
 		t.Errorf("ceph on a node without firewalld: %+v", n)
 	}
 	if n := lab.onNode(got, "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseReady {
 		t.Errorf("ceph on fw-a: %+v", n)
 	}
 	got = lab.rule("web")
-	if got.Status.Phase != k4allv1alpha1.FirewallPhaseReady || lab.onNode(got, "fw-b").Phase != k4allv1alpha1.FirewallPhaseSkipped {
+	if got.Status.Phase != k4allv1alpha1.FirewallPhaseReady || lab.onNode(got, "fw-b").Phase != k4allv1alpha1.FirewallPhaseSkipped ||
+		lab.onNode(got, "fw-b").Reason != k4allv1alpha1.FirewallReasonOutsideSelector {
 		t.Errorf("web: %+v", got.Status)
 	}
 	fw := lab.nodeFirewall("fw-a")
@@ -553,7 +555,8 @@ func TestFirewall_AChangeThatDidNotStartIsTriedAgainSoon(t *testing.T) {
 		t.Fatal(err)
 	}
 	lab.settle()
-	if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(n.Message, "--runtime-to-permanent") {
+	if n := lab.onNode(lab.rule("web"), "fw-a"); n.Phase != k4allv1alpha1.FirewallPhaseFailed || !strings.Contains(n.Message, "--runtime-to-permanent") ||
+		n.Reason != k4allv1alpha1.FirewallReasonUnsaved {
 		t.Fatalf("an unsaved firewall: %+v", n)
 	}
 	tries := len(lab.applies)

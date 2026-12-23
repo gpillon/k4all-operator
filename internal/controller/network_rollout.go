@@ -130,6 +130,8 @@ type rolloutDecision struct {
 type rolloutStep struct {
 	step    string
 	message string
+	// reason is the step's NetworkReason* (status.nodes[].reason).
+	reason string
 	// ended: the rollout is over for the node until something changes: it
 	// waits behind a failure, or it is passed by (rolloutAbsent).
 	ended bool
@@ -166,10 +168,12 @@ type rollout struct {
 	// inProgress is the node nmstate works on, wherever it is in the order:
 	// never two nodes at once.
 	inProgress string
-	// stopped says why the nodes after the one that set it wait; failed:
-	// for good, until something changes (a failure).
-	stopped string
-	failed  bool
+	// stopped says why the nodes after the one that set it wait, and
+	// stoppedReason in a word; failed: for good, until something changes (a
+	// failure).
+	stopped       string
+	stoppedReason string
+	failed        bool
 }
 
 // decideRollout is the rollout's next step. busy, when not empty, says
@@ -211,9 +215,9 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 	case upToDate && n.nncpState == nncpAvailable:
 		return rolloutStep{step: rolloutDone}
 	case upToDate && n.nncpState == nncpFailing:
-		return ro.fail(n, n.message, "where the change failed")
+		return ro.fail(n, n.message, "where the change failed", k4allv1alpha1.NetworkReasonApplyFailed)
 	case !n.ready:
-		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}
+		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	}
 	return ro.turn(n)
 }
@@ -224,36 +228,44 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 func (ro *rollout) unreported(n rolloutNode) rolloutStep {
 	switch {
 	case !n.ready:
-		return rolloutStep{step: rolloutAbsent, message: notReadyMessage, ended: true}
+		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	case n.overdue:
-		return rolloutStep{step: rolloutAbsent, message: unreportedMessage, ended: true}
+		return absent(unreportedMessage, k4allv1alpha1.NetworkReasonUnreported)
 	}
-	ro.stop(fmt.Sprintf("waits for nmstate to report node %s", n.name), false)
-	return rolloutStep{step: rolloutWaiting}
+	ro.stop(fmt.Sprintf("waits for nmstate to report node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	return rolloutStep{step: rolloutWaiting, reason: k4allv1alpha1.NetworkReasonUnreported}
+}
+
+// absent is the step of a node the rollout passes by.
+func absent(message, reason string) rolloutStep {
+	return rolloutStep{step: rolloutAbsent, message: message, reason: reason, ended: true}
 }
 
 // progressing is the step of a node whose NNCP nmstate has not finished.
 func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	switch {
 	case !n.ready:
-		return ro.fail(n, lostMessage, "which stopped answering during its apply")
+		return ro.fail(n, lostMessage, "which stopped answering during its apply", k4allv1alpha1.NetworkReasonLost)
 	case n.overdue:
-		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished")
+		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished",
+			k4allv1alpha1.NetworkReasonTimeout)
 	}
-	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
-	return rolloutStep{step: rolloutApplying}
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
 }
 
-// fail is the step of a node where the rollout stops for good.
-func (ro *rollout) fail(n rolloutNode, message, where string) rolloutStep {
-	ro.stop(fmt.Sprintf("the rollout stopped at node %s, %s", n.name, where), true)
-	return rolloutStep{step: rolloutFailed, message: message}
+// fail is the step of a node where the rollout stops for good; reason says
+// what failed there.
+func (ro *rollout) fail(n rolloutNode, message, where, reason string) rolloutStep {
+	ro.stop(fmt.Sprintf("the rollout stopped at node %s, %s", n.name, where), true, k4allv1alpha1.NetworkReasonStoppedByFailure)
+	return rolloutStep{step: rolloutFailed, message: message, reason: reason}
 }
 
-// stop makes the nodes after this one wait, unless an earlier one does.
-func (ro *rollout) stop(why string, failed bool) {
+// stop makes the nodes after this one wait, unless an earlier one does;
+// reason is theirs.
+func (ro *rollout) stop(why string, failed bool, reason string) {
 	if ro.stopped == "" {
-		ro.stopped, ro.failed = why, failed
+		ro.stopped, ro.failed, ro.stoppedReason = why, failed, reason
 	}
 }
 
@@ -262,17 +274,18 @@ func (ro *rollout) stop(why string, failed bool) {
 func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	switch {
 	case ro.stopped != "" && (!ro.failed || !n.revertOnly):
-		return rolloutStep{step: rolloutPending, message: ro.stopped, ended: ro.failed}
+		return rolloutStep{step: rolloutPending, message: ro.stopped, reason: ro.stoppedReason, ended: ro.failed}
 	case ro.inProgress != "":
-		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress)}
+		return rolloutStep{step: rolloutPending, message: fmt.Sprintf("waits for node %s", ro.inProgress),
+			reason: k4allv1alpha1.NetworkReasonWaitsForTurn}
 	case ro.busy != "":
 		ro.d.held = ro.busy
-		ro.stop("waits: "+ro.busy, false)
-		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy}
+		ro.stop("waits: "+ro.busy, false, k4allv1alpha1.NetworkReasonNodesBusy)
+		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy, reason: k4allv1alpha1.NetworkReasonNodesBusy}
 	}
 	ro.d.apply, ro.inProgress = n.name, n.name
-	ro.stop(fmt.Sprintf("waits for node %s", n.name), false)
-	return rolloutStep{step: rolloutApplying}
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
 }
 
 // readySince is when a node last became ready, or when it registered when

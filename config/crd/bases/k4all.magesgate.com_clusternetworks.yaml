@@ -305,6 +305,32 @@ spec:
                       description: Pending, Applying, Ready, Failed, RolledBack or
                         Skipped.
                       type: string
+                    reason:
+                      description: |-
+                        Why the node is in its phase (NetworkNodeReasons); empty when there
+                        is nothing to say.
+                      enum:
+                      - OutsideSelector
+                      - NoAddress
+                      - Removing
+                      - Adopted
+                      - Unreported
+                      - NoNmstate
+                      - NotReady
+                      - WaitsForCilium
+                      - WaitsForBridge
+                      - WaitsForTurn
+                      - NodesBusy
+                      - StoppedByFailure
+                      - Applying
+                      - ApplyFailed
+                      - Lost
+                      - Timeout
+                      - Unplannable
+                      - KeepsCurrent
+                      - NameTaken
+                      - Stuck
+                      type: string
                   required:
                   - name
                   type: object

@@ -163,6 +163,54 @@ func TestDecideRollout(t *testing.T) {
 	}
 }
 
+// Each step says why in a word (status.nodes[].reason), as its message says
+// it in a sentence.
+func TestDecideRollout_Reasons(t *testing.T) {
+	want := func(name, kind, nncpHash, nncpState string) rolloutNode {
+		return rolloutNode{name: name, kind: kind, ready: true, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncpState: nncpState}
+	}
+	notReady := func(n rolloutNode) rolloutNode { n.ready = false; return n }
+	overdue := func(n rolloutNode) rolloutNode { n.overdue = true; return n }
+	tests := []struct {
+		name  string
+		nodes []rolloutNode
+		busy  string
+		want  map[string]string
+	}{
+		{name: "one at a time",
+			nodes: []rolloutNode{want("w1", "worker", "", nncpNone), want("cp", "control", "", nncpNone)},
+			want:  map[string]string{"w1": k4allv1alpha1.NetworkReasonApplying, "cp": k4allv1alpha1.NetworkReasonWaitsForTurn}},
+		{name: "behind a failure",
+			nodes: []rolloutNode{want("w1", "worker", "h2", nncpFailing), want("cp", "control", "", nncpNone)},
+			want:  map[string]string{"w1": k4allv1alpha1.NetworkReasonApplyFailed, "cp": k4allv1alpha1.NetworkReasonStoppedByFailure}},
+		{name: "lost",
+			nodes: []rolloutNode{notReady(want("w1", "worker", "h2", nncpProgressing)), want("cp", "control", "", nncpNone)},
+			want:  map[string]string{"w1": k4allv1alpha1.NetworkReasonLost, "cp": k4allv1alpha1.NetworkReasonStoppedByFailure}},
+		{name: "late",
+			nodes: []rolloutNode{overdue(want("w1", "worker", "h2", nncpProgressing))},
+			want:  map[string]string{"w1": k4allv1alpha1.NetworkReasonTimeout}},
+		{name: "passed by",
+			nodes: []rolloutNode{notReady(want("w1", "worker", "", nncpNone)), overdue(rolloutNode{name: "w2", kind: "worker", ready: true, waiting: true})},
+			want:  map[string]string{"w1": k4allv1alpha1.NetworkReasonNotReady, "w2": k4allv1alpha1.NetworkReasonUnreported}},
+		{name: "an upgrade",
+			nodes: []rolloutNode{want("w1", "worker", "", nncpNone), want("cp", "control", "", nncpNone)}, busy: "node cp runs a hop",
+			want: map[string]string{"w1": k4allv1alpha1.NetworkReasonNodesBusy, "cp": k4allv1alpha1.NetworkReasonNodesBusy}},
+		{name: "done",
+			nodes: []rolloutNode{want("w1", "worker", "h2", nncpAvailable)},
+			want:  map[string]string{"w1": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := decideRollout(tt.nodes, tt.busy)
+			for node, reason := range tt.want {
+				if got := d.nodes[node]; got.reason != reason {
+					t.Errorf("node %s: %+v, want reason %q", node, got, reason)
+				}
+			}
+		})
+	}
+}
+
 // nmstate reports its whole log: the status keeps the start and the end.
 func TestNmstateFailure(t *testing.T) {
 	long := "error reconciling NodeNetworkConfigurationPolicy\n" + strings.Repeat("log line\n", 500) + "NmstateError: the cause"

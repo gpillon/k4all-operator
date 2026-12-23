@@ -709,7 +709,12 @@ func nodeLosesTheBridge(t *testing.T, lab *networkLab) {
 		!strings.Contains(w2.Message, "outside the nodeSelector: being removed") || bridgeNode(got, "net-w1").Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Errorf("while net-w2 loses the bridge: %+v", got.Status)
 	}
+	// A console tells a node that leaves from its reason, not its message.
+	if w2.Reason != k4allv1alpha1.NetworkReasonOutsideSelector || bridgeNode(got, "net-w1").Reason != "" {
+		t.Errorf("the reasons while net-w2 loses the bridge: %+v", got.Status.Nodes)
+	}
 	if s := networkNode(lab.network("stor"), "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		s.Reason != k4allv1alpha1.NetworkReasonOutsideSelector ||
 		!strings.Contains(s.Message, "the bridge brlab is not on this node; its interface is being removed") {
 		t.Errorf("the network on net-w2 while it goes: %+v", s)
 	}
@@ -1117,8 +1122,12 @@ func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
 	if lab.nncp("net-w1") != nil || lab.nncp("net-w2") == nil {
 		t.Fatalf("first step: NNCP of net-w1 %v, of net-w2 %v", lab.nncp("net-w1") != nil, lab.nncp("net-w2") != nil)
 	}
-	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Message != notReadyMessage {
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Message != notReadyMessage ||
+		s.Reason != k4allv1alpha1.NetworkReasonNotReady {
 		t.Errorf("the bridge on the node that is not ready: %+v", s)
+	}
+	if s := bridgeNode(lab.bridge("brlab"), "net-cp1"); s.Reason != k4allv1alpha1.NetworkReasonWaitsForTurn {
+		t.Errorf("the bridge on the node whose turn has not come: %+v", s)
 	}
 	lab.enacts("net-w2", "Available", "")
 	lab.reconcile()

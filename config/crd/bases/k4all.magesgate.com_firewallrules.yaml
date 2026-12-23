@@ -237,6 +237,24 @@ spec:
                     phase:
                       description: Pending, Applying, Ready, Failed, Skipped or NotEnforced.
                       type: string
+                    reason:
+                      description: |-
+                        Why the node is in its phase (FirewallNodeReasons); empty when there
+                        is nothing to say.
+                      enum:
+                      - OutsideSelector
+                      - NotReady
+                      - Unread
+                      - ReadFailed
+                      - NotEnforced
+                      - Applying
+                      - NotPermanent
+                      - WaitsForTurn
+                      - CheckFailed
+                      - Unchecked
+                      - Unsaved
+                      - Refused
+                      type: string
                   required:
                   - name
                   type: object

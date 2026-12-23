@@ -104,6 +104,8 @@ type bridgeOnNode struct {
 	// the rollout's.
 	phase   string
 	message string
+	// reason is the NetworkReason* of the phase the plan settles.
+	reason  string
 	uplink  []string
 	bond    string
 	carries bool
@@ -113,9 +115,10 @@ type bridgeOnNode struct {
 
 // networkOnNode is a ClusterNetwork on one node.
 type networkOnNode struct {
-	// phase as bridgeOnNode's.
+	// phase, message and reason as bridgeOnNode's.
 	phase   string
 	message string
+	reason  string
 	// port: the node gets an interface on the network.
 	port bool
 	// kept: the plan failed, and the node keeps the interface as it has it.
@@ -230,10 +233,12 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	if node.state == nil {
 		p.waiting = "nmstate has not reported this node's network yet"
 		for _, b := range bridges {
-			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhasePending, message: p.waiting}
+			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhasePending, message: p.waiting,
+				reason: k4allv1alpha1.NetworkReasonUnreported}
 		}
 		for _, n := range networks {
-			p.networks[n.Name] = networkOnNode{phase: k4allv1alpha1.NetworkPhasePending, message: p.waiting}
+			p.networks[n.Name] = networkOnNode{phase: k4allv1alpha1.NetworkPhasePending, message: p.waiting,
+				reason: k4allv1alpha1.NetworkReasonUnreported}
 		}
 		return p
 	}
@@ -265,7 +270,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		switch {
 		case valid && !selector.Matches(labels.Set(node.labels)):
 			// Outside the selection: what k4all made of it there is removed.
-			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped}
+			p.bridges[b.Name] = bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped, reason: k4allv1alpha1.NetworkReasonOutsideSelector}
 			continue
 		case !valid:
 			// It may or may not select the node: it fails there.
@@ -336,7 +341,16 @@ type nodeRender struct {
 }
 
 func failedBridge(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
-	return bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: fmt.Sprintf(format, args...)}, nil
+	return bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: fmt.Sprintf(format, args...),
+		reason: k4allv1alpha1.NetworkReasonUnplannable}, nil
+}
+
+// nameTaken is a bridge, or its bond, whose name the node has already for
+// an interface k4all did not make.
+func nameTaken(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
+	on, intent := failedBridge(format, args...)
+	on.reason = k4allv1alpha1.NetworkReasonNameTaken
+	return on, intent
 }
 
 // uplinkIface is the interface of the node named name that can be an
@@ -386,7 +400,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 		return r.adopt(b.Name, existing), nil
 	}
 	if named := s.named(b.Name); existing == nil && len(named) > 0 {
-		return failedBridge("the node has an interface named %s already (%s): give the bridge another name",
+		return nameTaken("the node has an interface named %s already (%s): give the bridge another name",
 			b.Name, str(named[0], "type"))
 	}
 	intent := &bridgeIntent{Name: b.Name}
@@ -420,7 +434,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 // adopt is a bridge the node had before k4all managed it: k4all leaves it
 // as it is, and its NICs are its own.
 func (r *nodeRender) adopt(name string, existing map[string]interface{}) bridgeOnNode {
-	on := bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseAdopted, uplink: r.state.uplinkPorts(existing),
+	on := bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseAdopted, reason: k4allv1alpha1.NetworkReasonAdopted, uplink: r.state.uplinkPorts(existing),
 		carries: addressed(r.state.iface(name, nmstateOVSInterface)),
 		message: "the node had this OVS bridge before k4all managed it: k4all leaves it as it is, and networks can use it"}
 	for _, nic := range on.uplink {
@@ -526,6 +540,7 @@ func (r *nodeRender) addressSource(intent *bridgeIntent, exists bool, current []
 func (r *nodeRender) waitForAddresses(name string, nics []string, why string) (bridgeOnNode, *bridgeIntent) {
 	on, intent := r.keep(name, bridgeOnNode{message: why}, r.applied)
 	on.phase, on.message, on.carries = k4allv1alpha1.NetworkPhasePending, why, true
+	on.reason = k4allv1alpha1.NetworkReasonWaitsForCilium
 	if intent == nil {
 		on.uplink = nics
 	}
@@ -597,7 +612,7 @@ func (r *nodeRender) keep(name string, failed bridgeOnNode, applied nodeIntent) 
 	if existing != nil && !r.made[ifaceKey(nmstateOVSBridge, name)] {
 		// Only a nodeSelector that is not valid fails such a bridge.
 		on := bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: note, kept: true,
-			uplink: s.uplinkPorts(existing), carries: addressed(internal)}
+			reason: k4allv1alpha1.NetworkReasonKeepsCurrent, uplink: s.uplinkPorts(existing), carries: addressed(internal)}
 		for _, nic := range on.uplink {
 			r.taken[nic] = name
 		}
@@ -622,6 +637,7 @@ func (r *nodeRender) keep(name string, failed bridgeOnNode, applied nodeIntent) 
 	}
 	on := r.claim(&intent, source)
 	on.phase, on.message, on.kept = k4allv1alpha1.NetworkPhaseFailed, note, true
+	on.reason = k4allv1alpha1.NetworkReasonKeepsCurrent
 	return on, &intent
 }
 
@@ -646,8 +662,9 @@ func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1
 		}
 		if !r.made[ifaceKey(nmstateBond, bond)] {
 			for _, i := range s.named(bond) {
-				return fail("the node has an interface named %s already (%s): give the bond another name (uplink.bond.name)",
+				on, _ := nameTaken("the node has an interface named %s already (%s): give the bond another name (uplink.bond.name)",
 					bond, str(i, "type"))
+				return on, false
 			}
 		}
 	}
@@ -682,15 +699,15 @@ func (r *nodeRender) namedUplink(b *k4allv1alpha1.NetworkBridge, uplink *k4allv1
 func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck, bridges map[string]bridgeOnNode,
 	node string) (networkOnNode, *portIntent) {
 	if check.err != "" {
-		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: check.err}, nil
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: check.err, reason: k4allv1alpha1.NetworkReasonUnplannable}, nil
 	}
 	bridge := bridges[n.Spec.Bridge]
 	switch bridge.phase {
 	case k4allv1alpha1.NetworkPhaseSkipped:
-		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped,
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped, reason: k4allv1alpha1.NetworkReasonOutsideSelector,
 			message: fmt.Sprintf("the bridge %s is not on this node", n.Spec.Bridge)}, nil
 	case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhasePending:
-		return networkOnNode{phase: k4allv1alpha1.NetworkPhasePending,
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForBridge,
 			message: fmt.Sprintf("waits for the bridge %s on this node: %s", n.Spec.Bridge, bridge.message)}, nil
 	}
 	access := n.Spec.NodeAccess
@@ -698,7 +715,7 @@ func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck
 		return networkOnNode{}, nil
 	}
 	if why := check.nodes[node]; why != "" {
-		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: why}, nil
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: why, reason: k4allv1alpha1.NetworkReasonUnplannable}, nil
 	}
 	intent := &portIntent{Name: networkInterfaceName(n.Name), Bridge: n.Spec.Bridge,
 		Adopted: bridge.phase == k4allv1alpha1.NetworkPhaseAdopted}
@@ -720,13 +737,13 @@ func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck
 			}
 		}
 		if intent.Address == "" {
-			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped,
+			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped, reason: k4allv1alpha1.NetworkReasonNoAddress,
 				message: "no address for this node in nodeAccess.addresses: it has no interface on the network"}, nil
 		}
 	}
 	if !r.made[ifaceKey(nmstateOVSInterface, intent.Name)] {
 		for _, i := range r.state.named(intent.Name) {
-			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed,
+			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, reason: k4allv1alpha1.NetworkReasonNameTaken,
 				message: fmt.Sprintf("the node has an interface named %s already (%s): rename the network",
 					intent.Name, str(i, "type"))}, nil
 		}
@@ -758,6 +775,7 @@ func (r *nodeRender) keepPort(n *k4allv1alpha1.ClusterNetwork, on networkOnNode,
 	if failed {
 		// Waiting for its bridge, the message says the bridge's note.
 		on.message += keepsSeparator + nodeKeepsNote
+		on.reason = k4allv1alpha1.NetworkReasonKeepsCurrent
 	}
 	return on, &port
 }
