@@ -292,8 +292,12 @@ The operator works with the note, not with the field:
 ### An edit that is refused
 
 When the field differs from the note, the ClusterConfig has the condition `MainBridge`, status `False`, reason
-`Refused`, and nothing changes on any node. Set the field back to the value the message names. To change the
-bridge of the main interface, use the Network page of the console.
+`Refused`, and nothing changes on any node. Set the field back to the value the message names.
+
+The field only says what the install started with. On a cluster installed with the bridge, the main bridge cannot
+be changed or removed in this version. The Network page of the console does not manage it either: a NetworkBridge
+made by hand for it is only shown as `Adopted`. On a cluster installed without the bridge, the field does not add
+one.
 
 Setting the field back to `true` is not always without effect: every node that has no policy then gets its bridge
 at once, and its address moves onto it. If some nodes must stay without a bridge, leave the field off and keep the

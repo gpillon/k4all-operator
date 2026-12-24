@@ -30,8 +30,10 @@ import (
 // notes that once on the ClusterConfig (OVSBridgeInstalledAnnotation), and
 // both readers work with the note: an edit of the field afterwards changes
 // nothing on the nodes, in either direction, and the ClusterConfig says that
-// it is refused (ConditionMainBridge). The bridge on the nodes' main
-// interface belongs to the Network page of the console (a NetworkBridge).
+// it is refused (ConditionMainBridge). The message sends nobody to the
+// Network page: on a cluster installed with the bridge, the bridge is not a
+// NetworkBridge of k4all's until something takes it over, and the page can
+// neither change nor remove it.
 //
 // One thing still reads the field: a node that has no policy gets one only
 // when the note says "installed with the bridge" and the field is on too.
@@ -94,20 +96,23 @@ func hasOVSBridgePolicies(ctx context.Context, c client.Reader) (bool, error) {
 
 // mainBridgeChangeRefusal answers "can k4all carry out this change of
 // features.ovsBridge.enabled on a running cluster?": "" when it can, else
-// why not, and where the bridge is changed in its place. It is the one
-// place that decides: what takes the bridge of the install over, or gives
-// the nodes' addresses back to their uplinks, starts where decideOVSBridge
-// asks, once this returns "".
+// why not. It is the one place that decides: what takes the bridge of the
+// install over, or gives the nodes' addresses back to their uplinks, starts
+// where decideOVSBridge asks, once this returns "".
 //
 // Today it always refuses, in both directions: off to on would move every
 // node's address onto a bridge at once, and nothing removes the bridge of
-// the install yet.
+// the install yet. It says only what is true without a take-over of that
+// bridge.
 func mainBridgeChangeRefusal(from, to bool) string {
-	if from == to {
+	const onlyTheInstall = "features.ovsBridge.enabled only says what the install started with. "
+	switch {
+	case from == to:
 		return ""
+	case from:
+		return onlyTheInstall + "The main bridge of this install cannot be changed or removed in this version."
 	}
-	return "features.ovsBridge.enabled only says what the install started with. " +
-		"Change the bridge on the main interface on the Network page."
+	return onlyTheInstall + "This install has no main bridge, and the field does not add one to a running cluster."
 }
 
 // ovsBridgeDecision is what the operator does about features.ovsBridge.
