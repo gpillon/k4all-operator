@@ -192,14 +192,38 @@ const (
 	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
-	// A bridge without an uplink gets a port of its own name before
-	// anything else changes on it (nodeRender.anchoring).
-	ownPortWaitMessage = "nmstate gave the bridge %s a port of its own name on this node; the rest of the change follows " +
-		"once the node's NodeNetworkState reports that port"
-	ownPortOverdueMessage = "nmstate applied the NNCP that gives the bridge %s a port of its own name, and the node's NodeNetworkState " +
-		"has not reported that port in %s: the rest of the change is not made, and follows when the report has it " +
-		"(look at nmstate's handler on the node)"
 )
+
+// A bridge without an uplink gets a port of its own name before anything
+// else changes on it (nodeRender.anchoring): the node's change goes in two
+// NNCPs. The words are on every bridge and network that changes on the
+// node, so they say which bridges the node waits for.
+
+// ownPortWords are the bridges a node's NNCP only gave a port of their own
+// name (their names, with ", " between several), and their ports, in
+// words.
+func ownPortWords(names string) (bridges, ports string) {
+	if strings.Contains(names, ", ") {
+		return "the bridges " + names + " a port of their own name each", "those ports"
+	}
+	return "the bridge " + names + " a port of its own name", "that port"
+}
+
+// ownPortWaitMessage is what a node says between its two NNCPs.
+func ownPortWaitMessage(names string) string {
+	bridges, ports := ownPortWords(names)
+	return fmt.Sprintf("this node's change goes in two NNCPs: nmstate gave %s; the rest follows once the node's NodeNetworkState reports %s",
+		bridges, ports)
+}
+
+// ownPortOverdueMessage is what it says when that report has not come in
+// the time an apply has.
+func ownPortOverdueMessage(names string) string {
+	bridges, ports := ownPortWords(names)
+	return fmt.Sprintf("this node's change goes in two NNCPs: nmstate applied the one that gives %s, and the node's NodeNetworkState "+
+		"has not reported %s in %s: the rest of the change is not made, and follows when the report has it "+
+		"(look at nmstate's handler on the node)", bridges, ports, networkApplyTimeout)
+}
 
 // rolloutDecision is the rollout's next step.
 type rolloutDecision struct {
@@ -398,7 +422,7 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 		return ro.fail(n, fmt.Sprintf(vipNotMovedMessage, n.vipTo, networkApplyTimeout, n.vipSays), "whose API VIP has not followed its address",
 			k4allv1alpha1.NetworkReasonVIPNotMoved)
 	case n.overdue && n.ownPort != "":
-		return ro.fail(n, fmt.Sprintf(ownPortOverdueMessage, n.ownPort, networkApplyTimeout), "which does not report a bridge's own port",
+		return ro.fail(n, ownPortOverdueMessage(n.ownPort), "which does not report a bridge's own port",
 			k4allv1alpha1.NetworkReasonTimeout)
 	case n.overdue:
 		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished",
@@ -406,7 +430,7 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
 	if n.ownPort != "" {
-		return rolloutStep{step: rolloutApplying, message: fmt.Sprintf(ownPortWaitMessage, n.ownPort), reason: k4allv1alpha1.NetworkReasonApplying}
+		return rolloutStep{step: rolloutApplying, message: ownPortWaitMessage(n.ownPort), reason: k4allv1alpha1.NetworkReasonApplying}
 	}
 	if n.kubeVIP != "" {
 		return rolloutStep{step: rolloutApplying, message: kubeVIPStartsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
