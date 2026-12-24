@@ -9,6 +9,7 @@ import (
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/engine"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -37,6 +38,14 @@ import (
 // before their component is Failed: the time Helm waits for the resources of
 // an upgradePath step.
 const workloadsWait = 10 * time.Minute
+
+// The Events of a rollout on the ReleaseManifest: one when it goes late, one
+// when it ends after that.
+const (
+	rolloutLateReason     = "RolloutLate"
+	rolloutCompleteReason = "RolloutComplete"
+	rolloutAction         = "Rollout"
+)
 
 const (
 	// workloadsWaitingPrefix starts the part of a component's message that
@@ -79,7 +88,9 @@ func (r *ReleaseReconciler) workloadsRolledOut(ctx context.Context, st *k4allv1a
 // (workloadsPending): nothing is applied again, only the workloads are
 // looked at.
 //
-// Not rolled out: it waits. st says for what, Failed when that is late, and
+// Not rolled out: it waits. st says for what, Failed when that is late (one
+// Warning Event on rm says so then, and a Normal one when it rolls out
+// after all), and
 // its hooks have run as on an installed component (some finish what the
 // pods need to start), after being how soon a Sync wants to run again.
 //
@@ -87,12 +98,19 @@ func (r *ReleaseReconciler) workloadsRolledOut(ctx context.Context, st *k4allv1a
 // reconcile goes on as for a component that is Installed, or between two
 // steps of its upgradePath.
 func (r *ReleaseReconciler) lookAtWorkloads(
-	ctx context.Context, log logr.Logger, name string, spec k4allv1alpha1.ComponentSpec,
+	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, st *k4allv1alpha1.ComponentStatus, now time.Time,
 ) (waits bool, after time.Duration) {
+	// Failed with a rollout: its rollout is late (workloadsWaiting), and the
+	// Event that said so is written.
+	wasLate := st.State == k4allv1alpha1.ComponentStateFailed
 	rolledOut, what := r.workloadsRolledOut(ctx, st)
 	if rolledOut {
 		log.Info("the component's workloads are rolled out", "name", name, "version", st.InstalledVersion)
+		if wasLate {
+			r.event(rm, corev1.EventTypeNormal, rolloutCompleteReason, rolloutAction, fmt.Sprintf(
+				"%s: its workloads are rolled out, %s after the apply", name, now.Sub(st.Rollout.Since.Time).Round(time.Second)))
+		}
 		r.workloadsDone(ctx, name, spec, st, now)
 		return false, 0
 	}
@@ -103,7 +121,10 @@ func (r *ReleaseReconciler) lookAtWorkloads(
 	}
 	st.Message = base
 	after = r.runHooks(ctx, log, name, spec, config, st, postInstall)
-	workloadsWaiting(st, what, now)
+	// One Event when the rollout goes late, not one at every look after.
+	if workloadsWaiting(st, what, now) && !wasLate {
+		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
+	}
 	return true, after
 }
 

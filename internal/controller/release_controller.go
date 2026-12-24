@@ -593,7 +593,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// (component_workloads.go). Other inputs are applied below, whatever
 		// the rollout of the ones before does.
 		if workloadsPending(currentStatus) && currentStatus.AppliedHash == hash {
-			waits, after := r.lookAtWorkloads(ctx, log, name, spec, config, &currentStatus, time.Now())
+			waits, after := r.lookAtWorkloads(ctx, log, rm, name, spec, config, &currentStatus, time.Now())
 			if waits {
 				hookRequeue = sooner(hookRequeue, after)
 				if currentStatus.State == k4allv1alpha1.ComponentStateFailed {

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -256,6 +258,8 @@ func longAgo(t *testing.T, c client.Client) {
 // out. The reconcile does not wait for it: it comes back.
 func TestReconcile_AComponentIsInstalledOnlyWhenItsWorkloadsAreRolledOut(t *testing.T) {
 	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": webSpec("registry.example/web:v1")})
+	rec := events.NewFakeRecorder(10)
+	r.Recorder = rec
 
 	start := time.Now()
 	res := reconcileRelease(t, r)
@@ -313,6 +317,10 @@ func TestReconcile_AComponentIsInstalledOnlyWhenItsWorkloadsAreRolledOut(t *test
 	if appliedAgain(t, c, 2) {
 		t.Error("the component was applied again when its rollout ended")
 	}
+	// A rollout that ends in time is no news.
+	if got := recordedEvents(rec); len(got) != 0 {
+		t.Errorf("Events of a rollout that ended in time: %q, want none", got)
+	}
 }
 
 // An apply that changes no workload has no rollout to wait for: the
@@ -341,6 +349,8 @@ func TestReconcile_AnApplyThatChangesNoWorkloadIsInstalledAtOnce(t *testing.T) {
 func TestReconcile_AnImageThatDoesNotExistIsNotInstalledAndHealsByItself(t *testing.T) {
 	const image = "registry.example/web:no-such-tag"
 	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": webSpec(image)})
+	rec := events.NewFakeRecorder(10)
+	r.Recorder = rec
 	reconcileRelease(t, r)
 	imageCannotBePulled(t, c, image)
 	byHand(t, c, 1) // the marker of appliedAgain; same replicas, another manager
@@ -372,6 +382,10 @@ func TestReconcile_AnImageThatDoesNotExistIsNotInstalledAndHealsByItself(t *test
 	if res.RequeueAfter <= 0 || res.RequeueAfter > resyncInterval {
 		t.Errorf("RequeueAfter %s: the reconcile should come back to look at the rollout", res.RequeueAfter)
 	}
+	// One Warning Event says so, with the component's message; none before.
+	if got, want := recordedEvents(rec), []string{"Warning RolloutLate probe: rollout not complete after 10 minutes: " + wantWaits}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Events when the rollout goes late: %q, want %q", got, want)
+	}
 	failedAt := st.LastTransitionTime
 
 	// Still late: it stays Failed since the same time, and is not applied
@@ -384,6 +398,9 @@ func TestReconcile_AnImageThatDoesNotExistIsNotInstalledAndHealsByItself(t *test
 	}
 	if appliedAgain(t, c, 3) {
 		t.Error("a component whose rollout is late was applied again")
+	}
+	if got := recordedEvents(rec); len(got) != 0 {
+		t.Errorf("Events at a later look at a late rollout: %q, want none", got)
 	}
 
 	// The image is pushed, the pod runs.
@@ -398,6 +415,15 @@ func TestReconcile_AnImageThatDoesNotExistIsNotInstalledAndHealsByItself(t *test
 	}
 	if appliedAgain(t, c, 3) {
 		t.Error("the component was applied again to heal")
+	}
+	// One Normal Event says that it ended after all.
+	got := recordedEvents(rec)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "Normal RolloutComplete probe: its workloads are rolled out, ") {
+		t.Errorf("Events when the late rollout ends: %q, want one Normal RolloutComplete", got)
+	}
+	reconcileRelease(t, r)
+	if got := recordedEvents(rec); len(got) != 0 {
+		t.Errorf("Events once Installed: %q, want none", got)
 	}
 }
 
