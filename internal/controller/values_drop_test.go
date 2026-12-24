@@ -242,7 +242,7 @@ func TestReconcile_ATakeoverWhoseDropIsAllowedIsApplied(t *testing.T) {
 	if err := c.Get(context.Background(), key, cm); err != nil {
 		t.Fatal(err)
 	}
-	cm.Data["devices"] = ovsBridgeName
+	cm.Data["devices"] = k4allv1alpha1.MainBridgeName
 	if err := c.Update(context.Background(), cm); err != nil {
 		t.Fatal(err)
 	}

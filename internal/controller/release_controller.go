@@ -1362,7 +1362,16 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 	}
 
 	previousNFS := config.Status.Features.NFS
+	previousBridge := config.Status.Features.OVSBridgeReady
 	config.Status.Features = k4allv1alpha1.FeaturesStatus{}
+	// True while the NetworkBridge of the nodes' main interface is Ready,
+	// whatever features.ovsBridge says: the bridge is that object's.
+	if ready, err := mainBridgeReady(ctx, r.reader()); err != nil {
+		r.Log.Error(err, "cannot read the NetworkBridge of the main interface: status.features.ovsBridgeReady kept as it was")
+		config.Status.Features.OVSBridgeReady = previousBridge
+	} else {
+		config.Status.Features.OVSBridgeReady = ready
+	}
 	if nfs, err := hooks.ReadNFSStatus(ctx, r.Client, config.Spec, previousNFS); err != nil {
 		r.Log.Error(err, "cannot read the NFS classes: status.features.nfs kept as it was")
 		config.Status.Features.NFS = previousNFS

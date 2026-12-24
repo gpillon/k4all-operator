@@ -92,11 +92,6 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 
-	ovs, err := r.reconcileOVSBridge(ctx, log, node)
-	if err != nil {
-		log.Error(err, "OVS bridge reconciliation failed")
-	}
-
 	before := nc.Status.DeepCopy()
 	nc.Status.NodeName = node.Name
 	nc.Status.NodeType = resolveNodeType(node)
@@ -104,11 +99,6 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	nc.Status.NetworkInterface = k4allv1alpha1.NetworkInterfaceStatus{
 		State:          networkInterfaceReady,
 		LastUpdateTime: metav1.Now(),
-	}
-	if ovs.phase != "" {
-		nc.Status.NetworkInterface.State = ovs.state
-		nc.Status.NetworkInterface.Phase = ovs.phase
-		nc.Status.NetworkInterface.Message = ovs.message
 	}
 	if inventory, invErr := r.inventory(ctx, node); invErr != nil {
 		// The inventory the status has stays: this read failed, the node's
@@ -128,13 +118,7 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 
-	switch {
-	case ovs.waiting || err != nil:
-		// The Node may not change for minutes: come back for the bridge.
-		return ctrl.Result{RequeueAfter: ovsBridgeRetry}, nil
-	case ovs.retry > 0:
-		return ctrl.Result{RequeueAfter: ovs.retry}, nil
-	case r.late.running() && !r.watchNodeNetworkStates():
+	if r.late.running() && !r.watchNodeNetworkStates() {
 		// nmstate is not installed (yet): ask again, there is no watch to
 		// tell.
 		return ctrl.Result{RequeueAfter: nmstatePoll}, nil
@@ -193,14 +177,6 @@ func (r *NodeConfigReconciler) watchNodeNetworkStates() bool {
 	return watched
 }
 
-// ovsBridgeRetry is how soon the bridge is tried again while nmstate is not
-// ready for it.
-const ovsBridgeRetry = 30 * time.Second
-
-// ovsBridgeRecheck is how soon a node whose uplink the bridge cannot take is
-// looked at again: its network may have changed.
-const ovsBridgeRecheck = 5 * time.Minute
-
 // The NodeConfig's status.networkInterface states (its CRD enum).
 const (
 	networkInterfaceReady = "Ready"
@@ -241,154 +217,11 @@ func isNoMatchError(err error) bool {
 	return meta.IsNoMatchError(err)
 }
 
-func (r *NodeConfigReconciler) getClusterConfig(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
-	list := &k4allv1alpha1.ClusterConfigList{}
-	if err := r.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
-	}
-	if len(list.Items) == 0 {
-		return nil, fmt.Errorf("no ClusterConfig found")
-	}
-	return &list.Items[0], nil
-}
-
-// reconcileOVSBridge gives the node the OVS bridge when the cluster was
-// installed with the feature on (ovsBridgeInstalled; k4all#116) and the
-// field is still on. With the field turned off since (an edit that is
-// refused), the bridges and policies the nodes have stay and are looked
-// after, and no node gets a new one: a node that joined meanwhile, or whose
-// bridge an admin removed, keeps its address on its NIC.
-//   - a node that has the bridge already (a node restored from 1.x, set up
-//     by hand) is adopted: no NNCP is written, and the NodeConfig says so;
-//   - a k4all NNCP that failed to configure while the bridge is up is
-//     deleted: it can never apply, and deleting a policy leaves the node's
-//     network as it is;
-//   - otherwise it creates the node's NNCP once, on the interface of the
-//     default route, taken only when it is a NIC, a bond or a VLAN that is
-//     no bridge's port: never an OVS internal interface. The bridge gets the
-//     uplink's addressing (static addresses, routes and DNS, or DHCP).
-//
-// It reports waiting while nmstate is not ready for it yet: no nmstate CRDs,
-// or no default route in the node's NodeNetworkState.
-func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.Logger, node *corev1.Node) (ovsBridgeOutcome, error) {
-	config, err := r.getClusterConfig(ctx)
-	if err != nil {
-		return ovsBridgeOutcome{}, nil
-	}
-
-	// The bridge the cluster was installed with, not the field as it is
-	// now: an edit of features.ovsBridge on a running cluster is refused
-	// (ovs_bridge_change.go), and changes nothing on a node.
-	installed, err := ovsBridgeInstalled(ctx, r.APIReader, config)
-	if err != nil {
-		return ovsBridgeOutcome{}, err
-	}
-	if !installed {
-		return ovsBridgeOutcome{}, nil
-	}
-	// A node gets a bridge it does not have only while the field is on too.
-	// "Installed with the bridge" can come from one policy an older operator
-	// left on another node: it must never move this node's address.
-	mayCreate := config.Spec.Features.OVSBridge.Enabled
-
-	name := nncpName(node.Name)
-	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(nncpGVK)
-	switch err := r.APIReader.Get(ctx, types.NamespacedName{Name: name}, existing); {
-	case isNoMatchError(err):
-		log.V(1).Info("nmstate CRDs not available yet, OVS bridge waits")
-		return ovsBridgeOutcome{waiting: true}, nil
-	case errors.IsNotFound(err):
-		existing = nil
-	case err != nil:
-		return ovsBridgeOutcome{}, fmt.Errorf("check existing NNCP: %w", err)
-	}
-
-	if existing != nil && (!managedByOperator(existing) || !nncpFailed(existing)) {
-		return ovsBridgeOutcome{}, nil
-	}
-	if existing == nil && !mayCreate {
-		// Nothing to look after and nothing to make: the node is left alone,
-		// as an operator before v0.8.0 left it with the field off.
-		return ovsBridgeOutcome{}, nil
-	}
-	state, err := r.nodeNetworkState(ctx, node.Name)
-	if err != nil {
-		return ovsBridgeOutcome{}, fmt.Errorf("read the NodeNetworkState of %s: %w", node.Name, err)
-	}
-
-	if existing != nil {
-		if state == nil || !state.bridgeUp() {
-			return ovsBridgeOutcome{}, nil
-		}
-		uid := existing.GetUID()
-		if err := r.Delete(ctx, existing, client.Preconditions{UID: &uid}); err != nil && !errors.IsNotFound(err) {
-			return ovsBridgeOutcome{}, fmt.Errorf("delete the failed NNCP %s: %w", name, err)
-		}
-		log.Info("deleted the failed OVS bridge NNCP: the node has the bridge, up; its network is left as it is",
-			"nncp", name, "node", node.Name)
-	}
-
-	if state == nil {
-		log.Info("no NodeNetworkState yet, OVS bridge waits", "node", node.Name)
-		return ovsBridgeOutcome{waiting: true}, nil
-	}
-	if ports, ok := state.bridge(); ok {
-		return ovsBridgeOutcome{
-			state: networkInterfaceReady, phase: ovsBridgeAdopted,
-			message: fmt.Sprintf("the node has the OVS bridge %s already, with the ports %s: k4all writes no "+
-				"NodeNetworkConfigurationPolicy for it", ovsBridgeName, strings.Join(ports, ", ")),
-		}, nil
-	}
-
-	if !mayCreate {
-		return ovsBridgeOutcome{}, nil
-	}
-	uplink := state.defaultRouteInterface()
-	if uplink == "" {
-		log.Info("no default route interface found in NodeNetworkState yet, OVS bridge waits", "node", node.Name)
-		return ovsBridgeOutcome{waiting: true}, nil
-	}
-	nic, why := state.uplink(uplink)
-	if why != "" {
-		log.Info("no NNCP for the OVS bridge: the default route's interface cannot be its uplink",
-			"node", node.Name, "interface", uplink, "reason", why)
-		return ovsBridgeOutcome{
-			state: networkInterfaceError, phase: ovsBridgeNoUplink, retry: ovsBridgeRecheck,
-			message: fmt.Sprintf("no OVS bridge: the default route goes through %s, which %s; k4all takes "+
-				"only an ethernet, bond or vlan interface that is no bridge's port as the uplink", uplink, why),
-		}, nil
-	}
-
-	nncp := buildOVSBridgeNNCP(name, node.Name, nic, state)
-	if err := r.Create(ctx, nncp); err != nil {
-		return ovsBridgeOutcome{}, fmt.Errorf("create NNCP %s: %w", name, err)
-	}
-	log.Info("created OVS bridge NNCP", "nncp", name, "nic", nic.name, "node", node.Name)
-	return ovsBridgeOutcome{}, nil
-}
-
-// ovsBridgeOutcome is what reconcileOVSBridge found, for the reconcile and
-// the NodeConfig's status.
-type ovsBridgeOutcome struct {
-	// waiting: nmstate is not ready for the bridge yet; come back soon.
-	waiting bool
-	// retry: come back after it, for a node whose network may change.
-	retry time.Duration
-	// state, phase and message go into status.networkInterface; no phase
-	// leaves the status as without the bridge.
-	state, phase, message string
-}
-
-// The NodeConfig's status.networkInterface phases for the OVS bridge.
-const (
-	// ovsBridgeAdopted: the node has the bridge already, and k4all writes
-	// no NNCP for it.
-	ovsBridgeAdopted = "Adopted"
-	// ovsBridgeNoUplink: the default route's interface cannot be the
-	// bridge's uplink, and k4all writes no NNCP.
-	ovsBridgeNoUplink = "NoUplink"
-)
+// The bridge on a node's main interface is no longer made here: it is the
+// NetworkBridge ovs-bridge, which the network reconciler seeds once and
+// rolls out one node at a time (network_main_bridge.go). The policy an
+// older k4all made for a node (nncpName) stays until that reconciler has
+// taken the node's bridge over.
 
 var (
 	nncpGVK = schema.GroupVersionKind{Group: "nmstate.io", Version: "v1", Kind: "NodeNetworkConfigurationPolicy"}

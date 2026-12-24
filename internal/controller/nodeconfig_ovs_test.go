@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -19,44 +18,6 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
-
-// reconcileNodeConfig runs one NodeConfig reconcile of a node, with the
-// ClusterConfig asking for the OVS bridge or not. nmstate is read on the
-// envtest API server, which has no nmstate CRDs: as a cluster where nmstate
-// is not installed yet.
-func reconcileNodeConfig(t *testing.T, ovsBridge bool) ctrl.Result {
-	t.Helper()
-	s := gateScheme(t)
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "ovs-node"}}
-	cc := &k4allv1alpha1.ClusterConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: "k4all-cluster-config"},
-		Spec: k4allv1alpha1.ClusterConfigSpec{
-			Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
-			Features:   k4allv1alpha1.FeaturesConfig{OVSBridge: k4allv1alpha1.OVSBridgeConfig{Enabled: ovsBridge}},
-		},
-	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, cc).
-		WithStatusSubresource(&k4allv1alpha1.NodeConfig{}).Build()
-	r := &NodeConfigReconciler{Client: c, Scheme: s, Log: logr.Discard(), APIReader: envtestClient(t)}
-
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "ovs-node"}})
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	return res
-}
-
-// The bridge waits for nmstate (its CRDs, then the node's NodeNetworkState):
-// the reconcile comes back for it, instead of waiting for the next change of
-// the Node, up to five minutes without one.
-func TestNodeConfig_ComesBackForTheOVSBridge(t *testing.T) {
-	if res := reconcileNodeConfig(t, true); res.RequeueAfter == 0 {
-		t.Errorf("ovsBridge enabled, nmstate missing: no requeue")
-	}
-	if res := reconcileNodeConfig(t, false); res.RequeueAfter != 0 {
-		t.Errorf("ovsBridge disabled: requeue after %s", res.RequeueAfter)
-	}
-}
 
 // A node's network as nmstate reports it (NodeNetworkState currentState),
 // the pieces the OVS bridge reads: interfaces, routes and DNS.
@@ -118,17 +79,45 @@ func nodeNetworkState(current map[string]interface{}) *unstructured.Unstructured
 	return nns
 }
 
-// k4allNNCP is the NNCP k4all wrote for ovsNode, with the conditions
-// nmstate reported (type, status, reason).
-func k4allNNCP(conditions ...[3]string) *unstructured.Unstructured {
-	nncp := buildOVSBridgeNNCP(nncpName(ovsNode), ovsNode, uplinkNIC{name: "ovs-share", kind: "ethernet",
-		ipv4: map[string]interface{}{"enabled": true, "dhcp": true}, ipv6: off}, &networkState{})
+// legacyBridgePolicy is the policy k4all up to v0.7 wrote for a node's main
+// bridge (ovs-bridge-<node>), on the uplink nic with DHCP: a copy of what
+// that code rendered, kept here now that the code is gone, with the
+// conditions nmstate reported (type, status, reason).
+func legacyBridgePolicy(node, nic string, conditions ...[3]string) *unstructured.Unstructured {
+	nncp := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "nmstate.io/v1",
+		"kind":       "NodeNetworkConfigurationPolicy",
+		"metadata": map[string]interface{}{
+			"name":   nncpName(node),
+			"labels": map[string]interface{}{managedByLabel: managedByK4all},
+		},
+		"spec": map[string]interface{}{
+			"nodeSelector": map[string]interface{}{"kubernetes.io/hostname": node},
+			"desiredState": map[string]interface{}{"interfaces": []interface{}{
+				map[string]interface{}{"name": nic, "type": "ethernet", "state": "up",
+					"ipv4": map[string]interface{}{"enabled": false}, "ipv6": map[string]interface{}{"enabled": false}},
+				map[string]interface{}{"name": "ovs-bridge", "type": nmstateOVSInterface, "state": "up", "copy-mac-from": nic,
+					"ipv4": map[string]interface{}{"enabled": true, "dhcp": true}, "ipv6": map[string]interface{}{"enabled": false}},
+				map[string]interface{}{"name": "ovs-bridge", "type": nmstateOVSBridge, "state": "up",
+					"bridge": map[string]interface{}{
+						"options": map[string]interface{}{"stp": false},
+						"port":    []interface{}{map[string]interface{}{"name": nic}, map[string]interface{}{"name": "ovs-bridge"}},
+					}},
+			}},
+		},
+	}}
 	list := make([]interface{}, 0, len(conditions))
 	for _, c := range conditions {
 		list = append(list, map[string]interface{}{"type": c[0], "status": c[1], "reason": c[2]})
 	}
 	_ = unstructured.SetNestedSlice(nncp.Object, list, "status", "conditions")
 	return nncp
+}
+
+// k4allNNCP is the policy of the older k4all for ovsNode, with the
+// conditions nmstate reported (type, status, reason).
+func k4allNNCP(conditions ...[3]string) *unstructured.Unstructured {
+	return legacyBridgePolicy(ovsNode, "ovs-share", conditions...)
 }
 
 // nmstateCluster is a fake cluster with nmstate's kinds, ovsNode, the
@@ -177,211 +166,58 @@ func reconcileOVSNode(t *testing.T, c client.Client) (ctrl.Result, k4allv1alpha1
 	return res, nc.Status.NetworkInterface, nncp
 }
 
-// restoredNode is a node restored from 1.x (k4all#116): ovs-bridge with a
-// static address from the restored NetworkManager profiles, and a second
-// OVS bridge, ovs-share, whose internal interface holds the default route.
-func restoredNode(bridgeState string) map[string]interface{} {
-	return currentState([]interface{}{
-		ethernet("eno1", off, off),
-		ethernet("eno2", off, off),
-		ovsBridgeIface("ovs-bridge", bridgeState, "eno1", "ovs-bridge"),
-		ovsInternal("ovs-bridge", bridgeState, static4("192.0.2.10")),
-		ovsBridgeIface("ovs-share", "up", "eno2", "ovs-share"),
-		ovsInternal("ovs-share", "up", static4("203.0.113.10")),
-	}, []interface{}{defaultRoute("ovs-share", "203.0.113.1")}, nil, nil)
-}
-
-// A node that has the bridge already, and a second OVS bridge whose internal
-// interface holds the default route: the bridge is adopted, no NNCP is
-// written, and the NodeConfig says so.
-func TestNodeConfig_AdoptsTheBridgeTheNodeHas(t *testing.T) {
-	c := nmstateCluster(t, nodeNetworkState(restoredNode("up")))
-
-	res, st, nncp := reconcileOVSNode(t, c)
-
-	if nncp != nil {
-		t.Fatalf("NNCP %s created on a node that has the bridge: %v", nncp.GetName(), nncp.Object["spec"])
-	}
-	if st.State != "Ready" || st.Phase != ovsBridgeAdopted {
-		t.Errorf("networkInterface %s/%s, want Ready/Adopted", st.State, st.Phase)
-	}
-	if !strings.Contains(st.Message, "eno1, ovs-bridge") {
-		t.Errorf("message %q does not name the bridge and its ports", st.Message)
-	}
-	if res.RequeueAfter != 0 {
-		t.Errorf("requeue after %s for an adopted bridge", res.RequeueAfter)
-	}
-}
-
-// The interface of the default route is the uplink only when it is a NIC, a
-// bond or a VLAN that is no bridge's port: an OVS internal interface or an
-// OVS port never is. No NNCP, and the NodeConfig says why.
-func TestNodeConfig_NoUplinkThatIsOVS(t *testing.T) {
-	for name, tc := range map[string]struct {
-		interfaces []interface{}
-		via        string
-	}{
-		"an OVS internal interface": {[]interface{}{
-			ethernet("eno2", off, off),
-			ovsBridgeIface("ovs-share", "up", "eno2", "ovs-share"),
-			ovsInternal("ovs-share", "up", static4("203.0.113.10")),
-		}, "ovs-share"},
-		"a port of an OVS bridge": {[]interface{}{
-			ethernet("eno2", static4("203.0.113.10"), off),
-			ovsBridgeIface("ovs-share", "up", "eno2", "ovs-share"),
-		}, "eno2"},
-		"a port of a bond": {[]interface{}{
-			map[string]interface{}{"name": "eno2", "type": "ethernet", "state": "up", "controller": "bond0",
-				"ipv4": static4("203.0.113.10")},
-		}, "eno2"},
-		"a Linux bridge": {[]interface{}{
-			map[string]interface{}{"name": "br0", "type": "linux-bridge", "state": "up", "ipv4": static4("203.0.113.10")},
-		}, "br0"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			state := currentState(tc.interfaces, []interface{}{defaultRoute(tc.via, "203.0.113.1")}, nil, nil)
-			c := nmstateCluster(t, nodeNetworkState(state))
-
-			res, st, nncp := reconcileOVSNode(t, c)
-
-			if nncp != nil {
-				t.Fatalf("NNCP created on %s: %v", tc.via, nncp.Object["spec"])
-			}
-			if st.State != "Error" || st.Phase != "NoUplink" || !strings.Contains(st.Message, tc.via) {
-				t.Errorf("networkInterface %s/%s %q, want Error/NoUplink naming %s", st.State, st.Phase, st.Message, tc.via)
-			}
-			if res.RequeueAfter == 0 {
-				t.Error("no requeue: the node's network may change")
-			}
-		})
-	}
-}
-
-// ovsBridgeInterface is the bridge's internal interface in nncp's desired state.
-func ovsBridgeInterface(t *testing.T, nncp *unstructured.Unstructured) map[string]interface{} {
-	t.Helper()
-	interfaces, _, _ := unstructured.NestedSlice(nncp.Object, "spec", "desiredState", "interfaces")
-	for _, i := range interfaces {
-		iface := i.(map[string]interface{})
-		if iface["name"] == ovsBridgeName && iface["type"] == nmstateOVSInterface {
-			return iface
-		}
-	}
-	t.Fatalf("no ovs-bridge internal interface in %v", interfaces)
-	return nil
-}
-
-// A node with a static address keeps it: the bridge's internal interface
-// gets the uplink's addresses (not its link-local one), the routes set on
-// it and the node's DNS, never DHCP.
-func TestNodeConfig_TheBridgeKeepsAStaticAddress(t *testing.T) {
-	ipv6 := map[string]interface{}{"enabled": true, "dhcp": false, "autoconf": false, "address": []interface{}{
-		map[string]interface{}{"ip": "2001:db8::10", "prefix-length": int64(64)},
-		map[string]interface{}{"ip": "fe80::1", "prefix-length": int64(64)},
-	}}
-	route := map[string]interface{}{"destination": "0.0.0.0/0", "next-hop-address": "192.0.2.1",
-		"next-hop-interface": "eno1", "metric": int64(100)}
-	dns := map[string]interface{}{"server": []interface{}{"192.0.2.53"}, "search": []interface{}{"example.com"}}
-	state := currentState([]interface{}{ethernet("eno1", static4("192.0.2.10"), ipv6)},
-		[]interface{}{defaultRoute("eno1", "192.0.2.1")}, []interface{}{route}, dns)
-	c := nmstateCluster(t, nodeNetworkState(state))
-
-	_, st, nncp := reconcileOVSNode(t, c)
-
-	if nncp == nil {
-		t.Fatalf("no NNCP (networkInterface %s/%s %q)", st.State, st.Phase, st.Message)
-	}
-	br := ovsBridgeInterface(t, nncp)
-	if want := static4("192.0.2.10"); !reflect.DeepEqual(br["ipv4"], want) {
-		t.Errorf("ovs-bridge ipv4 = %v, want %v", br["ipv4"], want)
-	}
-	wantV6 := map[string]interface{}{"enabled": true, "dhcp": false, "autoconf": false, "address": []interface{}{
-		map[string]interface{}{"ip": "2001:db8::10", "prefix-length": int64(64)},
-	}}
-	if !reflect.DeepEqual(br["ipv6"], wantV6) {
-		t.Errorf("ovs-bridge ipv6 = %v, want %v", br["ipv6"], wantV6)
-	}
-	if br["copy-mac-from"] != "eno1" {
-		t.Errorf("copy-mac-from = %v, want eno1", br["copy-mac-from"])
-	}
-	routes, _, _ := unstructured.NestedSlice(nncp.Object, "spec", "desiredState", "routes", "config")
-	wantRoute := map[string]interface{}{"destination": "0.0.0.0/0", "next-hop-address": "192.0.2.1",
-		"next-hop-interface": ovsBridgeName, "metric": int64(100)}
-	if !reflect.DeepEqual(routes, []interface{}{wantRoute}) {
-		t.Errorf("routes = %v, want %v", routes, []interface{}{wantRoute})
-	}
-	gotDNS, _, _ := unstructured.NestedMap(nncp.Object, "spec", "desiredState", "dns-resolver", "config")
-	if !reflect.DeepEqual(gotDNS, dns) {
-		t.Errorf("dns-resolver = %v, want %v", gotDNS, dns)
-	}
-	if st.Phase != "" {
-		t.Errorf("phase %q for a node whose bridge k4all writes", st.Phase)
-	}
-}
-
-// An uplink on DHCP: the bridge asks DHCP too, with the uplink's MAC, and
-// carries no lease as a static address.
-func TestNodeConfig_TheBridgeKeepsDHCP(t *testing.T) {
+// The NodeConfig reconcile makes no bridge any more: the bridge of the main
+// interface is the NetworkBridge ovs-bridge, which the network reconciler
+// seeds and rolls out one node at a time (network_main_bridge.go). Before, it
+// wrote the node's policy here, on every node at once. It writes none for a
+// node whose default route is on a NIC the bridge could take, does not come
+// back for one, and says nothing of a bridge in the NodeConfig's status.
+func TestNodeConfig_MakesNoPolicyForTheMainBridge(t *testing.T) {
 	state := currentState([]interface{}{ethernet("eno1", dhcp4, off)},
 		[]interface{}{defaultRoute("eno1", "198.51.100.1")}, nil, nil)
 	c := nmstateCluster(t, nodeNetworkState(state))
 
-	_, _, nncp := reconcileOVSNode(t, c)
+	res, st, nncp := reconcileOVSNode(t, c)
 
-	if nncp == nil {
-		t.Fatal("no NNCP")
+	if nncp != nil {
+		t.Fatalf("the NodeConfig reconcile wrote the policy %s: %v", nncp.GetName(), nncp.Object["spec"])
 	}
-	br := ovsBridgeInterface(t, nncp)
-	if want := map[string]interface{}{"enabled": true, "dhcp": true, "auto-dns": true}; !reflect.DeepEqual(br["ipv4"], want) {
-		t.Errorf("ovs-bridge ipv4 = %v, want %v", br["ipv4"], want)
+	if st.State != networkInterfaceReady || st.Phase != "" {
+		t.Errorf("networkInterface %s/%s (%s), want Ready with no phase", st.State, st.Phase, st.Message)
 	}
-	if want := map[string]interface{}{"enabled": false}; !reflect.DeepEqual(br["ipv6"], want) {
-		t.Errorf("ovs-bridge ipv6 = %v, want %v", br["ipv6"], want)
-	}
-	if _, found, _ := unstructured.NestedFieldNoCopy(nncp.Object, "spec", "desiredState", "routes"); found {
-		t.Error("routes in the policy of a DHCP uplink")
+	if res.RequeueAfter != 0 {
+		t.Errorf("the reconcile comes back after %s for a bridge it does not make", res.RequeueAfter)
 	}
 }
 
-// k4all's NNCP of a restored node never applies (its uplink is ovs-share,
-// an OVS internal interface): Degraded, FailedToConfigure for ever. While
-// the bridge is up, it is deleted, which leaves the node's network as it is
-// (nmstate), and the bridge is adopted. Any other NNCP stays.
-func TestNodeConfig_DeletesTheFailedNNCPWhileTheBridgeIsUp(t *testing.T) {
-	degraded := [][3]string{{"Degraded", "True", "FailedToConfigure"}, {"Available", "False", "FailedToConfigure"}}
-	available := [][3]string{{"Available", "True", "SuccessfullyConfigured"}, {"Degraded", "False", "SuccessfullyConfigured"}}
-	notOurs := k4allNNCP(degraded...)
-	notOurs.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "someone"})
-	for name, tc := range map[string]struct {
-		nncp    *unstructured.Unstructured
-		bridge  string
-		deleted bool
-	}{
-		"failed, bridge up":   {k4allNNCP(degraded...), "up", true},
-		"failed, bridge down": {k4allNNCP(degraded...), "down", false},
-		"applied":             {k4allNNCP(available...), "up", false},
-		"not k4all's":         {notOurs, "up", false},
+// A policy of the older k4all is not this reconcile's to change or delete
+// while the node is there: the network reconciler takes the node's bridge
+// over first, and deletes the policy then. Applied or failed, it stays.
+func TestNodeConfig_LeavesThePolicyOfAnOlderK4all(t *testing.T) {
+	for name, conditions := range map[string][][3]string{
+		"applied": {{"Available", "True", "SuccessfullyConfigured"}, {"Degraded", "False", "SuccessfullyConfigured"}},
+		"failed":  {{"Degraded", "True", "FailedToConfigure"}, {"Available", "False", "FailedToConfigure"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := nmstateCluster(t, tc.nncp, nodeNetworkState(restoredNode(tc.bridge)))
+			was := k4allNNCP(conditions...)
+			state := currentState([]interface{}{
+				ethernet("ovs-share", off, off),
+				ovsBridgeIface("ovs-bridge", "up", "ovs-share", "ovs-bridge"),
+				ovsInternal("ovs-bridge", "up", dhcp4),
+			}, []interface{}{defaultRoute("ovs-bridge", "198.51.100.1")}, nil, nil)
+			c := nmstateCluster(t, was, nodeNetworkState(state))
 
 			_, st, nncp := reconcileOVSNode(t, c)
 
-			if deleted := nncp == nil; deleted != tc.deleted {
-				t.Fatalf("NNCP deleted: %v, want %v", deleted, tc.deleted)
+			if nncp == nil {
+				t.Fatal("the NodeConfig reconcile deleted the policy")
 			}
-			if tc.deleted && st.Phase != ovsBridgeAdopted {
-				t.Errorf("phase %q after the failed NNCP went, want Adopted", st.Phase)
+			if !reflect.DeepEqual(nncp.Object["spec"], was.Object["spec"]) {
+				t.Errorf("the policy changed: %v", nncp.Object["spec"])
 			}
-			if !tc.deleted && !reflect.DeepEqual(nncp.Object["spec"], tc.nncp.Object["spec"]) {
-				t.Errorf("NNCP changed: %v", nncp.Object["spec"])
+			if st.Phase != "" {
+				t.Errorf("networkInterface phase %q, want none", st.Phase)
 			}
 		})
-	}
-	// Deleted, not made again: the next reconcile adopts the bridge.
-	c := nmstateCluster(t, k4allNNCP(degraded...), nodeNetworkState(restoredNode("up")))
-	reconcileOVSNode(t, c)
-	if _, st, nncp := reconcileOVSNode(t, c); nncp != nil || st.Phase != ovsBridgeAdopted {
-		t.Errorf("second reconcile: NNCP %v, phase %q; want none, Adopted", nncp != nil, st.Phase)
 	}
 }

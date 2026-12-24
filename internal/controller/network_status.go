@@ -101,6 +101,11 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 		}
 		entry.Message, entry.Reason, moving = v.pendingOn(node, on.message, on.reason)
 		return entry, moving
+	case on.phase == k4allv1alpha1.NetworkPhaseAdopted:
+		if waits := v.world.waitsForConfirmation(bridge, node); waits != "" {
+			entry.Reason, entry.Message = k4allv1alpha1.NetworkReasonWaitsForTakeOver, waits
+		}
+		return entry, false
 	case on.phase != "":
 		return entry, false
 	}
@@ -110,6 +115,17 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge)
 	}
 	view, moving := v.piecePhase(node, same)
+	if on.takenOver && view.phase == k4allv1alpha1.NetworkPhasePending {
+		// The bridge of an older k4all, before its take-over: the node has
+		// it and it works, so it is Adopted and nothing waits for it.
+		entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhaseAdopted, k4allv1alpha1.NetworkReasonWaitsForTakeOver
+		entry.Message = "the node has this bridge from an older k4all: the NetworkBridge takes it over when the node's turn comes, " +
+			"and nothing moves on the node"
+		if view.message != "" {
+			entry.Message += " (" + view.message + ")"
+		}
+		return entry, false
+	}
 	entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
 	return entry, moving
 }
@@ -260,12 +276,15 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 			held += heldRevertNote
 		}
 	}
+	// A main bridge that is being deleted first takes over the nodes that
+	// have it from an older k4all.
+	finishing := v.world.finishesTakeOver(b)
 	settled = true
 	var names, phases, messages []string
 	left := 0
 	for _, node := range v.world.nodes {
 		var entry k4allv1alpha1.BridgeNodeStatus
-		if deleting && held == "" {
+		if deleting && held == "" && finishing == "" {
 			if !v.remembered(node.Name, ifaceKey(nmstateOVSBridge, b.Name)) {
 				continue
 			}
@@ -284,6 +303,8 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	switch {
 	case held != "":
 		status.Message = held
+	case finishing != "":
+		status.Message = finishing
 	case deleting && left == 0:
 		gone = true
 		status.Message = "removed from every node"

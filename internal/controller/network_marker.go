@@ -66,9 +66,14 @@ func (r *nodeRender) claimMarked(bridges []k4allv1alpha1.NetworkBridge, networks
 	}
 	for _, b := range bridges {
 		br := r.state.iface(b.Name, nmstateOVSBridge)
-		if ovsMark(br, ovsMadeKey) != ovsMadeBridge {
+		// The bridge an older k4all made has no marker: the policy of that
+		// k4all says whose it is (takeOver). It is claimed as a marked one,
+		// so a plan that fails gives it up again.
+		takenOver := br != nil && b.Name == r.takeOver && !r.made[ifaceKey(nmstateOVSBridge, b.Name)]
+		if ovsMark(br, ovsMadeKey) != ovsMadeBridge && !takenOver {
 			continue
 		}
+		r.takenOver = r.takenOver || takenOver
 		owner := markOwner{bridge: b.Name}
 		claim(nmstateOVSBridge, b.Name, owner)
 		if r.state.iface(b.Name, nmstateOVSInterface) != nil {

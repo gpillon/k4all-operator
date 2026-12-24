@@ -62,7 +62,17 @@ func ovsBridgeNoted(config *k4allv1alpha1.ClusterConfig) (installed, noted bool)
 // what the note will be: the field, or true when a node already has a
 // policy of k4all for the bridge whatever the field says (the field was
 // turned off under an operator that removed nothing).
+//
+// Once the network reconciler decided about the NetworkBridge of the main
+// interface (MainBridgeSeededAnnotation, network_main_bridge.go), what it
+// decided is the reference: the bridge is a NetworkBridge from then on, which
+// the admin changes and removes on the Network page without touching the
+// field, and without a refusal. The field stays what the install started
+// with, and an edit of it is refused as before.
 func ovsBridgeInstalled(ctx context.Context, c client.Reader, config *k4allv1alpha1.ClusterConfig) (bool, error) {
+	if seeded, decided := mainBridgeSeeded(config); decided {
+		return seeded, nil
+	}
 	if installed, noted := ovsBridgeNoted(config); noted {
 		return installed, nil
 	}

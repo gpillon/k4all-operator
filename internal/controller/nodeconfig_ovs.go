@@ -8,10 +8,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// ovsBridgeName is the OVS bridge, and its internal interface, that
-// features.ovsBridge gives every node.
-const ovsBridgeName = "ovs-bridge"
-
 // The nmstate interface types the OVS bridge involves.
 const (
 	nmstateOVSBridge    = "ovs-bridge"
@@ -38,35 +34,6 @@ func (s *networkState) interfaces() []map[string]interface{} {
 		}
 	}
 	return out
-}
-
-// ovsBridgePart is the interface ovs-bridge of type kind (the bridge, or
-// its internal interface); nil when there is none.
-func (s *networkState) ovsBridgePart(kind string) map[string]interface{} {
-	for _, iface := range s.interfaces() {
-		if str(iface, "name") == ovsBridgeName && str(iface, "type") == kind {
-			return iface
-		}
-	}
-	return nil
-}
-
-// bridge tells whether the node has the OVS bridge ovs-bridge with its
-// internal interface ovs-bridge, and names the bridge's ports.
-func (s *networkState) bridge() ([]string, bool) {
-	br := s.ovsBridgePart(nmstateOVSBridge)
-	if br == nil || s.ovsBridgePart(nmstateOVSInterface) == nil {
-		return nil, false
-	}
-	return bridgePorts(br), true
-}
-
-// bridgeUp tells whether the node has the OVS bridge, it and its internal
-// interface up.
-func (s *networkState) bridgeUp() bool {
-	br := s.ovsBridgePart(nmstateOVSBridge)
-	internal := s.ovsBridgePart(nmstateOVSInterface)
-	return br != nil && internal != nil && str(br, "state") == "up" && str(internal, "state") == "up"
 }
 
 // bridgePorts are the names of the ports of an ovs-bridge interface.
@@ -182,12 +149,6 @@ func ipConfig(nic map[string]interface{}, family string) map[string]interface{} 
 	return out
 }
 
-// uplinkRoutes are the routes configured on the uplink (not those DHCP or
-// the kernel adds), moved to the internal interface of ovs-bridge.
-func (s *networkState) uplinkRoutes(uplink string) []interface{} {
-	return s.movedRoutes(uplink, ovsBridgeName)
-}
-
 // movedRoutes are the routes configured on the interface from (not those
 // DHCP or the kernel adds), with to as their interface: what follows the
 // addresses when they move between an uplink and a bridge.
@@ -230,68 +191,4 @@ func (s *networkState) dnsConfig() map[string]interface{} {
 func str(m map[string]interface{}, key string) string {
 	s, _ := m[key].(string)
 	return s
-}
-
-// buildOVSBridgeNNCP is the node's NNCP: the uplink as the bridge's port,
-// its addresses off, and the bridge's internal interface with the uplink's
-// MAC and addressing (static addresses, the routes configured on it and the
-// node's DNS, or DHCP), so the node keeps its address.
-func buildOVSBridgeNNCP(name, nodeName string, nic uplinkNIC, state *networkState) *unstructured.Unstructured {
-	desired := map[string]interface{}{
-		"interfaces": []interface{}{
-			map[string]interface{}{
-				"name":  nic.name,
-				"type":  nic.kind,
-				"state": "up",
-				"ipv4":  map[string]interface{}{"enabled": false},
-				"ipv6":  map[string]interface{}{"enabled": false},
-			},
-			map[string]interface{}{
-				"name":          ovsBridgeName,
-				"type":          nmstateOVSInterface,
-				"state":         "up",
-				"copy-mac-from": nic.name,
-				"ipv4":          nic.ipv4,
-				"ipv6":          nic.ipv6,
-			},
-			map[string]interface{}{
-				"name":  ovsBridgeName,
-				"type":  nmstateOVSBridge,
-				"state": "up",
-				"bridge": map[string]interface{}{
-					"options": map[string]interface{}{
-						"stp": false,
-					},
-					"port": []interface{}{
-						map[string]interface{}{"name": nic.name},
-						map[string]interface{}{"name": ovsBridgeName},
-					},
-				},
-			},
-		},
-	}
-	if routes := state.uplinkRoutes(nic.name); len(routes) > 0 {
-		desired["routes"] = map[string]interface{}{"config": routes}
-	}
-	if dns := state.dnsConfig(); dns != nil {
-		desired["dns-resolver"] = map[string]interface{}{"config": dns}
-	}
-	return &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "nmstate.io/v1",
-			"kind":       "NodeNetworkConfigurationPolicy",
-			"metadata": map[string]interface{}{
-				"name": name,
-				"labels": map[string]interface{}{
-					managedByLabel: managedByK4all,
-				},
-			},
-			"spec": map[string]interface{}{
-				"nodeSelector": map[string]interface{}{
-					"kubernetes.io/hostname": nodeName,
-				},
-				"desiredState": desired,
-			},
-		},
-	}
 }

@@ -61,6 +61,10 @@ type planNode struct {
 	// vip is the API VIP the node announces, on the control planes of an HA
 	// cluster; nil on the other nodes.
 	vip *apiVIP
+	// takeOver: the node has the main bridge from an older k4all (its policy
+	// ovs-bridge-<node> is there), and the NetworkBridge of that name may
+	// take it over (network_main_bridge.go).
+	takeOver bool
 }
 
 // networkPlan is the plan of every node, and what is wrong with a network
@@ -137,6 +141,9 @@ type bridgeOnNode struct {
 	carries bool
 	// kept: its plan failed, and the node keeps the bridge as it has it.
 	kept bool
+	// takenOver: the bridge was on the node from an older k4all, and this
+	// plan is the first that makes it the NetworkBridge's.
+	takenOver bool
 }
 
 // networkOnNode is a ClusterNetwork on one node.
@@ -279,6 +286,11 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	for _, key := range node.made {
 		r.made[key] = true
 	}
+	// The main bridge of an older k4all is taken over where the NetworkBridge
+	// selects the node: a node outside its selection keeps what it has.
+	if selector, valid := selectors[k4allv1alpha1.MainBridgeName]; node.takeOver && valid && selector.Matches(labels.Set(node.labels)) {
+		r.takeOver = k4allv1alpha1.MainBridgeName
+	}
 	r.claimMarked(bridges, networks)
 	r.readMTUs(node)
 	// The NICs of the node's bridges, as nmstate applied them, stay theirs
@@ -315,6 +327,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		if on.phase == k4allv1alpha1.NetworkPhaseFailed {
 			on, intent = r.keep(b.Name, on, node.applied)
 		}
+		on.takenOver = r.takenOver && b.Name == r.takeOver && intent != nil
 		p.bridges[b.Name] = on
 		switch {
 		case intent != nil:
@@ -393,6 +406,10 @@ type nodeRender struct {
 	ownMTUs nicMTUs
 	// vipLater is nodePlan.vipLater.
 	vipLater *vipMove
+	// takeOver is the bridge of an older k4all that the plan may take over on
+	// this node ("" for none); takenOver: it did.
+	takeOver  string
+	takenOver bool
 }
 
 func failedBridge(format string, args ...interface{}) (bridgeOnNode, *bridgeIntent) {
