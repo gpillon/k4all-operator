@@ -83,7 +83,18 @@ func TestBridgeUsers(t *testing.T) {
 		// On the bridge's own interface.
 		handNAD("default", "macvlan-on-it", `{"cniVersion":"0.4.0","type":"macvlan","master":"brlab","mode":"bridge"}`),
 		handNAD("vms", "ipvlan-on-it", `{"cniVersion":"0.4.0","name":"c","plugins":[{"type":"ipvlan","master":"brlab"},{"type":"tuning"}]}`),
+		// A field of a type nobody expects hides none of the others.
+		handNAD("default", "odd-plugins", `{"cniVersion":"0.4.0","type":"ovs","bridge":"brlab","plugins":{}}`),
+		handNAD("default", "odd-master", `{"cniVersion":"0.4.0","type":"ovs","bridge":"brlab","master":0}`),
+		handNAD("default", "odd-plugin", `{"cniVersion":"0.4.0","name":"c","plugins":[7,{"type":"ovs","bridge":"brlab","master":["a"]}]}`),
+		handNAD("default", "odd-bridge", `{"cniVersion":"0.4.0","type":"ovs","bridge":{"name":"brlab"}}`),
 	}
+	// The resource in the limits only, and on an init container.
+	limitsOnly := attachedPod("vms", "limits-only", "deleted")
+	limitsOnly.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceName(ovsCNIResourcePrefix + "brlab"): resource.MustParse("1")}
+	initContainer := attachedPod("vms", "init-container", "deleted")
+	initContainer.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "registry.example/c:1", Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceName(ovsCNIResourcePrefix + "brlab"): resource.MustParse("1")}}}}
 	ended := attachedPod("default", "ended", "vlan100")
 	ended.Status.Phase = corev1.PodSucceeded
 	failed := attachedPod("default", "failed", "vlan100")
@@ -107,6 +118,7 @@ func TestBridgeUsers(t *testing.T) {
 		// Its attachment is gone; it still asks for the bridge's resource.
 		asksFor(attachedPod("vms", "virt-launcher-vm2-fghij", "deleted"), "brlab"),
 		asksFor(attachedPod("vms", "asks-for-another", "deleted"), "br-other"),
+		limitsOnly, initContainer,
 		ended, failed,
 	}
 	vms := []unstructured.Unstructured{
@@ -119,10 +131,12 @@ func TestBridgeUsers(t *testing.T) {
 	want := bridgeUse{
 		// Not the one k4all made for a ClusterNetwork: that network holds the
 		// bridge by itself.
-		attachments: []string{"default/macvlan-on-it", "default/vlan100", "vms/by-resource", "vms/chained", "vms/ipvlan-on-it"},
-		machines:    []string{"vms/elsewhere", "vms/stopped"},
+		attachments: []string{"default/macvlan-on-it", "default/odd-master", "default/odd-plugin", "default/odd-plugins", "default/vlan100",
+			"vms/by-resource", "vms/chained", "vms/ipvlan-on-it"},
+		machines: []string{"vms/elsewhere", "vms/stopped"},
 		pods: []string{"apps/by-default-network", "apps/by-json", "apps/other-namespace", "default/by-json-own-namespace", "default/by-name",
-			"default/by-names", "default/on-a-macvlan", "vms/virt-launcher-vm1-abcde", "vms/virt-launcher-vm2-fghij"},
+			"default/by-names", "default/on-a-macvlan", "vms/init-container", "vms/limits-only", "vms/virt-launcher-vm1-abcde",
+			"vms/virt-launcher-vm2-fghij"},
 	}
 	if use := got["brlab"]; !slices.Equal(use.attachments, want.attachments) || !slices.Equal(use.machines, want.machines) ||
 		!slices.Equal(use.pods, want.pods) {
@@ -139,12 +153,19 @@ func TestBridgeUsers(t *testing.T) {
 	// the bridge's resource is known to be on it, whatever the other pods and
 	// the VirtualMachines say.
 	got = bridgeUsers([]string{"brlab"}, nil, pods, vms)
-	if use := got["brlab"]; len(use.attachments)+len(use.machines) != 0 || !slices.Equal(use.pods, []string{"vms/virt-launcher-vm2-fghij"}) {
+	if use := got["brlab"]; len(use.attachments)+len(use.machines) != 0 || !slices.Equal(use.pods, []string{"vms/init-container", "vms/limits-only", "vms/virt-launcher-vm2-fghij"}) {
 		t.Errorf("without any NetworkAttachmentDefinition: %+v", got)
 	}
 }
 
-// The message names at most ten users, and counts the rest.
+// workloadsFirst is how the message of a bridge with networks and pods or
+// VirtualMachines on it ends, before heldDeleteNote.
+const workloadsFirst = "delete the pods and VirtualMachines, or take them off the bridge, first, and the networks only after them: " +
+	"once a network is deleted, what is attached through it no longer holds the bridge"
+
+// The message names at most ten users, and counts the rest. It says that the
+// delete waits and cannot be taken back, and, with networks and workloads on
+// the bridge, that the networks go last.
 func TestInUseMessage(t *testing.T) {
 	many := func(prefix string, n int) []string {
 		out := make([]string, n)
@@ -160,24 +181,31 @@ func TestInUseMessage(t *testing.T) {
 	}{
 		"nothing": {want: ""},
 		"networks, as it always said": {networks: []string{"storage", "backup"},
-			want: "the bridge is not removed: it has the networks backup, storage on it; delete them first"},
+			want: "the bridge is not removed: it has the networks backup, storage on it; delete them first" +
+				". The delete waits for that, and cannot be taken back"},
+		// The networks last: a deleted network takes its attachments with
+		// it, and the pods on them then hold nothing.
+		"a network and a pod on it": {networks: []string{"vms"}, use: bridgeUse{pods: []string{"default/attached"}},
+			want: "the bridge is not removed: it has the networks vms on it; the pod default/attached is attached to it; " + workloadsFirst + heldDeleteNote},
 		"one of each": {networks: []string{"storage"},
 			use: bridgeUse{attachments: []string{"default/vlan100"}, machines: []string{"vms/vm1"}, pods: []string{"vms/virt-launcher-vm1-abcde"}},
 			want: "the bridge is not removed: it has the networks storage on it; " +
 				"the NetworkAttachmentDefinition default/vlan100, which k4all did not make, names it; " +
 				"the VirtualMachine vms/vm1 attaches to it; the pod vms/virt-launcher-vm1-abcde is attached to it; " +
-				"delete them, or take them off the bridge, first"},
+				"delete the pods and VirtualMachines, or take them off the bridge, first, and the networks only after them: " +
+				"once a network is deleted, what is attached through it no longer holds the bridge" +
+				". The delete waits for that, and cannot be taken back"},
 		"more than ten": {use: bridgeUse{attachments: many("default/nad", 2), machines: many("vms/vm", 9), pods: many("vms/pod", 30)},
 			want: "the bridge is not removed: the NetworkAttachmentDefinitions default/nad00, default/nad01, which k4all did not make, name it; " +
 				"the VirtualMachines vms/vm00, vms/vm01, vms/vm02, vms/vm03, vms/vm04, vms/vm05, vms/vm06, vms/vm07 and 1 more attach to it; " +
-				"30 pods are attached to it; delete them, or take them off the bridge, first"},
+				"30 pods are attached to it; delete them, or take them off the bridge, first" + heldDeleteNote},
 	} {
 		if got := inUseMessage(c.networks, c.use); got != c.want {
 			t.Errorf("%s:\n got  %q\n want %q", name, got, c.want)
 		}
 	}
 	long := inUseMessage(many("lan", 4), bridgeUse{attachments: many("default/nad", 400), machines: many("vms/vm", 400), pods: many("vms/pod", 4000)})
-	if named := strings.Count(long, "lan0") + strings.Count(long, "default/nad"); named != bridgeUsersNamed || len(long) > 400 {
+	if named := strings.Count(long, "lan0") + strings.Count(long, "default/nad"); named != bridgeUsersNamed || len(long) > 600 {
 		t.Errorf("a bridge with thousands of users names %d of them in %d characters: %q", named, len(long), long)
 	}
 }
@@ -285,7 +313,7 @@ func TestNetwork_BridgeInUseByAnAttachmentAndAPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "the bridge is not removed: the NetworkAttachmentDefinition default/vlan100, which k4all did not make, names it; " +
-		"the pod default/attached is attached to it; delete them, or take them off the bridge, first"
+		"the pod default/attached is attached to it; delete them, or take them off the bridge, first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by an attachment and a pod:\n got  %q\n want %q", got, want)
 	}
@@ -302,7 +330,7 @@ func TestNetwork_BridgeInUseByAnAttachmentAndAPod(t *testing.T) {
 
 	// The pod goes: the attachment still holds the bridge, and says so anew.
 	lab.letsGo(&pod)
-	want = "the bridge is not removed: the NetworkAttachmentDefinition default/vlan100, which k4all did not make, names it; delete them first"
+	want = "the bridge is not removed: the NetworkAttachmentDefinition default/vlan100, which k4all did not make, names it; delete them first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by an attachment:\n got  %q\n want %q", got, want)
 	}
@@ -362,12 +390,12 @@ func TestNetwork_BridgeInUseByANetworkAndItsPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "the bridge is not removed: it has the networks vms on it; the pod default/attached is attached to it; " +
-		"delete them, or take them off the bridge, first"
+		workloadsFirst + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by a network and its pod:\n got  %q\n want %q", got, want)
 	}
 	lab.letsGo(&pod)
-	want = "the bridge is not removed: it has the networks vms on it; delete them first"
+	want = "the bridge is not removed: it has the networks vms on it; delete them first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by a network:\n got  %q\n want %q", got, want)
 	}
@@ -403,7 +431,7 @@ func TestNetwork_BridgeInUseByAVirtualMachine(t *testing.T) {
 	}
 	want := "the bridge is not removed: the NetworkAttachmentDefinition default/vlan100, which k4all did not make, names it; " +
 		"the VirtualMachine default/stopped attaches to it; the pod default/virt-launcher-running-x7k2p is attached to it; " +
-		"delete them, or take them off the bridge, first"
+		"delete them, or take them off the bridge, first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by a VirtualMachine:\n got  %q\n want %q", got, want)
 	}
@@ -488,6 +516,12 @@ func TestNetwork_UnconfirmedBridgeInUseStaysOnTheNodes(t *testing.T) {
 	if c := lab.bridge(labBrlab).Status.Confirmation; c == nil || c.State != confirmationReverting || !strings.Contains(c.Message, "default/vlan100") {
 		t.Errorf("its confirmation: %+v", c)
 	}
+	// Reverting holds every upgrade and CNI switch, for as long as the bridge
+	// is used: the bridge says so.
+	lab.reconcile()
+	if got := lab.held(); !strings.HasSuffix(got, "The bridge was not confirmed and is being undone: until it is gone, upgrades and CNI switches wait") {
+		t.Errorf("an unconfirmed bridge in use does not say that upgrades wait: %q", got)
+	}
 	lab.letsGo(&nad)
 	lab.reconcile()
 	if !lab.removed() {
@@ -513,12 +547,12 @@ func TestNetwork_BridgeInUseByAMacvlanAndByAPodWhoseAttachmentIsGone(t *testing.
 		t.Fatal(err)
 	}
 	want := "the bridge is not removed: the NetworkAttachmentDefinition default/macvlan-on-it, which k4all did not make, names it; " +
-		"the pod default/virt-launcher-vm1-abcde is attached to it; delete them, or take them off the bridge, first"
+		"the pod default/virt-launcher-vm1-abcde is attached to it; delete them, or take them off the bridge, first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by a macvlan and a pod:\n got  %q\n want %q", got, want)
 	}
 	lab.letsGo(&nad)
-	want = "the bridge is not removed: the pod default/virt-launcher-vm1-abcde is attached to it; delete them, or take them off the bridge, first"
+	want = "the bridge is not removed: the pod default/virt-launcher-vm1-abcde is attached to it; delete them, or take them off the bridge, first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by a pod whose attachment is gone:\n got  %q\n want %q", got, want)
 	}

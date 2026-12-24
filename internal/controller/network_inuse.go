@@ -87,18 +87,24 @@ func attachmentBridges(nad *unstructured.Unstructured) []string {
 		add(resource)
 	}
 	raw, _, _ := unstructured.NestedString(nad.Object, "spec", "config")
-	type plugin struct {
-		Bridge string `json:"bridge"`
-		Master string `json:"master"`
+	// Field by field: a field of a type nobody expects (a master that is a
+	// number, plugins that are no list) hides none of the others.
+	var config map[string]interface{}
+	if json.Unmarshal([]byte(raw), &config) != nil {
+		return out
 	}
-	var config struct {
-		plugin
-		Plugins []plugin `json:"plugins"`
+	named := func(plugin map[string]interface{}) {
+		for _, key := range []string{"bridge", "master"} {
+			if name, ok := plugin[key].(string); ok {
+				add(name)
+			}
+		}
 	}
-	if json.Unmarshal([]byte(raw), &config) == nil {
-		for _, p := range append([]plugin{config.plugin}, config.Plugins...) {
-			add(p.Bridge)
-			add(p.Master)
+	named(config)
+	plugins, _ := config["plugins"].([]interface{})
+	for _, p := range plugins {
+		if plugin, ok := p.(map[string]interface{}); ok {
+			named(plugin)
 		}
 	}
 	return out
@@ -307,11 +313,26 @@ func inUseMessage(networks []string, use bridgeUse) string {
 		return ""
 	}
 	end := "delete them first"
-	if len(use.machines)+len(use.pods) > 0 {
+	switch workloads := len(use.machines)+len(use.pods) > 0; {
+	case workloads && len(networks) > 0:
+		// A network that is deleted takes its attachments with it, and what
+		// is attached through them then holds the bridge no longer.
+		end = "delete the pods and VirtualMachines, or take them off the bridge, first, and the networks only after them: " +
+			"once a network is deleted, what is attached through it no longer holds the bridge"
+	case workloads:
 		end = "delete them, or take them off the bridge, first"
 	}
-	return "the bridge is not removed: " + strings.Join(parts, "; ") + "; " + end
+	return "the bridge is not removed: " + strings.Join(parts, "; ") + "; " + end + heldDeleteNote
 }
+
+// heldDeleteNote ends the message of a bridge that is held: its delete is not
+// refused, it waits.
+const heldDeleteNote = ". The delete waits for that, and cannot be taken back"
+
+// heldRevertNote is added for a new bridge nobody confirmed, which the
+// operator deleted to undo it: while it is held it stays Reverting, and that
+// state holds every upgrade and CNI switch.
+const heldRevertNote = ". The bridge was not confirmed and is being undone: until it is gone, upgrades and CNI switches wait"
 
 // readBridgeUse reads what uses the bridges that are being deleted, into the
 // world: nothing is read while no bridge is. A cluster without Multus's kind

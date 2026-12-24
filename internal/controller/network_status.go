@@ -236,6 +236,9 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	held := ""
 	if deleting {
 		held = inUseMessage(networks, v.world.inUse[b.Name])
+		if c := b.Status.Confirmation; held != "" && c != nil && c.State == confirmationReverting {
+			held += heldRevertNote
+		}
 	}
 	settled = true
 	var names, phases, messages []string

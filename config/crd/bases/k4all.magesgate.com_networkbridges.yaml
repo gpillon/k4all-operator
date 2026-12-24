@@ -33,7 +33,9 @@ spec:
         description: |-
           NetworkBridge is an OVS bridge on the nodes: its name is the bridge's. A
           bridge that is deleted is removed from the nodes one at a time, and not
-          while something uses it (its condition InUse).
+          while something uses it (its condition InUse): the delete waits until
+          nothing does, and cannot be taken back. Removing the object's finalizer by
+          hand removes the bridge from the nodes at once, whatever uses it.
         properties:
           apiVersion:
             description: |-
