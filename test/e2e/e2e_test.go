@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
 func TestE2E(t *testing.T) {
@@ -475,13 +476,20 @@ func upgradeTo(file string, from, to *k4allv1alpha1.ReleaseManifest) {
 	}, 20*time.Minute, pollInterval).Should(BeEmpty(), "components not at their target state")
 
 	certManager := to.Spec.Components["cert-manager"]
-	if certManager.Version != from.Spec.Components["cert-manager"].Version {
+	installed := from.Spec.Components["cert-manager"].Version
+	if installed != "" && certManager.Version != installed {
 		By("checking that cert-manager ran every intermediate step")
 		// Every helm upgrade rolls a new controller ReplicaSet; old ones keep their image.
 		images := kubectlMustSucceed("get", "replicasets", "-n", "cert-manager",
 			"-l", "app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller",
 			"-o", "jsonpath={.items[*].spec.template.spec.containers[0].image}")
 		for _, step := range certManager.UpgradePath {
+			// The operator runs only the steps newer than the installed version.
+			order, ok := engine.CompareVersions(step.Version, installed)
+			Expect(ok).To(BeTrue(), "cert-manager versions %q and %q are not semver", step.Version, installed)
+			if order <= 0 {
+				continue
+			}
 			Expect(images).To(ContainSubstring(":"+step.Version), "controller ReplicaSet images: %s", images)
 		}
 	}
