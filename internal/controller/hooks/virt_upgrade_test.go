@@ -92,6 +92,45 @@ func TestVirtHook_UpgradeTo110AndMigrationStallDetection(t *testing.T) {
 	}
 }
 
+// 1.10 runs, but not every VM on its virt-launcher: the ClusterConfig cannot
+// turn MigrationStallDetection on yet.
+func TestVirtHook_MigrationStallDetectionWaitsForTheVMs(t *testing.T) {
+	const gate = "MigrationStallDetection"
+	on := &k4allv1alpha1.KubeVirtSettings{FeatureGates: []string{gate}}
+	for _, tc := range []struct {
+		name     string
+		live     []string
+		outdated int64 // -1: not reported
+		settings *k4allv1alpha1.KubeVirtSettings
+		refused  bool
+	}{
+		{name: "VMs to migrate", outdated: 3, settings: on, refused: true},
+		{name: "every VM migrated", outdated: 0, settings: on},
+		{name: "no count", outdated: -1, settings: on},
+		{name: "on already", live: []string{gate}, outdated: 3, settings: on},
+		{name: "not asked for", outdated: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kv := liveKubeVirt(t, tc.live, nil, nil, "v1.10.0")
+			if tc.outdated >= 0 {
+				if err := unstructured.SetNestedField(kv.Object, tc.outdated,
+					"status", "outdatedVirtualMachineInstanceWorkloads"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := NewVirtHook(settingsCluster(t, kv), logr.Discard())
+			reason, err := h.UpgradeBlocked(context.Background(), k4allv1alpha1.ComponentSpec{Version: "v1.10.0"},
+				"v1.10.0", virtConfig(tc.settings))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (reason != "") != tc.refused || (tc.refused && !strings.Contains(reason, "3 running VMs")) {
+				t.Errorf("reason %q, want refused %v", reason, tc.refused)
+			}
+		})
+	}
+}
+
 // From 1.10 the ClusterConfig's VGPULiveMigration is written as
 // MDevVGPULiveMigration; a gate others set in the CR is left to them.
 func TestVirtHook_VGPULiveMigrationIsRenamedFrom110(t *testing.T) {

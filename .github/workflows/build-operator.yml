@@ -22,10 +22,39 @@ env:
 
 jobs:
   # ------------------------------------------------------------------
+  # 0. On a tag, before anything is published: the CRDs fit the version the
+  #    tag names (internal/crdcompat, acknowledgements.yaml). The steps are
+  #    skipped elsewhere, not the job: GitHub skips every job after a
+  #    skipped one.
+  # ------------------------------------------------------------------
+  release-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # The history and its tags: the check compares with the release before.
+      - name: Check out the repository
+        if: github.ref_type == 'tag'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        if: github.ref_type == 'tag'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check the CRDs against the release before
+        if: github.ref_type == 'tag'
+        run: go test ./internal/crdcompat -count=1 -v -run '^TestCRDsAreAdditiveSinceThePreviousRelease$'
+
+  # ------------------------------------------------------------------
   # 1. Build per-arch images on native runners (fast, no QEMU): the
   #    operator and the metadata server
   # ------------------------------------------------------------------
   build-image:
+    needs: release-check
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
