@@ -124,10 +124,17 @@ func (v networkView) failsAsApplied(node string) bool {
 
 // heldNote is the message of a network's interface that is being removed
 // from a node, when the node's NNCP keeps it for now (nodePlan.held): what
-// it waits for.
+// it waits for. Not when the NNCP that removes it is written already: the
+// plan keeps the interface then only because nmstate has not applied, or
+// has failed, that very NNCP.
 func (v networkView) heldNote(node, name, phase, message string) string {
-	bridge := v.plan.nodes[node].held[ifaceKey(nmstateOVSInterface, name)]
+	p := v.plan.nodes[node]
+	bridge := p.held[ifaceKey(nmstateOVSInterface, name)]
 	if bridge == "" || phase != k4allv1alpha1.NetworkPhaseApplying {
+		return message
+	}
+	if nncp := v.world.nncps[node]; nncp != nil && nncp.hash == p.hash && !slices.Contains(nncp.anchoring, bridge) &&
+		slices.Contains(nncp.ownPorts(), bridge) {
 		return message
 	}
 	return fmt.Sprintf("being removed: waits for the bridge %s to get a port of its own on this node, applied by nmstate, "+

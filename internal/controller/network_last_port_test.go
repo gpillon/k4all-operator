@@ -341,6 +341,17 @@ func TestNetwork_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 				!reflect.DeepEqual(bridgePorts(desiredIface(t, second, labBrlab, nmstateOVSBridge)), []string{labBrlab}) {
 				t.Fatalf("the second NNCP: generation %d, removes %v: %v", got["net-w1"], removedBy(second), second.desired)
 			}
+			// The wait is over: the interface is being removed.
+			removed := func(step string) {
+				t.Helper()
+				if s := networkNode(lab.network("stor7"), "net-w1"); strings.Contains(s.Message, "waits for the bridge") {
+					t.Errorf("%s: the network on the node still says that it waits: %+v", step, s)
+				}
+			}
+			removed("nmstate applies the second NNCP")
+			if s := networkNode(lab.network("stor7"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseApplying || !strings.Contains(s.Message, "being removed") {
+				t.Errorf("nmstate applies the second NNCP: the network on the node: %+v", s)
+			}
 
 			// nmstate fails it: it is not written a third time.
 			lab.enacts("net-w1", "Failing", "error reconciling: failed runnig probes after network changes: rolling back desired state configuration")
@@ -355,6 +366,7 @@ func TestNetwork_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 			if s := networkNode(lab.network("stor7"), "net-w1"); s.Phase == k4allv1alpha1.NetworkPhaseReady || !strings.Contains(s.Message, "rolling back") {
 				t.Errorf("the network whose removal failed: %+v", s)
 			}
+			removed("nmstate failed the second NNCP")
 		})
 	}
 }
