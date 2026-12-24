@@ -781,7 +781,14 @@ func TestDecide_ACNISwitchAndANetworkRolloutHoldAHop(t *testing.T) {
 // start of the next node waits.
 func TestDecide_ANodeInFlightIsNotHeldByTheNetwork(t *testing.T) {
 	in := upgrading(t, "v2.5.0", k4allv1alpha1.NodeUpgradePhaseAnnotation, "STAGE")
-	in.NetworkBusy = "the NetworkBridge br-vm is being applied"
+	// Also not when the network says of that very node that its rollout
+	// passed it by: a node that reboots in its own hop is not Ready.
+	in.NetworkBusy = NetworkBusy([]NetworkObject{{Kind: "NetworkBridge", Name: "br-vm", Phase: k4allv1alpha1.NetworkPhasePending,
+		Nodes: []NetworkObjectNode{{Name: "w-0", Phase: k4allv1alpha1.NetworkPhaseReady},
+			{Name: opNode, Phase: k4allv1alpha1.NetworkPhasePending, Reason: k4allv1alpha1.NetworkReasonNotReady}}}})
+	if !strings.Contains(in.NetworkBusy, "passed by cp-0") {
+		t.Fatalf("NetworkBusy = %q, want cp-0 passed by", in.NetworkBusy)
+	}
 	annotate(t, &in, "w-0", k4allv1alpha1.NodeCNISwitchAnnotation, "x")
 	status, _ := Decide(in)
 	if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeUpgrading {

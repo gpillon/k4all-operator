@@ -44,6 +44,13 @@ type NetworkObjectNode struct {
 // has the reason NodesBusy: that object waits for the upgrade, and the two
 // would wait for each other. A Pending object none of whose nodes has
 // changed has not started, and holds nothing either.
+//
+// A node the rollout passed by (Pending with the reason NotReady or
+// Unreported) holds like any other node the change has not reached, and no
+// timer ends that: the message names the object, the node and the two ways
+// out. The node a hop is working on is never such a node for its own hop:
+// the answer is read only before a node starts, never for the node in
+// flight, which is not Ready while it reboots.
 func NetworkBusy(objects []NetworkObject) string {
 	sorted := append([]NetworkObject(nil), objects...)
 	sort.SliceStable(sorted, func(i, j int) bool {
@@ -53,24 +60,29 @@ func NetworkBusy(objects []NetworkObject) string {
 		return sorted[i].Name < sorted[j].Name
 	})
 	for _, o := range sorted {
-		if why := networkHolds(o); why != "" {
-			return fmt.Sprintf("the %s %s %s: an upgrade waits until the network change is over", o.Kind, o.Name, why)
+		if why, away := networkHolds(o); why != "" {
+			msg := fmt.Sprintf("the %s %s %s: an upgrade waits until the network change is over", o.Kind, o.Name, why)
+			if len(away) > 0 {
+				msg += fmt.Sprintf("; bring %s back, or remove its Node object if it is gone for good", strings.Join(away, ", "))
+			}
+			return msg
 		}
 	}
 	return ""
 }
 
-// networkHolds says why o holds an upgrade, "" when it does not.
-func networkHolds(o NetworkObject) string {
+// networkHolds says why o holds an upgrade, "" when it does not, and the
+// nodes its rollout passed by, for the ways out.
+func networkHolds(o NetworkObject) (why string, away []string) {
 	switch {
 	case o.Phase == k4allv1alpha1.NetworkPhaseApplying:
-		return "is being applied to the nodes (phase Applying)"
+		return "is being applied to the nodes (phase Applying)", nil
 	case o.Confirmation == confirmationWaiting:
-		return "waits for its change to be confirmed (confirmation Waiting)"
+		return "waits for its change to be confirmed (confirmation Waiting)", nil
 	case o.Confirmation == confirmationReverting:
-		return "is being taken back to its last confirmed configuration (confirmation Reverting)"
+		return "is being taken back to its last confirmed configuration (confirmation Reverting)", nil
 	case o.Phase != k4allv1alpha1.NetworkPhasePending:
-		return ""
+		return "", nil
 	}
 	var changed, pending, waiting []string
 	for _, n := range o.Nodes {
@@ -80,19 +92,27 @@ func networkHolds(o NetworkObject) string {
 			changed = append(changed, n.Name)
 		case k4allv1alpha1.NetworkPhasePending:
 			pending = append(pending, n.Name)
-			if n.Reason != k4allv1alpha1.NetworkReasonNodesBusy {
+			switch n.Reason {
+			case k4allv1alpha1.NetworkReasonNodesBusy:
+			case k4allv1alpha1.NetworkReasonNotReady, k4allv1alpha1.NetworkReasonUnreported:
+				away = append(away, n.Name)
+			default:
 				waiting = append(waiting, n.Name)
 			}
 		}
 	}
-	if len(changed) == 0 || (len(pending) > 0 && len(waiting) == 0) {
-		return ""
+	if len(changed) == 0 || (len(pending) > 0 && len(waiting)+len(away) == 0) {
+		return "", nil
 	}
 	sort.Strings(changed)
 	sort.Strings(waiting)
-	why := "is in the middle of its rollout (phase Pending; changed on " + strings.Join(changed, ", ")
+	sort.Strings(away)
+	why = "is in the middle of its rollout (phase Pending; changed on " + strings.Join(changed, ", ")
 	if len(waiting) > 0 {
 		why += "; not yet on " + strings.Join(waiting, ", ")
 	}
-	return why + ")"
+	if len(away) > 0 {
+		why += "; passed by " + strings.Join(away, ", ") + ", not ready or not reported by nmstate"
+	}
+	return why + ")", away
 }

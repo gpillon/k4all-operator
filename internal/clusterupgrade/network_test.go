@@ -50,9 +50,24 @@ func TestNetworkBusy(t *testing.T) {
 		"Pending in the middle: a node has the change, another waits its turn": {objects: []NetworkObject{
 			bridge(pending, "", nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn), nn("a", ready, ""), nn("c", k4allv1alpha1.NetworkPhaseSkipped, ""))},
 			want: "the NetworkBridge br-vm is in the middle of its rollout (phase Pending; changed on a; not yet on b)"},
+		// A node the rollout passed by holds too, with no timer: the answer
+		// names the object, the node and the two ways out.
 		"Pending in the middle: a node failed, another is not Ready": {objects: []NetworkObject{
 			bridge(pending, "", nn("a", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed), nn("b", pending, k4allv1alpha1.NetworkReasonNotReady))},
-			want: "changed on a; not yet on b"},
+			want: "the NetworkBridge br-vm is in the middle of its rollout (phase Pending; changed on a; passed by b, not ready or not " +
+				"reported by nmstate): an upgrade waits until the network change is over; bring b back, or remove its Node object if it " +
+				"is gone for good"},
+		"Pending in the middle: nmstate never reported a node, and the others wait for the upgrade": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", ready, ""), nn("b", pending, busy), nn("c", pending, k4allv1alpha1.NetworkReasonUnreported))},
+			want: "changed on a; passed by c, not ready or not reported by nmstate): an upgrade waits until the network change is over; " +
+				"bring c back, or remove its Node object if it is gone for good"},
+		"Pending in the middle: a node waits its turn, two were passed by": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", ready, ""), nn("d", pending, k4allv1alpha1.NetworkReasonNotReady),
+				nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn), nn("c", pending, k4allv1alpha1.NetworkReasonUnreported))},
+			want: "changed on a; not yet on b; passed by c, d, not ready or not reported by nmstate): an upgrade waits until the network " +
+				"change is over; bring c, d back, or remove its Node object if it is gone for good"},
+		"Pending, a node passed by and no node changed: it has not started": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", pending, k4allv1alpha1.NetworkReasonWaitsForTurn), nn("b", pending, k4allv1alpha1.NetworkReasonNotReady))}},
 		"Pending in the middle, every pending node waits for the upgrade": {objects: []NetworkObject{
 			bridge(pending, "", nn("a", ready, ""), nn("b", pending, busy), nn("c", pending, busy))}},
 		"Pending in the middle, one pending node waits for something else": {objects: []NetworkObject{
@@ -72,8 +87,11 @@ func TestNetworkBusy(t *testing.T) {
 			if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
 				t.Errorf("NetworkBusy = %q, want %q", got, tc.want)
 			}
-			if got != "" && !strings.HasSuffix(got, ": an upgrade waits until the network change is over") {
+			if got != "" && !strings.Contains(got, ": an upgrade waits until the network change is over") {
 				t.Errorf("NetworkBusy = %q: it does not say what waits", got)
+			}
+			if strings.Contains(got, "passed by") != strings.Contains(got, "remove its Node object") {
+				t.Errorf("NetworkBusy = %q: the ways out go with a node passed by, and only with one", got)
 			}
 		})
 	}
