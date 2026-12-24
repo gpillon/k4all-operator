@@ -962,15 +962,18 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	wanted := map[string]bool{}
 	// A network that fails as a whole keeps its attachments as they are: a
 	// spec the operator cannot plan changes nothing, and the VMs and pods
-	// on the network keep it.
+	// on the network keep it. So does a network whose delete waits for its
+	// pods.
 	failed := map[string]bool{}
 	for i := range w.networks {
 		n := &w.networks[i]
 		access := n.Spec.WorkloadAccess
 		// A network that is being deleted keeps its attachments while pods
-		// are attached through them (networkGoes).
+		// are attached through them (networkGoes), as they are: an edit of
+		// its workload access meanwhile would delete one under its pod, and
+		// with it what holds the network and its bridge.
 		goes := w.networkGoes(n)
-		if !goes && plan.networkErrors[n.Name] != "" {
+		if !goes && (plan.networkErrors[n.Name] != "" || !n.DeletionTimestamp.IsZero()) {
 			failed[n.Name] = true
 			continue
 		}
