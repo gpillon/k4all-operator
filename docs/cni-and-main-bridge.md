@@ -113,6 +113,29 @@ kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
 
 To leave Calico for good, delete the namespace too.
 
+## MetalLB next to Cilium
+
+On Cilium, k4all runs MetalLB only for the ingress's dedicated address (`spec.ingress.traefik.dedicatedIP`).
+Cilium has an address allocator of its own, LB IPAM, which starts with the first CiliumLoadBalancerIPPool. Both take
+the LoadBalancer Services without a `loadBalancerClass`, and then rewrite their status without end (k4all#176). So:
+
+- **While k4all runs MetalLB, Services without a class are MetalLB's.** The operator gives Cilium the Helm value
+  `defaultLBServiceIPAM: none`. Cilium's LB IPAM then serves only the Services with one of Cilium's classes:
+  `io.cilium/l2-announcer`, with `networking.cni.cilium.l2announcements` on, or `io.cilium/bgp-control-plane`, with
+  Cilium's BGP control plane on.
+- **Without MetalLB the value is Cilium's default again** (`lbipam`): its LB IPAM serves both. While a MetalLB that is
+  no longer wanted is still there (its uninstall failed, or is held), the value stays `none`.
+- `defaultLBServiceIPAM` in `componentOverrides.cilium` wins over both. Where Cilium is `Unmanaged`, set it by hand
+  and restart cilium-operator.
+
+Only cilium-operator allocates addresses, and it reads the value when it starts. The operator restarts its pods once
+when the value changes, and records that in the annotation `k4all.magesgate.com/operator-lb-ipam` of `cilium-config`.
+The agents are not restarted, and nobody has to restart them for this.
+
+A Service without a class that has its address from a Cilium pool gets none from Cilium any more. Give it Cilium's
+class (the field cannot be changed on a LoadBalancer Service: create the Service again), or make a MetalLB
+IPAddressPool, with its L2Advertisement, for it.
+
 ## The main bridge
 
 ### The note

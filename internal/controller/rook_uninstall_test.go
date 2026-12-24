@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // asRookCeph makes the "probe" component of installedOnEnvtest the
@@ -61,14 +62,14 @@ var rookOffSpec = k4allv1alpha1.ComponentSpec{
 // withCephClusterCRD installs Rook's CephCluster CRD for the test and removes
 // it when the test ends: the other tests of the package run without Rook's
 // CRDs.
-func withCephClusterCRD(t *testing.T, c client.Client) {
+func withCephClusterCRD(t *testing.T) {
 	t.Helper()
-	withTestCRD(t, c, "ceph.rook.io_cephclusters.yaml", "cephclusters.ceph.rook.io")
+	withTestCRD(t, "ceph.rook.io_cephclusters.yaml", "cephclusters.ceph.rook.io")
 }
 
 // withTestCRD installs the CRD name of hooks/testdata/crds/file for the test
 // and removes it when the test ends, waiting until it is gone.
-func withTestCRD(t *testing.T, c client.Client, file, name string) {
+func withTestCRD(t *testing.T, file, name string) {
 	t.Helper()
 	opts := envtest.CRDInstallOptions{
 		Paths:              []string{filepath.Join("hooks", "testdata", "crds", file)},
@@ -78,13 +79,13 @@ func withTestCRD(t *testing.T, c client.Client, file, name string) {
 	if _, err := envtest.InstallCRDs(cfg, opts); err != nil {
 		t.Fatalf("install the CRD %s: %v", name, err)
 	}
-	t.Cleanup(func() { uninstallTestCRD(t, c, file, name) })
+	t.Cleanup(func() { uninstallTestCRD(t, file, name) })
 }
 
 // uninstallTestCRD removes the CRD name of hooks/testdata/crds/file, and
 // waits until it is gone and the API server's discovery no longer serves
 // its group version: a client the next test makes maps none of its kinds.
-func uninstallTestCRD(t *testing.T, c client.Client, file, name string) {
+func uninstallTestCRD(t *testing.T, file, name string) {
 	t.Helper()
 	opts := envtest.CRDInstallOptions{Paths: []string{filepath.Join("hooks", "testdata", "crds", file)}}
 	if err := envtest.ReadCRDFiles(&opts); err != nil {
@@ -92,10 +93,9 @@ func uninstallTestCRD(t *testing.T, c client.Client, file, name string) {
 	}
 	crds := opts.CRDs
 	opts.Paths = nil
-	if err := envtest.UninstallCRDs(envtestConfig(t), opts); err != nil {
+	if err := testcrd.Uninstall(t, envtestConfig(t), opts, 30*time.Second); err != nil {
 		t.Errorf("uninstall the CRD %s: %v", name, err)
 	}
-	waitUntilCRDIsGone(t, c, name)
 	for _, crd := range crds {
 		for _, v := range crd.Spec.Versions {
 			waitUntilNotServed(t, crd.Spec.Group+"/"+v.Name)
@@ -132,22 +132,6 @@ func waitUntilNotServed(t *testing.T, groupVersion string) {
 	}
 }
 
-// waitUntilCRDIsGone waits until the CRD name is deleted.
-func waitUntilCRDIsGone(t *testing.T, c client.Client, name string) {
-	t.Helper()
-	crd := &unstructured.Unstructured{}
-	crd.SetAPIVersion("apiextensions.k8s.io/v1")
-	crd.SetKind("CustomResourceDefinition")
-	crd.SetName(name)
-	err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 30*time.Second, true,
-		func(ctx context.Context) (bool, error) {
-			return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-		})
-	if err != nil {
-		t.Errorf("the CRD %s is still there: %v", name, err)
-	}
-}
-
 // Rook turned off while a CephCluster holds data: rook-ceph stays installed,
 // the ReleaseManifest says UninstallRefused and comes back within a minute,
 // and once the admin has deleted the CephCluster the next reconcile
@@ -155,7 +139,7 @@ func waitUntilCRDIsGone(t *testing.T, c client.Client, name string) {
 func TestReconcile_RookStaysWhileACephClusterExists(t *testing.T) {
 	c, r := installedOnEnvtest(t, rookOffSpec, "v1")
 	asRookCeph(t, c, rookOffSpec)
-	withCephClusterCRD(t, c)
+	withCephClusterCRD(t)
 	ctx := context.Background()
 	// The object of rook-ceph's manifest, as an earlier apply left it.
 	cm := &corev1.ConfigMap{}
@@ -234,14 +218,14 @@ func TestReconcile_RookWithoutItsCRDsIsUninstalled(t *testing.T) {
 func TestReconcile_RookWhoseCRDsWereDeletedIsUninstalled(t *testing.T) {
 	c, r := installedOnEnvtest(t, rookOffSpec, "v1")
 	asRookCeph(t, c, rookOffSpec)
-	withCephClusterCRD(t, c)
+	withCephClusterCRD(t)
 	clusters := &unstructured.UnstructuredList{}
 	clusters.SetAPIVersion("ceph.rook.io/v1")
 	clusters.SetKind("CephClusterList")
 	if err := r.List(context.Background(), clusters); err != nil {
 		t.Fatalf("the operator's client lists no CephCluster: %v", err)
 	}
-	uninstallTestCRD(t, c, "ceph.rook.io_cephclusters.yaml", "cephclusters.ceph.rook.io")
+	uninstallTestCRD(t, "ceph.rook.io_cephclusters.yaml", "cephclusters.ceph.rook.io")
 
 	reconcileProbe(t, r)
 
