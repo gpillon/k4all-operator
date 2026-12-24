@@ -1,6 +1,59 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
+  "chartDefinitions": {
+    "discoveryNamespaces": {
+      "type": "array",
+      "description": "Management namespaces watched for cluster discovery. Empty uses each root default namespace; [\"*\"] watches all and requires equivalent cluster-wide RBAC permissions",
+      "uniqueItems": true,
+      "default": [],
+      "anyOf": [
+        {
+          "description": "\"*\" must be used on its own",
+          "items": { "enum": ["*"] },
+          "maxItems": 1
+        },
+        {
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          }
+        }
+      ]
+    },
+    "customProbe": {
+      "type": "object",
+      "description": "Optional complete Kubernetes probe; replaces the default HTTP probe when nonempty",
+      "default": {},
+      "oneOf": [
+        { "maxProperties": 0 },
+        { "required": ["exec"] },
+        { "required": ["httpGet"] },
+        { "required": ["tcpSocket"] },
+        { "required": ["grpc"] }
+      ],
+      "properties": {
+        "exec": {
+          "type": "object",
+          "required": ["command"],
+          "properties": {
+            "command": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+          }
+        },
+        "httpGet": { "type": "object", "required": ["port"] },
+        "tcpSocket": { "type": "object", "required": ["port"] },
+        "grpc": { "type": "object", "required": ["port"] },
+        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
+        "periodSeconds": { "type": "integer", "minimum": 1 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "successThreshold": { "type": "integer", "minimum": 1 },
+        "failureThreshold": { "type": "integer", "minimum": 1 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 }
+      }
+    }
+  },
   "properties": {
     "replicaCount": {
       "type": "integer",
@@ -55,6 +108,14 @@
     "namespaceOverride": {
       "type": "string",
       "description": "Override the deployment namespace; defaults to .Release.Namespace"
+    },
+    "deploymentLabels": {
+      "type": "object",
+      "description": "Labels to add to the deployment"
+    },
+    "deploymentAnnotations": {
+      "type": "object",
+      "description": "Annotations to add to the deployment"
     },
     "initContainers": {
       "type": "array",
@@ -143,24 +204,23 @@
           "volumeMounts": {
             "type": "array",
             "description": "Volume mounts of the init container",
-            "items":
-              {
-                "type": "object",
-                "properties": {
-                  "name": {
-                    "type": "string",
-                    "description": "Name of the volume mount"
-                  },
-                  "mountPath": {
-                    "type": "string",
-                    "description": "Mount path of the volume mount"
-                  },
-                  "readOnly": {
-                    "type": "boolean",
-                    "description": "Read only of the volume mount"
-                  }
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "Name of the volume mount"
+                },
+                "mountPath": {
+                  "type": "string",
+                  "description": "Mount path of the volume mount"
+                },
+                "readOnly": {
+                  "type": "boolean",
+                  "description": "Read only of the volume mount"
                 }
               }
+            }
           }
         }
       }
@@ -191,6 +251,51 @@
         "nodeShellNamespace": {
           "type": "string",
           "description": "Default namespace to use when creating node shell pods"
+        },
+        "enableServiceProxy": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Enable the Kubernetes service proxy. Null follows the effective Helm setting."
+        },
+        "dynamicClusterAllowedNetworks": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f.:/, ]*$",
+          "description": "Comma-separated CIDRs or IPs that shared dynamic cluster upstreams may resolve to in addition to public addresses"
+        },
+        "dynamicClusterAllowedPorts": {
+          "type": "string",
+          "pattern": "^[0-9, -]*$",
+          "description": "Comma-separated ports or ranges that shared dynamic cluster upstreams may use in addition to 443 and 6443"
+        },
+        "settings": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Experimental / Preview: organization-wide Headlamp and plugin settings written to the backend admin settings file; validate before production use",
+          "properties": {
+            "defaults": {
+              "type": "object",
+              "properties": {
+                "plugins": {
+                  "type": "object",
+                  "properties": {
+                    "@kinvolk/headlamp-pod-counter": {
+                      "$ref": "#/definitions/knownPluginSettings/plugin_b1e9b087f366"
+                    },
+                    "change-logo": {
+                      "$ref": "#/definitions/knownPluginSettings/plugin_577421e1c66f"
+                    }
+                  },
+                  "additionalProperties": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
         },
         "unsafeUseServiceAccountToken": {
           "type": "boolean",
@@ -242,6 +347,10 @@
               "type": "boolean",
               "description": "Enable automatic redirect to the OIDC provider"
             },
+            "useTokenBroadcast": {
+              "type": "boolean",
+              "description": "After a login, also set the auth cookie for other kubeconfig contexts with the same issuer URL and client ID"
+            },
             "externalSecret": {
               "type": "object",
               "description": "External secret to use for OIDC configuration",
@@ -278,13 +387,30 @@
           },
           "additionalProperties": false
         },
-         "tlsCertPath": {
+        "tlsCertPath": {
           "type": "string",
           "description": "Path of certificate file for TLS"
         },
         "tlsKeyPath": {
           "type": "string",
           "description": "Path of private key file for TLS"
+        },
+        "clusterAPI": {
+          "type": "object",
+          "description": "Cluster API v1beta2 discovery configuration",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable Cluster API discovery with per-user OIDC",
+              "default": false
+            },
+            "labelSelector": {
+              "type": "string",
+              "description": "Kubernetes label selector used to filter Cluster resources",
+              "default": "!headlamp.dev/ignore"
+            },
+            "namespaces": { "$ref": "#/chartDefinitions/discoveryNamespaces" }
+          }
         },
         "clusterInventory": {
           "type": "object",
@@ -295,64 +421,12 @@
               "description": "Enable experimental/alpha Cluster Inventory discovery",
               "default": false
             },
-            "accessProvidersConfig": {
-              "type": "object",
-              "description": "Experimental/alpha Cluster Inventory access providers config",
-              "default": {}
-            },
-            "plugins": {
-              "type": "array",
-              "description": "Kubernetes image volumes that provide experimental/alpha Cluster Inventory access provider binaries",
-              "items": {
-                "type": "object",
-                "required": ["name", "image", "mountPath"],
-                "properties": {
-                  "name": {
-                    "type": "string",
-                    "maxLength": 63,
-                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-                    "description": "DNS label name of the plugin image volume"
-                  },
-                  "image": {
-                    "type": "string",
-                    "description": "Image reference for the plugin image volume"
-                  },
-                  "mountPath": {
-                    "type": "string",
-                    "pattern": "^/",
-                    "description": "Absolute read-only mount path for the plugin image volume"
-                  }
-                },
-                "additionalProperties": false
-              },
-              "default": []
-            },
             "labelSelector": {
               "type": "string",
               "description": "Kubernetes label selector used to filter experimental/alpha ClusterProfile resources",
               "default": "!headlamp.dev/ignore"
             },
-            "namespaces": {
-              "type": "array",
-              "description": "Namespaces watched for experimental/alpha ClusterProfile resources. Empty uses the Headlamp pod namespace for in-cluster roots and the kubeconfig context namespace for kubeconfig roots; [\"*\"] watches all and requires equivalent cluster-wide RBAC permissions",
-              "uniqueItems": true,
-              "default": [],
-              "anyOf": [
-                {
-                  "description": "\"*\" must be used on its own",
-                  "items": { "enum": ["*"] },
-                  "maxItems": 1
-                },
-                {
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 63,
-                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-                  }
-                }
-              ]
-            },
+            "namespaces": { "$ref": "#/chartDefinitions/discoveryNamespaces" },
             "rootReconcileInterval": {
               "type": "string",
               "description": "Override the experimental/alpha Cluster Inventory root reconcile interval. Empty uses the Headlamp default",
@@ -472,19 +546,43 @@
             "oneOf": [
               {
                 "required": ["secretKeyRef"],
-                "not": { "anyOf": [{ "required": ["configMapKeyRef"] }, { "required": ["fieldRef"] }, { "required": ["resourceFieldRef"] }] }
+                "not": {
+                  "anyOf": [
+                    { "required": ["configMapKeyRef"] },
+                    { "required": ["fieldRef"] },
+                    { "required": ["resourceFieldRef"] }
+                  ]
+                }
               },
               {
                 "required": ["configMapKeyRef"],
-                "not": { "anyOf": [{ "required": ["secretKeyRef"] }, { "required": ["fieldRef"] }, { "required": ["resourceFieldRef"] }] }
+                "not": {
+                  "anyOf": [
+                    { "required": ["secretKeyRef"] },
+                    { "required": ["fieldRef"] },
+                    { "required": ["resourceFieldRef"] }
+                  ]
+                }
               },
               {
                 "required": ["fieldRef"],
-                "not": { "anyOf": [{ "required": ["secretKeyRef"] }, { "required": ["configMapKeyRef"] }, { "required": ["resourceFieldRef"] }] }
+                "not": {
+                  "anyOf": [
+                    { "required": ["secretKeyRef"] },
+                    { "required": ["configMapKeyRef"] },
+                    { "required": ["resourceFieldRef"] }
+                  ]
+                }
               },
               {
                 "required": ["resourceFieldRef"],
-                "not": { "anyOf": [{ "required": ["secretKeyRef"] }, { "required": ["configMapKeyRef"] }, { "required": ["fieldRef"] }] }
+                "not": {
+                  "anyOf": [
+                    { "required": ["secretKeyRef"] },
+                    { "required": ["configMapKeyRef"] },
+                    { "required": ["fieldRef"] }
+                  ]
+                }
               }
             ],
             "additionalProperties": false
@@ -502,6 +600,14 @@
             "required": ["valueFrom"],
             "not": {
               "required": ["value"]
+            }
+          },
+          {
+            "not": {
+              "anyOf": [
+                { "required": ["value"] },
+                { "required": ["valueFrom"] }
+              ]
             }
           }
         ],
@@ -533,12 +639,12 @@
       "type": "object",
       "properties": {
         "create": {
-          "type": "boolean",
-          "description": "Specifies whether a cluster role binding should be created"
+          "type": ["boolean", "null"],
+          "description": "Controls the ServiceAccount ClusterRoleBinding: null creates none for a fresh install and preserves an owned legacy binding on Helm upgrades; true opts in and false removes the binding"
         },
         "clusterRoleName": {
           "type": "string",
-          "description": "The name of the ClusterRole to create in the cluster"
+          "description": "The name of an existing ClusterRole to bind when create is true"
         },
         "annotations": {
           "type": "object",
@@ -580,6 +686,11 @@
         "nodePort": {
           "type": ["integer", "null"],
           "description": "Kubernetes Service Nodeport"
+        },
+        "externalTrafficPolicy": {
+          "type": ["string", "null"],
+          "enum": ["Cluster", "Local", "", null],
+          "description": "Kubernetes Service externalTrafficPolicy (Cluster or Local)"
         },
         "extraServicePorts": {
           "type": "array",
@@ -697,10 +808,7 @@
                 "type": "array",
                 "items": {
                   "type": "object",
-                  "required": [
-                    "path",
-                    "type"
-                  ],
+                  "required": ["path", "type"],
                   "properties": {
                     "path": {
                       "type": "string"
@@ -731,23 +839,15 @@
                               },
                               "oneOf": [
                                 {
-                                  "required": [
-                                    "number"
-                                  ],
+                                  "required": ["number"],
                                   "not": {
-                                    "required": [
-                                      "name"
-                                    ]
+                                    "required": ["name"]
                                   }
                                 },
                                 {
-                                  "required": [
-                                    "name"
-                                  ],
+                                  "required": ["name"],
                                   "not": {
-                                    "required": [
-                                      "number"
-                                    ]
+                                    "required": ["number"]
                                   }
                                 }
                               ]
@@ -884,10 +984,7 @@
             },
             {
               "type": "string",
-              "enum": [
-                "IfHealthyBudget",
-                "AlwaysAllow"
-              ]
+              "enum": ["IfHealthyBudget", "AlwaysAllow"]
             }
           ],
           "default": null,
@@ -916,6 +1013,12 @@
           "type": "object",
           "description": "Liveness probe settings",
           "properties": {
+            "custom": {
+              "allOf": [
+                { "$ref": "#/chartDefinitions/customProbe" },
+                { "properties": { "successThreshold": { "const": 1 } } }
+              ]
+            },
             "initialDelaySeconds": {
               "type": "integer",
               "description": "Initial delay in seconds before starting liveness probe",
@@ -954,6 +1057,7 @@
           "type": "object",
           "description": "Readiness probe settings",
           "properties": {
+            "custom": { "$ref": "#/chartDefinitions/customProbe" },
             "initialDelaySeconds": {
               "type": "integer",
               "description": "Initial delay in seconds before starting readiness probe",
@@ -988,6 +1092,165 @@
         }
       }
     },
+    "pluginsManager": {
+      "type": "object",
+      "description": "Plugin manager sidecar configuration",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable the plugin manager"
+        },
+        "config": {
+          "type": ["object", "null"],
+          "description": "Structured plugin installation and settings configuration",
+          "required": ["plugins"],
+          "properties": {
+            "plugins": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name", "source"],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([a-z0-9_-]*[a-z0-9])?$",
+                    "description": "Plugin manager identifier"
+                  },
+                  "source": {
+                    "type": "string",
+                    "pattern": "^https://artifacthub\\.io/packages/[^\\s]+$",
+                    "description": "Artifact Hub plugin URL"
+                  },
+                  "version": {
+                    "type": "string",
+                    "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$"
+                  },
+                  "settingsName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Experimental / Preview: package name used by Headlamp when resolving plugin settings"
+                  },
+                  "dependencies": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]([a-z0-9_-]*[a-z0-9])?$"
+                    }
+                  },
+                  "settings": {
+                    "type": "object",
+                    "description": "Experimental / Preview: organization defaults for this plugin"
+                  }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "name": {
+                              "const": "headlamp-pod-counter"
+                            }
+                          },
+                          "required": [
+                            "name"
+                          ],
+                          "not": {
+                            "required": [
+                              "settingsName"
+                            ]
+                          }
+                        },
+                        {
+                          "properties": {
+                            "settingsName": {
+                              "const": "@kinvolk/headlamp-pod-counter"
+                            }
+                          },
+                          "required": [
+                            "settingsName"
+                          ]
+                        }
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "settingsName": {
+                          "const": "@kinvolk/headlamp-pod-counter"
+                        },
+                        "settings": {
+                          "$ref": "#/definitions/knownPluginSettings/plugin_b1e9b087f366"
+                        }
+                      },
+                      "dependencies": {
+                        "settings": [
+                          "settingsName"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "name": {
+                              "const": "change-logo"
+                            }
+                          },
+                          "required": [
+                            "name"
+                          ],
+                          "not": {
+                            "required": [
+                              "settingsName"
+                            ]
+                          }
+                        },
+                        {
+                          "properties": {
+                            "settingsName": {
+                              "const": "change-logo"
+                            }
+                          },
+                          "required": [
+                            "settingsName"
+                          ]
+                        }
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "settings": {
+                          "$ref": "#/definitions/knownPluginSettings/plugin_577421e1c66f"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "installOptions": {
+              "type": "object",
+              "properties": {
+                "parallel": {
+                  "type": "boolean"
+                },
+                "maxConcurrent": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        },
+        "configContent": {
+          "type": "string",
+          "description": "Legacy YAML plugin configuration; ignored when config is set"
+        }
+      }
+    },
     "hostAliases": {
       "type": "array",
       "description": "Host aliases to add to the pod's /etc/hosts file",
@@ -1008,6 +1271,164 @@
         },
         "required": ["ip", "hostnames"],
         "additionalProperties": false
+      }
+    }
+  },
+  "definitions": {
+    "knownPluginSettings": {
+      "plugin_b1e9b087f366": {
+        "if": {
+          "type": "object",
+          "required": [
+            "$value"
+          ]
+        },
+        "then": {
+          "type": "object",
+          "required": [
+            "$value"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "$value": {
+              "$ref": "#/definitions/knownPluginSettings/plugin_b1e9b087f366/else"
+            },
+            "$display": {
+              "enum": [
+                "normal",
+                "disabled",
+                "hidden"
+              ]
+            },
+            "$clusterDefined": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "else": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "errorMessage": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "title": "Custom Error Message",
+                  "description": "The message shown when the pod count cannot be retrieved.",
+                  "default": "Uh, pods!?"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "$value"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "$value": {
+                      "type": "string",
+                      "title": "Custom Error Message",
+                      "description": "The message shown when the pod count cannot be retrieved.",
+                      "default": "Uh, pods!?"
+                    },
+                    "$display": {
+                      "enum": [
+                        "normal",
+                        "disabled",
+                        "hidden"
+                      ]
+                    },
+                    "$clusterDefined": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "plugin_577421e1c66f": {
+        "if": {
+          "type": "object",
+          "required": [
+            "$value"
+          ]
+        },
+        "then": {
+          "type": "object",
+          "required": [
+            "$value"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "$value": {
+              "$ref": "#/definitions/knownPluginSettings/plugin_577421e1c66f/else"
+            },
+            "$display": {
+              "enum": [
+                "normal",
+                "disabled",
+                "hidden"
+              ]
+            },
+            "$clusterDefined": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "else": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uri",
+                  "title": "Logo URL",
+                  "description": "Enter the URL of your logo."
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "$value"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "$value": {
+                      "type": "string",
+                      "format": "uri",
+                      "title": "Logo URL",
+                      "description": "Enter the URL of your logo."
+                    },
+                    "$display": {
+                      "enum": [
+                        "normal",
+                        "disabled",
+                        "hidden"
+                      ]
+                    },
+                    "$clusterDefined": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
       }
     }
   }

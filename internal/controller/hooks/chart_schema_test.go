@@ -23,9 +23,9 @@ import (
 
 // Helm v3.22 checks the values against the chart's values.schema.json
 // (gpillon/k4all-operator#90). These tests run the values the hooks build
-// through the schema of each chart version k4all v2.7.2 pins that ships
-// one, with Helm's own check, after the engine's NormalizeHelmValues, as
-// HelmInstaller applies them. The schemas are kept verbatim from the charts
+// through the schema of each chart version k4all pins that ships one
+// (Traefik's and Headlamp's as of k4all v2.8.0), with Helm's own check,
+// after the engine's NormalizeHelmValues, as HelmInstaller applies them. The schemas are kept verbatim from the charts
 // in testdata/upstream/<chart>/<version>/values.schema.json. Velero's
 // schema requires keys at the top level, which only the chart's own values
 // have: its values are checked as Helm does, on the chart's values with
@@ -38,8 +38,8 @@ import (
 var pinnedSchemas = map[string][]string{
 	// 1.19.10 is the upgradePath step of Cilium, applied with the same values.
 	"cilium":   {"1.20.5", "1.19.10"},
-	"traefik":  {"42.4.3"},
-	"headlamp": {"0.46.0"},
+	"traefik":  {"43.3.1"},
+	"headlamp": {"0.47.0"},
 	"velero":   {"12.2.5"},
 }
 
