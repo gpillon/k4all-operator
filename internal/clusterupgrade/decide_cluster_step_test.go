@@ -1250,3 +1250,150 @@ func TestDecide_AHopThatWaitsOnTheNodeSaysWhy(t *testing.T) {
 	status, _ = Decide(in)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.6.0: cp-0 is upgrading PREFLIGHT")
 }
+
+// k4all-upgrade gives a held sync up (clear-hold --abandon): it removes the
+// request from its Node and says ABANDONED. The step then ends as abandoned,
+// also when the manifest names the cluster patch already (the apply was made
+// and components failed: the step is not done). The operator does not write
+// the request again by itself; the retry annotation does. And the answer to
+// that new request, which the node gives at once when the cluster runs the
+// cluster patch, does not end the step while a component failed.
+func TestClusterStep_ASyncAbandonedOnTheNode(t *testing.T) {
+	const (
+		onHold = "cluster patch v2.8.2: the components did not settle: metallb failed"
+		gaveUp = "the sync of cluster patch v2.8.2 abandoned with clear-hold; it was on hold: " + onHold
+		failed = "ComponentsFailed: one or more components failed to reconcile"
+	)
+	for name, manifest := range map[string]string{"before the apply": imageRelease, "after the apply": wantedPatch} {
+		t.Run(name, func(t *testing.T) {
+			in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold, k4allv1alpha1.NodeUpgradeMessageAnnotation, onHold)
+			in.ManifestRelease, in.ManifestUnsettled = manifest, failed
+			held, _ := Decide(in)
+			expectPhase(t, held, k4allv1alpha1.ClusterUpgradeFailed, "cp-0: HOLD: "+onHold)
+
+			in.Previous = held
+			delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+			annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned, k4allv1alpha1.NodeUpgradeMessageAnnotation, gaveUp)
+			for i := 0; i < 3; i++ {
+				status, actions := Decide(in)
+				expectActions(t, actions)
+				expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "cp-0: "+gaveUp)
+				if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeFailed || n.Reason != k4allv1alpha1.NodeReasonAbandoned {
+					t.Errorf("pass %d: cp-0 = %s/%s, want Failed/Abandoned", i, n.Phase, n.Reason)
+				}
+				if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionTrue ||
+					c.Reason != string(k4allv1alpha1.NodeReasonAbandoned) {
+					t.Errorf("pass %d: Failed = %+v, want True Abandoned", i, c)
+				}
+				if got := pathOf(status); !reflect.DeepEqual(got, []string{"v2.8.2* patch InProgress"}) {
+					t.Errorf("pass %d: path = %v, want the cluster step not done", i, got)
+				}
+				in.Previous = status
+			}
+
+			// A person asks again.
+			in.Retry = true
+			status, actions := Decide(in)
+			expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: asked cp-0 to sync the cluster patch")
+			in.Retry, in.Previous = false, status
+			annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, wantedPatch)
+			if manifest != wantedPatch {
+				return
+			}
+
+			// The cluster runs the cluster patch: the node answers at once,
+			// and does not look at the components.
+			annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeDoneAnnotation, wantedPatch)
+			in.Now = in.Now.Add(time.Minute)
+			status, actions = Decide(in)
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing,
+				"v2.8.2: cp-0 answered upgrade-done; the release is not settled: "+failed)
+			in.Previous, in.ManifestUnsettled = status, ""
+			_, actions = Decide(in)
+			expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+		})
+	}
+}
+
+// The two annotations of an abandon are two writes on the node, and a tool
+// may stop between them, in either order (v2.7.8 removes the request first;
+// later tools say ABANDONED first). The step is never Succeeded on the way,
+// and nothing is written on the node.
+func TestClusterStep_AnAbandonSeenHalfWay(t *testing.T) {
+	const (
+		onHold  = "cluster patch v2.8.2: the components did not settle: metallb failed"
+		gaveUp  = "the sync of cluster patch v2.8.2 abandoned with clear-hold; it was on hold: " + onHold
+		removed = "cp-0: upgrade-target was removed before the sync of v2.8.2 was done"
+	)
+	for name, manifest := range map[string]string{"before the apply": imageRelease, "after the apply": wantedPatch} {
+		held := func(t *testing.T) Input {
+			t.Helper()
+			in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold, k4allv1alpha1.NodeUpgradeMessageAnnotation, onHold)
+			in.ManifestRelease = manifest
+			status, _ := Decide(in)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "cp-0: HOLD: "+onHold)
+			in.Previous = status
+			return in
+		}
+		abandoned := func(t *testing.T, in Input, want string) k4allv1alpha1.ClusterUpgradeStatus {
+			t.Helper()
+			status, actions := Decide(in)
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, want)
+			if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeFailed || n.Reason != k4allv1alpha1.NodeReasonAbandoned {
+				t.Errorf("cp-0 = %s/%s, want Failed/Abandoned", n.Phase, n.Reason)
+			}
+			return status
+		}
+		t.Run(name+", the request removed first", func(t *testing.T) {
+			in := held(t)
+			delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+			// The node still says HOLD: not done, at once and at the next
+			// pass.
+			in.Previous = abandoned(t, in, removed)
+			in.Previous = abandoned(t, in, removed)
+			annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned, k4allv1alpha1.NodeUpgradeMessageAnnotation, gaveUp)
+			in.Previous = abandoned(t, in, "cp-0: "+gaveUp)
+			abandoned(t, in, "cp-0: "+gaveUp)
+		})
+		t.Run(name+", ABANDONED first", func(t *testing.T) {
+			in := held(t)
+			annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned, k4allv1alpha1.NodeUpgradeMessageAnnotation, gaveUp)
+			// The request is still on the node: the operator waits for its
+			// removal, with the node's words, and writes nothing.
+			for i := 0; i < 2; i++ {
+				status, actions := Decide(in)
+				expectActions(t, actions)
+				expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing,
+					"v2.8.2: cp-0 has not started the sync of the cluster patch: "+gaveUp)
+				if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeUpgrading {
+					t.Errorf("cp-0 = %s/%s, want Upgrading: its request is on the node", n.Phase, n.Reason)
+				}
+				in.Previous = status
+			}
+			delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+			in.Previous = abandoned(t, in, "cp-0: "+gaveUp)
+			abandoned(t, in, "cp-0: "+gaveUp)
+		})
+	}
+}
+
+// ABANDONED that an earlier hop left on the sync node is no abandon of a
+// sync that was done: the last status has the step done.
+func TestClusterStep_AnOldAbandonedHopDoesNotUndoASyncThatWasDone(t *testing.T) {
+	in := asked(t, k4allv1alpha1.NodeUpgradeDoneAnnotation, wantedPatch)
+	in.ManifestRelease = wantedPatch
+	status, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+
+	in.Previous = status
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeDoneAnnotation)
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned,
+		k4allv1alpha1.NodeUpgradeMessageAnnotation, "the hop to v2.8.0 was abandoned")
+	status, actions = Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+}

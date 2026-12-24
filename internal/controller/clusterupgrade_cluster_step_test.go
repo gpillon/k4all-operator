@@ -345,4 +345,26 @@ func TestClusterUpgrade_TheClusterStepWaitsWhileComponentsAreHeld(t *testing.T) 
 	if got := b.node("ch-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; got != clusterPatch {
 		t.Errorf("upgrade-target = %q, want %s once no component is held", got, clusterPatch)
 	}
+
+	// The node answers and the manifest is past the cluster patch, with a
+	// component that failed (the node answers at once, without a look at
+	// the components, when it is asked for what the cluster runs or is
+	// past): the step is not done.
+	const failed = "one or more components failed to reconcile"
+	b.setImageTag(rm, nextPatch)
+	ready(metav1.ConditionFalse, "ComponentsFailed", failed)
+	b.report("ch-cp", k4allv1alpha1.NodeUpgradeDoneAnnotation, clusterPatch)
+	cu = b.reconcile()
+	if got := b.node("ch-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; got != clusterPatch {
+		t.Errorf("upgrade-target = %q, want %s still: a component failed", got, clusterPatch)
+	}
+	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeProgressing ||
+		!strings.Contains(cu.Status.Message, "the release is not settled: ComponentsFailed: "+failed) {
+		t.Errorf("phase %s %q, want Progressing with the release controller's reason and message", cu.Status.Phase, cu.Status.Message)
+	}
+	ready(metav1.ConditionTrue, "AllComponentsReconciled", "")
+	b.reconcile()
+	if v, ok := b.node("ch-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; ok {
+		t.Errorf("upgrade-target = %q, want none once the components are reconciled", v)
+	}
 }

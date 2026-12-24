@@ -146,6 +146,15 @@ type Input struct {
 	// waits with that message: it does not start, and it is not done. ""
 	// when nothing is held.
 	ManifestHeld string
+	// ManifestUnsettled is the reason and message of the ReleaseManifest's
+	// Ready condition while it is False for components that failed or
+	// still change (ManifestUnsettled). k4all-upgrade waits for them before
+	// it answers upgrade-done; it answers at once when the cluster already
+	// runs the cluster patch (a request made again after a sync that was
+	// abandoned with failed components). So the answer does not end the
+	// cluster step while this says something. It does not hold the start:
+	// the cluster patch may be what repairs the component.
+	ManifestUnsettled string
 	// NetworkBusy says which NetworkBridge or ClusterNetwork is in the
 	// middle of a change (NetworkBusy): no node starts a hop and the cluster
 	// step does not start until it is over. "" when none is.
@@ -157,6 +166,18 @@ type Input struct {
 // componentsHeldReason, which a test of the controller compares with this):
 // see Input.ManifestHeld.
 const ManifestHeldReason = "ComponentsHeld"
+
+// ManifestUnsettled tells whether reason is one the release controller gives
+// a ReleaseManifest's Ready condition, False, while a component failed or
+// still changes: see Input.ManifestUnsettled. UninstallRefused is none: that
+// component waits for a person, and k4all-upgrade takes it as settled.
+func ManifestUnsettled(reason string) bool {
+	switch reason {
+	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling":
+		return true
+	}
+	return false
+}
 
 var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
 
@@ -242,6 +263,17 @@ func advance(in Input, nodes []Node, at flight, next nextStep, status *k4allv1al
 	rm *remediations) ([]Action, outcome) {
 	if at.hop < 0 && at.sync < 0 && next.clusterPatch != "" {
 		actions, waits := startClusterStep(in, nodes, status, next.clusterPatch, rm)
+		return actions, outcome{stepWaits: waits}
+	}
+	if release := pathClusterPatch(*status); at.hop < 0 && at.sync < 0 && next.phase == k4allv1alpha1.ClusterUpgradeSucceeded &&
+		release != "" && abandonedAfterApply(in, nodes, release) {
+		// The manifest names the cluster patch, and the node gave the sync
+		// up (clear-hold --abandon, after an apply whose components failed):
+		// the step is not done. It is open again in the path, and nothing is
+		// asked until a person retries.
+		reopenClusterStep(in, status, release)
+		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
+		actions, waits := startClusterStep(in, nodes, status, release, rm)
 		return actions, outcome{stepWaits: waits}
 	}
 	actions, reason := advanceHop(in, nodes, at, next, status, rm)

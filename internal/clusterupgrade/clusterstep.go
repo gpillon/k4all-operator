@@ -142,6 +142,10 @@ func startClusterStep(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgra
 		n := &status.Nodes[i]
 		n.Phase, n.Reason = k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonAbandoned
 		n.Message = "upgrade-target was removed before the sync of " + release + " was done"
+		if nodes[i].Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned {
+			// k4all-upgrade gave the sync up on the node, and says so.
+			n.Message = cut(hostMessage(nodes[i], "the sync of "+release+" was abandoned on the node"))
+		}
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.Message
 		return nil, false
 	}
@@ -178,6 +182,19 @@ func startClusterStep(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgra
 // the release controller's own message.
 func manifestHeld(in Input) string {
 	return "the operator holds components, the release is not settled: " + in.ManifestHeld
+}
+
+// notSettled says why the manifest at the cluster patch is not the end of
+// the sync, "" when it is: the operator holds components, or a component
+// failed or still changes.
+func notSettled(in Input) string {
+	switch {
+	case in.ManifestHeld != "":
+		return manifestHeld(in)
+	case in.ManifestUnsettled != "":
+		return "the release is not settled: " + in.ManifestUnsettled
+	}
+	return ""
 }
 
 // fallbackNote says that name syncs in place of the bootstrap node.
@@ -364,6 +381,37 @@ func abandonedSync(in Input, nodes []Node, release string) int {
 	return -1
 }
 
+// abandonedAfterApply tells whether the cluster step to release was open on
+// a node in the last status (asked, or failed there), its request is gone,
+// and that node says ABANDONED or HOLD: the sync was given up after its
+// apply, and the step is not done although the manifest names release.
+// k4all-upgrade's clear-hold --abandon removes the request itself and says
+// ABANDONED; between the two, in either order, the node still says HOLD. A
+// request removed by another hand from a held sync is the same. Only the
+// node's phase tells this from a step that was done: a request the operator
+// took off, in a pass whose status write was lost, leaves neither phase,
+// since a node that answered upgrade-done is in no HOLD. The retry
+// annotation asks again from here, as after any abandon.
+func abandonedAfterApply(in Input, nodes []Node, release string) bool {
+	if in.Previous.CurrentHop != release {
+		return false
+	}
+	for _, n := range nodes {
+		if phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]; phase != hostAbandoned && phase != hostHold {
+			continue
+		}
+		switch prev := previous(in, n.Name); {
+		case prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
+			return true
+		case prev.Phase != k4allv1alpha1.NodeUpgradeFailed:
+		case prev.Reason == k4allv1alpha1.NodeReasonHostHold, prev.Reason == k4allv1alpha1.NodeReasonTargetRejected,
+			prev.Reason == k4allv1alpha1.NodeReasonAbandoned:
+			return true
+		}
+	}
+	return false
+}
+
 // moveClusterStep moves on the request of a cluster step that node carries.
 // wanted is the cluster patch the path ends with ("" when it ends with
 // none: the upgrade stopped, the target changed, or the cluster patch is
@@ -383,15 +431,16 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 	// release is its image's and never reaches a cluster patch, so the
 	// manifest's imageTag stands in for it here. The upgrade is Succeeded
 	// once the request is off the node: at the next reconcile.
-	if answered && synced && in.ManifestHeld != "" {
-		// Components the operator holds are not applied: the manifest is
-		// at the cluster patch, and the release is not settled. The request
+	if why := notSettled(in); answered && synced && why != "" {
+		// Components the operator holds are not applied, and one that
+		// failed or still changes is not the release: the manifest is at
+		// the cluster patch, and the release is not settled. The request
 		// stays until it is.
 		n.Phase, n.CompletedAt = k4allv1alpha1.NodeUpgradeUpgrading, nil
-		n.Message = cut(manifestHeld(in))
+		n.Message = cut(why)
 		reopenClusterStep(in, status, target)
 		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
-		status.Message = fmt.Sprintf("%s: %s answered upgrade-done; %s", target, n.Name, manifestHeld(in))
+		status.Message = fmt.Sprintf("%s: %s answered upgrade-done; %s", target, n.Name, why)
 		return nil
 	}
 	if answered && synced {

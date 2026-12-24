@@ -445,7 +445,7 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return err
 	}
-	if in.ManifestRelease, in.ManifestHeld, err = r.manifestRelease(ctx); err != nil {
+	if in.ManifestRelease, in.ManifestHeld, in.ManifestUnsettled, err = r.manifestRelease(ctx); err != nil {
 		return err
 	}
 	in.NetworkBusy, err = r.networkBusy(ctx)
@@ -566,14 +566,16 @@ func syncInWork(nodes []corev1.Node) string {
 // status must not name a cluster patch before the manifest says it. A
 // cluster has one ReleaseManifest; of several, the first by name counts.
 // held is the message of its Ready condition while the release controller
-// holds components (clusterupgrade.Input.ManifestHeld), "" otherwise.
-func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, held string, err error) {
+// holds components (clusterupgrade.Input.ManifestHeld), "" otherwise;
+// unsettled is its reason and message while a component failed or still
+// changes (clusterupgrade.Input.ManifestUnsettled).
+func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, held, unsettled string, err error) {
 	list := &k4allv1alpha1.ReleaseManifestList{}
 	if err := r.liveReader().List(ctx, list); err != nil {
-		return "", "", fmt.Errorf("list ReleaseManifests: %w", err)
+		return "", "", "", fmt.Errorf("list ReleaseManifests: %w", err)
 	}
 	if len(list.Items) == 0 {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	first := &list.Items[0]
 	for i := range list.Items {
@@ -587,8 +589,10 @@ func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, he
 		if held == "" {
 			held = c.Reason
 		}
+	} else if c != nil && c.Status == metav1.ConditionFalse && clusterupgrade.ManifestUnsettled(c.Reason) {
+		unsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ")
 	}
-	return first.Spec.OSImage.ImageTag, held, nil
+	return first.Spec.OSImage.ImageTag, held, unsettled, nil
 }
 
 // manifestReady is the type of a ReleaseManifest's Ready condition
