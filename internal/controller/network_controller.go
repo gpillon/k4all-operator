@@ -97,7 +97,7 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list
 // The Cilium agents: their DaemonSet is read, one pod at a time is deleted
 // (pods, above), which is recorded on cilium-config.
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;patch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
 
@@ -136,6 +136,8 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	all := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{networkRequest}
 	})
+	configMaps := &metav1.PartialObjectMetadata{}
+	configMaps.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
 	c, err := ctrl.NewControllerManagedBy(mgr).
 		Named("network").
 		WatchesRawSource(source.Channel(start, all)).
@@ -150,6 +152,10 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// ready.
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Pod{}), all,
 			predicate.Or(hooks.CiliumAgentChange, hooks.CiliumAgentReady))).
+		// cilium-config, once the release reconciler recorded a change of it:
+		// a bridge is among the devices, or left them. Only the metadata of
+		// the ConfigMaps is kept: the record is in the annotations.
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(configMaps), all, hooks.CiliumConfigRecorded)).
 		Build(r)
 	if err != nil {
 		return err
@@ -246,6 +252,9 @@ type networkWorld struct {
 	// inUse is what uses each bridge that is being deleted, besides the
 	// ClusterNetworks on it (network_inuse.go).
 	inUse map[string]bridgeUse
+	// networkUse are the pods attached through the attachments of each
+	// network that is being deleted.
+	networkUse map[string][]string
 }
 
 // ciliumWait is what a bridge waits for with the Cilium agent of a node,
@@ -259,6 +268,28 @@ func (w *networkWorld) ciliumWait(bridge, node string) hooks.CiliumWait {
 		return b.Name == bridge && b.Annotations[k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation] == labelTrue
 	})
 	return w.cilium.BridgeWait(bridge, node, declared)
+}
+
+// removalWait is where the Cilium agent of a node is with the bridges that
+// left Cilium's devices (hooks.CiliumAgents.RemovalWait). No agent is
+// restarted for that on a node whose default route still goes through an OVS
+// bridge the devices do not name, or whose network nmstate has not reported:
+// it would find no device, and stop.
+func (w *networkWorld) removalWait(node string) hooks.CiliumWait {
+	wait := w.cilium.RemovalWait(node)
+	if wait.Step != hooks.CiliumToRestart {
+		return wait
+	}
+	state := w.states[node]
+	if state == nil {
+		return hooks.CiliumWait{Step: hooks.CiliumWaits, Message: "waits for Cilium: nmstate has not reported this node's network, " +
+			"so k4all cannot tell that no bridge carries its address"}
+	}
+	if route := state.defaultRouteInterface(); route != "" && state.iface(route, nmstateOVSInterface) != nil && !w.cilium.Names(route) {
+		return hooks.CiliumWait{Step: hooks.CiliumWaits, Message: fmt.Sprintf("waits for Cilium: the node's default route goes through "+
+			"the OVS bridge %s, which Cilium's devices do not name: an agent that starts would find no device", route)}
+	}
+	return wait
 }
 
 // ciliumWaitOf is what the bridges that wait on a node wait for, by its plan:
@@ -291,7 +322,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err := r.removeOrphans(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(w.bridges) == 0 && len(w.networks) == 0 && len(w.nncps) == 0 {
+	// Nothing to do without a bridge, a network or an NNCP, but for the
+	// Cilium agents that have not read that the last bridge left the devices.
+	if len(w.bridges) == 0 && len(w.networks) == 0 && len(w.nncps) == 0 && !w.cilium.RemovalOwed() {
 		return ctrl.Result{}, nil
 	}
 	if err := r.addFinalizers(ctx, w); err != nil {
@@ -349,6 +382,10 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 	}
 	nodes := r.rolloutNodes(w, plan, vips)
 	d := decideRollout(nodes, busy)
+	if d.removal {
+		// No address moves after this restart.
+		return d, nil
+	}
 	if d.restart != "" {
 		// The address moves right after: every control plane is asked before.
 		ready, err := r.checkAllVIPs(ctx, w, plan, "")
@@ -422,6 +459,11 @@ func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
 	if d.held != "" || plan.waitsForCNI() {
 		next = sooner(next, nmstatePoll)
 	}
+	// An agent restarted after a bridge left the devices: its timeout is
+	// watched by the clock.
+	if d.removal || d.removalGoesOn {
+		next = sooner(next, ciliumAgentPoll)
+	}
 	return next
 }
 
@@ -437,12 +479,14 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			ready = append(ready, w.nodes[i].Name)
 		}
 	}
+	removalAway := w.cilium.Away(ready, false)
 	for i := range w.nodes {
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
 			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes, gives: p.gives,
-			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name)}
+			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
+			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
@@ -540,12 +584,20 @@ func differing[T any](a, b []T, name func(T) string) []string {
 // network being deleted is gone from the plan at once; a bridge being
 // deleted stays while networks that are not are on it, or something else
 // uses it (networkWorld.inUse).
+// networkGoes tells whether a network is being removed: it is being deleted,
+// and no pod is attached through its attachments.
+func (w *networkWorld) networkGoes(n *k4allv1alpha1.ClusterNetwork) bool {
+	return !n.DeletionTimestamp.IsZero() && len(w.networkUse[n.Name]) == 0
+}
+
 func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNode, networksOn map[string][]string) {
 	var bridges []k4allv1alpha1.NetworkBridge
 	var networks []k4allv1alpha1.ClusterNetwork
 	networksOn = map[string][]string{}
 	for _, n := range w.networks {
-		if n.DeletionTimestamp.IsZero() {
+		// A network that is being deleted while pods are on it is as one
+		// that is not: it stays in the plan, and on its bridge.
+		if !w.networkGoes(&n) {
 			networksOn[n.Spec.Bridge] = append(networksOn[n.Spec.Bridge], n.Name)
 			networks = append(networks, n)
 		}
@@ -789,9 +841,7 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 	return nil
 }
 
-// nodesBusy says what else changes a node now, "" when nothing: an upgrade
-// hop or a node-settings step reboots nodes, and the network of a node
-// changes when nothing else does.
+// nodesBusy says what else changes a node now, "" when nothing (networkBusy).
 func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
 	if err := r.Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
@@ -799,15 +849,33 @@ func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) 
 	} else if err != nil {
 		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
 	}
+	return networkBusy(cu, nodes), nil
+}
+
+// cniSwitchBusy is said while a CNI switch is in work: the words the upgrade
+// tool and the ClusterUpgrade use for the same wait.
+const cniSwitchBusy = "a CNI switch is in work (node %s)"
+
+// networkBusy says what else changes a node now, "" when nothing: a CNI
+// switch stops the cluster's network, an upgrade hop or a node-settings step
+// reboots nodes, and the network of a node changes when nothing else does.
+// A CNI switch is in work while any Node carries its mark with a value: the
+// value is not read.
+func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
+	for _, n := range nodes {
+		if n.Annotations[k4allv1alpha1.NodeCNISwitchAnnotation] != "" {
+			return fmt.Sprintf(cniSwitchBusy, n.Name)
+		}
+	}
 	if busy := upgradeBusyForNetwork(cu, nodes); busy != "" {
-		return busy, nil
+		return busy
 	}
 	for _, n := range nodes {
 		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {
-			return fmt.Sprintf("node %s is taking new node settings", n.Name), nil
+			return fmt.Sprintf("node %s is taking new node settings", n.Name)
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing
@@ -838,7 +906,12 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		if err := w.cilium.RestartAgent(ctx, r.Client, d.restart); err != nil {
 			return err
 		}
-		log.Info("restarted a node's Cilium agent: a bridge takes the node's address next", "node", d.restart)
+		if d.removal {
+			log.Info("restarted a node's Cilium agent: a bridge left Cilium's devices, and no node has it any more", "node", d.restart)
+			r.agentRestarted(w, d.restart)
+		} else {
+			log.Info("restarted a node's Cilium agent: a bridge takes the node's address next", "node", d.restart)
+		}
 	}
 	if d.apply == "" {
 		return nil
@@ -898,6 +971,16 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	return nil
 }
 
+// agentRestarted writes the Event of a Cilium agent restarted after a bridge
+// left Cilium's devices, on its Node: no bridge is left to say it.
+func (r *NetworkReconciler) agentRestarted(w *networkWorld, node string) {
+	for i := range w.nodes {
+		if w.nodes[i].Name == node {
+			r.event(&w.nodes[i], false, "CiliumAgentRestarted", hooks.RemovalRestartingMessage+", and no node has that bridge any more")
+		}
+	}
+}
+
 // recordApplied remembers on each node's NNCP what nmstate applied there:
 // the intent the NNCP was written for, once nmstate says it is Available.
 // It does not depend on the plan: a change made while nmstate works, and
@@ -951,16 +1034,22 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	wanted := map[string]bool{}
 	// A network that fails as a whole keeps its attachments as they are: a
 	// spec the operator cannot plan changes nothing, and the VMs and pods
-	// on the network keep it.
+	// on the network keep it. So does a network whose delete waits for its
+	// pods.
 	failed := map[string]bool{}
 	for i := range w.networks {
 		n := &w.networks[i]
 		access := n.Spec.WorkloadAccess
-		if n.DeletionTimestamp.IsZero() && plan.networkErrors[n.Name] != "" {
+		// A network that is being deleted keeps its attachments while pods
+		// are attached through them (networkGoes), as they are: an edit of
+		// its workload access meanwhile would delete one under its pod, and
+		// with it what holds the network and its bridge.
+		goes := w.networkGoes(n)
+		if !goes && (plan.networkErrors[n.Name] != "" || !n.DeletionTimestamp.IsZero()) {
 			failed[n.Name] = true
 			continue
 		}
-		if !n.DeletionTimestamp.IsZero() || access == nil || !access.Enabled {
+		if goes || access == nil || !access.Enabled {
 			continue
 		}
 		res := attachmentsOf{}

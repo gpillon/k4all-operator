@@ -1309,7 +1309,7 @@ func TestClusterStep_ASyncAbandonedOnTheNode(t *testing.T) {
 			status, actions = Decide(in)
 			expectActions(t, actions)
 			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing,
-				"v2.8.2: cp-0 answered upgrade-done; the release is not settled: "+failed)
+				"v2.8.2: cp-0 answered upgrade-done; the release is not settled: "+failed+unsettledWayOut)
 			in.Previous, in.ManifestUnsettled = status, ""
 			_, actions = Decide(in)
 			expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
@@ -1396,4 +1396,191 @@ func TestClusterStep_AnOldAbandonedHopDoesNotUndoASyncThatWasDone(t *testing.T) 
 	status, actions = Decide(in)
 	expectActions(t, actions)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+}
+
+// unsettledWayOut is what the message of a step that waits for a component
+// adds.
+const unsettledWayOut = " (repair the component or set it Unmanaged; emptying spec.targetRelease takes the request back)"
+
+// A step that waits, after the node's answer, for a component that failed
+// says so in the condition Blocked, and follows the spec meanwhile: a target
+// that is emptied or changed takes the request back, as for a sync that has
+// not started. A pause does not.
+func TestClusterStep_AnUnsettledAnswerFollowsTheSpec(t *testing.T) {
+	const failed = "ComponentsFailed: one or more components failed to reconcile (failed: metallb)"
+	waiting := func(t *testing.T) Input {
+		t.Helper()
+		in := asked(t, k4allv1alpha1.NodeUpgradeDoneAnnotation, wantedPatch)
+		in.ManifestRelease, in.ManifestUnsettled = wantedPatch, failed
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		want := "v2.8.2: cp-0 answered upgrade-done; the release is not settled: " + failed + unsettledWayOut
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, want)
+		if c := condition(status, k4allv1alpha1.ConditionBlocked); c == nil || c.Status != metav1.ConditionTrue ||
+			c.Reason != k4allv1alpha1.ReasonClusterStepWaiting || c.Message != want {
+			t.Errorf("Blocked = %+v, want True %s with the message", c, k4allv1alpha1.ReasonClusterStepWaiting)
+		}
+		in.Previous = status
+		return in
+	}
+	t.Run("the target emptied", func(t *testing.T) {
+		in := waiting(t)
+		in.Spec.TargetRelease = ""
+		status, actions := Decide(in)
+		expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+		if status.Phase != k4allv1alpha1.ClusterUpgradeIdle {
+			t.Errorf("phase %s %q, want Idle", status.Phase, status.Message)
+		}
+	})
+	t.Run("another target", func(t *testing.T) {
+		in := waiting(t)
+		in.Spec.TargetRelease = nodePatch
+		status, actions := Decide(in)
+		expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+		if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
+			t.Errorf("phase %s %q, want Progressing towards v2.8.3", status.Phase, status.Message)
+		}
+	})
+	t.Run("paused", func(t *testing.T) {
+		in := waiting(t)
+		in.Spec.Paused = true
+		_, actions := Decide(in)
+		expectActions(t, actions)
+	})
+	t.Run("settled", func(t *testing.T) {
+		in := waiting(t)
+		in.ManifestUnsettled = ""
+		status, actions := Decide(in)
+		expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+		expectBlocked(t, status, false, "")
+	})
+}
+
+// A held sync whose request was taken back (the target emptied) and that is
+// asked for again is not Succeeded at once on the manifest it left: the
+// release is not settled, the step never was done and the node still says
+// HOLD, so the node is asked. With nothing unsettled, or with no node that
+// says so, the manifest is enough, as before; and a step the last status has
+// done stays done when a component fails later.
+func TestClusterStep_AStepThatNeverSettledIsAskedAgain(t *testing.T) {
+	const failed = "ComponentsFailed: one or more components failed to reconcile (failed: metallb)"
+	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold, k4allv1alpha1.NodeUpgradeMessageAnnotation, "cluster patch v2.8.2: metallb failed")
+	in.ManifestRelease, in.ManifestUnsettled = wantedPatch, failed
+	held, _ := Decide(in)
+	if held.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+		t.Fatalf("phase %s %q, want Failed: the sync is on hold", held.Phase, held.Message)
+	}
+	in.Previous, in.Spec.TargetRelease = held, ""
+	idle, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	in.Previous = idle
+	idle, actions = Decide(in)
+	expectActions(t, actions)
+	if idle.Phase != k4allv1alpha1.ClusterUpgradeIdle {
+		t.Fatalf("phase %s %q, want Idle", idle.Phase, idle.Message)
+	}
+
+	in.Previous, in.Spec.TargetRelease = idle, wantedPatch
+	status, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: asked cp-0 to sync the cluster patch")
+	if got := pathOf(status); !reflect.DeepEqual(got, []string{"v2.8.2* patch InProgress"}) {
+		t.Errorf("path = %v, want the cluster step in progress", got)
+	}
+
+	t.Run("nothing unsettled", func(t *testing.T) {
+		in := in
+		in.ManifestUnsettled = ""
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	})
+	t.Run("no node says that its upgrade stopped", func(t *testing.T) {
+		in := in
+		in.Nodes = threeNodes(imageRelease)
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	})
+	t.Run("the sync was abandoned on the node", func(t *testing.T) {
+		in := in
+		in.Nodes = threeNodes(imageRelease)
+		annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned)
+		_, actions := Decide(in)
+		expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
+	})
+	t.Run("a component fails after the step was done", func(t *testing.T) {
+		done := Input{Spec: target(wantedPatch), Nodes: threeNodes(imageRelease), ManifestRelease: wantedPatch, Graph: graph28(t), Now: now}
+		annotate(t, &done, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold)
+		done.Previous, _ = Decide(done)
+		done.ManifestUnsettled = failed
+		status, actions := Decide(done)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	})
+}
+
+// The abandon of a sync is read for the step the last status had open, and
+// for no other: a held sync of v2.8.1 whose request is gone says nothing of
+// v2.8.2, which the cluster runs.
+func TestClusterStep_AnAbandonIsOfTheStepThatWasOpen(t *testing.T) {
+	in := clusterStepInput(t)
+	in.Spec.TargetRelease = olderPatch
+	status, _ := Decide(in)
+	in.Previous, in.Now = status, now.Add(2*time.Minute)
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, olderPatch, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold)
+	held, _ := Decide(in)
+	if held.Phase != k4allv1alpha1.ClusterUpgradeFailed || held.CurrentHop != olderPatch {
+		t.Fatalf("phase %s, currentHop %q; want the sync of v2.8.1 on hold", held.Phase, held.CurrentHop)
+	}
+	in.Previous, in.Spec.TargetRelease, in.ManifestRelease = held, wantedPatch, wantedPatch
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	status, actions := Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+}
+
+// The reasons of the release controller's Ready condition that keep an
+// answer from ending the step.
+func TestManifestUnsettled(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"ComponentsFailed": true, "ComponentsUpgrading": true, "ComponentsUninstalling": true,
+		"UninstallRefused": false, "AllComponentsReconciled": false, ManifestHeldReason: false, "UpgradeInProgress": false, "": false,
+	} {
+		if got := ManifestUnsettled(reason); got != want {
+			t.Errorf("ManifestUnsettled(%q) = %v, want %v", reason, got, want)
+		}
+	}
+}
+
+// A sync that was abandoned on the node, and then every node hopped past the
+// cluster patch on its own: the target was passed, and that wins. The step
+// that never came to its end stays in the path, with nothing in progress.
+func TestClusterStep_APassedTargetWinsOverAnAbandonedSync(t *testing.T) {
+	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold, k4allv1alpha1.NodeUpgradeMessageAnnotation, "cluster patch v2.8.2: metallb failed")
+	in.ManifestRelease = wantedPatch
+	held, _ := Decide(in)
+	in.Previous = held
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned)
+	abandoned, _ := Decide(in)
+	if abandoned.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+		t.Fatalf("phase %s %q, want Failed: the sync was abandoned", abandoned.Phase, abandoned.Message)
+	}
+
+	in.Previous = abandoned
+	for i := range in.Nodes {
+		in.Nodes[i].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = nodePatch
+	}
+	in.ManifestRelease, in.ManifestUnsettled = nodePatch, "ComponentsFailed: one or more components failed to reconcile"
+	for i := 0; i < 2; i++ {
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "the cluster runs v2.8.3, past targetRelease v2.8.2: nothing to do")
+		if got := pathOf(status); !reflect.DeepEqual(got, []string{"v2.8.2* patch Pending"}) {
+			t.Errorf("pass %d: path = %v, want the cluster step kept, and not in progress", i, got)
+		}
+		in.Previous = status
+	}
 }

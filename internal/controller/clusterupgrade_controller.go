@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -590,9 +591,39 @@ func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, he
 			held = c.Reason
 		}
 	} else if c != nil && c.Status == metav1.ConditionFalse && clusterupgrade.ManifestUnsettled(c.Reason) {
-		unsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ")
+		unsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ") + unsettledComponents(first)
 	}
 	return first.Spec.OSImage.ImageTag, held, unsettled, nil
+}
+
+// unsettledComponents names the components of rm that failed and those that
+// still change, for the message of a cluster step that waits for them: the
+// Ready condition says only that there are some. "" when the status names
+// none.
+func unsettledComponents(rm *k4allv1alpha1.ReleaseManifest) string {
+	var failed, changing []string
+	for name, c := range rm.Status.Components {
+		switch c.State {
+		case k4allv1alpha1.ComponentStateFailed:
+			failed = append(failed, name)
+		case k4allv1alpha1.ComponentStatePending, k4allv1alpha1.ComponentStateInstalling, k4allv1alpha1.ComponentStateUpgrading,
+			k4allv1alpha1.ComponentStateUninstalling:
+			changing = append(changing, name)
+		}
+	}
+	sort.Strings(failed)
+	sort.Strings(changing)
+	var parts []string
+	if len(failed) > 0 {
+		parts = append(parts, "failed: "+strings.Join(failed, ", "))
+	}
+	if len(changing) > 0 {
+		parts = append(parts, "still changing: "+strings.Join(changing, ", "))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, "; ") + ")"
 }
 
 // manifestReady is the type of a ReleaseManifest's Ready condition

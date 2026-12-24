@@ -161,8 +161,12 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 	entry.Phase, entry.Message = v.removalOn(node)
 	// Until it is gone it may carry the node's addresses still: Cilium
 	// keeps it among its devices meanwhile.
+	// A node nmstate does not report keeps what the status said of it: the
+	// bridge leaves the devices only once no node is known to have it.
 	if state := v.world.states[node]; state != nil {
 		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
+	} else {
+		entry.CarriesNodeAddress = v.carried(bridge, node)
 	}
 	if p := v.plan.nodes[node]; p != nil && slices.Contains(p.stuck, bridge) {
 		entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonStuck
@@ -171,6 +175,22 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 		return entry, false
 	}
 	return entry, entry.Phase == k4allv1alpha1.NetworkPhaseApplying && !v.decision.nodes[node].ended
+}
+
+// carried is what the status of a bridge said last of a node: whether the
+// bridge carries the node's addresses there.
+func (v networkView) carried(bridge, node string) bool {
+	for i := range v.world.bridges {
+		if v.world.bridges[i].Name != bridge {
+			continue
+		}
+		for _, n := range v.world.bridges[i].Status.Nodes {
+			if n.Name == node {
+				return n.CarriesNodeAddress
+			}
+		}
+	}
+	return false
 }
 
 // portRemoval is the status on a node of a network's interface being
@@ -296,7 +316,16 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 	if n.Spec.NodeAccess != nil {
 		status.InterfaceName = networkInterfaceName(n.Name)
 	}
-	deleting := !n.DeletionTimestamp.IsZero()
+	// A network that is being deleted while pods are on it is as one that
+	// is not, and says what holds it.
+	deleting := v.world.networkGoes(n)
+	held := ""
+	if !n.DeletionTimestamp.IsZero() {
+		held = networkInUseMessage(v.world.networkUse[n.Name])
+		if c := n.Status.Confirmation; held != "" && c != nil && c.State == confirmationReverting {
+			held += heldNetworkRevertNote
+		}
+	}
 	attachments := v.attachments[n.Name]
 	settled = true
 	if why := v.plan.networkErrors[n.Name]; why != "" && !deleting {
@@ -310,7 +339,7 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 		}
 	} else {
 		var left int
-		left, settled = v.networkNodes(n, &status)
+		left, settled = v.networkNodes(n, &status, deleting)
 		switch {
 		case deleting && left == 0 && attachments.left == 0:
 			gone = true
@@ -332,16 +361,25 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 			}
 		}
 	}
+	if held != "" {
+		status.Message = held
+	}
 	meta.SetStatusCondition(&status.Conditions, phaseReadyCondition(status.Phase == k4allv1alpha1.NetworkPhaseReady, status.Phase, status.Message, n.Generation))
+	if held != "" {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: networkInUseCondition, Status: metav1.ConditionTrue,
+			Reason: networkInUseReason, Message: held, ObservedGeneration: n.Generation})
+	} else {
+		meta.RemoveStatusCondition(&status.Conditions, networkInUseCondition)
+	}
 	return status, settled, gone
 }
 
 // networkNodes puts a network's nodes, and the phase and message they make,
 // into its status. left: being deleted, how many nodes have it still;
 // settled: its rollout has ended.
-func (v networkView) networkNodes(n *k4allv1alpha1.ClusterNetwork, status *k4allv1alpha1.ClusterNetworkStatus) (left int, settled bool) {
+func (v networkView) networkNodes(n *k4allv1alpha1.ClusterNetwork, status *k4allv1alpha1.ClusterNetworkStatus, deleting bool) (left int, settled bool) {
 	settled = true
-	deleting, name := !n.DeletionTimestamp.IsZero(), networkInterfaceName(n.Name)
+	name := networkInterfaceName(n.Name)
 	var names, phases, messages []string
 	for _, node := range v.world.nodes {
 		if deleting && !v.remembered(node.Name, ifaceKey(nmstateOVSInterface, name)) {
@@ -368,7 +406,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	p := v.plan.nodes[node]
 	on := p.networks[n.Name]
 	switch {
-	case !n.DeletionTimestamp.IsZero():
+	case v.world.networkGoes(n):
 		entry.Phase, entry.Message = v.removalOn(node)
 		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
 		return entry, false
@@ -380,6 +418,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 			entry.Message, entry.Reason, moving = v.pendingOn(node, on.message, on.reason)
 			if step, waits := v.decision.cilium[node]; waits && bridge.reason == k4allv1alpha1.NetworkReasonWaitsForCilium {
 				entry.Message, moving = waitsForBridgeMessage(n.Spec.Bridge, step.message), !step.ended && step.step != rolloutFailed
+				entry.Reason = busyReason(entry.Reason, step.reason)
 			}
 		}
 	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
@@ -406,6 +445,9 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
 			entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge
 			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
+			if bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy {
+				entry.Reason, entry.Message = bridge.Reason, waitsForBridgeMessage(n.Spec.Bridge, bridge.Message)
+			}
 		}
 	}
 	if state := v.world.states[node]; state != nil && on.port {
@@ -414,6 +456,18 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		}
 	}
 	return entry, moving
+}
+
+// busyReason is the reason of a network that waits for its bridge on a node:
+// NodesBusy when that is what the bridge waits for there. An upgrade does not
+// wait for an object whose Pending nodes all say NodesBusy (it waits for the
+// upgrade), and a network on such a bridge must say the same, or the two wait
+// for each other.
+func busyReason(reason, bridge string) string {
+	if bridge == k4allv1alpha1.NetworkReasonNodesBusy {
+		return bridge
+	}
+	return reason
 }
 
 // sameSpec tells whether spec is the one of a last-confirmed-spec
@@ -602,9 +656,10 @@ type networkObject[S any] struct {
 	message, wasMessage  string
 	nodes, wasNodes      map[string]nodePhase
 	settled, gone, holds bool
-	// inUse says what keeps a bridge that is being deleted, "" when nothing
-	// does; wasInUse is what its status said before.
-	inUse, wasInUse string
+	// inUse says what keeps a bridge or a network that is being deleted, ""
+	// when nothing does; wasInUse is what its status said before, and
+	// inUseReason the reason of the Event.
+	inUse, wasInUse, inUseReason string
 	// write puts the new status, with its confirmation, into obj and tells
 	// whether it differs from the one before.
 	write func(*k4allv1alpha1.NetworkConfirmation) bool
@@ -616,8 +671,8 @@ func (v networkView) bridgeObject(b *k4allv1alpha1.NetworkBridge) networkObject[
 	return networkObject[k4allv1alpha1.NetworkBridgeSpec]{obj: b, kind: "NetworkBridge", spec: &b.Spec,
 		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, bridgeNodePhase), wasNodes: nodePhases(before.Nodes, bridgeNodePhase),
-		settled: settled, gone: gone, inUse: conditionMessage(status.Conditions, bridgeInUseCondition),
-		wasInUse: conditionMessage(before.Conditions, bridgeInUseCondition),
+		settled: settled, gone: gone, inUse: inUseOf(status.Conditions),
+		wasInUse: inUseOf(before.Conditions), inUseReason: bridgeInUseReason,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
 			b.Status = status
@@ -625,10 +680,10 @@ func (v networkView) bridgeObject(b *k4allv1alpha1.NetworkBridge) networkObject[
 		}}
 }
 
-// conditionMessage is the message of a condition that is True; "" without
-// one.
-func conditionMessage(conditions []metav1.Condition, kind string) string {
-	if c := meta.FindStatusCondition(conditions, kind); c != nil && c.Status == metav1.ConditionTrue {
+// inUseOf is the message of the condition InUse when it is True; "" without
+// one. A bridge and a network name that condition the same.
+func inUseOf(conditions []metav1.Condition) string {
+	if c := meta.FindStatusCondition(conditions, bridgeInUseCondition); c != nil && c.Status == metav1.ConditionTrue {
 		return c.Message
 	}
 	return ""
@@ -641,6 +696,8 @@ func (v networkView) networkObject(n *k4allv1alpha1.ClusterNetwork) networkObjec
 		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, networkNodePhase), wasNodes: nodePhases(before.Nodes, networkNodePhase),
 		settled: settled, gone: gone, holds: !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0,
+		inUse:    inUseOf(status.Conditions),
+		wasInUse: inUseOf(before.Conditions), inUseReason: networkInUseReason,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
 			n.Status = status
@@ -701,8 +758,8 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 	}
 	r.nodeEvents(o.obj, o.wasNodes, o.nodes)
 	if o.inUse != "" && o.inUse != o.wasInUse {
-		// Once, and again when what uses the bridge changes.
-		r.event(o.obj, true, bridgeInUseReason, o.inUse)
+		// Once, and again when what uses the bridge or the network changes.
+		r.event(o.obj, true, o.inUseReason, o.inUse)
 	}
 	r.invalidTimeoutEvent(o.obj, o.wasMessage, o.message)
 	r.event(o.obj, d.reason == confirmationReverted || d.reason == rolloutStoppedReason, d.reason, d.note)
@@ -711,7 +768,7 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 		return time.Second, err
 	}
 	if o.inUse != "" {
-		// Nothing tells when a pod or a VirtualMachine lets go of the bridge.
+		// Nothing tells when a pod or a VirtualMachine lets go of it.
 		return sooner(d.requeue, bridgeInUsePoll), err
 	}
 	return d.requeue, err

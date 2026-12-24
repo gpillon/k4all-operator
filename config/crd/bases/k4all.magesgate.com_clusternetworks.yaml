@@ -38,6 +38,9 @@ spec:
         description: |-
           ClusterNetwork is a network on a NetworkBridge: a VLAN, or the untagged
           one, with the nodes' addresses on it and the attachments for VMs and pods.
+          A network that is deleted keeps its attachments, and stays on its bridge,
+          while a pod is attached through one of them (its condition InUse): the
+          delete waits until none is, and cannot be taken back.
         properties:
           apiVersion:
             description: |-
@@ -194,6 +197,10 @@ spec:
                 type: array
                 x-kubernetes-list-type: atomic
               conditions:
+                description: |-
+                  Ready: the network is on its nodes as its spec says. InUse, on a
+                  network that is being deleted: pods are attached through its
+                  attachments, so it stays as it is, and the message lists them.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

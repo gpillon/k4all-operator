@@ -117,7 +117,12 @@ const (
 	NetworkReasonWaitsForBridge = "WaitsForBridge"
 	// Another node goes first: one node at a time (Pending).
 	NetworkReasonWaitsForTurn = "WaitsForTurn"
-	// An upgrade hop or a node-settings step changes a node now (Pending).
+	// A CNI switch, an upgrade hop or a node-settings step changes a node now
+	// (Pending): the rollout goes on by itself once that is over. A network
+	// that waits for its bridge on a node where the bridge waits for this has
+	// the same reason. An object that is Pending and whose Pending nodes all
+	// have this reason waits for the other change, and must not hold it: an
+	// upgrade that waited for such an object would wait for ever.
 	NetworkReasonNodesBusy = "NodesBusy"
 	// The rollout stopped at a node where the change failed (Pending): it
 	// goes on once the bridges or the networks change.
@@ -173,15 +178,43 @@ const (
 // Reverting meanwhile, and that state holds upgrades and CNI switches.
 //
 // What is not seen: a pod whose attachment was deleted while it ran, unless
-// it asks for the bridge's ovs-cni resource (the pod of a VM does): nothing
-// in the cluster says which bridge it is on. So a ClusterNetwork is deleted
-// only after the pods and VirtualMachines on it: once it is gone, they hold
-// the bridge no longer.
+// it asks for the bridge's ovs-cni resource (the pod of a VM does not):
+// nothing in the cluster says which bridge it is on. The delete of a
+// ClusterNetwork does not delete its attachments under a pod (the network's
+// own condition InUse). An edit of spec.workloadAccess on a network that is
+// not being deleted still does, and an attachment written by hand can be
+// deleted by hand.
+//
+// A pod or a VM whose bridge, or whose attachment, was removed under it does
+// not get its interface back when they return: it keeps running, with a dead
+// interface and no sign of it, until it is restarted.
 const (
 	NetworkBridgeConditionInUse = "InUse"
 	// NetworkBridgeInUseReason is the reason of the condition, and of the
 	// Warning Event written when what uses the bridge changes.
 	NetworkBridgeInUseReason = "BridgeInUse"
+)
+
+// The condition InUse of a ClusterNetwork (status.conditions). It is there,
+// and True, on a network that is being deleted while a pod that has not ended
+// is attached through one of its NetworkAttachmentDefinitions (the pod of a
+// VM is one). The network stays as it is meanwhile: its attachments, its
+// interfaces on the nodes, and its hold on its bridge. The message lists the
+// pods. As for a bridge, the delete is not refused: it waits, and cannot be
+// taken back; removing the finalizer by hand ends the wait at once, under the
+// pods. While it waits, the attachments stay as they are, whatever
+// spec.workloadAccess comes to say. The wait ends at the first look that
+// finds no such pod: a VM that is restarted meanwhile lets the delete go on
+// in the gap between its two pods.
+//
+// A network that is not being deleted has no such condition, and an edit
+// that takes a namespace out of its spec.workloadAccess, or turns it off, is
+// not held: those attachments are deleted under the pods there.
+const (
+	ClusterNetworkConditionInUse = "InUse"
+	// ClusterNetworkInUseReason is the reason of the condition, and of the
+	// Warning Event written when what uses the network changes.
+	ClusterNetworkInUseReason = "NetworkInUse"
 )
 
 // NetworkNodeReasons are the reasons a node's entry can have, each once.
@@ -524,6 +557,9 @@ type ClusterNetworkStatus struct {
 	Attachments []NetworkAttachmentRef `json:"attachments,omitempty"`
 	// +optional
 	Confirmation *NetworkConfirmation `json:"confirmation,omitempty"`
+	// Ready: the network is on its nodes as its spec says. InUse, on a
+	// network that is being deleted: pods are attached through its
+	// attachments, so it stays as it is, and the message lists them.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -565,6 +601,9 @@ type NetworkAttachmentRef struct {
 
 // ClusterNetwork is a network on a NetworkBridge: a VLAN, or the untagged
 // one, with the nodes' addresses on it and the attachments for VMs and pods.
+// A network that is deleted keeps its attachments, and stays on its bridge,
+// while a pod is attached through one of them (its condition InUse): the
+// delete waits until none is, and cannot be taken back.
 type ClusterNetwork struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

@@ -237,8 +237,9 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 
 // outcome is what the conditions need besides the status: for a Failed
 // upgrade with no failed node, the reason of the Failed condition (failed);
-// and whether the cluster step waits to start (stepWaits), which the
-// condition Blocked says.
+// and whether the cluster step waits (stepWaits), to start, or after the
+// node's answer for a release that is not settled, which the condition
+// Blocked says.
 type outcome struct {
 	failed    string
 	stepWaits bool
@@ -251,6 +252,8 @@ type nextStep struct {
 	hop, clusterPatch string
 	phase             k4allv1alpha1.ClusterUpgradePhase
 	message, reason   string
+	// passed: every node runs a release after the target.
+	passed bool
 }
 
 // flight is the index of the node in flight for a hop (cordoned) and of the
@@ -266,15 +269,24 @@ func advance(in Input, nodes []Node, at flight, next nextStep, status *k4allv1al
 		return actions, outcome{stepWaits: waits}
 	}
 	if release := pathClusterPatch(*status); at.hop < 0 && at.sync < 0 && next.phase == k4allv1alpha1.ClusterUpgradeSucceeded &&
-		release != "" && abandonedAfterApply(in, nodes, release) {
-		// The manifest names the cluster patch, and the node gave the sync
-		// up (clear-hold --abandon, after an apply whose components failed):
-		// the step is not done. It is open again in the path, and nothing is
-		// asked until a person retries.
+		!next.passed && release != "" && (abandonedAfterApply(in, nodes, release) || neverSettled(in, nodes, release)) {
+		// The manifest names the cluster patch, and the step is not done:
+		// the node gave the sync up (clear-hold --abandon, after an apply
+		// whose components failed), and nothing is asked until a person
+		// retries; or the step never was done, the release is not settled
+		// and a node still says HOLD or ABANDONED, and the node is asked. It
+		// is open again in the path. Not for a target the nodes went past:
+		// that cluster patch no longer comes to them.
 		reopenClusterStep(in, status, release)
 		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
 		actions, waits := startClusterStep(in, nodes, status, release, rm)
 		return actions, outcome{stepWaits: waits}
+	}
+	if at.hop < 0 && at.sync >= 0 {
+		// The request of a cluster step comes to its end, or is taken back,
+		// before anything else starts.
+		actions, waits := moveClusterStep(in, nodes[at.sync], status, at.sync, pathClusterPatch(*status))
+		return actions, outcome{failed: next.reason, stepWaits: waits}
 	}
 	actions, reason := advanceHop(in, nodes, at, next, status, rm)
 	return actions, outcome{failed: reason}
@@ -288,11 +300,6 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		// Before the cluster step a node still cordoned is let go, or
 		// finishes its hop, as when the upgrade has no hop left.
 		return moveInFlight(in, nodes[at.hop], status, at.hop, hop, rm), reason
-	}
-	if at.sync >= 0 {
-		// The request of a cluster step comes to its end, or is taken back,
-		// before anything else starts.
-		return moveClusterStep(in, nodes[at.sync], status, at.sync, pathClusterPatch(*status)), reason
 	}
 	if hop == "" {
 		return nil, reason
@@ -671,6 +678,13 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
 	case missingAnnotation(in.Nodes) != "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
+	case older(target, status.NodeRelease) && accepted(in, target):
+		// Every node went past the target another way (k4all-upgrade run on
+		// the nodes): the upgrade is done, and nothing is asked of a node.
+		// No graph is needed to say so.
+		status.Path = passedPath(in, status.NodeRelease, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
+			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):
@@ -732,6 +746,39 @@ func pathClusterPatch(status k4allv1alpha1.ClusterUpgradeStatus) string {
 		}
 	}
 	return ""
+}
+
+// accepted tells whether target was a legal target when the operator first
+// saw it, from the last status alone: a path to it was planned (the last
+// path ends with it), or the upgrade to it succeeded and the spec has not
+// changed since (the Succeeded condition is True for this generation). A
+// target older than the release every node runs is then a target the
+// cluster has passed, not a request to go back. Without either sign it is a downgrade
+// request, and it is refused: a status that already says so has neither.
+func accepted(in Input, target string) bool {
+	if path := in.Previous.Path; len(path) > 0 && path[len(path)-1].Release == target {
+		return true
+	}
+	c := meta.FindStatusCondition(in.Previous.Conditions, k4allv1alpha1.ConditionSucceeded)
+	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == in.Generation
+}
+
+// passedPath is the path of an upgrade whose target the nodes went past: the
+// last path when it ended at target, with its hops done (doneHops) and its
+// cluster step as it ended. The path stays, so that the next status still
+// tells a target that was passed from a request to go back (accepted).
+func passedPath(in Input, current, target string) []k4allv1alpha1.Hop {
+	path := doneHops(in, current, target)
+	if prev := in.Previous.Path; len(prev) > 0 && prev[len(prev)-1].ClusterPatch && same(prev[len(prev)-1].Release, target) {
+		step := prev[len(prev)-1]
+		if step.Phase != k4allv1alpha1.HopDone {
+			// It never came to its end, and it no longer comes to these
+			// nodes: nothing of it is in progress.
+			step.Phase, step.StartedAt, step.CompletedAt = k4allv1alpha1.HopPending, nil, nil
+		}
+		path = append(path, step)
+	}
+	return path
 }
 
 // previousHop is the hop of the previous path with that release.
