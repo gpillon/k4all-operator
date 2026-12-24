@@ -1195,6 +1195,12 @@ func (r *nodeRender) anchoring(b bridgeIntent) bool {
 // remembers, or an admin's), as the node reports them. No interface of
 // theirs is written, none is added and none goes. A pod's port is no
 // interface of NetworkManager's, and is left out of the list as always.
+//
+// A report that lists the bridge with no list of ports (none, or null) says
+// nothing of its ports: a node was seen to report so from inside a failing
+// apply, while the bridge had its ports before and after. The ports are
+// then those the bridge had with the last NNCP nmstate applied (lastPorts).
+// An empty list is a report: that bridge has no port.
 func (r *nodeRender) renderAnchoring(doc *nmstateDoc, b bridgeIntent) {
 	s := r.state
 	existing := s.iface(b.Name, nmstateOVSBridge)
@@ -1203,7 +1209,7 @@ func (r *nodeRender) renderAnchoring(doc *nmstateDoc, b bridgeIntent) {
 	if !r.hasOwnPort(b.Name) {
 		doc.ifaces = append(doc.ifaces, ownPortEntry(b.Name))
 	}
-	list, _, _ := unstructured.NestedSlice(existing, "bridge", "port")
+	list, listed, _ := unstructured.NestedSlice(existing, "bridge", "port")
 	for _, entry := range list {
 		port, _ := entry.(map[string]interface{})
 		name := str(port, "name")
@@ -1228,6 +1234,9 @@ func (r *nodeRender) renderAnchoring(doc *nmstateDoc, b bridgeIntent) {
 		}
 		doc.held[key] = b.Name
 	}
+	if !listed {
+		brPorts = append(brPorts, r.lastPorts(doc, b.Name)...)
+	}
 	doc.ifaces = append(doc.ifaces, map[string]interface{}{
 		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp, "ovs-db": keptMarker(existing),
 		"bridge": map[string]interface{}{
@@ -1235,6 +1244,44 @@ func (r *nodeRender) renderAnchoring(doc *nmstateDoc, b bridgeIntent) {
 			"port":    brPorts,
 		},
 	})
+}
+
+// lastPorts are the ports of NetworkManager's a bridge had with the last
+// NNCP that nmstate applied whole for the node (nodeNNCP.applied, which the
+// NNCP carries in an annotation): its uplink and the networks' interfaces,
+// as that NNCP wrote them in the bridge's list. They stand for the ports of
+// a bridge the node reports with none, in the NNCP that only gives it a
+// port of its own name: they are named, with no interface of theirs
+// written, held on that bridge, and counted as k4all's, so that the NNCP
+// that follows takes away what the plan no longer wants. Where the node has
+// such a port nothing of it changes. Where it has not, nmstate makes it for
+// that one NNCP (it creates a port that an Open vSwitch bridge's list names
+// and that it does not know as an internal interface), and with no entry of
+// ours it gets no address. None when nothing was applied: the NNCP is new,
+// or nmstate never said Available for it.
+func (r *nodeRender) lastPorts(doc *nmstateDoc, bridge string) []interface{} {
+	var out []interface{}
+	if was := r.applied.bridge(bridge); was != nil && was.Port != "" {
+		key := ifaceKey(nmstateBond, was.Port)
+		if !r.made[key] {
+			key = ifaceKey(r.state.uplinkKind(was.Port), was.Port)
+		}
+		out = append(out, map[string]interface{}{"name": was.Port})
+		if r.made[key] {
+			doc.wanted[key] = true
+		}
+		doc.held[key] = bridge
+	}
+	for _, port := range r.applied.Ports {
+		if port.Bridge != bridge {
+			continue
+		}
+		key := ifaceKey(nmstateOVSInterface, port.Name)
+		out = append(out, portEntries([]portIntent{port})...)
+		doc.wanted[key] = true
+		doc.held[key] = bridge
+	}
+	return out
 }
 
 // onAnotherBridge tells whether the node has an interface of the bridge's
