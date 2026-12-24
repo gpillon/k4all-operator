@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
@@ -443,5 +444,203 @@ func TestHelmReleaseWorkloads_AreThoseOfTheLastRevision(t *testing.T) {
 	}
 	if _, err := h.releaseWorkloads(cfg, "no-such-release", "probe"); err == nil {
 		t.Error("a release that is not stored names its workloads: want an error")
+	}
+}
+
+// The DaemonSet "agent" on three nodes, at its second revision.
+const (
+	agentOld = "agent-old"
+	agentNew = "agent-new"
+)
+
+var agentUID = types.UID("agent-uid")
+
+func agentOwner() []metav1.OwnerReference {
+	return []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "agent", UID: agentUID, Controller: ptr.To(true)}}
+}
+
+// agentDaemonSet takes a pod on three nodes; updated and available are the
+// counts of its status.
+func agentDaemonSet(updated, available int32) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "probe", Name: "agent", UID: agentUID, Generation: 2},
+		Spec:       appsv1.DaemonSetSpec{Selector: probeSelector},
+		Status: appsv1.DaemonSetStatus{
+			ObservedGeneration: 2, DesiredNumberScheduled: 3, CurrentNumberScheduled: 3,
+			UpdatedNumberScheduled: updated, NumberReady: available, NumberAvailable: available,
+		},
+	}
+}
+
+func agentRevision(hash string, revision int64) *appsv1.ControllerRevision {
+	return &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "probe", Name: hash, OwnerReferences: agentOwner(),
+			Labels: map[string]string{"app": "probe", appsv1.DefaultDaemonSetUniqueLabelKey: hash},
+		},
+		Revision: revision,
+	}
+}
+
+// agentPod is the agent's pod on node, of the revision hash.
+func agentPod(node, hash string, ready bool) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "probe", Name: "agent-" + node, OwnerReferences: agentOwner(),
+			Labels: map[string]string{"app": "probe", appsv1.DefaultDaemonSetUniqueLabelKey: hash},
+		},
+		Spec: corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+			{Type: corev1.PodReady, Status: status, LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Hour))},
+		}},
+	}
+}
+
+// notTheAgents is obj with the agent's labels, and no owner.
+func notTheAgents(obj client.Object) client.Object {
+	obj.SetName(obj.GetName() + "-of-another")
+	obj.SetOwnerReferences(nil)
+	return obj
+}
+
+func beingDeleted(pod *corev1.Pod) *corev1.Pod {
+	pod.DeletionTimestamp, pod.Finalizers = ptr.To(metav1.Now()), []string{"probe/keep"}
+	return pod
+}
+
+// clusterNode is a node whose Ready condition is ready.
+func clusterNode(name string, ready corev1.ConditionStatus) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}},
+	}
+}
+
+// A node that is down (in maintenance, powered off) does not hold the
+// rollout of a DaemonSet: its pod cannot be replaced until it is back, and
+// its component must not be Failed for that. Every node that is up must
+// still run an available pod of the last revision.
+func TestRolloutStatus_ADaemonSetDoesNotWaitForANodeThatIsDown(t *testing.T) {
+	agent := []k4allv1alpha1.WorkloadReference{{Kind: "DaemonSet", Namespace: "probe", Name: "agent"}}
+	up, down, notReady := corev1.ConditionTrue, corev1.ConditionUnknown, corev1.ConditionFalse
+	revisions := []client.Object{agentRevision(agentOld, 1), agentRevision(agentNew, 2)}
+	strict := "daemonset probe/agent: 2 of 3 pods are updated"
+	for name, c := range map[string]struct {
+		ds      *appsv1.DaemonSet
+		objects []client.Object
+		want    string
+	}{
+		"one node down with its old pod, the others rolled out": {
+			agentDaemonSet(2, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+			}, ""},
+		// Its own revisions tell the last one, not another controller's
+		// with the same labels.
+		"one node down, a later revision of another controller": {
+			agentDaemonSet(2, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+				notTheAgents(agentRevision("another", 9)),
+			}, ""},
+		"one node down, the new pod on a node that is up is another controller's": {
+			agentDaemonSet(1, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentOld, true), agentPod("c", agentOld, false),
+				notTheAgents(agentPod("b", agentNew, true)),
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+		"one node down, the new pod of a node that is up is being deleted": {
+			agentDaemonSet(2, 1), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), beingDeleted(agentPod("b", agentNew, true)), agentPod("c", agentOld, false),
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+		"one node down, a node that is up runs the old pod": {
+			agentDaemonSet(1, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentOld, true), agentPod("c", agentOld, false),
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+		"one node down, the new pod of a node that is up is not ready": {
+			agentDaemonSet(2, 1), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, false), agentPod("c", agentOld, false),
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+		// A first install: every node says it is not ready until the CNI's
+		// own DaemonSet runs on it. Those nodes are waited for.
+		"a node that says itself it is not ready is waited for": {
+			agentDaemonSet(2, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", notReady),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+			}, strict},
+		"every node is up: the counts are the answer": {
+			agentDaemonSet(2, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", up),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, true),
+			}, strict},
+		// The node that is down is another one: the node whose pod is
+		// missing is up.
+		"a node is down that does not take the pod": {
+			agentDaemonSet(2, 2), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", up), clusterNode("other", down),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+			}, strict},
+		"every node that takes the pod is down": {
+			agentDaemonSet(0, 0), []client.Object{
+				clusterNode("a", down), clusterNode("b", down), clusterNode("c", down),
+				agentPod("a", agentOld, false), agentPod("b", agentOld, false), agentPod("c", agentOld, false),
+			}, "daemonset probe/agent: 0 of 3 pods are updated"},
+		// The counts and the pods are still those of the rollout before.
+		"one node down, the last change is not seen yet": {
+			func() *appsv1.DaemonSet { d := agentDaemonSet(2, 2); d.Generation = 3; return d }(), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+			}, "daemonset probe/agent: " + notSeenYet},
+		"a pod on a node that should not run it": {
+			func() *appsv1.DaemonSet { d := agentDaemonSet(2, 2); d.Status.NumberMisscheduled = 1; return d }(), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+			}, strict},
+		// OnDelete: the controller replaces no pod, the old ones count.
+		"OnDelete, one node down, old pods available on the others": {
+			func() *appsv1.DaemonSet {
+				d := agentDaemonSet(0, 2)
+				d.Spec.UpdateStrategy.Type = appsv1.OnDeleteDaemonSetStrategyType
+				return d
+			}(), []client.Object{
+				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+				agentPod("a", agentOld, true), agentPod("b", agentOld, true), agentPod("c", agentOld, false),
+			}, ""},
+	} {
+		objects := append(append([]client.Object{c.ds}, revisions...), c.objects...)
+		done, waiting := RolloutStatus(context.Background(), rolloutClient(objects...), agent)
+		if waiting != c.want || done != (c.want == "") {
+			t.Errorf("%s: done %t, %q, want %q", name, done, waiting, c.want)
+		}
+	}
+
+	// Without the last revision nobody can tell an old pod from a new one.
+	done, waiting := RolloutStatus(context.Background(), rolloutClient(agentDaemonSet(2, 2),
+		clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
+		agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false)), agent)
+	if done || waiting != strict {
+		t.Errorf("no revision to read: done %t, %q, want %q", done, waiting, strict)
+	}
+}
+
+func TestPodAvailable(t *testing.T) {
+	now := time.Now()
+	pod := agentPod("a", agentNew, true)
+	pod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-10 * time.Second))
+	if !podAvailable(pod, 0, now) || !podAvailable(pod, 10, now) {
+		t.Error("a pod ready for 10 s is available with minReadySeconds 0 and 10")
+	}
+	if podAvailable(pod, 11, now) {
+		t.Error("a pod ready for 10 s is not available with minReadySeconds 11")
+	}
+	if podAvailable(agentPod("a", agentNew, false), 0, now) || podAvailable(&corev1.Pod{}, 0, now) {
+		t.Error("a pod that is not ready is not available")
 	}
 }

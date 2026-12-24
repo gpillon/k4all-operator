@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -78,7 +80,8 @@ func helmWorkloads(manifest, namespace string) []k4allv1alpha1.WorkloadReference
 // RolloutStatus tells whether every workload is rolled out: its controller
 // has seen the last spec, every pod is of the last revision, and the pods
 // are available. That is what `kubectl rollout status` reads, with one
-// difference for a Deployment (deploymentWaits). When one is not, waiting
+// difference for a Deployment (deploymentWaits) and one for a DaemonSet
+// (daemonSetWaitsOnNodesUp). When one is not, waiting
 // names the first and says what it waits for, with the reason of one of its
 // pods that cannot start, and counts the others.
 //
@@ -91,8 +94,9 @@ func helmWorkloads(manifest, namespace string) []k4allv1alpha1.WorkloadReference
 func RolloutStatus(ctx context.Context, c client.Reader, workloads []k4allv1alpha1.WorkloadReference) (done bool, waiting string) {
 	var first string
 	late := 0
+	nodes := &nodesUp{}
 	for _, ref := range workloads {
-		what := workloadWaits(ctx, c, ref)
+		what := workloadWaits(ctx, c, ref, nodes)
 		if what == "" {
 			continue
 		}
@@ -112,7 +116,8 @@ func RolloutStatus(ctx context.Context, c client.Reader, workloads []k4allv1alph
 
 // workloadWaits says what the rollout of one workload waits for, "" when it
 // is rolled out. A workload that is not there, or cannot be read, waits.
-func workloadWaits(ctx context.Context, c client.Reader, ref k4allv1alpha1.WorkloadReference) string {
+// nodes is read for a DaemonSet whose counts are short.
+func workloadWaits(ctx context.Context, c client.Reader, ref k4allv1alpha1.WorkloadReference, nodes *nodesUp) string {
 	key := client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}
 	var (
 		what     string
@@ -134,6 +139,9 @@ func workloadWaits(ctx context.Context, c client.Reader, ref k4allv1alpha1.Workl
 		d := &appsv1.DaemonSet{}
 		if err = c.Get(ctx, key, d); err == nil {
 			what, selector = daemonSetWaits(d), d.Spec.Selector
+			if what != "" && what != notSeenYet {
+				what = daemonSetWaitsOnNodesUp(ctx, c, d, nodes, what)
+			}
 		}
 	default:
 		return "" // a kind this operator does not know: not waited for
@@ -251,9 +259,10 @@ func statefulSetWaits(s *appsv1.StatefulSet) string {
 	return ""
 }
 
-// daemonSetWaits is what `kubectl rollout status daemonset` waits for. With
-// the OnDelete strategy the controller replaces no pod, so only the pods
-// that run are counted.
+// daemonSetWaits is what `kubectl rollout status daemonset` waits for: the
+// counts of its status, over every node that takes its pod. With the
+// OnDelete strategy the controller replaces no pod, so only the pods that
+// run are counted.
 func daemonSetWaits(d *appsv1.DaemonSet) string {
 	if d.Generation > d.Status.ObservedGeneration {
 		return notSeenYet
@@ -268,6 +277,141 @@ func daemonSetWaits(d *appsv1.DaemonSet) string {
 	return ""
 }
 
+// nodesUp reads, once for a look at several workloads, which nodes are up.
+type nodesUp struct {
+	read bool
+	up   map[string]bool
+	err  error
+}
+
+// get tells for each node of the cluster whether it is up, and whether one
+// of them is down.
+func (n *nodesUp) get(ctx context.Context, c client.Reader) (up map[string]bool, someDown bool, err error) {
+	if !n.read {
+		n.read = true
+		list := &corev1.NodeList{}
+		if n.err = c.List(ctx, list); n.err == nil {
+			n.up = make(map[string]bool, len(list.Items))
+			for i := range list.Items {
+				n.up[list.Items[i].Name] = !nodeDown(&list.Items[i])
+			}
+		}
+	}
+	for _, isUp := range n.up {
+		someDown = someDown || !isUp
+	}
+	return n.up, someDown, n.err
+}
+
+// nodeDown tells a node whose kubelet no longer reports: its Ready condition
+// is Unknown (powered off, rebooting, cut off). Not a node that says itself
+// that it is not ready: its kubelet runs, and its pods are expected to
+// start. At a first install every node says so until the CNI's own
+// DaemonSet runs on it, and leaving those nodes out would make the CNI
+// Installed with no agent running.
+func nodeDown(node *corev1.Node) bool {
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return cond.Status == corev1.ConditionUnknown
+		}
+	}
+	return false
+}
+
+// daemonSetWaitsOnNodesUp is what the rollout of d waits for when the nodes
+// that are down are left out; strict is what its counts say
+// (daemonSetWaits), and is the answer whenever the nodes do not explain it.
+//
+// A pod on a node that is down cannot be replaced, and cannot be available,
+// until the node is back: the counts of the DaemonSet stay short for as long
+// as the node is in maintenance, and its component would be Failed for it.
+// That a node is down is said elsewhere. So the rollout is over when every
+// node that is up and takes the pod runs an available pod of the last
+// revision, and the others that take it are down. The pods and the last
+// revision are read only then: when a node is down and the counts are short.
+//
+// When the node comes back with its old pod, the DaemonSet controller
+// replaces it. Nobody looks at that: the component is Installed by then.
+func daemonSetWaitsOnNodesUp(ctx context.Context, c client.Reader, d *appsv1.DaemonSet, nodes *nodesUp, strict string) string {
+	up, someDown, err := nodes.get(ctx, c)
+	// A pod on a node that should not run it: the counts do not say which
+	// nodes they are about.
+	if err != nil || !someDown || d.Status.NumberMisscheduled > 0 {
+		return strict
+	}
+	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil || selector.Empty() {
+		return strict
+	}
+	revision := ""
+	if d.Spec.UpdateStrategy.Type != appsv1.OnDeleteDaemonSetStrategyType {
+		if revision = daemonSetRevision(ctx, c, d, selector); revision == "" {
+			return strict
+		}
+	}
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return strict
+	}
+	now := time.Now()
+	rolledOut, down := map[string]bool{}, map[string]bool{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		node := pod.Spec.NodeName
+		isUp, known := up[node]
+		switch {
+		case !metav1.IsControlledBy(pod, d) || !known:
+			// Not its pod, or a pod of a node that is gone.
+		case !isUp:
+			down[node] = true
+		case pod.DeletionTimestamp == nil && podAvailable(pod, d.Spec.MinReadySeconds, now) &&
+			(revision == "" || pod.Labels[appsv1.DefaultDaemonSetUniqueLabelKey] == revision):
+			rolledOut[node] = true
+		}
+	}
+	// The nodes that take the pod and are up. None: nothing runs it.
+	want := int(d.Status.DesiredNumberScheduled) - len(down)
+	switch {
+	case len(down) == 0 || want <= 0:
+		return strict
+	case len(rolledOut) >= want:
+		return ""
+	}
+	return fmt.Sprintf("%d of %d pods on the nodes that are up are updated and available (nodes that are down: %d)",
+		len(rolledOut), want, len(down))
+}
+
+// daemonSetRevision is the controller-revision-hash label of the pods of
+// d's last revision, "" when it cannot be read.
+func daemonSetRevision(ctx context.Context, c client.Reader, d *appsv1.DaemonSet, selector labels.Selector) string {
+	revisions := &appsv1.ControllerRevisionList{}
+	if err := c.List(ctx, revisions, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return ""
+	}
+	var last *appsv1.ControllerRevision
+	for i := range revisions.Items {
+		rev := &revisions.Items[i]
+		if metav1.IsControlledBy(rev, d) && (last == nil || rev.Revision > last.Revision) {
+			last = rev
+		}
+	}
+	if last == nil {
+		return ""
+	}
+	return last.Labels[appsv1.DefaultDaemonSetUniqueLabelKey]
+}
+
+// podAvailable tells a pod that has been ready for minReadySeconds.
+func podAvailable(pod *corev1.Pod, minReadySeconds int32, now time.Time) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue &&
+				!cond.LastTransitionTime.Add(time.Duration(minReadySeconds)*time.Second).After(now)
+		}
+	}
+	return false
+}
+
 // quietWaiting are the reasons of a container that waits as every container
 // does for a moment: they say nothing about why a rollout is late.
 var quietWaiting = map[string]bool{"": true, "ContainerCreating": true, "PodInitializing": true}
@@ -280,9 +424,9 @@ const podProblemLimit = 200
 // (ImagePullBackOff, CrashLoopBackOff), or that cannot be scheduled. "" when
 // no pod says why, or the pods cannot be listed: the reason is a help, the
 // counts of the workload are the answer.
-func podProblem(ctx context.Context, c client.Reader, namespace string, labels *metav1.LabelSelector) string {
-	selector, err := metav1.LabelSelectorAsSelector(labels)
-	if err != nil || labels == nil || selector.Empty() {
+func podProblem(ctx context.Context, c client.Reader, namespace string, of *metav1.LabelSelector) string {
+	selector, err := metav1.LabelSelectorAsSelector(of)
+	if err != nil || of == nil || selector.Empty() {
 		return ""
 	}
 	pods := &corev1.PodList{}
