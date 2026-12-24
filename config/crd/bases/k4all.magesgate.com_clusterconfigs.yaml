@@ -78,9 +78,12 @@ spec:
                         type: string
                       type:
                         default: none
+                        description: |-
+                          How the control planes share the API address: not at all, or with
+                          kube-vip. keepalived is not supported from k4all v2.8.0: see
+                          https://github.com/gpillon/k4all/wiki/Keepalived-to-kube-vip.
                         enum:
                         - none
-                        - keepalived
                         - kubevip
                         type: string
                     type: object

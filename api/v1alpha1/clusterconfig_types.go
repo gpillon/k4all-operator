@@ -665,7 +665,10 @@ type HAConfig struct {
 	// Network interface for the virtual IP
 	// +optional
 	Interface string `json:"interface,omitempty"`
-	// +kubebuilder:validation:Enum=none;keepalived;kubevip
+	// How the control planes share the API address: not at all, or with
+	// kube-vip. keepalived is not supported from k4all v2.8.0: see
+	// https://github.com/gpillon/k4all/wiki/Keepalived-to-kube-vip.
+	// +kubebuilder:validation:Enum=none;kubevip
 	// +kubebuilder:default=none
 	Type string `json:"type,omitempty"`
 	// Virtual IP address for the control plane
@@ -734,6 +737,10 @@ const (
 	// ConditionKubeVirtSettings reports spec.features.virt.kubevirt in the
 	// KubeVirt CR: refused gates, a vmStateStorageClass that does not exist.
 	ConditionKubeVirtSettings = "KubeVirtSettings"
+	// ConditionUnsupportedHA is True while spec.cluster.ha.type is
+	// keepalived, a value the CRD had before k4all v2.8.0: the message says
+	// how to move to kube-vip.
+	ConditionUnsupportedHA = "UnsupportedHA"
 	// ConditionNodeSettingsRollout reports the rollout of spec.nodes.
 	ConditionNodeSettingsRollout = "NodeSettingsRollout"
 	// ConditionRookReady reports the Rook/Ceph cluster of spec.features.rook,

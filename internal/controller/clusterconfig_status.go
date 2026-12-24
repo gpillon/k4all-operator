@@ -34,6 +34,7 @@ var releaseConditionTypes = []string{
 	k4allv1alpha1.ConditionMetadataService,
 	k4allv1alpha1.ConditionUnknownRemediation,
 	k4allv1alpha1.ConditionVeleroReady,
+	k4allv1alpha1.ConditionUnsupportedHA,
 }
 
 // copyReleaseStatus copies onto latest, the ClusterConfig status as the API

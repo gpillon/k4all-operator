@@ -57,7 +57,7 @@ func TestPlan_APIVIPRefusesWhatItCannotFollow(t *testing.T) {
 		{name: "kube-vip, interface not said", ha: haOf(haKubeVIP, ""), bridge: mainBridge(), move: &vipMove{From: labNIC, To: labBridge, Follow: true}},
 		{name: "the main NIC by its name", ha: haOf(haKubeVIP, ""), bridge: testBridge(labBridge, nics(labNIC)), move: &vipMove{From: labNIC, To: labBridge, Follow: true}},
 		{name: "kube-vip set by hand", ha: haOf(haKubeVIP, labNIC), bridge: mainBridge(), refuse: "ha.interface of the ClusterConfig keeps the API VIP on ens18"},
-		{name: "keepalived", ha: haOf(haKeepalived, "auto"), bridge: mainBridge(), refuse: "keepalived announces the API VIP"},
+		{name: "keepalived", ha: haOf(haKeepalived, "auto"), bridge: mainBridge(), refuse: "keepalived is not supported from v0.8.0"},
 		{name: "the VIP's own NIC, without the main address", ha: haOf(haKubeVIP, "ens19"), bridge: testBridge(labBridge, nics("ens19")),
 			refuse: "ens19 announces the API VIP"},
 		{name: "a VIP that is no address", ha: k4allv1alpha1.HAConfig{Type: haKubeVIP, ApiControlEndpoint: "x;reboot"}, bridge: mainBridge(),
@@ -144,7 +144,6 @@ func newVIPHost(t *testing.T, route, held string) *vipHost {
 	if err := os.Mkdir(filepath.Join(h.dir, "scratch"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h.file("keepalived", "vrrp_instance VI_1 {\n  state MASTER\n  interface "+held+"\n}\n")
 	h.tool("ip", `echo "default via 192.0.2.1 dev $(cat D/route) proto dhcp metric 100"`)
 	// vip_interface of a manifest on stdin.
 	h.tool("yq", `sed -n 's/^vip_interface=//p'`)
@@ -224,7 +223,6 @@ func (h *vipHost) run(v *apiVIP, m *vipMove, resume bool, then func(), done func
 		"CONFIG=/etc/k4all-config.yaml":                    "CONFIG=" + h.dir + "/config",
 		"ADMIN=/etc/kubernetes/admin.conf":                 "ADMIN=" + h.dir + "/admin.conf",
 		"SCRATCH=/tmp":                                     "SCRATCH=" + h.dir + "/scratch",
-		"KEEPALIVED=/etc/keepalived/keepalived.conf":       "KEEPALIVED=" + h.dir + "/keepalived",
 		`export PATH="`:                                    `export PATH="` + h.dir + ":",
 	} {
 		if strings.Count(script, from) != 1 {
@@ -367,8 +365,8 @@ func TestVIPScript_Refuses(t *testing.T) {
 		{name: "a VIP on a third interface", v: auto, m: move, held: "ens20", want: "announces the VIP on ens20"},
 		{name: "another default route", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.file("route", "ens20") }, want: "goes through ens20"},
 		{name: "a VIP that does not answer", v: auto, m: move, held: labNIC, spoil: func(h *vipHost) { h.file("dead", "") }, want: "does not answer from the node already"},
-		{name: "keepalived on the bridge that goes", v: apiVIPOf(haOf(haKeepalived, "")), m: back, held: labBridge,
-			spoil: func(h *vipHost) { h.file("route", labBridge) }, want: "set interface ens18 in"},
+		{name: "keepalived, also where the address goes", v: apiVIPOf(haOf(haKeepalived, "")), m: back, held: labNIC,
+			spoil: func(h *vipHost) { h.file("route", labBridge) }, want: "wiki/Keepalived-to-kube-vip"},
 		{name: "a kube-vip set by hand to the bridge that goes", v: apiVIPOf(haOf(haKubeVIP, labBridge)), m: back, held: labBridge,
 			spoil: func(h *vipHost) { h.file("route", labBridge) }, want: "set ha.interface to auto"},
 	}
