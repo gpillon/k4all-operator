@@ -188,8 +188,12 @@ jobs:
       - name: Render dist/install.yaml
         run: make build-installer IMG="${E2E_IMG}"
 
+      # The cluster is left to the runner, which is thrown away after the job:
+      # deleting it checks nothing, and in the nfs suite docker often cannot
+      # kill the worker, which runs the kernel's NFS server
+      # (k4all-operator#111). The step's result is the specs' own.
       - name: Running Test e2e
-        run: make test-e2e KIND_CLUSTER="${KIND_CLUSTER}" E2E_SUITE="${E2E_SUITE}" E2E_LABEL_FILTER="${E2E_LABEL_FILTER}"
+        run: make test-e2e KIND_CLUSTER="${KIND_CLUSTER}" E2E_SUITE="${E2E_SUITE}" E2E_LABEL_FILTER="${E2E_LABEL_FILTER}" E2E_KEEP_CLUSTER=1
 
       # ── Diagnostics on failure ────────────────────────────────────────
       - name: Export kind logs
