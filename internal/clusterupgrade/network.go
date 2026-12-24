@@ -38,7 +38,8 @@ type NetworkObjectNode struct {
 //   - its phase is Applying; or
 //   - its confirmation is Waiting or Reverting; or
 //   - its phase is Pending and one of its nodes has already changed: that
-//     node's phase is Ready, Applying, Failed or RolledBack.
+//     node's phase is Ready. k4all-upgrade reads the same fields on the
+//     nodes, with the same rule.
 //
 // It does not hold them when it is Pending and every node that is Pending
 // has the reason NodesBusy: that object waits for the upgrade, and the two
@@ -87,8 +88,7 @@ func networkHolds(o NetworkObject) (why string, away []string) {
 	var changed, pending, waiting []string
 	for _, n := range o.Nodes {
 		switch n.Phase {
-		case k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkPhaseFailed,
-			k4allv1alpha1.NetworkPhaseRolledBack:
+		case k4allv1alpha1.NetworkPhaseReady:
 			changed = append(changed, n.Name)
 		case k4allv1alpha1.NetworkPhasePending:
 			pending = append(pending, n.Name)

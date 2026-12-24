@@ -220,10 +220,13 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 	for _, n := range nodes {
 		// A node in auto or manual mode sets no other mark while it
 		// downloads its image. ABANDONED is no work: it stays after a hop
-		// was given up. A HOLD on the sync node does not hold a new request:
-		// k4all-upgrade supersedes a held sync, or says why it cannot.
+		// was given up. PREFLIGHT is a hop that has not started, and may
+		// itself wait for what is in work in the cluster: waiting for it
+		// could make the two wait for each other. A HOLD on the sync node
+		// does not hold a new request: k4all-upgrade supersedes a held sync,
+		// or says why it cannot.
 		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
-		if phase != "" && phase != hostAbandoned && (n.Name != sync.node || phase != hostHold) {
+		if phase != "" && phase != hostAbandoned && phase != hostPreflight && (n.Name != sync.node || phase != hostHold) {
 			return stepWait{message: fmt.Sprintf("waiting for the upgrade %s runs on its own (%s)", n.Name, phase)}
 		}
 	}
@@ -371,7 +374,7 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 	// ABANDONED is what an earlier hop left on the node: no answer to this
 	// request.
 	held := n.HostPhase == hostHold
-	running := n.HostPhase != "" && n.HostPhase != hostHold && n.HostPhase != hostAbandoned
+	running := n.HostPhase != "" && n.HostPhase != hostHold && n.HostPhase != hostAbandoned && n.HostPhase != hostPreflight
 	rejected := k4allv1alpha1.NodeUpgradeReason(node.Annotations[k4allv1alpha1.NodeUpgradeReasonAnnotation]) == k4allv1alpha1.NodeReasonTargetRejected
 	switch {
 	case !stillWanted && !running:
@@ -405,7 +408,13 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 	case answered:
 		status.Message = fmt.Sprintf("%s: %s answered upgrade-done; waiting for the cluster's ReleaseManifest to be at %s", target, n.Name, target)
 	case !running:
+		// A sync that waits on the node sets no phase: it says why in
+		// upgrade-message.
 		status.Message = fmt.Sprintf("%s: waiting for %s to start the sync of the cluster patch", target, n.Name)
+		if why := node.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]; why != "" {
+			n.Message = cut(why)
+			status.Message = fmt.Sprintf("%s: %s has not started the sync of the cluster patch: %s", target, n.Name, why)
+		}
 	default:
 		status.Message = fmt.Sprintf("%s: %s syncs the cluster patch (%s)", target, n.Name, n.HostPhase)
 	}

@@ -812,6 +812,9 @@ const (
 	hostHold      = "HOLD"
 	hostAbandoned = "ABANDONED"
 	hostSync      = "SYNC"
+	// A hop that has not started: nothing changed on the node yet, and it
+	// may be waiting.
+	hostPreflight = "PREFLIGHT"
 	hostCommit    = "COMMIT"
 )
 

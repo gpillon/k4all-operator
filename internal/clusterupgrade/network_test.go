@@ -52,8 +52,8 @@ func TestNetworkBusy(t *testing.T) {
 			want: "the NetworkBridge br-vm is in the middle of its rollout (phase Pending; changed on a; not yet on b)"},
 		// A node the rollout passed by holds too, with no timer: the answer
 		// names the object, the node and the two ways out.
-		"Pending in the middle: a node failed, another is not Ready": {objects: []NetworkObject{
-			bridge(pending, "", nn("a", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed), nn("b", pending, k4allv1alpha1.NetworkReasonNotReady))},
+		"Pending in the middle: a node has the change, another is not Ready": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", ready, ""), nn("b", pending, k4allv1alpha1.NetworkReasonNotReady))},
 			want: "the NetworkBridge br-vm is in the middle of its rollout (phase Pending; changed on a; passed by b, not ready or not " +
 				"reported by nmstate): an upgrade waits until the network change is over; bring b back, or remove its Node object if it " +
 				"is gone for good"},
@@ -66,6 +66,11 @@ func TestNetworkBusy(t *testing.T) {
 				nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn), nn("c", pending, k4allv1alpha1.NetworkReasonUnreported))},
 			want: "changed on a; not yet on b; passed by c, d, not ready or not reported by nmstate): an upgrade waits until the network " +
 				"change is over; bring c, d back, or remove its Node object if it is gone for good"},
+		// "Changed" is a node that has the change (Ready), as k4all-upgrade
+		// reads it: not one where it failed or was rolled back.
+		"Pending, a node failed and none has the change": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed),
+				nn("b", k4allv1alpha1.NetworkPhaseRolledBack, ""), nn("c", pending, k4allv1alpha1.NetworkReasonWaitsForTurn))}},
 		"Pending, a node passed by and no node changed: it has not started": {objects: []NetworkObject{
 			bridge(pending, "", nn("a", pending, k4allv1alpha1.NetworkReasonWaitsForTurn), nn("b", pending, k4allv1alpha1.NetworkReasonNotReady))}},
 		"Pending in the middle, every pending node waits for the upgrade": {objects: []NetworkObject{

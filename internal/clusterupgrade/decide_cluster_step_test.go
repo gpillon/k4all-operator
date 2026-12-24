@@ -1,7 +1,12 @@
 package clusterupgrade
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -95,6 +100,66 @@ func syncNodeFixtures() []syncNodeFixture {
 		{name: "only workers",
 			nodes: []Node{typed("w-0", "worker", true), typed("w-1", "worker", true)},
 			wait:  "no Node is a control plane"},
+	}
+}
+
+// The cases of the sync node rule that k4all-upgrade and the operator share
+// by copy. testdata/sync-node.json is bootc/tests/upgrade/data/sync-node.json
+// of gpillon/k4all at commit 8307005a88a1917bd7a4762880cee93ec1a24aa5 (branch
+// v280/cluster-patches-sync, k4all pull request 323), byte for byte: the
+// test checks its sha256, so that it changes only by a new copy. Both sides
+// must give these answers.
+func TestSyncNode_TheCasesSharedWithTheTool(t *testing.T) {
+	const copied = "4b4ea643f9c370768945113153723b57218ebf431541dce9518321bc302b2d39"
+	data, err := os.ReadFile(filepath.Join("testdata", "sync-node.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != copied {
+		t.Fatalf("testdata/sync-node.json has sha256 %s, want %s: it is a copy of k4all's file, never edited here", got, copied)
+	}
+	var shared struct {
+		Cases []struct {
+			Name  string `json:"name"`
+			Nodes []struct {
+				Name              string `json:"name"`
+				Ready             bool   `json:"ready"`
+				NodeType          string `json:"nodeType"`
+				ControlPlaneLabel bool   `json:"controlPlaneLabel"`
+				Deleting          bool   `json:"deleting"`
+			} `json:"nodes"`
+			SyncNode *string `json:"syncNode"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &shared); err != nil {
+		t.Fatal(err)
+	}
+	if len(shared.Cases) < 14 {
+		t.Fatalf("%d cases read, want the 14 of the copy or more", len(shared.Cases))
+	}
+	for _, tc := range shared.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			nodes := make([]Node, 0, len(tc.Nodes))
+			for _, n := range tc.Nodes {
+				node := Node{Name: n.Name, Ready: n.Ready, ControlPlane: n.ControlPlaneLabel, Deleting: n.Deleting,
+					Annotations: map[string]string{}}
+				if n.NodeType != "" {
+					node.Annotations[k4allv1alpha1.NodeTypeAnnotation] = n.NodeType
+				}
+				nodes = append(nodes, node)
+			}
+			want := ""
+			if tc.SyncNode != nil {
+				want = *tc.SyncNode
+			}
+			got, _, wait := SyncNode(nodes)
+			if got != want {
+				t.Errorf("SyncNode = %q, want %q", got, want)
+			}
+			if (got == "") != (wait != "") {
+				t.Errorf("SyncNode = %q with the wait %q: no sync node is a wait with its reason, and a sync node has none", got, wait)
+			}
+		})
 	}
 }
 
@@ -225,6 +290,27 @@ func TestClusterStep_TheRequestOnANodeIsInFlight(t *testing.T) {
 			t.Errorf("phase %q: currentHop %q, want v2.8.2", phase, status.CurrentHop)
 		}
 	}
+}
+
+// A sync that waits on the node sets no upgrade-phase: it says why in
+// upgrade-message, and the status passes that on. A request the plan no
+// longer makes is taken back from a node that has not started, also when its
+// phase is PREFLIGHT.
+func TestClusterStep_ASyncThatWaitsOnTheNode(t *testing.T) {
+	const why = "waiting: cluster patch v2.8.2 waits: the NetworkBridge br-vm is being applied"
+	in := asked(t, k4allv1alpha1.NodeUpgradeMessageAnnotation, why)
+	status, actions := Decide(in)
+
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: cp-0 has not started the sync of the cluster patch: "+why)
+	if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeUpgrading || n.Message != why || n.Reason != "" {
+		t.Errorf("cp-0 = %s %q (%s), want Upgrading with the node's message and no reason", n.Phase, n.Message, n.Reason)
+	}
+
+	in = asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostPreflight)
+	in.Spec.TargetRelease = ""
+	_, actions = Decide(in)
+	expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
 }
 
 // A pause, and whatever would hold the start, do not stop a sync that was
@@ -473,6 +559,11 @@ func TestClusterStep_WhatDoesNotHold(t *testing.T) {
 		},
 		"ABANDONED left by an earlier hop": func(t *testing.T, in *Input) {
 			annotate(t, in, "w-0", k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned)
+		},
+		// It may itself wait for what is in work: the two would wait for
+		// each other.
+		"a hop of another node that has not started (PREFLIGHT)": func(t *testing.T, in *Input) {
+			annotate(t, in, "w-0", k4allv1alpha1.NodeUpgradePhaseAnnotation, hostPreflight)
 		},
 		"Ceph not healthy, accepted for the sync node": func(_ *testing.T, in *Input) {
 			in.Readiness = checked(nil, ceph)
