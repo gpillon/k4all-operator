@@ -1125,3 +1125,48 @@ func TestClusterStep_APrereleaseNamedByTheUpgrade(t *testing.T) {
 			available(status))
 	}
 }
+
+// The cluster step is done once: its completedAt, and the sync node's, are
+// the time it was done, and later reconciles do not move them.
+func TestClusterStep_CompletedAtStaysWhereItWasDone(t *testing.T) {
+	in := asked(t, k4allv1alpha1.NodeUpgradeDoneAnnotation, wantedPatch)
+	in.ManifestRelease = wantedPatch
+	done := in.Now
+	status, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+
+	in.Previous = status
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeDoneAnnotation)
+	for _, later := range []time.Duration{time.Minute, time.Hour, 48 * time.Hour} {
+		in.Now = done.Add(later)
+		status, actions = Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+		if len(status.Path) != 1 || status.Path[0].CompletedAt == nil || status.Path[0].StartedAt == nil {
+			t.Fatalf("after %s: path %+v, want the cluster step with its times", later, status.Path)
+		}
+		// Done in the reconcile after the request left the node, at most.
+		if at := status.Path[0].CompletedAt.Time; at.After(done.Add(time.Minute)) {
+			t.Errorf("after %s: the cluster step's completedAt is %s, want it where the step was done (%s)", later, at, done)
+		}
+		if at := status.Path[0].StartedAt.Time; !at.Equal(now) {
+			t.Errorf("after %s: the cluster step's startedAt is %s, want %s", later, at, now)
+		}
+		if n := nodeStatus(t, status, opNode); n.CompletedAt == nil || !n.CompletedAt.Time.Equal(done) {
+			t.Errorf("after %s: cp-0 completedAt %v, want %s", later, n.CompletedAt, done)
+		}
+		in.Previous = status
+	}
+
+	// The same for a cluster patch the cluster already runs when it is
+	// asked for: done at the first reconcile, and it stays there.
+	at := Input{Spec: target(wantedPatch), Nodes: threeNodes(imageRelease), ManifestRelease: wantedPatch, Graph: graph28(t), Now: now}
+	first, _ := Decide(at)
+	at.Previous, at.Now = first, now.Add(time.Hour)
+	second, _ := Decide(at)
+	if len(first.Path) != 1 || len(second.Path) != 1 || first.Path[0].CompletedAt == nil ||
+		!first.Path[0].CompletedAt.Equal(second.Path[0].CompletedAt) {
+		t.Errorf("path %+v, then %+v: completedAt moved", first.Path, second.Path)
+	}
+}
