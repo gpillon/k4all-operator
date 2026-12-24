@@ -421,7 +421,7 @@ func upgradeBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 // Cilium's cluster-pool mask (kube-system/cilium-config), on-demand blocks
 // with Calico, or each node's spec.podCIDR.
 func (r *NodeSettingsReconciler) podNetwork(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (nodesettings.PodNetwork, error) {
-	switch config.Spec.Networking.CNI.Type {
+	switch runningCNI(config) {
 	case calicoCNI:
 		return nodesettings.PodNetwork{Unlimited: true}, nil
 	case ciliumCNI:

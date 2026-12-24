@@ -694,10 +694,11 @@ func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alph
 	return &configs.Items[0], nil
 }
 
-// readCilium is what the Cilium agents run with, when Cilium is the CNI of
-// the ClusterConfig; nil otherwise.
+// readCilium is what the Cilium agents run with, when Cilium is the CNI the
+// cluster runs (runningCNI: a switch that is refused does not count); nil
+// otherwise.
 func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (*hooks.CiliumAgents, error) {
-	if config == nil || config.Spec.Networking.CNI.Type != ciliumCNI {
+	if config == nil || runningCNI(config) != ciliumCNI {
 		return nil, nil
 	}
 	releases := &k4allv1alpha1.ReleaseManifestList{}

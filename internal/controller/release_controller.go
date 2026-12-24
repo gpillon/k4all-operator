@@ -149,7 +149,9 @@ const uninstallRefusedPollInterval = time.Minute
 // anyUninstallRefused tells whether a component's uninstall is refused.
 func anyUninstallRefused(rm *k4allv1alpha1.ReleaseManifest) bool {
 	for _, st := range rm.Status.Components {
-		if strings.HasPrefix(st.Message, uninstallRefusedPrefix) {
+		// A component left as it is for the CNI waits on a person too, who
+		// deletes by hand what nothing watches.
+		if strings.HasPrefix(st.Message, uninstallRefusedPrefix) || strings.HasPrefix(st.Message, cniHeldPrefix) {
 			return true
 		}
 	}
@@ -199,6 +201,16 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ClusterConfigNotFound", err.Error())
 		_ = r.patchStatus(ctx, rm)
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
+	// What the cluster was installed with, noted before anything can stop
+	// the reconcile: an edit of features.ovsBridge is a change from here on.
+	bridge, err := r.noteOVSBridge(ctx, log, config)
+	if err != nil {
+		log.Error(err, "cannot tell whether the cluster has the OVS bridge")
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, "OVSBridgeUnknown", err.Error())
+		_ = r.patchStatus(ctx, rm)
+		return ctrl.Result{}, err
 	}
 
 	upgrading, err := r.nodesUpgrading(ctx)
@@ -262,7 +274,16 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return r.handleForceResync(ctx, log, rm, resyncTarget)
 	}
 
-	active := engine.FilterActiveComponents(rm.Spec.Components, config.Spec)
+	// The components of the release for the CNI the cluster runs and the
+	// OVS bridge of its install, whatever the spec asks for (cni_change.go,
+	// ovs_bridge_change.go).
+	active, cni, err := r.activeForCluster(ctx, rm, config, bridge)
+	if err != nil {
+		log.Error(err, "component reconcile stopped")
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, "CNIUnknown", err.Error())
+		_ = r.patchStatus(ctx, rm)
+		return ctrl.Result{}, err
+	}
 	removed := engine.FilterRemovedComponents(rm.Spec.Components)
 
 	graph := engine.NewDependencyGraph(active)
@@ -283,7 +304,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// Removals first: a replacement can then take over what the removed
 	// component held (traefik: the node's ports and the "nginx" IngressClass).
 	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec)
-	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec)
+	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held)
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
@@ -298,7 +319,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	// Update ClusterConfig status
-	r.updateClusterConfigStatus(ctx, config, rm)
+	r.updateClusterConfigStatus(ctx, config, rm, cni, bridge)
 	reportUnlistedConditions(log, statusRead.Conditions, config.Status.Conditions)
 
 	requeue := resyncInterval
@@ -402,16 +423,22 @@ func markUnmanagedComponents(rm *k4allv1alpha1.ReleaseManifest) {
 // a CNI switch (but still Managed): if they were previously installed they are
 // uninstalled first, then marked Skipped. They go as removalPlan says: the
 // components of one feature gate as one, all kept while one refuses, and in
-// reverse dependency order. It returns false if any uninstall failed or was
-// refused.
+// reverse dependency order. A held component (cniDecision.held) is neither
+// uninstalled nor marked Skipped: it keeps what it has, with why in its
+// message. It returns false if any uninstall failed or was refused.
 func (r *ReleaseReconciler) reconcileInactiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	held map[string]heldComponent,
 ) bool {
 	inactive := make(map[string]k4allv1alpha1.ComponentSpec)
 	for name, spec := range rm.Spec.Components {
 		mgmt := spec.Management
 		if mgmt == k4allv1alpha1.ComponentManagementUnmanaged || mgmt == k4allv1alpha1.ComponentManagementRemoved {
+			continue
+		}
+		if hold, isHeld := held[name]; isHeld {
+			rm.Status.Components[name] = heldStatus(rm.Status.Components[name], hold)
 			continue
 		}
 		if _, isActive := active[name]; !isActive {
@@ -558,10 +585,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			// No hash: installed by an operator that did not record hashes.
 			// Adopt it instead of reinstalling every component on operator upgrade.
 			currentStatus.AppliedHash = hash
-			// Back in the release after a refused or queued uninstall:
-			// nothing is being uninstalled now.
-			if strings.HasPrefix(currentStatus.Message, uninstallRefusedPrefix) ||
-				strings.HasPrefix(currentStatus.Message, uninstallQueuedPrefix) {
+			// Back in the release after a refused or queued uninstall, or
+			// after it was left as it is for the CNI: nothing is being
+			// uninstalled or held now.
+			if keptOutOfRelease(currentStatus.Message) {
 				currentStatus.Message = engine.InstalledMessage
 			}
 			// A PostInstall that failed or waited runs again until it is done.
@@ -1082,6 +1109,14 @@ const uninstallRefusedPrefix = "uninstall refused: "
 // are kept, their uninstall or removal refused.
 const uninstallRefusedReason = "UninstallRefused"
 
+// componentsHeldReason is the reason of the ReleaseManifest's Ready
+// condition, False, while components are left as they are for the CNI
+// (cniHeldPrefix): the cluster has objects of two CNIs, or a CNI that is
+// half removed. They are neither upgraded nor uninstalled until a person
+// acts, so the release is not settled, and nothing that waits for it (a hop
+// of k4all-upgrade) should read it as reconciled.
+const componentsHeldReason = "ComponentsHeld"
+
 // uninstallRefusal is why the component's hook, when it is an
 // UninstallGuard, refuses to let the component be uninstalled now; empty
 // when it lets it, or has no say. A hook that cannot tell refuses. spec is
@@ -1257,6 +1292,14 @@ func (r *ReleaseReconciler) uninstallWithCleanup(
 // False. A hook that waits (hooks.Waiting) does not: its component is
 // installed as asked.
 func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount int) {
+	if held := heldForCNI(rm); len(held) > 0 {
+		// Before anything else: a held component is not at the release's
+		// version and will not get there by itself, whatever else is true.
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsHeldReason,
+			"components left as they are for the CNI, until a person acts (see their status, and the ClusterConfig's "+
+				k4allv1alpha1.ConditionCNISwitch+" condition): "+strings.Join(held, ", "))
+		return
+	}
 	installed, failed := 0, false
 	var waiting, uninstalling, refused []string
 	for name, st := range rm.Status.Components {
@@ -1296,10 +1339,27 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 	}
 }
 
-func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest) {
+// updateClusterConfigStatus writes the ClusterConfig's status after a
+// reconcile. config.Spec is the spec as the cluster has it (Reconcile); cni
+// and bridge say what the spec asked for that it does not have.
+func (r *ReleaseReconciler) updateClusterConfigStatus(
+	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest,
+	cni cniDecision, bridge ovsBridgeDecision,
+) {
 	config.Status.ObservedGeneration = config.Generation
-	config.Status.ActiveCNI = config.Spec.Networking.CNI.Type
+	// What runs, read from the cluster: never a copy of the spec.
+	config.Status.ActiveCNI = r.activeCNIAfter(ctx, rm, cni, config.Status.ActiveCNI)
 	config.Status.LastReconcileTime = metav1.Now()
+	if cond, ok := cni.condition(config.Generation); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionCNISwitch)
+	}
+	if cond, ok := bridge.condition(config.Generation); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMainBridge)
+	}
 
 	previousNFS := config.Status.Features.NFS
 	config.Status.Features = k4allv1alpha1.FeaturesStatus{}
@@ -1329,7 +1389,10 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: config.Generation,
 		Reason:             "Synced",
-		Message:            fmt.Sprintf("CNI=%s, reconciled at %s", config.Status.ActiveCNI, config.Status.LastReconcileTime.Format(time.RFC3339)),
+		// The CNI the reconcile worked with (config.Spec is the spec as the
+		// cluster has it).
+		Message: fmt.Sprintf("CNI=%s, reconciled at %s", config.Spec.Networking.CNI.Type,
+			config.Status.LastReconcileTime.Format(time.RFC3339)),
 	})
 
 	if config.Spec.Networking.CNI.Type == ciliumCNI {

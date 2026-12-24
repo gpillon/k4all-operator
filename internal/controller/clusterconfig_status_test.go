@@ -109,7 +109,9 @@ func TestReconcile_TheClusterConfigStatusKeepsWhatOtherControllersWrite(t *testi
 			t.Errorf("%s %+v kept, want it removed: it no longer applies", stale, cond)
 		}
 	}
-	if got.Status.ActiveCNI != "calico" || got.Status.ObservedGeneration != got.Generation || got.Status.LastReconcileTime.IsZero() {
+	// The cluster of this test has no CNI: activeCNI says what runs, not
+	// what the spec asks for (calico).
+	if got.Status.ActiveCNI != k4allv1alpha1.ActiveCNINone || got.Status.ObservedGeneration != got.Generation || got.Status.LastReconcileTime.IsZero() {
 		t.Errorf("activeCNI %q, observedGeneration %d (generation %d), lastReconcileTime %v: want this reconcile's",
 			got.Status.ActiveCNI, got.Status.ObservedGeneration, got.Generation, got.Status.LastReconcileTime)
 	}
