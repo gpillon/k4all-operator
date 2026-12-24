@@ -607,31 +607,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 
-		start, startErr := r.upgradePathStart(ctx, name, spec, currentStatus)
-		var wait waitForStep
-		switch {
-		case goerrors.As(startErr, &wait):
-			stepsLeft = true
-			if currentStatus.State != k4allv1alpha1.ComponentStateUpgrading &&
-				currentStatus.State != k4allv1alpha1.ComponentStatePending {
-				currentStatus.State = k4allv1alpha1.ComponentStatePending
-				currentStatus.LastTransitionTime = metav1.Now()
-			}
-			currentStatus.Message = wait.reason
-			rm.Status.Components[name] = currentStatus
-			continue
-		case startErr != nil:
-			log.Error(startErr, "the upgrade path cannot start", "name", name)
-			allOK = false
-			// No installedVersion: the next reconcile reads what runs again.
-			rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
-				State:              k4allv1alpha1.ComponentStateFailed,
-				Message:            startErr.Error(),
-				LastTransitionTime: metav1.Now(),
-			}
+		toApply, intermediate, ok := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
+		if !ok {
 			continue
 		}
-		toApply, intermediate := engine.UpgradeStep(spec, start)
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
 			"target", spec.Version)
 		applying(name, currentStatus.State)
@@ -1420,6 +1399,7 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 	}
 	r.setKubeVirtSettings(ctx, config)
 	setUnknownRemediation(config)
+	setUnsupportedHA(config)
 	if cond, ok := metadataServiceCondition(config, rm); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {

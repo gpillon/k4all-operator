@@ -34,6 +34,7 @@ var releaseConditionTypes = []string{
 	k4allv1alpha1.ConditionMetadataService,
 	k4allv1alpha1.ConditionUnknownRemediation,
 	k4allv1alpha1.ConditionVeleroReady,
+	k4allv1alpha1.ConditionUnsupportedHA,
 	k4allv1alpha1.ConditionCNISwitch,
 	k4allv1alpha1.ConditionMainBridge,
 }

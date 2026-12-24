@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Masterminds/semver/v3"
 )
 
 // root is the repository root, from this package.
@@ -13,7 +15,7 @@ const root = "../.."
 
 // The CRDs this tree generates are an additive change of the ones of the
 // release before (ADR-0001 as amended): a change that is not ships in a
-// k4all minor, never in a patch.
+// k4all minor, never in a patch, and acknowledgements.yaml names it.
 func TestCRDsAreAdditiveSinceThePreviousRelease(t *testing.T) {
 	ref, err := PreviousRelease(root)
 	if err != nil {
@@ -30,14 +32,26 @@ func TestCRDsAreAdditiveSinceThePreviousRelease(t *testing.T) {
 	if len(prev) == 0 || len(next) == 0 {
 		t.Fatalf("%d CRDs at %s, %d in config/crd/bases", len(prev), ref, len(next))
 	}
-	violations := Compare(prev, next)
-	for _, v := range violations {
-		t.Errorf("not additive since %s: %s", ref, v)
+	acks, err := ReadAcknowledgements("acknowledgements.yaml")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(violations) > 0 {
+	building, err := Building(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acknowledged, problems := Judge(Compare(prev, next), acks, semver.MustParse(ref), building)
+	for _, v := range acknowledged {
+		t.Logf("not additive since %s, acknowledged: %s", ref, v)
+	}
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if len(problems) > 0 {
 		t.Log("k4all ADR-0001: a CRD change of k4all-operator fits a k4all patch only when it adds optional " +
 			"fields, enum values, status fields, condition types or kinds, without CRD defaults, and new validation " +
-			"covers only new fields; anything else ships in a minor")
+			"covers only new fields; anything else ships in a minor, with an entry in " +
+			"internal/crdcompat/acknowledgements.yaml that names it")
 	}
 	t.Logf("%d CRDs compared with %s", len(prev), ref)
 }

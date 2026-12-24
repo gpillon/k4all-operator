@@ -4,7 +4,8 @@
 // values, status fields, condition types or new kinds, and nothing else: a
 // new field has no CRD default, and new validation covers only new fields,
 // so every object that exists today stays valid at its next write. Such a
-// change may ship in a k4all patch; any other CRD change ships in a minor.
+// change may ship in a k4all patch; any other CRD change ships in a minor,
+// with an acknowledgement (acknowledgements.yaml) that names it.
 package crdcompat
 
 import (
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 )
@@ -33,14 +35,20 @@ type Violation struct {
 }
 
 func (v Violation) String() string {
-	s := v.CRD
-	if v.Version != "" {
-		s += " " + v.Version
+	if v.Version == "" && v.Path == "" {
+		return v.CRD + ": " + v.Reason
 	}
-	if v.Path != "" {
-		s += " " + v.Path
+	return v.CRD + " " + v.Change()
+}
+
+// Change is the change without the CRD's name, as an acknowledgement names
+// it: "v1alpha1 .spec.a: the field is removed".
+func (v Violation) Change() string {
+	where := strings.TrimSpace(v.Version + " " + v.Path)
+	if where == "" {
+		return v.Reason
 	}
-	return s + ": " + v.Reason
+	return where + ": " + v.Reason
 }
 
 // Compare returns each change from prev to next that is not additive,

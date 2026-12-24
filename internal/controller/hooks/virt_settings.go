@@ -53,6 +53,9 @@ func (h *VirtHook) MutatesManifest(obj *unstructured.Unstructured) bool {
 //     none of its gates to remove: they were never owned;
 //   - disabledFeatureGates, the same with on and off swapped, written only
 //     where the CRD has it (servesDisabledFeatureGates);
+//   - a gate the ClusterConfig names as KubeVirt 1.9 did is written with its
+//     name in 1.10 (renamedGates), in both lists; the old name set in the CR
+//     by others stays, and the KubeVirtSettings condition reports it;
 //   - vmStateStorageClass, written when set. Left out otherwise, the apply
 //     removes it if k4all had written it, and keeps a value set by others.
 func (h *VirtHook) MutateManifest(
@@ -63,19 +66,21 @@ func (h *VirtHook) MutateManifest(
 	if config.Features.Virt.KubeVirt != nil {
 		s = *config.Features.Virt.KubeVirt
 	}
+	on, off := renamedGates(spec.Version, s.FeatureGates), renamedGates(spec.Version, s.DisabledFeatureGates)
 	if err := engine.MergeSharedList(desired, live, featureGatesPath, engine.ListOwnership{
-		Added: annotatedGates(live, FeatureGatesAnnotation), On: s.FeatureGates, Off: s.DisabledFeatureGates,
+		// Off by both names: the old one goes from the CR too.
+		Added: annotatedGates(live, FeatureGatesAnnotation), On: on, Off: slices.Concat(off, s.DisabledFeatureGates),
 	}); err != nil {
 		return err
 	}
-	setGatesAnnotation(desired, FeatureGatesAnnotation, s.FeatureGates)
+	setGatesAnnotation(desired, FeatureGatesAnnotation, on)
 	if servesDisabledFeatureGates(spec.Version, live) {
 		if err := engine.MergeSharedList(desired, live, disabledFeatureGatesPath, engine.ListOwnership{
-			Added: annotatedGates(live, DisabledFeatureGatesAnnotation), On: s.DisabledFeatureGates, Off: s.FeatureGates,
+			Added: annotatedGates(live, DisabledFeatureGatesAnnotation), On: off, Off: on,
 		}); err != nil {
 			return err
 		}
-		setGatesAnnotation(desired, DisabledFeatureGatesAnnotation, s.DisabledFeatureGates)
+		setGatesAnnotation(desired, DisabledFeatureGatesAnnotation, off)
 	}
 	if s.VMStateStorageClass != "" {
 		if err := unstructured.SetNestedField(desired.Object, s.VMStateStorageClass, vmStateStorageClassPath...); err != nil {
@@ -94,15 +99,10 @@ func (h *VirtHook) MutateManifest(
 // semver falls back on that one; with neither known, the field is not
 // written (an older CRD would drop it).
 func servesDisabledFeatureGates(version string, live *unstructured.Unstructured) bool {
-	v, err := semver.NewVersion(version)
-	if err != nil && live != nil {
-		observed, _, _ := unstructured.NestedString(live.Object, "status", "observedKubeVirtVersion")
-		v, err = semver.NewVersion(observed)
+	if _, err := semver.NewVersion(version); err != nil && live != nil {
+		version = observedKubeVirt(live)
 	}
-	if err != nil {
-		return false
-	}
-	return v.Major() > 1 || (v.Major() == 1 && v.Minor() >= 8)
+	return atLeastKubeVirt(version, 8)
 }
 
 // annotatedGates reads the gates an annotation of the live CR lists.
@@ -148,6 +148,9 @@ const (
 	// exclusiveGate: a gate the ClusterConfig turns on is kept out of the CR
 	// by its exclusive partner, set there by someone else.
 	exclusiveGate = "ExclusiveGate"
+	// renamedGate: a gate set in the CR by its old name, which the KubeVirt
+	// that runs ignores.
+	renamedGate = "RenamedGate"
 	// settingsCheckFailed: the StorageClass or the KubeVirt CR cannot be read.
 	settingsCheckFailed = "CheckFailed"
 )
@@ -155,7 +158,8 @@ const (
 // KubeVirtSettingsCondition reports features.virt.kubevirt as the
 // KubeVirtSettings condition: False with what the KubeVirt CR does not get as
 // set (a vmStateStorageClass naming no StorageClass, a gate kept out by its
-// exclusive partner), True when nothing is wrong, Unknown when it cannot
+// exclusive partner) or that KubeVirt ignores (a gate set there by a name it
+// no longer has, also with no settings), True when nothing is wrong, Unknown when it cannot
 // tell. The caller sets ObservedGeneration.
 func KubeVirtSettingsCondition(ctx context.Context, c client.Client, s k4allv1alpha1.KubeVirtSettings) metav1.Condition {
 	cond := metav1.Condition{Type: k4allv1alpha1.ConditionKubeVirtSettings}
@@ -187,6 +191,12 @@ func KubeVirtSettingsCondition(ctx context.Context, c client.Client, s k4allv1al
 				problems = append(problems, fmt.Sprintf("%s is not turned on: the KubeVirt CR has %s, which turns it off; "+
 					"remove %s there, or list it in disabledFeatureGates", g, p, p))
 			}
+		}
+		if staleVGPUGate(kv) {
+			reasons = append(reasons, renamedGate)
+			problems = append(problems, fmt.Sprintf("the KubeVirt CR turns on %s, which KubeVirt calls %s from 1.10 and "+
+				"ignores by its old name: replace it there, or set %s in features.virt.kubevirt.featureGates and remove the "+
+				"old one from the CR", vgpuMigrationGate, mdevVGPUMigrationGate, mdevVGPUMigrationGate))
 		}
 	}
 	if len(problems) == 0 {

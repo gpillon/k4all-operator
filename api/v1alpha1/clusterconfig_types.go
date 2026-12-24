@@ -381,6 +381,9 @@ type KubeVirtSettings struct {
 	// KubeVirt CR (set by Hangar or the admin), which stay; a gate removed
 	// from this list is removed from the CR only if k4all had added it.
 	// HotplugVolumes turns DeclarativeHotplugVolumes off: list one of them.
+	// MigrationStallDetection must be off while KubeVirt goes to 1.10: until
+	// then the operator refuses that upgrade. VGPULiveMigration is written as
+	// MDevVGPULiveMigration, its name from KubeVirt 1.10.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=64
@@ -665,7 +668,10 @@ type HAConfig struct {
 	// Network interface for the virtual IP
 	// +optional
 	Interface string `json:"interface,omitempty"`
-	// +kubebuilder:validation:Enum=none;keepalived;kubevip
+	// How the control planes share the API address: not at all, or with
+	// kube-vip. keepalived is not supported from k4all v2.8.0: see
+	// https://github.com/gpillon/k4all/wiki/Keepalived-to-kube-vip.
+	// +kubebuilder:validation:Enum=none;kubevip
 	// +kubebuilder:default=none
 	Type string `json:"type,omitempty"`
 	// Virtual IP address for the control plane
@@ -732,8 +738,13 @@ const (
 	// the message lists what overlaps. It only reports.
 	ConditionPodNetworkOverlap = "PodNetworkOverlap"
 	// ConditionKubeVirtSettings reports spec.features.virt.kubevirt in the
-	// KubeVirt CR: refused gates, a vmStateStorageClass that does not exist.
+	// KubeVirt CR: refused gates, a vmStateStorageClass that does not exist;
+	// also a gate set there by hand by a name KubeVirt no longer has.
 	ConditionKubeVirtSettings = "KubeVirtSettings"
+	// ConditionUnsupportedHA is True while spec.cluster.ha.type is
+	// keepalived, a value the CRD had before k4all v2.8.0: the message says
+	// how to move to kube-vip.
+	ConditionUnsupportedHA = "UnsupportedHA"
 	// ConditionNodeSettingsRollout reports the rollout of spec.nodes.
 	ConditionNodeSettingsRollout = "NodeSettingsRollout"
 	// ConditionRookReady reports the Rook/Ceph cluster of spec.features.rook,

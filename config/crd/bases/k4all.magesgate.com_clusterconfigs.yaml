@@ -78,9 +78,12 @@ spec:
                         type: string
                       type:
                         default: none
+                        description: |-
+                          How the control planes share the API address: not at all, or with
+                          kube-vip. keepalived is not supported from k4all v2.8.0: see
+                          https://github.com/gpillon/k4all/wiki/Keepalived-to-kube-vip.
                         enum:
                         - none
-                        - keepalived
                         - kubevip
                         type: string
                     type: object
@@ -572,6 +575,9 @@ spec:
                               KubeVirt CR (set by Hangar or the admin), which stay; a gate removed
                               from this list is removed from the CR only if k4all had added it.
                               HotplugVolumes turns DeclarativeHotplugVolumes off: list one of them.
+                              MigrationStallDetection must be off while KubeVirt goes to 1.10: until
+                              then the operator refuses that upgrade. VGPULiveMigration is written as
+                              MDevVGPULiveMigration, its name from KubeVirt 1.10.
                             items:
                               type: string
                             maxItems: 64

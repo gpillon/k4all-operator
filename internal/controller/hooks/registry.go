@@ -73,6 +73,22 @@ type ClusterInputs interface {
 	ClusterInputs(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error)
 }
 
+// UpgradeGuard is implemented by a hook whose component must not go to a
+// version while something in the cluster is not ready for it (KubeVirt: a
+// feature gate that must be off before 1.10). The reconciler asks before every
+// apply, each step of an upgradePath included, also of the version that is
+// installed already: its rollout may not be over. spec is the component at
+// the version about to be applied, installed the one it has ("": not known).
+// A non-empty reason refuses the apply: nothing is applied,
+// the component stays at the version it has, Failed with the reason, and the
+// reconciler asks again at every reconcile. An error refuses it too; a
+// Waiting one is no fault: the hook is preparing the step, and the
+// reconciler comes back soon.
+type UpgradeGuard interface {
+	UpgradeBlocked(ctx context.Context, spec k4allv1alpha1.ComponentSpec, installed string,
+		config k4allv1alpha1.ClusterConfigSpec) (reason string, err error)
+}
+
 // UninstallGuard is implemented by a hook whose component must not be
 // uninstalled while something still needs it (Rook: a CephCluster holds
 // data, and without the operator its daemons and finalizers are stranded).

@@ -26,11 +26,11 @@ import (
 // it back.
 //
 // On an HA cluster each control plane announces the API VIP on one named
-// interface: vip_interface of kube-vip's static pod, or `interface` of
-// keepalived. The node's address moves to another interface, the VIP does
-// not follow, and the old one is a bridge's port without addresses (or a
-// bridge that is gone): the kube-vip there keeps its lease through its own
-// API server, and the VIP answers nowhere.
+// interface: vip_interface of kube-vip's static pod. The node's address
+// moves to another interface, the VIP does not follow, and the old one is a
+// bridge's port without addresses (or a bridge that is gone): the kube-vip
+// there keeps its lease through its own API server, and the VIP answers
+// nowhere.
 //
 // kube-vip's manifest belongs to the host (k4all ADR-0007), so the host's
 // own tool writes it: `k4all-upgrade kube-vip-manifest --write`, which puts
@@ -66,10 +66,11 @@ import (
 // left with half of its nodes moved. A control plane that is not ready
 // cannot be asked: it is checked at its own turn, as all of them are again.
 //
-// Nothing moves the VIP of keepalived, or of a kube-vip whose ha.interface
-// is set by hand: there a bridge cannot take the address (vipRefuses), and
-// it gives the address back only to the interface that announces the VIP
-// already (the script's check).
+// Nothing moves the VIP of a kube-vip whose ha.interface is set by hand:
+// there a bridge cannot take the address (vipRefuses), and it gives the
+// address back only to the interface that announces the VIP already (the
+// script's check). Where a ClusterConfig still says keepalived, which k4all
+// no longer supports (haKeepalived), no control plane's address moves.
 
 const (
 	// networkVIPAnnotation on a control plane's NNCP is the move the API VIP
@@ -78,8 +79,7 @@ const (
 	// vipLabel on a runner pod names the move it follows (vipMove.Key).
 	vipLabel = "network.k4all.magesgate.com/api-vip"
 
-	haKubeVIP    = "kubevip"
-	haKeepalived = "keepalived"
+	haKubeVIP = "kubevip"
 	// kubeVIPClass is the class of the LoadBalancer Services kube-vip
 	// announces.
 	kubeVIPClass = "kube-vip.io/kube-vip-class"
@@ -126,13 +126,13 @@ const (
 
 // apiVIP is how the cluster's control planes announce the API VIP.
 type apiVIP struct {
-	// kind is haKubeVIP or haKeepalived.
+	// kind is haKubeVIP, or haKeepalived, which is refused.
 	kind string
 	// iface is ha.interface when it is set by hand; "" for auto.
 	iface string
 	// address is ha.apiControlEndpoint.
 	address string
-	// announced are the addresses kube-vip or keepalived puts on a node's
+	// announced are the addresses kube-vip puts on a node's
 	// interface while it holds them: the VIP and kube-vip's Services.
 	announced map[netip.Addr]bool
 }
@@ -232,14 +232,13 @@ func (r *nodeRender) vipRefuses(intent *bridgeIntent, source string, current []s
 	}
 	takes := source != ""
 	switch {
+	case takes && v.kind == haKeepalived:
+		return keepalivedUnsupported + "; until then a bridge cannot take the address of a control plane here; " + instead
 	case takes && v.host() == "":
 		return fmt.Sprintf("ha.apiControlEndpoint %q is not an address, so nothing could tell whether the API VIP follows the "+
 			"node's address: a bridge cannot take the address of a control plane here; %s", v.address, instead)
 	case v.follows():
 		return ""
-	case takes && v.kind == haKeepalived:
-		return "keepalived announces the API VIP on the interface written at install, and nothing moves it: a bridge cannot " +
-			"take the address of a control plane here; " + instead
 	case takes:
 		return fmt.Sprintf("ha.interface of the ClusterConfig keeps the API VIP on %s, so it would not follow the node's "+
 			"address: a bridge cannot take the address of a control plane here; set ha.interface to auto in the "+
@@ -357,7 +356,11 @@ var vipHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])
 // vipScript follows a move on its node. resume: the address has moved
 // already, and there is nothing to check first.
 func vipScript(v *apiVIP, m *vipMove, resume bool) string {
-	vars := "KIND=" + shQuote(v.kind) + "\nVIP=" + shQuote(v.host()) + "\nFROM=" + shQuote(m.From) + "\nTO=" + shQuote(m.To) +
+	unsupported := ""
+	if v.kind == haKeepalived {
+		unsupported = keepalivedUnsupported
+	}
+	vars := "UNSUPPORTED=" + shQuote(unsupported) + "\nVIP=" + shQuote(v.host()) + "\nFROM=" + shQuote(m.From) + "\nTO=" + shQuote(m.To) +
 		"\nADDRESS=" + shQuote(strings.Trim(v.host(), "[]")) + fmt.Sprintf("\nFOLLOW=%d\nRESUME=%d\n", boolInt(m.Follow), boolInt(resume))
 	return vars + "MARK=" + shQuote(runnerResultMarker) + "\n" + vipBody
 }
@@ -401,7 +404,6 @@ MANIFEST=/etc/kubernetes/manifests/kube-vip.yaml
 CONFIG=/etc/k4all-config.yaml
 ADMIN=/etc/kubernetes/admin.conf
 SCRATCH=/tmp
-KEEPALIVED=/etc/keepalived/keepalived.conf
 last=""
 
 clean() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  ' | cut -c 1-400; }
@@ -425,13 +427,7 @@ route() { ip -o route show default 2>/dev/null | sed -n 's/.*[[:space:]]dev[[:sp
 vip_interface() { yq e '.spec.containers[].env[] | select(.name == "vip_interface") | .value' - 2>/dev/null | head -n 1; }
 
 # The interface that announces the VIP.
-held() {
-	if [ "$KIND" = keepalived ]; then
-		sed -n 's/^[[:space:]]*interface[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' "$KEEPALIVED" 2>/dev/null | head -n 1
-	else
-		vip_interface <"$MANIFEST" 2>/dev/null
-	fi
-}
+held() { vip_interface <"$MANIFEST" 2>/dev/null; }
 
 # Without an address to ask, nothing can tell.
 answers() { [ -z "$VIP" ] || curl -sk -o /dev/null --max-time 3 "https://$VIP:6443/healthz"; }
@@ -467,13 +463,12 @@ rehearse() {
 }
 
 preflight() {
+	[ -z "$UNSUPPORTED" ] || refuse "$UNSUPPORTED"
 	dev=$(route)
 	[ "$dev" = "$FROM" ] || refuse "the node's default route goes through ${dev:-no interface}, and not through $FROM"
 	command -v curl >/dev/null 2>&1 || refuse "the node has no curl to tell whether the VIP answers"
-	if [ "$KIND" = kubevip ]; then
-		command -v yq >/dev/null 2>&1 || refuse "the node has no yq to read kube-vip's manifest"
-		[ -f "$MANIFEST" ] || refuse "the node has no $MANIFEST: run k4all-upgrade kube-vip-manifest --write on it"
-	fi
+	command -v yq >/dev/null 2>&1 || refuse "the node has no yq to read kube-vip's manifest"
+	[ -f "$MANIFEST" ] || refuse "the node has no $MANIFEST: run k4all-upgrade kube-vip-manifest --write on it"
 	now=$(held)
 	if [ "$FOLLOW" = 1 ]; then
 		[ -x "$TOOL" ] || refuse "the node has no k4all-upgrade: upgrade k4all on it first"
@@ -482,8 +477,6 @@ preflight() {
 		rehearse offline ", with no API server to ask,"
 		[ "$now" = "$FROM" ] || [ "$now" = "$TO" ] ||
 			refuse "kube-vip announces the VIP on ${now:-no interface}, and not on $FROM: run k4all-upgrade kube-vip-manifest --write on the node"
-	elif [ "$KIND" = keepalived ]; then
-		[ "$now" = "$TO" ] || refuse "keepalived announces the VIP on ${now:-no interface}, and the address goes to $TO: set interface $TO in $KEEPALIVED on the node, and restart keepalived once the address is there"
 	else
 		[ "$now" = "$TO" ] || refuse "kube-vip announces the VIP on ${now:-no interface}, and the address goes to $TO: set ha.interface to auto in the ClusterConfig"
 	fi

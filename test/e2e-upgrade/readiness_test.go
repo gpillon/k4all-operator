@@ -64,6 +64,7 @@ const (
 	cnpgVersion  = "1.30.2"
 	cnpgManifest = "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v" + cnpgVersion +
 		"/cnpg-" + cnpgVersion + ".yaml"
+	cnpgLease = "db9c8771.cnpg.io" // its leader election
 
 	metricsService = "k4all-operator-controller-manager-metrics-service"
 	clusterConfig  = "k4all-cluster-config"
@@ -159,6 +160,19 @@ func (s *readiness) setUp() {
 		`{"spec":{"template":{"spec":{"nodeSelector":{"node-role.kubernetes.io/control-plane":""},`+
 			`"tolerations":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}}}}`)
 	kubectlMustSucceed("rollout", "status", "-n", "cnpg-system", "deployment/cnpg-controller-manager", "--timeout=5m")
+	// The rollout is over while the pod the patch replaced still terminates,
+	// with the leader lease. A Cluster made then is that pod's: killed after
+	// it made the instance's volume and before the initdb Job, it leaves a
+	// Cluster its successor never starts (k4all-operator#134).
+	Eventually(func(g Gomega) {
+		pods, err := kubectl("get", "pods", "-n", "cnpg-system", "-l", "app.kubernetes.io/name=cloudnative-pg",
+			"-o", "jsonpath={.items[*].metadata.name}")
+		g.Expect(err).NotTo(HaveOccurred(), pods)
+		g.Expect(strings.Fields(pods)).To(HaveLen(1), "CloudNativePG operator pods: %s", pods)
+		leader, err := kubectl("get", "lease", "-n", "cnpg-system", cnpgLease, "-o", "jsonpath={.spec.holderIdentity}")
+		g.Expect(err).NotTo(HaveOccurred(), leader)
+		g.Expect(leader).To(HavePrefix(pods+"_"), "the holder of the leader lease")
+	}, 2*time.Minute, pollInterval).Should(Succeed())
 
 	By("starting a single-instance cluster on " + s.first)
 	s.onlyOn(s.first, func() {
@@ -200,7 +214,8 @@ func (s *readiness) tearDown() {
 	}
 	for _, args := range [][]string{
 		{"get", "cluster.postgresql.cnpg.io", "-n", readinessNamespace, "pg", "-o", "yaml"},
-		{"get", "pods,pvc,pdb,deployments", "-n", readinessNamespace, "-o", "wide"},
+		{"get", "pods,jobs,pvc,pdb,deployments", "-n", readinessNamespace, "-o", "wide"},
+		{"get", "pods,leases", "-n", "cnpg-system", "-o", "wide"},
 		{"get", "events.events.k8s.io", "-n", readinessNamespace, "-o",
 			"custom-columns=REASON:.reason,REGARDING:.regarding.name,NOTE:.note"},
 		{"get", "events.events.k8s.io", "-n", "default", "-o", "custom-columns=REASON:.reason,NOTE:.note"},
