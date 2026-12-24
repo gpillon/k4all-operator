@@ -41,6 +41,9 @@ const (
 	// podNetworksAnnotation is how a pod asks Multus for its attachments;
 	// KubeVirt writes it on the pod of a VM.
 	podNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
+	// podDefaultNetworkAnnotation on a pod names the attachment Multus gives
+	// it in place of the cluster's pod network.
+	podDefaultNetworkAnnotation = "v1.multus-cni.io/default-network"
 	// ovsCNIResourcePrefix, before a bridge's name, is the resource ovs-cni
 	// offers for it: an attachment can name its bridge by it alone.
 	ovsCNIResourcePrefix = "ovs-cni.network.kubevirt.io/"
@@ -70,8 +73,9 @@ func (u bridgeUse) any() bool {
 }
 
 // attachmentBridges are the bridges a NetworkAttachmentDefinition names: the
-// bridge of its CNI configuration (of each plugin, when it is a list), and
-// the one of its ovs-cni resource.
+// bridge of its CNI configuration (of each plugin, when it is a list), its
+// master (macvlan, ipvlan and vlan sit on an interface: on the bridge's own,
+// which has the bridge's name), and the one of its ovs-cni resource.
 func attachmentBridges(nad *unstructured.Unstructured) []string {
 	var out []string
 	add := func(name string) {
@@ -83,16 +87,18 @@ func attachmentBridges(nad *unstructured.Unstructured) []string {
 		add(resource)
 	}
 	raw, _, _ := unstructured.NestedString(nad.Object, "spec", "config")
+	type plugin struct {
+		Bridge string `json:"bridge"`
+		Master string `json:"master"`
+	}
 	var config struct {
-		Bridge  string `json:"bridge"`
-		Plugins []struct {
-			Bridge string `json:"bridge"`
-		} `json:"plugins"`
+		plugin
+		Plugins []plugin `json:"plugins"`
 	}
 	if json.Unmarshal([]byte(raw), &config) == nil {
-		add(config.Bridge)
-		for _, plugin := range config.Plugins {
-			add(plugin.Bridge)
+		for _, p := range append([]plugin{config.plugin}, config.Plugins...) {
+			add(p.Bridge)
+			add(p.Master)
 		}
 	}
 	return out
@@ -113,20 +119,24 @@ func attachmentRef(ref, namespace string) string {
 }
 
 // podAttachments are the attachments a pod asked Multus for, as
-// namespace/name: its annotation is a JSON list, or names with commas.
+// namespace/name: its annotation is a JSON list, or names with commas; and
+// the one it asked for in place of the cluster's pod network.
 func podAttachments(pod *corev1.Pod) []string {
+	var out []string
+	if ref := attachmentRef(pod.Annotations[podDefaultNetworkAnnotation], pod.Namespace); ref != "" {
+		out = append(out, ref)
+	}
 	raw := strings.TrimSpace(pod.Annotations[podNetworksAnnotation])
 	if raw == "" {
-		return nil
+		return out
 	}
-	var out []string
 	if strings.HasPrefix(raw, "[") {
 		var list []struct {
 			Name      string `json:"name"`
 			Namespace string `json:"namespace"`
 		}
 		if json.Unmarshal([]byte(raw), &list) != nil {
-			return nil
+			return out
 		}
 		for _, item := range list {
 			namespace := item.Namespace
@@ -162,9 +172,31 @@ func machineAttachments(vm *unstructured.Unstructured) []string {
 	return out
 }
 
+// podBridges are the bridges whose ovs-cni resource a pod asks for. KubeVirt
+// asks for it on the pod of a VM, from the attachment's resource name, and it
+// stays on the pod when the attachment is deleted: the one thing that still
+// says which bridge such a pod is on.
+func podBridges(pod *corev1.Pod) []string {
+	var out []string
+	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			for _, resources := range []corev1.ResourceList{containers[i].Resources.Requests, containers[i].Resources.Limits} {
+				for name := range resources {
+					if bridge, ok := strings.CutPrefix(string(name), ovsCNIResourcePrefix); ok && bridge != "" && !slices.Contains(out, bridge) {
+						out = append(out, bridge)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // bridgeUsers is what uses each of bridges, from the cluster's
 // NetworkAttachmentDefinitions, pods and VirtualMachines. A pod that has
-// ended uses nothing.
+// ended uses nothing. A pod is on a bridge through an attachment that names
+// it, or because it asks for the bridge's ovs-cni resource, with or without
+// an attachment.
 func bridgeUsers(bridges []string, nads []unstructured.Unstructured, pods []corev1.Pod, vms []unstructured.Unstructured) map[string]bridgeUse {
 	out := map[string]bridgeUse{}
 	// through: the bridges of each attachment, by namespace/name.
@@ -184,16 +216,18 @@ func bridgeUsers(bridges []string, nads []unstructured.Unstructured, pods []core
 			}
 		}
 	}
-	if len(through) == 0 {
-		return out
-	}
-	on := func(refs []string) []string {
+	on := func(refs []string, more ...string) []string {
 		var found []string
 		for _, ref := range refs {
 			for _, bridge := range through[ref] {
 				if !slices.Contains(found, bridge) {
 					found = append(found, bridge)
 				}
+			}
+		}
+		for _, bridge := range more {
+			if slices.Contains(bridges, bridge) && !slices.Contains(found, bridge) {
+				found = append(found, bridge)
 			}
 		}
 		return found
@@ -203,7 +237,7 @@ func bridgeUsers(bridges []string, nads []unstructured.Unstructured, pods []core
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		for _, bridge := range on(podAttachments(pod)) {
+		for _, bridge := range on(podAttachments(pod), podBridges(pod)...) {
 			use := out[bridge]
 			use.pods = append(use.pods, pod.Namespace+"/"+pod.Name)
 			out[bridge] = use
@@ -280,8 +314,9 @@ func inUseMessage(networks []string, use bridgeUse) string {
 }
 
 // readBridgeUse reads what uses the bridges that are being deleted, into the
-// world. A cluster without Multus's kind has no attachment, so nothing can be
-// attached; one without KubeVirt's has no VirtualMachine.
+// world: nothing is read while no bridge is. A cluster without Multus's kind
+// has no attachment, and one without KubeVirt's no VirtualMachine: that is no
+// error.
 func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) error {
 	var deleting []string
 	for i := range w.bridges {
@@ -306,20 +341,20 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 	if err != nil {
 		return err
 	}
-	if !slices.ContainsFunc(nads, func(nad unstructured.Unstructured) bool {
-		return slices.ContainsFunc(attachmentBridges(&nad), func(bridge string) bool { return slices.Contains(deleting, bridge) })
-	}) {
-		return nil
-	}
 	// Every pod of the cluster, as the cache has them: they are read, not
 	// kept.
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.UnsafeDisableDeepCopy); err != nil {
 		return fmt.Errorf("list Pods: %w", err)
 	}
-	vms, err := list(vmGVK)
-	if err != nil {
-		return err
+	// A VirtualMachine names its bridge through an attachment only.
+	var vms []unstructured.Unstructured
+	if slices.ContainsFunc(nads, func(nad unstructured.Unstructured) bool {
+		return slices.ContainsFunc(attachmentBridges(&nad), func(bridge string) bool { return slices.Contains(deleting, bridge) })
+	}) {
+		if vms, err = list(vmGVK); err != nil {
+			return err
+		}
 	}
 	w.inUse = bridgeUsers(deleting, nads, pods.Items, vms)
 	return nil

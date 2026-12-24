@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,6 +58,14 @@ func machine(namespace, name string, attachments ...string) unstructured.Unstruc
 
 const ovsConfig = `{"cniVersion":"0.4.0","type":"ovs","bridge":"%s","vlan":100}`
 
+// asksFor makes a pod ask for the ovs-cni resource of a bridge, as KubeVirt
+// does on the pod of a VM.
+func asksFor(pod corev1.Pod, bridge string) corev1.Pod {
+	one := corev1.ResourceList{corev1.ResourceName(ovsCNIResourcePrefix + bridge): resource.MustParse("1")}
+	pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{Requests: one, Limits: one}
+	return pod
+}
+
 // Each kind that uses a bridge is found, and only for the bridge it is on.
 func TestBridgeUsers(t *testing.T) {
 	own := handNAD("default", "of-a-network", fmt.Sprintf(ovsConfig, "brlab"))
@@ -71,6 +80,9 @@ func TestBridgeUsers(t *testing.T) {
 		handNAD("default", "other", fmt.Sprintf(ovsConfig, "br-other")),
 		handNAD("default", "broken", `{"cniVersion":`),
 		handNAD("default", "macvlan", `{"cniVersion":"0.4.0","type":"macvlan","master":"ens19"}`),
+		// On the bridge's own interface.
+		handNAD("default", "macvlan-on-it", `{"cniVersion":"0.4.0","type":"macvlan","master":"brlab","mode":"bridge"}`),
+		handNAD("vms", "ipvlan-on-it", `{"cniVersion":"0.4.0","name":"c","plugins":[{"type":"ipvlan","master":"brlab"},{"type":"tuning"}]}`),
 	}
 	ended := attachedPod("default", "ended", "vlan100")
 	ended.Status.Phase = corev1.PodSucceeded
@@ -88,6 +100,13 @@ func TestBridgeUsers(t *testing.T) {
 		attachedPod("default", "on-the-other", "other"),
 		attachedPod("default", "bad-json", `[{"name":`),
 		attachedPod("default", "plain", ""),
+		attachedPod("default", "on-a-macvlan", "macvlan-on-it"),
+		// In place of the pod network.
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "by-default-network",
+			Annotations: map[string]string{podDefaultNetworkAnnotation: "vms/ipvlan-on-it"}}},
+		// Its attachment is gone; it still asks for the bridge's resource.
+		asksFor(attachedPod("vms", "virt-launcher-vm2-fghij", "deleted"), "brlab"),
+		asksFor(attachedPod("vms", "asks-for-another", "deleted"), "br-other"),
 		ended, failed,
 	}
 	vms := []unstructured.Unstructured{
@@ -100,10 +119,10 @@ func TestBridgeUsers(t *testing.T) {
 	want := bridgeUse{
 		// Not the one k4all made for a ClusterNetwork: that network holds the
 		// bridge by itself.
-		attachments: []string{"default/vlan100", "vms/by-resource", "vms/chained"},
+		attachments: []string{"default/macvlan-on-it", "default/vlan100", "vms/by-resource", "vms/chained", "vms/ipvlan-on-it"},
 		machines:    []string{"vms/elsewhere", "vms/stopped"},
-		pods: []string{"apps/by-json", "apps/other-namespace", "default/by-json-own-namespace", "default/by-name",
-			"default/by-names", "vms/virt-launcher-vm1-abcde"},
+		pods: []string{"apps/by-default-network", "apps/by-json", "apps/other-namespace", "default/by-json-own-namespace", "default/by-name",
+			"default/by-names", "default/on-a-macvlan", "vms/virt-launcher-vm1-abcde", "vms/virt-launcher-vm2-fghij"},
 	}
 	if use := got["brlab"]; !slices.Equal(use.attachments, want.attachments) || !slices.Equal(use.machines, want.machines) ||
 		!slices.Equal(use.pods, want.pods) {
@@ -116,9 +135,11 @@ func TestBridgeUsers(t *testing.T) {
 		t.Errorf("a bridge that was not asked for: %+v", got["br-other"])
 	}
 
-	// Without an attachment that names the bridge nothing can be on it,
-	// whatever the pods and the VirtualMachines say.
-	if got := bridgeUsers([]string{"brlab"}, nil, pods, vms); got["brlab"].any() {
+	// Without an attachment that names the bridge, only a pod that asks for
+	// the bridge's resource is known to be on it, whatever the other pods and
+	// the VirtualMachines say.
+	got = bridgeUsers([]string{"brlab"}, nil, pods, vms)
+	if use := got["brlab"]; len(use.attachments)+len(use.machines) != 0 || !slices.Equal(use.pods, []string{"vms/virt-launcher-vm2-fghij"}) {
 		t.Errorf("without any NetworkAttachmentDefinition: %+v", got)
 	}
 }
@@ -422,6 +443,9 @@ func TestNetwork_BridgeInUseWithoutMultusAndKubeVirt(t *testing.T) {
 	lab.reconcile()
 	pod := attachedPod("default", "asks-in-vain", "vlan100")
 	lab.uses(&pod)
+	// It asks for the resource of another bridge.
+	other := asksFor(attachedPod("default", "on-another", ""), "br-other")
+	lab.uses(&other)
 	if err := lab.c.Delete(context.Background(), lab.bridge(labBrlab)); err != nil {
 		t.Fatal(err)
 	}
@@ -468,5 +492,39 @@ func TestNetwork_UnconfirmedBridgeInUseStaysOnTheNodes(t *testing.T) {
 	lab.reconcile()
 	if !lab.removed() {
 		t.Error("the bridge is still there")
+	}
+}
+
+// A macvlan on the bridge's own interface holds the bridge as an ovs
+// attachment does. So does a pod whose attachment was deleted while it ran,
+// when it asks for the bridge's ovs-cni resource (the pod of a VM does):
+// nothing else in the cluster says which bridge such a pod is on.
+func TestNetwork_BridgeInUseByAMacvlanAndByAPodWhoseAttachmentIsGone(t *testing.T) {
+	lab, _ := usedBridgeLab(t)
+	nad := handNAD("default", "macvlan-on-it", fmt.Sprintf(`{"cniVersion":"0.4.0","type":"macvlan","master":"%s"}`, labBrlab))
+	lab.uses(&nad)
+	pod := asksFor(attachedPod("default", "virt-launcher-vm1-abcde", "deleted-meanwhile"), labBrlab)
+	lab.uses(&pod)
+	// It asks for the resource of another bridge.
+	bystander := asksFor(attachedPod("default", "bystander", "deleted-meanwhile"), "br-other")
+	lab.uses(&bystander)
+
+	if err := lab.c.Delete(context.Background(), lab.bridge(labBrlab)); err != nil {
+		t.Fatal(err)
+	}
+	want := "the bridge is not removed: the NetworkAttachmentDefinition default/macvlan-on-it, which k4all did not make, names it; " +
+		"the pod default/virt-launcher-vm1-abcde is attached to it; delete them, or take them off the bridge, first"
+	if got := lab.held(); got != want {
+		t.Errorf("held by a macvlan and a pod:\n got  %q\n want %q", got, want)
+	}
+	lab.letsGo(&nad)
+	want = "the bridge is not removed: the pod default/virt-launcher-vm1-abcde is attached to it; delete them, or take them off the bridge, first"
+	if got := lab.held(); got != want {
+		t.Errorf("held by a pod whose attachment is gone:\n got  %q\n want %q", got, want)
+	}
+	lab.letsGo(&pod)
+	lab.reconcile()
+	if !lab.removed() {
+		t.Error("the bridge nothing uses any more is still there")
 	}
 }

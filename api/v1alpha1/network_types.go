@@ -156,10 +156,17 @@ const (
 // The condition InUse of a NetworkBridge (status.conditions). It is there,
 // and True, on a bridge that is being deleted while something uses it: a
 // ClusterNetwork on it, a NetworkAttachmentDefinition k4all did not make
-// whose configuration names it, a pod attached through an attachment that
-// names it, or a VirtualMachine whose spec names one. The bridge stays on its
+// whose configuration names it (as its bridge, as the master of a macvlan,
+// ipvlan or vlan, or by its ovs-cni resource), a pod attached through an
+// attachment that names it or that asks for its ovs-cni resource, or a
+// VirtualMachine whose spec names such an attachment. The bridge stays on its
 // nodes meanwhile, and the message lists what uses it. A bridge that is not
-// being deleted has no such condition: nothing is looked up for it.
+// being deleted has no such condition: nothing is looked up for it, and an
+// edit of its spec is not held (NetworkBridgeSpec.nodeSelector).
+//
+// What is not seen: a pod whose attachment was deleted while it ran, unless
+// it asks for the bridge's ovs-cni resource (the pod of a VM does): nothing
+// in the cluster says which bridge it is on.
 const (
 	NetworkBridgeConditionInUse = "InUse"
 	// NetworkBridgeInUseReason is the reason of the condition, and of the
@@ -201,7 +208,9 @@ type NetworkBridgeSpec struct {
 	// objects. matchLabels picks nodes by label; chosen nodes are a
 	// matchExpressions entry {key: kubernetes.io/hostname, operator: In,
 	// values: [their hostname labels]}. Absent or empty: every node. A node
-	// that leaves the selection has the bridge removed. A selector that is
+	// that leaves the selection has the bridge removed, also under the pods
+	// and the VMs attached to it there: only a delete of the bridge waits
+	// for what uses it (the condition InUse). A selector that is
 	// not valid fails the bridge (phase Failed), and the nodes keep what
 	// they have of it, as any change the operator cannot plan.
 	// +optional
