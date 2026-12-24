@@ -47,6 +47,9 @@ func observedKubeVirt(kv *unstructured.Unstructured) string {
 // turns off, is k4all's: it is removed from the CR now, before the new
 // version, and the step waits for the next reconcile. (The step's own apply
 // would remove it too late: virt-operator goes first.)
+//
+// Once 1.10 runs, the ClusterConfig cannot turn the gate on while VMs are
+// still to leave their old virt-launcher (stallDetectionTooEarly).
 func (h *VirtHook) UpgradeBlocked(
 	ctx context.Context, spec k4allv1alpha1.ComponentSpec, installed string, config k4allv1alpha1.ClusterConfigSpec,
 ) (string, error) {
@@ -62,14 +65,17 @@ func (h *VirtHook) UpgradeBlocked(
 	if running == "" {
 		running = installed
 	}
-	if running == "" || atLeastKubeVirt(running, 10) {
-		return "", nil // nothing has run yet, or 1.10 runs already
+	if running == "" {
+		return "", nil // nothing has run yet
 	}
-
 	var s k4allv1alpha1.KubeVirtSettings
 	if config.Features.Virt.KubeVirt != nil {
 		s = *config.Features.Virt.KubeVirt
 	}
+	if atLeastKubeVirt(running, 10) {
+		return stallDetectionTooEarly(kv, s)
+	}
+
 	const after = "KubeVirt 1.10 cannot be reached with it on, and live migrations would fail while VMs " +
 		"still run on the virt-launcher of 1.9; it can be turned on again once every VM runs on the new one"
 	if slices.Contains(s.FeatureGates, stallDetectionGate) {
@@ -104,6 +110,36 @@ func (h *VirtHook) UpgradeBlocked(
 	}
 	return "", Waiting{Reason: fmt.Sprintf("turning the feature gate %s off before KubeVirt goes to %s",
 		stallDetectionGate, spec.Version)}
+}
+
+// stallDetectionTooEarly refuses to turn MigrationStallDetection on while VMs
+// run on an older virt-launcher than KubeVirt's. virt-operator reports the new
+// version before virt-controller migrates them, and with the gate on a VM on
+// the virt-launcher of 1.9 could not be migrated any more. The count does not
+// tell which older one: from one 1.10 to the next the gate waits too. A gate
+// that is on already is left alone: refusing would not turn it off.
+func stallDetectionTooEarly(kv *unstructured.Unstructured, s k4allv1alpha1.KubeVirtSettings) (string, error) {
+	if !slices.Contains(s.FeatureGates, stallDetectionGate) {
+		return "", nil
+	}
+	live, _, err := unstructured.NestedStringSlice(kv.Object, featureGatesPath...)
+	if err != nil {
+		return "", fmt.Errorf("KubeVirt featureGates: %w", err)
+	}
+	if slices.Contains(live, stallDetectionGate) {
+		return "", nil
+	}
+	outdated, _, err := unstructured.NestedInt64(kv.Object, "status", "outdatedVirtualMachineInstanceWorkloads")
+	if err != nil {
+		return "", fmt.Errorf("KubeVirt outdatedVirtualMachineInstanceWorkloads: %w", err)
+	}
+	if outdated == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("the feature gate %s cannot be turned on yet: %d running VMs still have an older virt-launcher, "+
+		"and with the gate on those of KubeVirt 1.9 could not be live-migrated. k4all applies it once they are migrated "+
+		"or restarted; until then no change of KubeVirt is applied, unless the gate leaves the ClusterConfig's "+
+		"features.virt.kubevirt.featureGates", stallDetectionGate, outdated), nil
 }
 
 // renamedGates are gates as the KubeVirt version being applied calls them,

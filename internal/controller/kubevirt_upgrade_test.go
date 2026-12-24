@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -25,6 +26,16 @@ func kubeVirtRuns(t *testing.T, c client.Client, version string) {
 	}
 	if got := hooksObserved(t, c); got != version {
 		t.Fatalf("the KubeVirt CR reports %q, want %q", got, version)
+	}
+}
+
+// outdatedVMs makes the KubeVirt CR count n VMs on an older virt-launcher, as
+// virt-controller does.
+func outdatedVMs(t *testing.T, c client.Client, n int) {
+	t.Helper()
+	patch := []byte(fmt.Sprintf(`{"status":{"outdatedVirtualMachineInstanceWorkloads":%d}}`, n))
+	if err := c.Status().Patch(context.Background(), kubeVirtCR.get(t, c), client.RawPatch(types.MergePatchType, patch)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -73,6 +84,21 @@ func TestReconcile_KubeVirtDoesNotGoTo110WithMigrationStallDetection(t *testing.
 	}
 	assertList(t, c, "v1.10.0", kvGatesPath, []string{"MDevVGPULiveMigration"})
 	assertAnnotation(t, c, "v1.10.0", hooks.FeatureGatesAnnotation, "MDevVGPULiveMigration")
+
+	// 1.10 runs, one VM is still on the virt-launcher of 1.9.
+	kubeVirtRuns(t, c, "v1.10.0")
+	outdatedVMs(t, c, 1)
+	setVirt(t, c, &k4allv1alpha1.KubeVirtSettings{FeatureGates: []string{gate}})
+	reconcileProbe(t, r)
+	if st := componentStatus(t, c, "kubevirt"); st.State != k4allv1alpha1.ComponentStateFailed ||
+		!strings.Contains(st.Message, "not applying v1.10.0") || !strings.Contains(st.Message, "1 running VMs") {
+		t.Fatalf("kubevirt is %s (%s), want the gate refused until the VM is migrated", st.State, st.Message)
+	}
+	assertList(t, c, "a VM to migrate", kvGatesPath, []string{"MDevVGPULiveMigration"})
+
+	outdatedVMs(t, c, 0)
+	reconcileKubeVirt(t, c, r)
+	assertList(t, c, "every VM migrated", kvGatesPath, []string{gate})
 }
 
 // An admin who set VGPULiveMigration in the CR is told that 1.10 ignores it,

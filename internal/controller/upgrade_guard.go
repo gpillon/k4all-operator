@@ -77,6 +77,8 @@ func (r *ReleaseReconciler) upgradeRefused(
 		current.Message = err.Error()
 	case err != nil:
 		current.Message = fmt.Sprintf("not upgrading to %s: cannot tell whether it is safe: %v", toApply.Version, err)
+	case installed == toApply.Version:
+		current.Message = fmt.Sprintf("not applying %s: %s", toApply.Version, reason)
 	default:
 		current.Message = fmt.Sprintf("not upgrading to %s: %s", toApply.Version, reason)
 	}

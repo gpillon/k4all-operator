@@ -573,8 +573,9 @@ spec:
                               from this list is removed from the CR only if k4all had added it.
                               HotplugVolumes turns DeclarativeHotplugVolumes off: list one of them.
                               MigrationStallDetection must be off while KubeVirt goes to 1.10: until
-                              then the operator refuses that upgrade. VGPULiveMigration is written as
-                              MDevVGPULiveMigration, its name from KubeVirt 1.10.
+                              then the operator refuses that upgrade, and afterwards it turns the gate
+                              on only once no VM runs on an older virt-launcher. VGPULiveMigration is
+                              written as MDevVGPULiveMigration, its name from KubeVirt 1.10.
                             items:
                               type: string
                             maxItems: 64
