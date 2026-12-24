@@ -733,7 +733,9 @@ func TestNetwork_ANetworkOnABridgeThatFailedOnANodeSaysTheFailure(t *testing.T) 
 
 // The same where the bridge cannot be planned on a node (its uplink names a
 // NIC that node does not have) and is made on the others: the network says
-// the bridge's failure there, and an upgrade does not wait for it.
+// the bridge's failure there, and an upgrade does not wait for it. It does
+// wait while another node is being applied: the bridge says Applying for
+// that time, and the failure after it.
 func TestNetwork_ANetworkOnABridgeThatCannotBeMadeOnANodeSaysTheFailure(t *testing.T) {
 	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
 	lab.reports("net-w1", plainNode())
@@ -743,9 +745,18 @@ func TestNetwork_ANetworkOnABridgeThatCannotBeMadeOnANodeSaysTheFailure(t *testi
 	vms := testNetwork("vms", labBrlab, 20, nil)
 	lab.create(&vms)
 	lab.reconcile()
+	if b, n := lab.bridge(labBrlab), lab.network("vms"); bridgeNode(b, "net-w1").Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		bridgeNode(b, "net-w2").Phase != k4allv1alpha1.NetworkPhaseApplying || b.Status.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		!strings.Contains(lab.upgradeWaits(), "phase Applying") {
+		t.Fatalf("while the other node is being applied: the bridge %s (%+v), the network %s; an upgrade: %q", b.Status.Phase, b.Status.Nodes,
+			n.Status.Phase, lab.upgradeWaits())
+	}
 	lab.enacts("net-w2", "Available", "")
 	lab.reconcile()
 	bridge := lab.bridge(labBrlab)
+	if bridge.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(bridge.Status.Message, "the node has no interface named ens91") {
+		t.Errorf("the bridge once no node is being applied: %s (%s)", bridge.Status.Phase, bridge.Status.Message)
+	}
 	failed, made := bridgeNode(bridge, "net-w1"), bridgeNode(bridge, "net-w2")
 	if failed.Phase != k4allv1alpha1.NetworkPhaseFailed || failed.Message != "the node has no interface named ens91" || made.Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Fatalf("the bridge: %+v; %+v", failed, made)
@@ -758,14 +769,7 @@ func TestNetwork_ANetworkOnABridgeThatCannotBeMadeOnANodeSaysTheFailure(t *testi
 	if s := networkNode(got, "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseReady || got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed {
 		t.Errorf("the network: %s (%s); where the bridge is: %+v", got.Status.Phase, got.Status.Message, s)
 	}
-	bridges, networks := &k4allv1alpha1.NetworkBridgeList{}, &k4allv1alpha1.ClusterNetworkList{}
-	if err := lab.c.List(context.Background(), bridges); err != nil {
-		t.Fatal(err)
-	}
-	if err := lab.c.List(context.Background(), networks); err != nil {
-		t.Fatal(err)
-	}
-	if why := clusterupgrade.NetworkBusy(networkObjects(bridges.Items, networks.Items)); why != "" {
+	if why := lab.upgradeWaits(); why != "" {
 		t.Errorf("an upgrade waits for a failure: %s", why)
 	}
 }
@@ -1269,5 +1273,32 @@ func TestNetwork_WhatTheSecondNNCPWaitsFor(t *testing.T) {
 	stored.state = nncpFailing
 	if stored.followsUp(whole) || !reflect.DeepEqual(stored.unsettled(whole), []string{name}) {
 		t.Errorf("nmstate failed the first NNCP: the next is due: %v, unsettled %v", stored.followsUp(whole), stored.unsettled(whole))
+	}
+}
+
+// The phase of a bridge or of a network: Applying while a node is being
+// applied, then the worst of its nodes.
+func TestNetworkPhaseOf(t *testing.T) {
+	const (
+		ready, pending, applying = k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkPhaseApplying
+		failed, rolledBack       = k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhaseRolledBack
+	)
+	for _, tc := range []struct {
+		nodes []string
+		want  string
+	}{
+		{nil, ready},
+		{[]string{ready, k4allv1alpha1.NetworkPhaseSkipped, k4allv1alpha1.NetworkPhaseAdopted}, ready},
+		{[]string{ready, pending}, pending},
+		{[]string{pending, applying, ready}, applying},
+		{[]string{failed, applying}, applying},
+		{[]string{rolledBack, applying, pending}, applying},
+		{[]string{failed, pending, ready}, failed},
+		{[]string{rolledBack, pending}, rolledBack},
+		{[]string{rolledBack, failed}, failed},
+	} {
+		if got := networkPhaseOf(tc.nodes); got != tc.want {
+			t.Errorf("nodes %v: %s, want %s", tc.nodes, got, tc.want)
+		}
 	}
 }

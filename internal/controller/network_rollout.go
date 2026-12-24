@@ -567,6 +567,9 @@ func failedPhase(message string) string {
 }
 
 // networkPhaseOf is the phase of a bridge or of a network from its nodes':
+// Applying while a node is being applied, whatever the others say (what
+// failed on another node is said once no node is in flight: an upgrade
+// reads Applying as "a node's network is changing now", and waits); then
 // the worst wins. Skipped and Adopted nodes are as good as Ready.
 func networkPhaseOf(phases []string) string {
 	has := func(phase string) bool {
@@ -577,8 +580,8 @@ func networkPhaseOf(phases []string) string {
 		}
 		return false
 	}
-	for _, phase := range []string{k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhaseRolledBack,
-		k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkPhasePending} {
+	for _, phase := range []string{k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkPhaseFailed,
+		k4allv1alpha1.NetworkPhaseRolledBack, k4allv1alpha1.NetworkPhasePending} {
 		if has(phase) {
 			return phase
 		}
