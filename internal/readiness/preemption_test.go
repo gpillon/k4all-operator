@@ -102,7 +102,9 @@ func TestDrainMayPreemptAVM(t *testing.T) {
 	if f.Severity != k4allv1alpha1.FindingDisrupts || f.Object.Kind != kindVM || f.Object.Name != vm1 {
 		t.Errorf("finding %s/%s about %+v", f.Severity, f.Kind, f.Object)
 	}
-	for _, want := range []string{"may preempt VM apps/vm1 on w1", "pod apps/mgr-b has no other node"} {
+	for _, want := range []string{"may preempt VM apps/vm1 on w1", "pod apps/mgr-b has no other node",
+		// k4all#226: the VM is not back with the drained node.
+		"the VM then stays down until room frees on w1, also after the drained node is back"} {
 		if !strings.Contains(f.Message, want) {
 			t.Errorf("message %q does not say %q", f.Message, want)
 		}
