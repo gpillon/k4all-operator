@@ -25,15 +25,9 @@ var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$
 // of both is v0.6.1); an untagged HEAD builds the next release, so any
 // release in its history counts.
 func PreviousRelease(dir string) (string, error) {
-	head, err := git(dir, "tag", "--points-at", "HEAD")
+	building, err := Building(dir)
 	if err != nil {
 		return "", err
-	}
-	var building *semver.Version
-	for _, t := range versions(head) {
-		if building == nil || t.v.GreaterThan(building) {
-			building = t.v
-		}
 	}
 	merged, err := git(dir, "tag", "--merged", "HEAD")
 	if err != nil {
@@ -53,6 +47,22 @@ func PreviousRelease(dir string) (string, error) {
 			"(git fetch --tags; in CI, actions/checkout with fetch-depth: 0)", dir)
 	}
 	return best.name, nil
+}
+
+// Building returns the version HEAD's own tag builds, in the git repository
+// at dir: the newest one when it has several, nil when it has none.
+func Building(dir string) (*semver.Version, error) {
+	head, err := git(dir, "tag", "--points-at", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	var building *semver.Version
+	for _, t := range versions(head) {
+		if building == nil || t.v.GreaterThan(building) {
+			building = t.v
+		}
+	}
+	return building, nil
 }
 
 type tag struct {
