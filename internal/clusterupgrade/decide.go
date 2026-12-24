@@ -575,6 +575,15 @@ func clusterRelease(in Input, nodeRelease string) string {
 	if next, ok := in.Graph.NextNodeRelease(nodeRelease); ok && !older(tag, next.Version) {
 		return nodeRelease
 	}
+	for _, n := range in.Nodes {
+		// A node runs a release after nodeRelease that is the tag or before
+		// it: that one is an OS image, and the tag is its release or a
+		// cluster patch of it, not of nodeRelease. So it is in the middle of
+		// a hop to a release the graph no longer lists.
+		if r := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; after(r, nodeRelease) && !after(r, tag) {
+			return nodeRelease
+		}
+	}
 	return tag
 }
 
@@ -888,14 +897,30 @@ func hostMessage(node Node, fallback string) string {
 // (status.currentRelease) is target or after it, and the nodes are not past
 // target (plan checked that). A cluster's release is after the nodes' only
 // by a cluster patch of the nodes' image, so target lies on that image too.
-// A target the graph lists as a node release is reached when every node
-// runs it.
+//
+// A node release is reached by the nodes, never by the manifest: when every
+// node runs it. The first node of a hop writes the manifest, and the others
+// still run the release before (k4all#300: the fast stop of a bad release
+// takes it out of the graph in the middle of its rollout). Target is a node
+// release when the graph lists it so; or, when the graph does not list it
+// any more, when the last path had it as a hop, or when a node runs target
+// or a release after it: that node runs another image, and then nothing
+// tells that target was a cluster patch.
 func reached(in Input, status k4allv1alpha1.ClusterUpgradeStatus, target string) bool {
 	if status.CurrentRelease == "" || older(status.CurrentRelease, target) {
 		return false
 	}
-	if r, ok := in.Graph.Find(target); ok && !r.ClusterPatch {
-		return same(status.NodeRelease, target)
+	everyNode := same(status.NodeRelease, target)
+	if r, ok := in.Graph.Find(target); ok {
+		return r.ClusterPatch || everyNode
+	}
+	if h := previousHop(in, target); h.Phase != "" && !h.ClusterPatch {
+		return everyNode
+	}
+	for _, n := range in.Nodes {
+		if !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], target) {
+			return everyNode
+		}
 	}
 	return true
 }

@@ -33,19 +33,36 @@ func stream28(t *testing.T, clusterPatches ...map[string]interface{}) *upgradegr
 	return streamOf(t, false, clusterPatches...)
 }
 
+// reasonNoPath is the reason of the Failed condition for a target that has
+// no path.
+const reasonNoPath = "NoPath"
+
 // streamOf is stream28, with v2.8.3 blocked or not.
 func streamOf(t *testing.T, blocked283 bool, clusterPatches ...map[string]interface{}) *upgradegraph.Graph {
+	t.Helper()
+	return streamUpTo(t, "v2.9.0", blocked283, clusterPatches...)
+}
+
+// streamUpTo is streamOf without the releases after last: the graph of the
+// release that was Latest before them.
+func streamUpTo(t *testing.T, last string, blocked283 bool, clusterPatches ...map[string]interface{}) *upgradegraph.Graph {
 	t.Helper()
 	rel := func(version, kind, minFrom, kubernetes string) map[string]interface{} {
 		return map[string]interface{}{"version": version, "kind": kind, "minFrom": minFrom,
 			"kubernetes": kubernetes, "crio": kubernetes[:4], "fedora": 45, "blocked": blocked283 && version == nodePatch}
 	}
-	doc, err := json.Marshal(map[string]interface{}{"schema": 1, "clusterPatches": clusterPatches, "releases": []interface{}{
+	var releases []interface{}
+	for _, r := range []map[string]interface{}{
 		rel("v2.7.8", "patch", "v2.7.0", "1.36.6"),
 		rel("v2.8.0", "minor", "v2.7.8", "1.36.6"),
 		rel("v2.8.3", "patch", "v2.8.0", "1.36.7"),
 		rel("v2.9.0", "minor", "v2.8.0", "1.37.2"),
-	}})
+	} {
+		if !after(r["version"].(string), last) {
+			releases = append(releases, r)
+		}
+	}
+	doc, err := json.Marshal(map[string]interface{}{"schema": 1, "clusterPatches": clusterPatches, "releases": releases})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,6 +369,86 @@ func TestDecide_AClusterPatchThatWasReachedIsNotFailedWhenItIsBlockedOrGone(t *t
 }
 
 // pathOf is status.path as "release kind phase", a cluster step marked *.
+// A release is taken out of the graph to stop it fast (k4all#300: Latest
+// goes back to the release before the bad one, whose graph does not list
+// it). In the middle of its rollout one node runs it and wrote the manifest:
+// the upgrade has not reached it, and says NoPath as before cluster patches.
+func TestDecide_ANodeReleaseThatLeavesTheGraphInItsRolloutIsNotReached(t *testing.T) {
+	noPath := func(t *testing.T, status k4allv1alpha1.ClusterUpgradeStatus) {
+		t.Helper()
+		c := condition(status, k4allv1alpha1.ConditionFailed)
+		if status.Phase != k4allv1alpha1.ClusterUpgradeFailed || c == nil || c.Reason != reasonNoPath {
+			t.Errorf("phase %s %q, Failed condition %+v; want Failed with NoPath", status.Phase, status.Message, c)
+		}
+	}
+	rolling := Input{Spec: target(nodePatch), Nodes: nodesAt(nodePatch, imageRelease, imageRelease), ManifestRelease: nodePatch,
+		Graph: stream28(t), Now: now}
+	before, _ := Decide(rolling)
+	if before.Phase != k4allv1alpha1.ClusterUpgradeProgressing || before.NodeRelease != imageRelease || before.CurrentRelease != imageRelease {
+		t.Fatalf("before: %s %q, nodeRelease %q, currentRelease %q; want the rollout in progress on v2.8.0",
+			before.Phase, before.Message, before.NodeRelease, before.CurrentRelease)
+	}
+	back := streamUpTo(t, imageRelease, false)
+
+	in := rolling
+	in.Graph, in.Previous = back, before
+	status, _ := Decide(in)
+	noPath(t, status)
+	// The manifest's tag is the release of a node: no cluster patch of the
+	// release the others run.
+	if status.NodeRelease != imageRelease || status.CurrentRelease != imageRelease {
+		t.Errorf("nodeRelease %q, currentRelease %q; want v2.8.0 for both: one node of three runs v2.8.3",
+			status.NodeRelease, status.CurrentRelease)
+	}
+	t.Run("a new object", func(t *testing.T) {
+		in.Previous = k4allv1alpha1.ClusterUpgradeStatus{}
+		status, _ := Decide(in)
+		noPath(t, status)
+	})
+	t.Run("the node rolled back, and the manifest stays", func(t *testing.T) {
+		// The last path had v2.8.3 as a hop: the manifest alone does not
+		// reach it.
+		in := in
+		in.Nodes, in.Previous = threeNodes(imageRelease), before
+		status, _ := Decide(in)
+		noPath(t, status)
+	})
+	t.Run("a cluster patch that is gone, and a node on another image", func(t *testing.T) {
+		// v2.8.2 was synced and v2.8.1 is listed no more; a node hopped to
+		// v2.8.3 on its own. Nothing tells that v2.8.1 was a cluster patch.
+		status, _ := Decide(Input{Spec: target("v2.8.1"), Nodes: nodesAt(nodePatch, imageRelease, imageRelease),
+			ManifestRelease: syncedPatch, Graph: stream28(t), Now: now})
+		noPath(t, status)
+		if status.CurrentRelease != syncedPatch {
+			t.Errorf("currentRelease %q, want v2.8.2: the node ahead is past the manifest's tag", status.CurrentRelease)
+		}
+	})
+	t.Run("every node runs it", func(t *testing.T) {
+		in := in
+		in.Nodes = threeNodes(nodePatch)
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	})
+}
+
+// The path of a target that was reached and has no path any more is the last
+// one only when all of it was done.
+func TestDecide_AReachedTargetKeepsOnlyAPathThatWasDone(t *testing.T) {
+	in := Input{Spec: target(syncedPatch), Nodes: threeNodes(imageRelease), ManifestRelease: syncedPatch, Graph: graph28(t), Now: now}
+	before, _ := Decide(in)
+	if len(before.Path) != 1 || before.Path[0].Phase != k4allv1alpha1.HopDone {
+		t.Fatalf("before: path %v, want the cluster step done", pathOf(before))
+	}
+	before.Path[0].Phase, before.Path[0].CompletedAt = k4allv1alpha1.HopInProgress, nil
+	in.Graph, in.Previous = stream28(t), before
+	status, _ := Decide(in)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if len(status.Path) != 0 {
+		t.Errorf("path = %v, want none: the last path had a step that was not done", pathOf(status))
+	}
+}
+
 func pathOf(status k4allv1alpha1.ClusterUpgradeStatus) []string {
 	out := make([]string, 0, len(status.Path))
 	for _, h := range status.Path {
@@ -454,7 +551,7 @@ func TestDecide_AClusterPatchThatDoesNotComeToTheNodes(t *testing.T) {
 	}
 	status, actions = Decide(Input{Spec: target("v2.8.4"), Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: g, Now: now})
 	expectActions(t, actions)
-	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != "NoPath" || !strings.Contains(status.Message, "keeps the OS image of v2.8.0") {
+	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != reasonNoPath || !strings.Contains(status.Message, "keeps the OS image of v2.8.0") {
 		t.Errorf("phase %s %q, Failed condition %+v; want Failed with NoPath, naming the image release", status.Phase, status.Message, c)
 	}
 	if len(available(status)) != 0 {
@@ -467,7 +564,7 @@ func TestDecide_ABlockedClusterPatchIsNoTarget(t *testing.T) {
 	g := stream28(t, cp("v2.8.1", "v2.8.0", true), cp("v2.8.2", "v2.8.0", false))
 	status, actions := Decide(Input{Spec: target("v2.8.1"), Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: g, Now: now})
 	expectActions(t, actions)
-	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != "NoPath" {
+	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != reasonNoPath {
 		t.Errorf("phase %s %q, Failed condition %+v; want Failed with NoPath", status.Phase, status.Message, c)
 	}
 	status, _ = Decide(Input{Spec: target("v2.8.2"), Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: g, Now: now})
