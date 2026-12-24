@@ -787,9 +787,7 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 	return nil
 }
 
-// nodesBusy says what else changes a node now, "" when nothing: an upgrade
-// hop or a node-settings step reboots nodes, and the network of a node
-// changes when nothing else does.
+// nodesBusy says what else changes a node now, "" when nothing (networkBusy).
 func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
 	if err := r.Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
@@ -797,15 +795,33 @@ func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) 
 	} else if err != nil {
 		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
 	}
+	return networkBusy(cu, nodes), nil
+}
+
+// cniSwitchBusy is said while a CNI switch is in work: the words the upgrade
+// tool and the ClusterUpgrade use for the same wait.
+const cniSwitchBusy = "a CNI switch is in work (node %s)"
+
+// networkBusy says what else changes a node now, "" when nothing: a CNI
+// switch stops the cluster's network, an upgrade hop or a node-settings step
+// reboots nodes, and the network of a node changes when nothing else does.
+// A CNI switch is in work while any Node carries its mark with a value: the
+// value is not read.
+func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
+	for _, n := range nodes {
+		if n.Annotations[k4allv1alpha1.NodeCNISwitchAnnotation] != "" {
+			return fmt.Sprintf(cniSwitchBusy, n.Name)
+		}
+	}
 	if busy := upgradeBusy(cu, nodes); busy != "" {
-		return busy, nil
+		return busy
 	}
 	for _, n := range nodes {
 		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {
-			return fmt.Sprintf("node %s is taking new node settings", n.Name), nil
+			return fmt.Sprintf("node %s is taking new node settings", n.Name)
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing

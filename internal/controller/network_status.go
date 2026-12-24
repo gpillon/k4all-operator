@@ -377,6 +377,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 			entry.Message, entry.Reason, moving = v.pendingOn(node, on.message, on.reason)
 			if step, waits := v.decision.cilium[node]; waits && bridge.reason == k4allv1alpha1.NetworkReasonWaitsForCilium {
 				entry.Message, moving = waitsForBridgeMessage(n.Spec.Bridge, step.message), !step.ended && step.step != rolloutFailed
+				entry.Reason = busyReason(entry.Reason, step.reason)
 			}
 		}
 	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
@@ -403,6 +404,9 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
 			entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge
 			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
+			if bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy {
+				entry.Reason, entry.Message = bridge.Reason, waitsForBridgeMessage(n.Spec.Bridge, bridge.Message)
+			}
 		}
 	}
 	if state := v.world.states[node]; state != nil && on.port {
@@ -411,6 +415,18 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		}
 	}
 	return entry, moving
+}
+
+// busyReason is the reason of a network that waits for its bridge on a node:
+// NodesBusy when that is what the bridge waits for there. An upgrade does not
+// wait for an object whose Pending nodes all say NodesBusy (it waits for the
+// upgrade), and a network on such a bridge must say the same, or the two wait
+// for each other.
+func busyReason(reason, bridge string) string {
+	if bridge == k4allv1alpha1.NetworkReasonNodesBusy {
+		return bridge
+	}
+	return reason
 }
 
 // sameSpec tells whether spec is the one of a last-confirmed-spec

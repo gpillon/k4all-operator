@@ -632,3 +632,38 @@ func TestReachOf_WaitsForCilium(t *testing.T) {
 		t.Errorf("while another node applies: %+v", r)
 	}
 }
+
+// A network rollout waits while a CNI switch is in work: any Node with the
+// switch's mark, whatever its value says. It waits for an upgrade and for a
+// node-settings step as before.
+func TestNetworkBusy(t *testing.T) {
+	node := func(name string, annotations map[string]string) corev1.Node {
+		return corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: annotations}}
+	}
+	mark := k4allv1alpha1.NodeCNISwitchAnnotation
+	progressing := &k4allv1alpha1.ClusterUpgrade{Spec: k4allv1alpha1.ClusterUpgradeSpec{TargetRelease: "v2.8.0"},
+		Status: k4allv1alpha1.ClusterUpgradeStatus{Phase: k4allv1alpha1.ClusterUpgradeProgressing}}
+	for name, c := range map[string]struct {
+		cu    *k4allv1alpha1.ClusterUpgrade
+		nodes []corev1.Node
+		want  string
+	}{
+		"nothing": {nodes: []corev1.Node{node("a", nil), node("b", map[string]string{"other": "x"})}},
+		"a CNI switch on one node": {nodes: []corev1.Node{node("a", nil),
+			node("b", map[string]string{mark: `{"id":"0a1b2c3d","from":"calico","step":"Pending","bootID":""}`})},
+			want: "a CNI switch is in work (node b)"},
+		"a CNI switch at its last step": {nodes: []corev1.Node{node("a", map[string]string{mark: `{"id":"0a1b2c3d","from":"calico","step":"Ready"}`})},
+			want: "a CNI switch is in work (node a)"},
+		"a mark that is no JSON": {nodes: []corev1.Node{node("a", map[string]string{mark: "yes"})}, want: "a CNI switch is in work (node a)"},
+		"a mark without a value": {nodes: []corev1.Node{node("a", map[string]string{mark: ""})}},
+		"a CNI switch before a hop": {nodes: []corev1.Node{node("a", map[string]string{UpgradeInProgressAnnotation: "v2.8.0"}),
+			node("b", map[string]string{mark: "x"})}, want: "a CNI switch is in work (node b)"},
+		"a hop":            {nodes: []corev1.Node{node("a", map[string]string{UpgradeInProgressAnnotation: "v2.8.0"})}, want: "node a runs the hop v2.8.0"},
+		"a ClusterUpgrade": {cu: progressing, nodes: []corev1.Node{node("a", nil)}, want: "the ClusterUpgrade to v2.8.0 is progressing"},
+		"node settings":    {nodes: []corev1.Node{node("a", map[string]string{"k4all.magesgate.com/node-settings-step": ""})}, want: "node a is taking new node settings"},
+	} {
+		if got := networkBusy(c.cu, c.nodes); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
