@@ -196,6 +196,49 @@ func TestNewer_ListsTheClusterPatchesInVersionOrder(t *testing.T) {
 	}
 }
 
+// A cluster patch whose version is a prerelease is never offered: Newer
+// skips it as it skips a blocked one, also from another prerelease. It is
+// read, and reached by its exact name only.
+func TestPrereleaseClusterPatch_IsNotOfferedAndIsReachedByName(t *testing.T) {
+	g := parse(t, graphDoc(t, stream28, []interface{}{
+		clusterPatch("v2.8.1", "v2.8.0"), clusterPatch("v2.8.2-rc.1", "v2.8.0"), clusterPatch("v2.8.2-rc.2", "v2.8.0"),
+		clusterPatch("v2.8.4-rc.1", "v2.8.3", "blocked", true),
+	}))
+	if len(g.Dropped) != 0 {
+		t.Fatalf("dropped %v, want every entry read", g.Dropped)
+	}
+	for current, want := range map[string][]string{
+		"v2.7.8":      {"v2.8.0", "v2.8.1", "v2.8.3", "v2.9.0"},
+		"v2.8.0":      {"v2.8.1", "v2.8.3", "v2.9.0"},
+		"v2.8.1":      {"v2.8.3", "v2.9.0"},
+		"v2.8.2-rc.1": {"v2.8.3", "v2.9.0"},
+	} {
+		if got := versions(g.Newer(current)); !reflect.DeepEqual(got, want) {
+			t.Errorf("Newer(%s) = %v, want %v: no prerelease cluster patch", current, got, want)
+		}
+	}
+	// By name: the plan, with the hops before it; the version is passed on
+	// as it is written.
+	expectPath(t, plan(t, g, "v2.8.0", "v2.8.2-rc.1"), "v2.8.2-rc.1")
+	expectPath(t, plan(t, g, "v2.7.8", "v2.8.2-rc.2"), "v2.8.0", "v2.8.2-rc.2")
+	if hops, err := g.Plan("v2.8.0", "v2.8.2-rc.2"); err != nil || len(hops) != 1 || !hops[0].ClusterPatch {
+		t.Errorf("Plan to v2.8.2-rc.2 = %v, %v; want one cluster step", versions(hops), err)
+	}
+	if r, ok := g.Find("v2.8.2-rc.1"); !ok || !r.ClusterPatch || r.ImageRelease != "v2.8.0" || r.Version != "v2.8.2-rc.1" {
+		t.Errorf("Find(v2.8.2-rc.1) = %+v, %v; want the cluster patch of v2.8.0", r, ok)
+	}
+	// A blocked one is refused by name too.
+	if _, err := g.Plan("v2.8.3", "v2.8.4-rc.1"); !errors.Is(err, ErrNoPath) {
+		t.Errorf("Plan to blocked v2.8.4-rc.1: err = %v, want ErrNoPath", err)
+	}
+	// "latest" and no target are never a cluster patch, a prerelease or not.
+	for _, target := range []string{"", "latest"} {
+		if hops, err := g.Plan("v2.8.0", target); err != nil || len(hops) == 0 || len(clusterSteps(hops)) != 0 {
+			t.Errorf("Plan(v2.8.0, %q) = %v, %v; want hops and no cluster step", target, versions(hops), err)
+		}
+	}
+}
+
 // R-3: a reader ignores the fields it does not know inside an entry, so the
 // automation of k4all#230 can add one without a new minor.
 func TestParse_UnknownFieldsInAClusterPatchChangeNoAnswer(t *testing.T) {

@@ -417,7 +417,9 @@ func skipsMinor(minors []Release, cur *semver.Version, r Release) bool {
 // Newer returns the releases after current that are not blocked, oldest
 // first: the node releases and the cluster patches (ClusterPatch true), in
 // version order. A blocked cluster patch is skipped, and the next one takes
-// over (k4all#300, R-9).
+// over (k4all#300, R-9). So is a cluster patch whose version is a
+// prerelease (v2.8.1-rc.1): nothing offers or chooses it, also for a cluster
+// that runs one; it is reached only by its name (Plan, Find).
 func (g *Graph) Newer(current string) []Release {
 	cur, err := parseVersion(current)
 	if err != nil {
@@ -426,6 +428,9 @@ func (g *Graph) Newer(current string) []Release {
 	var out []Release
 	for _, list := range [][]Release{g.Releases, g.ClusterPatches} {
 		for _, r := range list {
+			if r.ClusterPatch && r.key.Prerelease() != "" {
+				continue
+			}
 			if !r.Blocked && r.key.GreaterThan(cur) {
 				out = append(out, r)
 			}

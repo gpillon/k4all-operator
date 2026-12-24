@@ -230,6 +230,40 @@ func TestStatus_AvailableReleasesListTheClusterPatchesWithTheirPath(t *testing.T
 	}
 }
 
+// A cluster patch whose version is a prerelease is in no list of what is
+// available, also for a cluster that runs one; a ClusterUpgrade that names
+// it is accepted, and its path ends with that cluster step.
+func TestStatus_APrereleaseClusterPatchIsNotOfferedAndIsATargetByName(t *testing.T) {
+	g := stream28(t, cp("v2.8.1", "v2.8.0", false), cp("v2.8.2-rc.1", "v2.8.0", false), cp("v2.8.2-rc.2", "v2.8.0", false))
+	for manifest, want := range map[string][]string{
+		"v2.8.0":      {"v2.8.1* patch [v2.8.1]", "v2.8.3 patch [v2.8.3]", "v2.9.0 minor [v2.8.3 v2.9.0]"},
+		"v2.8.2-rc.1": {"v2.8.3 patch [v2.8.3]", "v2.9.0 minor [v2.8.3 v2.9.0]"},
+	} {
+		status, _ := Decide(Input{Nodes: threeNodes("v2.8.0"), ManifestRelease: manifest, Graph: g, Now: now})
+		if got := available(status); !reflect.DeepEqual(got, want) {
+			t.Errorf("manifest at %s: availableReleases =\n  %v\nwant\n  %v", manifest, got, want)
+		}
+		if status.CurrentRelease != manifest {
+			t.Errorf("manifest at %s: currentRelease %q", manifest, status.CurrentRelease)
+		}
+	}
+
+	status, _ := Decide(Input{Spec: target("v2.8.2-rc.2"), Nodes: threeNodes("v2.7.8"), ManifestRelease: "v2.7.8", Graph: g, Now: now})
+	if want := []string{"v2.8.0 minor InProgress", "v2.8.2-rc.2* patch Pending"}; !reflect.DeepEqual(pathOf(status), want) {
+		t.Errorf("path = %v, want %v", pathOf(status), want)
+	}
+	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
+		t.Errorf("phase %s %q, want Progressing: a prerelease named by the ClusterUpgrade is a target", status.Phase, status.Message)
+	}
+	// A ClusterUpgrade with no target asks for nothing, a prerelease least
+	// of all.
+	status, actions := Decide(Input{Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: g, Now: now})
+	expectActions(t, actions)
+	if status.Phase != k4allv1alpha1.ClusterUpgradeIdle || len(status.Path) != 0 {
+		t.Errorf("no target: phase %s, path %v; want Idle and no path", status.Phase, pathOf(status))
+	}
+}
+
 // pathOf is status.path as "release kind phase", a cluster step marked *.
 func pathOf(status k4allv1alpha1.ClusterUpgradeStatus) []string {
 	out := make([]string, 0, len(status.Path))
