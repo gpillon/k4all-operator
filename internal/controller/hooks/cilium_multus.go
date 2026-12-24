@@ -70,9 +70,9 @@ func ciliumRestartCommand(namespace string, multus bool) string {
 	return CiliumRestartCommand(namespace) + " && " + MultusRestartCommand()
 }
 
-// WithMultus says whether k4all runs Multus on the cluster
-// (features.ovsCni): the command that restarts the agents then ends with
-// Multus's restart where it must (multusAfterAgents).
+// WithMultus says whether k4all runs Multus on the cluster (features.ovsCni,
+// also while its removal is refused): the command that restarts the agents
+// then ends with Multus's restart where it must (multusAfterAgents).
 func (a *CiliumAgents) WithMultus(wanted bool) *CiliumAgents {
 	if a != nil {
 		a.multus = wanted

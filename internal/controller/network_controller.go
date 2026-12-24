@@ -769,7 +769,9 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 	if err != nil {
 		return nil, err
 	}
-	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled), nil
+	// Multus is there with the feature on, and while its removal is refused
+	// (status.features.ovsCniReady, as the release reconcile writes it).
+	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a

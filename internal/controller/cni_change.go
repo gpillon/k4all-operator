@@ -197,6 +197,9 @@ type cniDecision struct {
 	// held are the CNI components this reconcile does not install, upgrade
 	// or uninstall, with what their status says.
 	held map[string]heldComponent
+	// secondary is what the reconcile does about features.ovsCni, which
+	// installs Multus next to the CNI (ovs_cni_change.go).
+	secondary ovsCNIDecision
 }
 
 // heldComponent is a component the reconcile leaves as it is.
@@ -422,10 +425,11 @@ func (r *ReleaseReconciler) readCNI(
 // spec as the cluster has it, and returns the components the reconcile
 // installs and keeps up to date, with what it decided about the CNI.
 //
-// From then on config.Spec names the CNI that runs and the OVS bridge of
-// the install (bridge), whatever was asked for since: components, hooks and
-// status all read it. It is never written back: the ClusterConfig's status
-// is patched on its own.
+// From then on config.Spec names the CNI that runs, the OVS bridge of the
+// install (bridge) and a Multus whose removal is refused (decideOVSCNI),
+// whatever was asked for since: components, hooks and status all read it.
+// It is never written back: the ClusterConfig's status is patched on its
+// own.
 //
 // A component the decision holds (cniDecision.held) is not among the active
 // ones: it is neither installed nor upgraded, and reconcileInactiveComponents
@@ -437,8 +441,14 @@ func (r *ReleaseReconciler) activeForCluster(
 	if err != nil {
 		return nil, cniDecision{}, err
 	}
+	multus, err := multusInstalled(ctx, r.reader(), rm)
+	if err != nil {
+		return nil, cniDecision{}, err
+	}
+	cni.secondary = decideOVSCNI(config.Spec.Features.OVSCNI.Enabled, multus)
 	config.Spec.Networking.CNI.Type = cni.effective
 	config.Spec.Features.OVSBridge.Enabled = bridge.installed
+	config.Spec.Features.OVSCNI.Enabled = cni.secondary.enabled
 
 	active := engine.FilterActiveComponents(rm.Spec.Components, config.Spec)
 	cni.holdMetalLB(rm, active)

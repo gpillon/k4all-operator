@@ -37,6 +37,7 @@ var releaseConditionTypes = []string{
 	k4allv1alpha1.ConditionUnsupportedHA,
 	k4allv1alpha1.ConditionCNISwitch,
 	k4allv1alpha1.ConditionMainBridge,
+	k4allv1alpha1.ConditionSecondaryNetworks,
 }
 
 // copyReleaseStatus copies onto latest, the ClusterConfig status as the API

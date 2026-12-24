@@ -15,10 +15,16 @@ const (
 	// only says what the install starts with: while the edit is refused
 	// k4all changes nothing on the nodes' network.
 	ConditionMainBridge = "MainBridge"
+	// ConditionSecondaryNetworks: spec.features.ovsCni.enabled is off on a
+	// cluster where k4all installed Multus. k4all cannot take Multus's CNI
+	// configuration off the nodes yet, and without that no new pod would
+	// start: while the edit is refused Multus and OVS CNI stay installed and
+	// managed, and status.features.ovsCniReady says what they are.
+	ConditionSecondaryNetworks = "SecondaryNetworks"
 )
 
-// ReasonRefused is the reason of ConditionCNISwitch and
-// ConditionMainBridge while k4all does not carry the change out.
+// ReasonRefused is the reason of ConditionCNISwitch, ConditionMainBridge and
+// ConditionSecondaryNetworks while k4all does not carry the change out.
 const ReasonRefused = "Refused"
 
 // The values of ClusterConfig.status.activeCNI besides a CNI's name

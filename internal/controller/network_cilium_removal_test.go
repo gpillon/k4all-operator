@@ -341,6 +341,24 @@ func TestNetwork_ABridgeThatWaitsForCNIExclusiveNamesMultus(t *testing.T) {
 	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); !strings.Contains(s.Message, "(cni-exclusive)") || !strings.Contains(s.Message, multus) {
 		t.Errorf("with features.ovsCni: %+v", s)
 	}
+
+	// Turned off and refused: Multus is still there, as the status says.
+	config.Spec.Features.OVSCNI.Enabled = false
+	if err := lab.c.Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); strings.Contains(s.Message, "kube-multus-ds") {
+		t.Errorf("with the feature off and no Multus reported: %+v", s)
+	}
+	config.Status.Features.OVSCNIReady = true
+	if err := lab.c.Status().Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); !strings.Contains(s.Message, multus) {
+		t.Errorf("with the removal of Multus refused: %+v", s)
+	}
 	if lab.nncp("net-w1") != nil {
 		t.Error("the address moved before the agent restarted")
 	}
