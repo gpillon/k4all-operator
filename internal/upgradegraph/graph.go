@@ -3,6 +3,13 @@
 // The rules are those of k4all-upgrade on the nodes (fcos-k8s
 // bootc/overlay/usr/local/bin/k4all-upgrade, plan_path): the operator plans
 // the hops it asks the nodes for, so both must pick the same ones.
+//
+// The graph has two lists. "releases" are the node releases: each one is an
+// OS image, and a node reaches it with a hop (a drain and a reboot).
+// "clusterPatches" (k4all v2.8.0 on, k4all#300) are the cluster patches: a
+// release that changes the cluster's components and keeps the OS image of
+// its image release. A plan may end with one cluster patch, after the hops
+// to its image release: the cluster step, which no node reboots for.
 package upgradegraph
 
 import (
@@ -19,7 +26,8 @@ import (
 // ErrNoPath means the graph has no way from the current release to the target.
 var ErrNoPath = errors.New("no upgrade path")
 
-// Release is one entry of the graph.
+// Release is one entry of the graph: a node release (an entry of
+// "releases"), or a cluster patch (an entry of "clusterPatches").
 type Release struct {
 	Version      string `json:"version"`
 	Kind         string `json:"kind"` // minor | patch
@@ -32,12 +40,28 @@ type Release struct {
 	Digest       string `json:"digest,omitempty"`
 	Notes        string `json:"notes,omitempty"`
 
-	key, minFromKey *semver.Version
+	// ClusterPatch marks a cluster patch: it has no OS image of its own. Its
+	// Kind is "patch", it has no MinFrom (it is reached wherever its image
+	// release is), and Kubernetes, Crio and Fedora are its image release's.
+	// Never read from an entry of "releases".
+	ClusterPatch bool `json:"-"`
+	// ImageRelease is the node release whose OS image a cluster patch keeps;
+	// empty for a node release.
+	ImageRelease string `json:"-"`
+
+	key, minFromKey, imageKey *semver.Version
 }
 
-// Graph holds the releases, oldest first.
+// Graph holds the releases of both lists, each oldest first.
 type Graph struct {
+	// The node releases.
 	Releases []Release
+	// The cluster patches a reader can use, blocked or not.
+	ClusterPatches []Release
+	// Dropped says, for each entry of "clusterPatches" that cannot be used,
+	// why it was left out. A broken cluster patch never stops the node
+	// releases from being read: hops are planned without it.
+	Dropped []string
 }
 
 // versionRE is k4all-upgrade's _VERSION_RE: no build metadata, "v" optional.
@@ -72,10 +96,13 @@ func Compare(a, b string) (int, error) {
 	return ka.Compare(kb), nil
 }
 
-// Parse reads upgrade-graph.json: {"releases": [...]} or a bare list.
+// Parse reads upgrade-graph.json: {"releases": [...], "clusterPatches":
+// [...]} or a bare list of node releases. A broken node release is an
+// error, as before. A broken cluster patch is dropped (Graph.Dropped).
 func Parse(data []byte) (*Graph, error) {
 	var doc struct {
-		Releases []json.RawMessage `json:"releases"`
+		Releases       []json.RawMessage `json:"releases"`
+		ClusterPatches json.RawMessage   `json:"clusterPatches"`
 	}
 	var entries []json.RawMessage
 	if err := json.Unmarshal(data, &doc); err == nil {
@@ -98,7 +125,101 @@ func Parse(data []byte) (*Graph, error) {
 	sort.SliceStable(g.Releases, func(i, j int) bool {
 		return g.Releases[i].key.LessThan(g.Releases[j].key)
 	})
+	g.readClusterPatches(doc.ClusterPatches)
 	return g, nil
+}
+
+// clusterPatchEntry is an entry of "clusterPatches" as a reader of the
+// operator uses it. The published graph has more fields (manifest,
+// manifestSha256, which k4all-upgrade reads), and may get new ones: fields
+// not named here are ignored (k4all#300, R-3). A blocked entry may have no
+// manifest fields at all.
+type clusterPatchEntry struct {
+	Version      string `json:"version"`
+	ImageRelease string `json:"imageRelease"`
+	Blocked      bool   `json:"blocked"`
+	Notes        string `json:"notes"`
+}
+
+// readClusterPatches fills g.ClusterPatches from the "clusterPatches" value
+// of the graph, and g.Dropped with the entries it cannot use: one that is no
+// object, has no version or no imageRelease, names an image release that is
+// not in "releases", is not newer than its image release, or has a version
+// that "releases" or an earlier entry has too.
+func (g *Graph) readClusterPatches(raw json.RawMessage) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		g.Dropped = append(g.Dropped, "clusterPatches is not a list: no cluster patch is read")
+		return
+	}
+	for i, e := range entries {
+		r, err := g.clusterPatch(e)
+		if err != nil {
+			g.Dropped = append(g.Dropped, fmt.Sprintf("clusterPatches[%d]: %v", i, err))
+			continue
+		}
+		g.ClusterPatches = append(g.ClusterPatches, r)
+	}
+	sort.SliceStable(g.ClusterPatches, func(i, j int) bool {
+		return g.ClusterPatches[i].key.LessThan(g.ClusterPatches[j].key)
+	})
+}
+
+// clusterPatch is the cluster patch of one entry, or why it cannot be used.
+func (g *Graph) clusterPatch(raw json.RawMessage) (Release, error) {
+	var e clusterPatchEntry
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return Release{}, fmt.Errorf("not a cluster patch: %w", err)
+	}
+	switch {
+	case strings.TrimSpace(e.Version) == "":
+		return Release{}, errors.New("no version")
+	case strings.TrimSpace(e.ImageRelease) == "":
+		return Release{}, fmt.Errorf("cluster patch %s has no imageRelease", e.Version)
+	}
+	key, err := parseVersion(e.Version)
+	if err != nil {
+		return Release{}, err
+	}
+	imageKey, err := parseVersion(e.ImageRelease)
+	if err != nil {
+		return Release{}, fmt.Errorf("cluster patch %s: imageRelease: %w", e.Version, err)
+	}
+	version := normalize(e.Version)
+	image, ok := g.nodeRelease(imageKey)
+	switch {
+	case !ok:
+		return Release{}, fmt.Errorf("cluster patch %s: its image release %s is not in releases", version, normalize(e.ImageRelease))
+	case !key.GreaterThan(imageKey):
+		return Release{}, fmt.Errorf("cluster patch %s is not newer than its image release %s", version, image.Version)
+	}
+	if _, ok := g.nodeRelease(key); ok {
+		return Release{}, fmt.Errorf("%s is in releases and in clusterPatches", version)
+	}
+	for _, other := range g.ClusterPatches {
+		if other.key.Equal(key) {
+			return Release{}, fmt.Errorf("cluster patch %s is listed twice", version)
+		}
+	}
+	return Release{
+		Version: version, Kind: "patch", Blocked: e.Blocked, Notes: e.Notes,
+		Kubernetes: image.Kubernetes, Crio: image.Crio, Fedora: image.Fedora,
+		ClusterPatch: true, ImageRelease: image.Version,
+		key: key, imageKey: imageKey,
+	}, nil
+}
+
+// nodeRelease is the entry of "releases" with that version, blocked or not.
+func (g *Graph) nodeRelease(key *semver.Version) (Release, bool) {
+	for _, r := range g.Releases {
+		if r.key.Equal(key) {
+			return r, true
+		}
+	}
+	return Release{}, false
 }
 
 func (r *Release) init() error {
@@ -145,11 +266,54 @@ func latest(releases []Release) Release {
 	return best
 }
 
-// Plan returns the releases to visit, in order, from current to target ("" or
-// "latest" for the newest one). It never skips a minor release (minFrom),
-// finishes the current X.Y stream before crossing into the next one, and
-// never picks a blocked release.
+// Plan returns the releases to visit, in order, from current, the release of
+// the nodes, to target ("" or "latest" for the newest node release). It
+// never skips a minor release (minFrom), finishes the current X.Y stream
+// before crossing into the next one, and never picks a blocked release.
+//
+// When target names a cluster patch, the plan is the hops to its image
+// release and then the cluster patch itself (ClusterPatch true): the cluster
+// step, always last and always there. Whether the cluster has synced it
+// already is not the graph's to say. A blocked cluster patch is no target,
+// and a cluster patch whose image release is older than current has no path:
+// it never comes to those nodes.
 func (g *Graph) Plan(current, target string) ([]Release, error) {
+	if want, err := parseVersion(normalize(target)); err == nil {
+		for _, cp := range g.ClusterPatches {
+			if cp.key.Equal(want) {
+				return g.planClusterPatch(current, cp)
+			}
+		}
+	}
+	return g.planHops(current, target)
+}
+
+// planClusterPatch is the plan to the cluster patch cp from current.
+func (g *Graph) planClusterPatch(current string, cp Release) ([]Release, error) {
+	if cp.Blocked {
+		return nil, fmt.Errorf("%w: release %s is not in the upgrade graph or is blocked", ErrNoPath, cp.Version)
+	}
+	cur, err := parseVersion(current)
+	if err != nil {
+		return nil, err
+	}
+	if cur.GreaterThan(cp.imageKey) {
+		return nil, fmt.Errorf("%w: cluster patch %s keeps the OS image of %s, and the nodes run %s: "+
+			"it does not come to them", ErrNoPath, cp.Version, cp.ImageRelease, normalize(current))
+	}
+	if !cur.LessThan(cp.imageKey) {
+		return []Release{cp}, nil
+	}
+	hops, err := g.planHops(current, cp.ImageRelease)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s is the image release of cluster patch %s)", err, cp.ImageRelease, cp.Version)
+	}
+	return append(hops, cp), nil
+}
+
+// planHops is the plan between node releases: the hops from current to
+// target, a node release.
+func (g *Graph) planHops(current, target string) ([]Release, error) {
 	var usable, minors []Release
 	for _, r := range g.Releases {
 		if !r.Blocked {
@@ -250,29 +414,53 @@ func skipsMinor(minors []Release, cur *semver.Version, r Release) bool {
 	return false
 }
 
-// Newer returns the releases after current that are not blocked, oldest first.
+// Newer returns the releases after current that are not blocked, oldest
+// first: the node releases and the cluster patches (ClusterPatch true), in
+// version order. A blocked cluster patch is skipped, and the next one takes
+// over (k4all#300, R-9).
 func (g *Graph) Newer(current string) []Release {
 	cur, err := parseVersion(current)
 	if err != nil {
 		return nil
 	}
 	var out []Release
-	for _, r := range g.Releases {
-		if !r.Blocked && r.key.GreaterThan(cur) {
-			out = append(out, r)
+	for _, list := range [][]Release{g.Releases, g.ClusterPatches} {
+		for _, r := range list {
+			if !r.Blocked && r.key.GreaterThan(cur) {
+				out = append(out, r)
+			}
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].key.LessThan(out[j].key) })
 	return out
 }
 
-// Find returns the release named version, blocked or not.
+// Find returns the release named version, a node release or a cluster
+// patch, blocked or not.
 func (g *Graph) Find(version string) (Release, bool) {
 	want, err := parseVersion(normalize(version))
 	if err != nil {
 		return Release{}, false
 	}
+	for _, list := range [][]Release{g.Releases, g.ClusterPatches} {
+		for _, r := range list {
+			if r.key.Equal(want) {
+				return r, true
+			}
+		}
+	}
+	return Release{}, false
+}
+
+// NextNodeRelease returns the first node release after version, blocked or
+// not: the release whose OS image comes next. False when there is none.
+func (g *Graph) NextNodeRelease(version string) (Release, bool) {
+	cur, err := parseVersion(normalize(version))
+	if err != nil {
+		return Release{}, false
+	}
 	for _, r := range g.Releases {
-		if r.key.Equal(want) {
+		if r.key.GreaterThan(cur) {
 			return r, true
 		}
 	}
