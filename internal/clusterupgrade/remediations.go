@@ -275,7 +275,7 @@ func NoteRemediationFailed(in Input, status *k4allv1alpha1.ClusterUpgradeStatus,
 			n.Reason = k4allv1alpha1.NodeReasonDrainBlocked
 		}
 	}
-	setBlocked(in, status)
+	setBlocked(in, status, false)
 }
 
 // NoteRestoreFailed marks the record id, which a RestoreRemediation of this
@@ -291,7 +291,7 @@ func NoteRestoreFailed(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, id,
 		}
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, rec.Node+": "+msg
 	}
-	setConditions(in, status, string(k4allv1alpha1.NodeReasonRestoreFailed))
+	setConditions(in, status, outcome{failed: string(k4allv1alpha1.NodeReasonRestoreFailed)})
 }
 
 // NoteRecord sets the phase and message of the record id after its action

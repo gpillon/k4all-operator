@@ -867,7 +867,7 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 			return fmt.Sprintf(cniSwitchBusy, n.Name)
 		}
 	}
-	if busy := upgradeBusy(cu, nodes); busy != "" {
+	if busy := upgradeBusyForNetwork(cu, nodes); busy != "" {
 		return busy
 	}
 	for _, n := range nodes {

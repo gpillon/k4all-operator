@@ -38,6 +38,11 @@ type Options struct {
 	// The longest a pod may take to stop at a single node's reboot
 	// (k4all-upgrade's podStopMaxSeconds); 0 is DefaultPodStopMaxSeconds.
 	PodStopMaxSeconds int64
+	// ClusterOnly: the check is for a cluster patch alone, a manifest sync
+	// that cordons, drains and reboots no node (k4all#300). No node is
+	// checked: the result has the cluster findings only, in the words of a
+	// sync, and the report says hops: 0.
+	ClusterOnly bool
 	// The cost the rules may spend on one node; 0 is DefaultNodeBudget.
 	NodeBudget uint64
 	// Where evaluation errors are logged.
@@ -84,6 +89,9 @@ type Result struct {
 	// The rules that did not compile, and those whose evaluation failed
 	// (one entry per rule): the condition RulesInvalid.
 	Problems []Problem
+	// The check was for a cluster patch alone (Options.ClusterOnly): no node
+	// was checked, and its verdict is ClusterReadiness.
+	ClusterOnly bool
 
 	facts map[string]Facts
 	// What TargetFacts builds the facts of an object from: the snapshot as
@@ -171,7 +179,9 @@ func Evaluate(s *Snapshot, rs *RuleSet, o Options) *Result {
 	if o.NodeBudget == 0 {
 		o.NodeBudget = DefaultNodeBudget
 	}
-	if o.Hops < 1 {
+	if o.ClusterOnly {
+		o.Hops = 0
+	} else if o.Hops < 1 {
 		o.Hops = 1
 	}
 	st := newState(s, o.Self)
@@ -183,10 +193,12 @@ func Evaluate(s *Snapshot, rs *RuleSet, o Options) *Result {
 	c.single = len(st.nodeNames) == 1
 	c.osdHosts = osdHosts(st)
 
-	res := &Result{facts: c.facts, st: st, done: c.done, single: c.single, osdHosts: c.osdHosts}
+	res := &Result{facts: c.facts, st: st, done: c.done, single: c.single, osdHosts: c.osdHosts, ClusterOnly: o.ClusterOnly}
 	res.Cluster = c.clusterFindings()
-	for _, name := range c.order() {
-		res.Nodes = append(res.Nodes, c.node(name))
+	if !o.ClusterOnly {
+		for _, name := range c.order() {
+			res.Nodes = append(res.Nodes, c.node(name))
+		}
 	}
 	res.Problems = append(res.Problems, rs.Problems...)
 	for _, id := range sortedKeys(c.problems) {
@@ -258,8 +270,17 @@ func osdHosts(st *state) int {
 	return len(hosts)
 }
 
+// acknowledgeSyncSummary is what the acknowledge option says before the sync
+// of a cluster patch, where nothing is drained.
+const acknowledgeSyncSummary = "changes nothing; the disruption happens as reported"
+
 // clusterFindings are the findings about the whole cluster: nodes not
-// Ready, budgets short of healthy pods, Ceph's health and pools.
+// Ready, budgets short of healthy pods, Ceph's health and pools. For a
+// cluster patch alone (Options.ClusterOnly) a budget short of healthy pods
+// is no finding, since no node waits for it, and Ceph's findings say what a
+// sync does: it reboots no node, and it can restart Ceph's daemons. The
+// findings that disrupt then offer the catalog's acknowledge, as a node's
+// do, so that the cluster step can wait for an answer to them.
 func (c *checker) clusterFindings() []Finding {
 	var out []Finding
 	for _, name := range c.st.nodeNames {
@@ -270,13 +291,24 @@ func (c *checker) clusterFindings() []Finding {
 	}
 	for _, b := range c.st.budgets {
 		p := b.pdb
-		if b.observed() && p.Status.CurrentHealthy < p.Status.DesiredHealthy {
+		if !c.o.ClusterOnly && b.observed() && p.Status.CurrentHealthy < p.Status.DesiredHealthy {
 			out = append(out, finding(k4allv1alpha1.FindingInfo, KindPDBShort, b.key().ref(),
 				pdbShortMessage(p.Status.CurrentHealthy, p.Status.DesiredHealthy)))
 		}
 	}
-	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist, c.cephOffers)...)
-	out = append(out, cephPools(c.st.snap, c.osdHosts)...)
+	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist, c.cephOffers, c.o.ClusterOnly)...)
+	pools := cephPools(c.st.snap, c.osdHosts, c.o.ClusterOnly)
+	if c.o.ClusterOnly {
+		// The answer the cluster step waits for with drain.confirmDisruptions.
+		// The catalog's summary speaks of what a drain deletes.
+		c.acknowledge(pools)
+		for i := range pools {
+			for j := range pools[i].Remediations {
+				pools[i].Remediations[j].Summary = acknowledgeSyncSummary
+			}
+		}
+	}
+	out = append(out, pools...)
 	sortFindings(out)
 	return out
 }

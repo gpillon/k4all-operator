@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "image": "ghcr.io/gpillon/k4all-bootc",
+  "releases": [
+    {"version": "v2.7.8", "kind": "patch", "minFrom": "v2.7.0", "kubernetes": "1.36.6", "crio": "1.36", "fedora": 45,
+     "syncManifest": true, "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+    {"version": "v2.8.0", "kind": "minor", "minFrom": "v2.7.8", "kubernetes": "1.36.6", "crio": "1.36", "fedora": 45,
+     "syncManifest": true, "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+     "notes": "kube-vip only, cluster patches"},
+    {"version": "v2.8.3", "kind": "patch", "minFrom": "v2.8.0", "kubernetes": "1.36.7", "crio": "1.36", "fedora": 45,
+     "syncManifest": true, "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"},
+    {"version": "v2.9.0", "kind": "minor", "minFrom": "v2.8.0", "kubernetes": "1.37.2", "crio": "1.37", "fedora": 46,
+     "syncManifest": true, "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"}
+  ],
+  "clusterPatches": [
+    {"version": "v2.8.1", "imageRelease": "v2.8.0",
+     "manifest": "https://github.com/gpillon/k4all/releases/download/v2.8.1/k4all-release.yaml",
+     "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "blocked": false, "notes": "operator v0.8.1"},
+    {"version": "v2.8.2", "imageRelease": "v2.8.0",
+     "manifest": "https://github.com/gpillon/k4all/releases/download/v2.8.2/k4all-release.yaml",
+     "manifestSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "blocked": false, "notes": "addon 0.7.1"},
+    {"version": "v2.8.4", "imageRelease": "v2.8.3",
+     "manifest": "https://github.com/gpillon/k4all/releases/download/v2.8.4/k4all-release.yaml",
+     "manifestSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+     "blocked": false, "notes": "operator v0.8.2"}
+  ]
+}

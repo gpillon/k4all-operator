@@ -401,7 +401,9 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 
 // upgradeBusy says what of an upgrade keeps a node-settings step from
 // starting: a ClusterUpgrade in progress or paused, a node in its hop (also
-// one run by hand: the upgrade-in-progress pause gate). "" when nothing.
+// one run by hand: the upgrade-in-progress pause gate), or the sync of a
+// release manifest in work (syncInWork: a cluster patch, k4all#300). ""
+// when nothing.
 func upgradeBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 	for _, n := range nodes {
 		if hop := n.Annotations[UpgradeInProgressAnnotation]; hop != "" {
@@ -410,6 +412,9 @@ func upgradeBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
 			return fmt.Sprintf("node %s is in its upgrade hop", n.Name)
 		}
+	}
+	if busy := syncInWork(nodes); busy != "" {
+		return busy
 	}
 	if cu != nil && (cu.Status.Phase == k4allv1alpha1.ClusterUpgradeProgressing || cu.Status.Phase == k4allv1alpha1.ClusterUpgradePaused) {
 		return fmt.Sprintf("the ClusterUpgrade to %s is %s", cu.Spec.TargetRelease, strings.ToLower(string(cu.Status.Phase)))

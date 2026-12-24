@@ -188,6 +188,37 @@ func (r *Result) EvictionRefused(node string, refused []drain.Refusal, rs *RuleS
 	return out
 }
 
+// ClusterReadiness is the verdict of a check for a cluster patch alone
+// (Options.ClusterOnly), as the annotation drain-readiness says it on the
+// sync node: the cluster's Blocks and Disrupts findings and the first
+// messages, Blocks first, for the cluster patch's version. Nothing of a
+// node's drain is in it. False for any other check.
+func (r *Result) ClusterReadiness() (k4allv1alpha1.DrainReadiness, bool) {
+	if r == nil || !r.ClusterOnly {
+		return k4allv1alpha1.DrainReadiness{}, false
+	}
+	d := k4allv1alpha1.DrainReadiness{V: k4allv1alpha1.DrainReadinessFormat, At: r.Report.CheckedAt,
+		Release: r.Report.Release, First: []string{}}
+	var blocks, disrupts []string
+	for _, f := range r.Cluster {
+		switch f.Severity {
+		case k4allv1alpha1.FindingBlocks:
+			d.Blocks++
+			blocks = append(blocks, k4allv1alpha1.DrainReadinessLine(f.Finding))
+		case k4allv1alpha1.FindingDisrupts:
+			d.Disrupts++
+			disrupts = append(disrupts, k4allv1alpha1.DrainReadinessLine(f.Finding))
+		}
+	}
+	for _, line := range append(blocks, disrupts...) {
+		if len(d.First) == k4allv1alpha1.DrainReadinessMaxMessages {
+			break
+		}
+		d.First = append(d.First, line)
+	}
+	return d, true
+}
+
 // DrainReadiness is node's part of the check as the Node annotation
 // drain-readiness says it: the Blocks findings of the node and the
 // cluster's, the node's Disrupts, and the first messages, Blocks first.

@@ -21,10 +21,21 @@ type ReadinessPlan struct {
 	// settling, or nothing to do). Its live check, with dry-run evictions
 	// of its pods, comes before Decide.
 	Next string
+	// The node Decide asks for a cluster patch next when nothing holds the
+	// cluster step; "" when no request is due. Its check comes before
+	// Decide too: the cluster findings that block hold the request.
+	Sync string
 	// The report's release: targetRelease while the upgrade has a hop to
-	// run, else the newest of availableReleases; and the hops to it.
+	// run, else the newest of availableReleases; and the hops to it. The
+	// cluster step of a path to a cluster patch is no hop: no node is
+	// drained or rebooted for it.
 	Release string
 	Hops    int32
+	// ClusterOnly: all that is left to Release is a cluster patch alone, so
+	// the check is about the cluster and about no node's drain (hops: 0).
+	// Its verdict goes to the sync node (SyncNode), for the cluster patch's
+	// version.
+	ClusterOnly bool
 	// The nodes done with the first of those hops: not checked.
 	Done []string
 	// Periodic: checks run every CheckInterval (a release is available, or
@@ -49,8 +60,11 @@ func PlanReadiness(in Input) ReadinessPlan {
 	status, actions, _ := decide(in)
 	var p ReadinessPlan
 	for _, a := range actions {
-		if a.Kind == Cordon {
+		switch {
+		case a.Kind == Cordon:
 			p.Next = a.Node
+		case a.Kind == SetTarget && a.Release != "" && a.Release == pathClusterPatch(status):
+			p.Sync = a.Node
 		}
 	}
 	first := ""
@@ -58,13 +72,18 @@ func PlanReadiness(in Input) ReadinessPlan {
 	case in.Spec.TargetRelease != "" && status.CurrentHop != "":
 		p.Release, first = in.Spec.TargetRelease, status.CurrentHop
 		for _, h := range status.Path {
-			if h.Phase != k4allv1alpha1.HopDone {
+			if h.Phase != k4allv1alpha1.HopDone && !h.ClusterPatch {
 				p.Hops++
 			}
 		}
+		p.ClusterOnly = p.Hops == 0 && status.CurrentHop == pathClusterPatch(status)
 	case len(status.AvailableReleases) > 0:
 		newest := status.AvailableReleases[len(status.AvailableReleases)-1]
 		p.Release, p.Hops = newest.Version, int32(len(newest.Path))
+		if newest.ClusterPatch && p.Hops > 0 {
+			p.Hops--
+		}
+		p.ClusterOnly = newest.ClusterPatch && p.Hops == 0
 		if len(newest.Path) > 0 {
 			first = newest.Path[0]
 		}
@@ -72,7 +91,7 @@ func PlanReadiness(in Input) ReadinessPlan {
 		p.Release = in.Spec.TargetRelease
 		return p
 	}
-	if first != "" {
+	if first != "" && !p.ClusterOnly {
 		for _, n := range sortedNodes(in.Nodes, in.SelfNode) {
 			if release := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" && !older(release, first) {
 				p.Done = append(p.Done, n.Name)
