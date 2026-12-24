@@ -193,6 +193,12 @@ kubectl get networkbridge ovs-bridge -o jsonpath='{range .status.nodes[*]}{.name
   address, that address can be away for a second or two and comes back by itself.
 - `Failed`: nothing was changed on the node and its old policy stays; the message says why.
 
+On a cluster installed with static node addresses and an API VIP, the old policy of the node that was installed
+first can name the VIP among the bridge's own addresses (it copied the NIC's addresses while kube-vip had the VIP
+there). That node then keeps the VIP on its bridge whoever holds it. The take-over ends that: the node's own
+policy names the node's address alone, and the VIP leaves that bridge at the node's turn. If the node holds the
+VIP at that moment, kube-vip puts it back within a second or two.
+
 Deleting the object while nodes are not taken over yet first finishes the take-over, then removes the bridge.
 
 Removing the bridge, or adding it again, moves each node's address between the bridge and the NIC, one node at a

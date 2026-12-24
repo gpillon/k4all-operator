@@ -453,6 +453,56 @@ func TestMainBridge_AFailedTakeOverLeavesEverything(t *testing.T) {
 	}
 }
 
+// On an install with static addresses, the policy of the older k4all copied
+// the NIC's addresses to the bridge while kube-vip had the API VIP there: the
+// VIP is among the bridge's static addresses on that node, for ever, whoever
+// holds it. The take-over does not carry it on: its policy names the node's
+// own address alone, so nmstate takes the VIP off the bridge and kube-vip
+// alone says where it is. Nothing else moves: no check of kube-vip runs, as
+// for any take-over.
+func TestMainBridge_TakeOverLeavesTheAPIVIPToKubeVIP(t *testing.T) {
+	lab := newVIPLab(t, haOf(haKubeVIP, "auto"), labNode("mbv-c1", true), labNode("mbv-c2", true))
+	pinned := static4("192.0.2.10")
+	pinned["address"] = append(pinned["address"].([]interface{}), map[string]interface{}{"ip": labVIP, "prefix-length": int64(32)})
+	states := map[string]*networkState{"mbv-c1": legacyNode(pinned), "mbv-c2": legacyNode(static4("192.0.2.11"))}
+	for node, state := range states {
+		lab.reports(node, state)
+		lab.legacy(node, policyApplied...)
+	}
+	b := seedBridge()
+	lab.create(&b)
+	lab.reconcile()
+
+	nncp := lab.nncp("mbv-c1")
+	if !marks(nncp) || lab.nncp("mbv-c2") != nil {
+		t.Fatalf("the take-over starts on the first control plane: its policy %t, the second's %t", marks(nncp), lab.nncp("mbv-c2") != nil)
+	}
+	if lab.pod("mbv-c1") != nil || lab.pod("mbv-c2") != nil {
+		t.Error("a take-over moves no address: nothing is to be checked of kube-vip")
+	}
+	desired, _, _ := unstructured.NestedMap(nncp.Object, "spec", "desiredState")
+	internal := desiredIface(t, &nodePlan{desired: desired}, mainBridgeName, nmstateOVSInterface)
+	if got := addresses(internal); !slices.Equal(got, []string{"192.0.2.10/24"}) {
+		t.Errorf("the addresses of the bridge in the take-over's policy: %v, want the node's own alone", got)
+	}
+	if routes, found, _ := unstructured.NestedSlice(desired, "routes", "config"); found {
+		t.Errorf("a take-over writes no route: %v", routes)
+	}
+
+	lab.applies("mbv-c1", states["mbv-c1"])
+	lab.reconcile()
+	if lab.legacyPolicy("mbv-c1") != nil {
+		t.Error("the old policy, which names the VIP, is still there after the take-over")
+	}
+	if entry := bridgeNode(lab.bridge(mainBridgeName), "mbv-c1"); entry.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("mbv-c1 after its take-over: %+v", entry)
+	}
+	lab.reconcile()
+	if !marks(lab.nncp("mbv-c2")) {
+		t.Error("the second control plane is not taken over after the first")
+	}
+}
+
 // The policies of an older k4all that say nothing of the node's bridge are
 // deleted, and no take-over happens there:
 //   - nmstate failed to apply it, and the node has the bridge, up (a node
