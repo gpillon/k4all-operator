@@ -197,7 +197,7 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 	h.log.Info("cilium-config changed: the agents take it at their next restart", "configMap", cm.Namespace+"/"+cm.Name,
 		"changedAt", changedAt.Format(time.RFC3339))
 	if h.recorder != nil {
-		h.recorder.Eventf(cm, nil, corev1.EventTypeNormal, ciliumConfigChangedReason, ciliumApplyAction, "%s", note)
+		h.recorder.Eventf(cm, nil, corev1.EventTypeNormal, ciliumConfigChangedReason, ciliumApplyAction, "%s", EventNote(note))
 	}
 	return nil
 }
@@ -444,20 +444,42 @@ func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string,
 		"at their next restart, after cilium-operator's: it registers the CRDs the new one may need "+
 		"(`%s`)", stale, total, changedAt.UTC().Format(time.RFC3339), ciliumRestartCommand(namespace, thenMultus))
 	if thenMultus {
-		message += fmt.Sprintf(". %s is among what has not been read: an agent that has not read it renames Multus's CNI "+
+		message += fmt.Sprintf(". %s is among what has not been read: these agents rename Multus's CNI "+
 			"configuration, and Multus writes it only when it starts. %s", ciliumExclusiveKey, MultusAfterAgentsNote)
 	}
-	return message
+	return message + ". " + CiliumRestartRetryNote
 }
 
 // CiliumRestartCommand restarts Cilium in namespace on its configuration:
-// cilium-operator, once it runs, then the agents, and waits for them.
+// cilium-operator, then the agents once one cilium-operator is available, and
+// waits for them. One command for a cluster of one node and of several: the
+// pods of cilium-operator are deleted, as restartOperatorForLBIPAM does, and
+// the wait is for the Deployment to be Available, which it is with one of its
+// two replicas. A rollout of the Deployment cannot end on one node: the chart
+// keeps two replicas apart, so the new pods find no place next to the old
+// one, and the old one stays while no new one is available. Seen there with
+// v0.8.0-rc.2: `rollout status` failed at the progress deadline, and nothing
+// had restarted. The agents need one cilium-operator that runs the new
+// configuration, not both: it registers the CRDs they wait for
+// (k4all-operator#97).
+//
+// The wait is a floor, not a proof: Available can still be the answer from
+// before the delete (seen: met 2 s after it), and a pod that is ready has not
+// said that its CRDs are registered. That is enough: an agent waits 5 minutes
+// for them, and cilium-operator registers them in seconds. Every step that
+// waits has a timeout.
 func CiliumRestartCommand(namespace string) string {
-	return fmt.Sprintf("kubectl -n %[1]s rollout restart deploy/cilium-operator && "+
-		"kubectl -n %[1]s rollout status deploy/cilium-operator && "+
+	return fmt.Sprintf("kubectl -n %[1]s delete pods -l %[2]s=%[3]s --timeout=2m && "+
+		"kubectl -n %[1]s wait --for=condition=Available deploy/cilium-operator --timeout=5m && "+
 		"kubectl -n %[1]s rollout restart ds/cilium && "+
-		"kubectl -n %[1]s rollout status ds/cilium", namespace)
+		"kubectl -n %[1]s rollout status ds/cilium --timeout=30m", namespace, ciliumOperatorLabel, ciliumOperatorLabelValue)
 }
+
+// CiliumRestartRetryNote follows the command in every message that gives it:
+// its steps are joined by &&, so one that runs out of time ends it there, and
+// none of them does harm when it runs a second time (cilium-operator, the
+// agents and Multus restart once more).
+const CiliumRestartRetryNote = "A step that times out stops the command; it is safe to run again"
 
 // CiliumConfigRecorded passes the events of cilium-config that say k4all
 // recorded a change of its data, in any namespace: the network rollout waits

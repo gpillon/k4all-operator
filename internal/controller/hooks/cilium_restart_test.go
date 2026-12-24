@@ -212,7 +212,8 @@ func TestCiliumAgents_RestartsOnlyForItsBridges(t *testing.T) {
 				t.Errorf("%+v, want %q with %q", got, tt.step, tt.want)
 			}
 			// The admin is asked for a restart only where k4all does not do it.
-			if strings.Contains(got.Message, "rollout restart") != strings.Contains(got.Message, "has not read other changes") {
+			if strings.Contains(got.Message, "rollout restart") != strings.Contains(got.Message, "has not read other changes") ||
+				strings.Contains(got.Message, "rollout restart") != strings.HasSuffix(got.Message, retryNote) {
 				t.Errorf("the command: %q", got.Message)
 			}
 		})
@@ -730,8 +731,8 @@ func TestCiliumAgents_TheCommandOfABridgeEndsWithMultusWhenCNIExclusiveIsToRead(
 		multus bool
 		want   string
 	}{
-		"k4all runs Multus":    {true, asBefore + restartThenMultus + "`. " + multusNote},
-		"k4all runs no Multus": {false, asBefore + restartCilium + "`"},
+		"k4all runs Multus":    {true, asBefore + restartThenMultus + "`. " + multusNote + ". " + retryNote},
+		"k4all runs no Multus": {false, asBefore + restartCilium + "`. " + retryNote},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := l.agents().WithMultus(tc.multus).BridgeWait("br0", "n1", false)

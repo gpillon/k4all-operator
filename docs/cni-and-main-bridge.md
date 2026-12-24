@@ -174,16 +174,36 @@ which waits for the agents' restart, gives the whole command when `cni-exclusive
 have not read:
 
 ```sh
-kubectl -n kube-system rollout restart deploy/cilium-operator && \
-  kubectl -n kube-system rollout status deploy/cilium-operator && \
+kubectl -n kube-system delete pods -l io.cilium/app=operator --timeout=2m && \
+  kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m && \
   kubectl -n kube-system rollout restart ds/cilium && \
-  kubectl -n kube-system rollout status ds/cilium && \
+  kubectl -n kube-system rollout status ds/cilium --timeout=30m && \
   kubectl -n kube-system rollout restart ds/kube-multus-ds && \
-  kubectl -n kube-system rollout status ds/kube-multus-ds
+  kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=10m
 ```
 
 Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary network; those
 that asked for one before then must be made again. For a VM that means a stop and a start.
+
+The command is the same on a cluster of one node and on one of several:
+
+- **cilium-operator's pods are deleted, and the command goes on once one of them is available.** The agents need one
+  cilium-operator that runs the new configuration: it registers the CRDs they wait for. The wait is a floor, not a
+  proof: it can be met before the new pod is ready. An agent waits five minutes for its CRDs, and cilium-operator
+  registers them in seconds.
+- **Every step that waits has a timeout.** A step that times out ends the command with an error, and the steps after
+  it have not run. The whole command is safe to run again: cilium-operator, the agents and Multus restart once more.
+- **The agents get 30 minutes.** On a cluster where their restart takes longer, the fourth step times out while the
+  agents go on restarting. Do not start again from the top then: wait for them
+  (`kubectl -n kube-system rollout status ds/cilium`), then run the last two commands.
+
+Before v0.8.0 the command began with `kubectl rollout restart deploy/cilium-operator` and waited for that rollout.
+On a cluster of one node that rollout cannot end: the chart runs two replicas and keeps them on different nodes, so the
+new pods find no place next to the old one, and the old one stays while no new one is available. Seen on one node
+with v0.8.0-rc.2: after ten minutes the command ended with
+`error: deployment "cilium-operator" exceeded its progress deadline`, cilium-operator, the agents and Multus had not
+restarted, and two more cilium-operator pods were left `Pending`. The command above is also the repair after that
+one: its first step deletes those pods too.
 
 What the operator does not do:
 

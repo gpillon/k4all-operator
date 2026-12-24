@@ -277,8 +277,8 @@ func (a *CiliumAgents) BridgeWait(bridge, node string, declared bool) CiliumWait
 
 func (a *CiliumAgents) unmanagedBridgeWaits(bridge, node string) string {
 	unmanaged := fmt.Sprintf("k4all does not manage Cilium here: %s, %s, restart cilium-operator, then the agents (`%s`), "+
-		"then set the annotation %s=true on the NetworkBridge", ciliumAddDevice, ciliumKeepDetection, CiliumRestartCommand(a.namespace),
-		k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation)
+		"then set the annotation %s=true on the NetworkBridge. %s", ciliumAddDevice, ciliumKeepDetection, CiliumRestartCommand(a.namespace),
+		k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation, CiliumRestartRetryNote)
 	switch {
 	case a.config == nil || !slices.Contains(a.devices, bridge):
 		return fmt.Sprintf("waits for Cilium: %s/%s does not name the bridge among its devices yet, which it must "+
@@ -286,16 +286,16 @@ func (a *CiliumAgents) unmanagedBridgeWaits(bridge, node string) string {
 	case a.recorded == "":
 		return fmt.Sprintf("waits for Cilium: %s/%s has no %s, so k4all cannot tell whether the agents run a "+
 			"configuration that names the bridge (k4all does not manage Cilium here): the bridge does not take the "+
-			"node's addresses; %s, restart cilium-operator, then the agents (`%s`), then set the annotation %s=true on the NetworkBridge",
+			"node's addresses; %s, restart cilium-operator, then the agents (`%s`), then set the annotation %s=true on the NetworkBridge. %s",
 			a.namespace, ciliumConfigName, ciliumConfigHashAnnotation, ciliumKeepDetection, CiliumRestartCommand(a.namespace),
-			k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation)
+			k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation, CiliumRestartRetryNote)
 	case !a.current:
 		return fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s/%s yet; %s", a.namespace, ciliumConfigName, unmanaged)
 	}
 	if started, runs := a.started[node]; runs && started.Before(a.changes.last()) {
 		return fmt.Sprintf("waits for Cilium: the agent on this node started before %s/%s named the bridge among its "+
-			"devices, and must restart before the bridge takes the node's addresses: `%s`",
-			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
+			"devices, and must restart before the bridge takes the node's addresses: `%s`. %s",
+			a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace), CiliumRestartRetryNote)
 	}
 	return a.agentWaits(node)
 }
@@ -327,12 +327,13 @@ func (a *CiliumAgents) declaredBridgeWaits(bridge, node string) string {
 		return a.agentWaits(node)
 	case !namesDevice(a.devices, bridge):
 		return fmt.Sprintf("waits for Cilium: the annotation %s says that Cilium knows the bridge, and the `devices` of %s/%s "+
-			"do not name it: %s, %s, and restart cilium-operator, then the agents (`%s`)", k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation,
-			a.namespace, ciliumConfigName, ciliumAddDevice, ciliumKeepDetection, CiliumRestartCommand(a.namespace))
+			"do not name it: %s, %s, and restart cilium-operator, then the agents (`%s`). %s", k4allv1alpha1.NetworkCiliumDeviceAddedAnnotation,
+			a.namespace, ciliumConfigName, ciliumAddDevice, ciliumKeepDetection, CiliumRestartCommand(a.namespace), CiliumRestartRetryNote)
 	}
 	if started, runs := a.started[node]; runs && started.Before(a.writtenAt) {
 		return fmt.Sprintf("waits for Cilium: the agent on this node started before the last change of %s/%s, and must restart "+
-			"before the bridge takes the node's addresses: `%s`", a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace))
+			"before the bridge takes the node's addresses: `%s`. %s", a.namespace, ciliumConfigName, CiliumRestartCommand(a.namespace),
+			CiliumRestartRetryNote)
 	}
 	return a.agentWaits(node)
 }

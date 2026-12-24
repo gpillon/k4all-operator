@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -50,7 +49,7 @@ const (
 	metadataEventAction = "ServeMetadata"
 	// eventNoteLimit is the most bytes the API server takes in an Event's
 	// note (events.k8s.io/v1); it refuses a longer one.
-	eventNoteLimit = 1024
+	eventNoteLimit = hooks.EventNoteLimit
 )
 
 // What the metadata controller needs (MetadataReconciler).
@@ -404,14 +403,7 @@ func (r *MetadataReconciler) dropSecret(ctx context.Context, vm *unstructured.Un
 // eventNote is message cut to what the API server takes as a note, on a
 // rune boundary, with "..." where it was cut.
 func eventNote(message string) string {
-	if len(message) <= eventNoteLimit {
-		return message
-	}
-	cut := eventNoteLimit - len("...")
-	for cut > 0 && !utf8.RuneStart(message[cut]) {
-		cut--
-	}
-	return message[:cut] + "..."
+	return hooks.EventNote(message)
 }
 
 // warn puts on the VM a Warning Event for each of warnings (reason ->
