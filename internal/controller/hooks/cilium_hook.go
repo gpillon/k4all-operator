@@ -63,11 +63,11 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 		return nil, err
 	}
 	extra := BuildCiliumValues(config)
-	bridges, err := h.bridgeDevices(ctx)
+	bridges, seeded, err := h.bridgeDevices(ctx)
 	if err != nil {
 		return nil, err
 	}
-	setCiliumDevices(extra, config, bridges)
+	setCiliumDevices(extra, config, bridges, seeded)
 	extra["ipam"] = ipam.helmValues()
 	if err := ciliumAPIServerValues(ctx, h.client, h.log, name, config, extra); err != nil {
 		return nil, err
@@ -139,7 +139,7 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 	// the bridge exists, and the NIC, once a port of the bridge, is
 	// skipped. PreInstall adds the NetworkBridges that carry a node's
 	// address.
-	setCiliumDevices(values, config, nil)
+	setCiliumDevices(values, config, nil, false)
 
 	// KubeVirt: a VM on the pod network sends its packets through
 	// virt-launcher's NAT, not from a socket in the pod. With the socket load

@@ -21,16 +21,28 @@ import (
 
 // Cilium's devices: the legacy bridge and additionalDevices as they always
 // were, then the NetworkBridges that carry a node's address; the
-// auto-detection stays on whenever a bridge is named.
+// auto-detection stays on whenever a bridge is named. Once the cluster
+// decided about the NetworkBridge of the main interface (seeded),
+// features.ovsBridge names nothing: ovs-bridge is a device while its
+// NetworkBridge carries a node's address, and no longer.
 func TestCiliumDevices(t *testing.T) {
 	tests := []struct {
 		name       string
 		ovsBridge  bool
+		seeded     bool
 		additional []string
 		bridges    []string
 		want       []string
 		force      bool
 	}{
+		{name: "seeded, the main bridge carries the addresses", ovsBridge: true, seeded: true, bridges: []string{"ovs-bridge"},
+			want: []string{"ovs-bridge"}, force: true},
+		{name: "seeded, the main bridge was removed: the flag names nothing", ovsBridge: true, seeded: true},
+		{name: "seeded, the main bridge was removed: more devices are the whole list again", ovsBridge: true, seeded: true,
+			additional: []string{"eth1"}, want: []string{"eth1"}},
+		{name: "seeded, another bridge carries the addresses", ovsBridge: true, seeded: true, bridges: []string{"br0"},
+			want: []string{"br0"}, force: true},
+		{name: "seeded without the flag", seeded: true, bridges: []string{"br0"}, want: []string{"br0"}, force: true},
 		{name: "a plain cluster keeps the chart's default"},
 		{name: "the legacy bridge", ovsBridge: true, want: []string{"ovs-bridge"}, force: true},
 		{name: "the legacy bridge and more devices, in their order", ovsBridge: true, additional: []string{"eth9", "eth1"},
@@ -46,7 +58,7 @@ func TestCiliumDevices(t *testing.T) {
 			var config k4allv1alpha1.ClusterConfigSpec
 			config.Features.OVSBridge.Enabled = tt.ovsBridge
 			config.Networking.CNI.Cilium.AdditionalDevices = tt.additional
-			got, force := ciliumDevices(config, tt.bridges)
+			got, force := ciliumDevices(config, tt.bridges, tt.seeded)
 			if !reflect.DeepEqual(got, tt.want) || force != tt.force {
 				t.Errorf("devices = %v, force %v; want %v, %v", got, force, tt.want, tt.force)
 			}
@@ -103,6 +115,62 @@ func TestCiliumHook_NamesTheBridgesThatCarryANodeAddress(t *testing.T) {
 	}
 }
 
+// The hook reads the seed's mark on the ClusterConfig: before it,
+// features.ovsBridge names ovs-bridge (a cluster of an older k4all, whose
+// bridge no NetworkBridge has yet); with it, "true" or "false", the devices
+// are the NetworkBridges that carry a node's address. Cilium is applied again
+// when the mark comes.
+func TestCiliumHook_TheFlagNamesTheMainBridgeUntilTheSeed(t *testing.T) {
+	ctx := context.Background()
+	flagOn := ciliumConfig(false, false)
+	flagOn.Features.OVSBridge.Enabled = true
+	cluster := func(mark string, bridges ...client.Object) *CiliumHook {
+		cc := &k4allv1alpha1.ClusterConfig{ObjectMeta: metav1.ObjectMeta{Name: "k4all-cluster-config"}}
+		if mark != "" {
+			cc.Annotations = map[string]string{k4allv1alpha1.MainBridgeSeededAnnotation: mark}
+		}
+		return NewCiliumHook(fake.NewClientBuilder().WithScheme(operatorscheme.New()).
+			WithObjects(append(bridges, cc, kubeProxyDaemonSet())...).Build(), logr.Discard())
+	}
+	for _, tc := range []struct {
+		name    string
+		hook    *CiliumHook
+		devices interface{}
+		inputs  string
+	}{
+		{"not seeded: the flag", cluster(""), []string{"ovs-bridge"}, ""},
+		{"not seeded, the NetworkBridge is there already", cluster("", carrying("ovs-bridge", true)), []string{"ovs-bridge"},
+			"bridge-devices=ovs-bridge"},
+		{"seeded, the NetworkBridge carries", cluster("true", carrying("ovs-bridge", true, true)), []string{"ovs-bridge"},
+			"bridge-devices=ovs-bridge;main-bridge-seeded"},
+		{"seeded, the NetworkBridge is gone", cluster("true"), nil, "main-bridge-seeded"},
+		{"seeded, the NetworkBridge carries nowhere any more", cluster("true", carrying("ovs-bridge", false)), nil, "main-bridge-seeded"},
+		{"seeded with none", cluster("false"), nil, "main-bridge-seeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values, err := tc.hook.PreInstall(ctx, "cilium", ciliumComponent, flagOn, map[string]interface{}{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.devices == nil {
+				if _, has := values["devices"]; has || values["forceDeviceDetection"] != nil {
+					t.Errorf("devices = %v, forceDeviceDetection = %v; want none", values["devices"], values["forceDeviceDetection"])
+				}
+			} else if !reflect.DeepEqual(values["devices"], tc.devices) || values["forceDeviceDetection"] != true {
+				t.Errorf("devices = %v, forceDeviceDetection = %v; want %v, true", values["devices"], values["forceDeviceDetection"], tc.devices)
+			}
+			if inputs, err := tc.hook.ClusterInputs(ctx, ciliumComponent, flagOn); err != nil || inputs != tc.inputs {
+				t.Errorf("ClusterInputs = %q, %v; want %q", inputs, err, tc.inputs)
+			}
+		})
+	}
+	// A cluster without the flag never had the device from it: the mark
+	// changes nothing of Cilium there.
+	if inputs, err := cluster("false").ClusterInputs(ctx, ciliumComponent, ciliumConfig(false, false)); err != nil || inputs != "" {
+		t.Errorf("without the flag, ClusterInputs = %q, %v", inputs, err)
+	}
+}
+
 // Cilium is applied again when a bridge starts or stops carrying a node's
 // address, not at every write of a bridge's status.
 func TestCarryingBridgesChange(t *testing.T) {
@@ -118,6 +186,25 @@ func TestCarryingBridgesChange(t *testing.T) {
 	if !CarryingBridgesChange.Delete(event.DeleteEvent{Object: carrying("br0", true)}) ||
 		CarryingBridgesChange.Create(event.CreateEvent{Object: carrying("br0", false)}) {
 		t.Error("create and delete")
+	}
+
+	// The bridge of the main interface: Ready or not is the ClusterConfig's
+	// status.features.ovsBridgeReady.
+	phase := func(name, phase string) *k4allv1alpha1.NetworkBridge {
+		b := carrying(name, true)
+		b.Status.Phase = phase
+		return b
+	}
+	if !update(phase("ovs-bridge", "Applying"), phase("ovs-bridge", "Ready")) || !update(phase("ovs-bridge", "Ready"), phase("ovs-bridge", "Failed")) {
+		t.Error("the main bridge becoming Ready, or no longer being it, is not seen")
+	}
+	if update(phase("ovs-bridge", "Pending"), phase("ovs-bridge", "Applying")) || update(phase("br0", "Applying"), phase("br0", "Ready")) {
+		t.Error("a phase that is not the main bridge's readiness applies the release again")
+	}
+	gone := phase("ovs-bridge", "Ready")
+	gone.Status.Nodes = nil
+	if !CarryingBridgesChange.Delete(event.DeleteEvent{Object: gone}) || !CarryingBridgesChange.Create(event.CreateEvent{Object: gone}) {
+		t.Error("the main bridge created Ready, or deleted, is not seen")
 	}
 }
 

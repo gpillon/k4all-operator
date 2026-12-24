@@ -39,7 +39,12 @@ import (
 // node's address, sorted; no name twice. With neither an OVS bridge nor
 // such a NetworkBridge, additionalDevices are the whole list, without
 // auto-detection, as before; nil leaves the chart's default.
-func ciliumDevices(config k4allv1alpha1.ClusterConfigSpec, bridges []string) (devices []string, force bool) {
+//
+// seeded: the cluster decided about the NetworkBridge of the main interface
+// (MainBridgeSeededAnnotation). From then on features.ovsBridge names
+// nothing: ovs-bridge is among the devices while its NetworkBridge carries a
+// node's address, as any bridge, and leaves them when the admin removes it.
+func ciliumDevices(config k4allv1alpha1.ClusterConfigSpec, bridges []string, seeded bool) (devices []string, force bool) {
 	add := func(names ...string) {
 		for _, name := range names {
 			if name != "" && !slices.Contains(devices, name) {
@@ -47,7 +52,7 @@ func ciliumDevices(config k4allv1alpha1.ClusterConfigSpec, bridges []string) (de
 			}
 		}
 	}
-	if config.Features.OVSBridge.Enabled {
+	if config.Features.OVSBridge.Enabled && !seeded {
 		add(ovsBridgeDevice)
 		force = true
 	}
@@ -79,27 +84,40 @@ func carryingBridges(bridges []k4allv1alpha1.NetworkBridge) []string {
 	return out
 }
 
-// bridgeDevices reads the NetworkBridges that carry a node's address;
-// none on a cluster that does not serve the kind.
-func (h *CiliumHook) bridgeDevices(ctx context.Context) ([]string, error) {
+// bridgeDevices reads the NetworkBridges that carry a node's address, and
+// whether the cluster decided about the one of the main interface (seeded);
+// none, and not seeded, on a cluster that does not serve the kinds.
+func (h *CiliumHook) bridgeDevices(ctx context.Context) (bridges []string, seeded bool, err error) {
 	if h.client == nil {
-		return nil, nil // a hook without a cluster: nothing to read
+		return nil, false, nil // a hook without a cluster: nothing to read
 	}
 	list := &k4allv1alpha1.NetworkBridgeList{}
 	if err := h.client.List(ctx, list); err != nil {
 		// A client that does not know the kind stands for such a cluster.
 		if kindNotServed(err) || runtime.IsNotRegisteredError(err) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("list NetworkBridges: %w", err)
+		return nil, false, fmt.Errorf("list NetworkBridges: %w", err)
 	}
-	return carryingBridges(list.Items), nil
+	configs := &k4allv1alpha1.ClusterConfigList{}
+	if err := h.client.List(ctx, configs); err != nil {
+		if kindNotServed(err) || runtime.IsNotRegisteredError(err) {
+			return carryingBridges(list.Items), false, nil
+		}
+		return nil, false, fmt.Errorf("list ClusterConfigs: %w", err)
+	}
+	// The ClusterConfig every reconciler works with: the first by name.
+	sort.Slice(configs.Items, func(a, b int) bool { return configs.Items[a].Name < configs.Items[b].Name })
+	if len(configs.Items) > 0 {
+		_, seeded = configs.Items[0].Annotations[k4allv1alpha1.MainBridgeSeededAnnotation]
+	}
+	return carryingBridges(list.Items), seeded, nil
 }
 
 // setCiliumDevices writes devices and forceDeviceDetection into Cilium's
 // values, for the NetworkBridges that carry a node's address.
-func setCiliumDevices(values map[string]interface{}, config k4allv1alpha1.ClusterConfigSpec, bridges []string) {
-	devices, force := ciliumDevices(config, bridges)
+func setCiliumDevices(values map[string]interface{}, config k4allv1alpha1.ClusterConfigSpec, bridges []string, seeded bool) {
+	devices, force := ciliumDevices(config, bridges, seeded)
 	delete(values, "devices")
 	delete(values, "forceDeviceDetection")
 	if len(devices) > 0 {
@@ -114,30 +132,48 @@ func setCiliumDevices(values map[string]interface{}, config k4allv1alpha1.Cluste
 // NetworkBridges that carry a node's address, so a change there applies
 // Cilium again. "" with none: a cluster without such a bridge keeps the
 // hash it had.
-func (h *CiliumHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (string, error) {
-	bridges, err := h.bridgeDevices(ctx)
-	if err != nil || len(bridges) == 0 {
+func (h *CiliumHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+	bridges, seeded, err := h.bridgeDevices(ctx)
+	if err != nil {
 		return "", err
 	}
-	return "bridge-devices=" + strings.Join(bridges, ","), nil
+	var inputs []string
+	if len(bridges) > 0 {
+		inputs = append(inputs, "bridge-devices="+strings.Join(bridges, ","))
+	}
+	// Once seeded, features.ovsBridge no longer names ovs-bridge: where it
+	// did, the values change with the seed's mark.
+	if seeded && config.Features.OVSBridge.Enabled {
+		inputs = append(inputs, "main-bridge-seeded")
+	}
+	return strings.Join(inputs, ";"), nil
+}
+
+// MainBridgeReady tells whether b is the NetworkBridge of the nodes' main
+// interface, and Ready: status.features.ovsBridgeReady of the ClusterConfig.
+func MainBridgeReady(b *k4allv1alpha1.NetworkBridge) bool {
+	return b.Name == k4allv1alpha1.MainBridgeName && b.DeletionTimestamp.IsZero() && b.Status.Phase == k4allv1alpha1.NetworkPhaseReady
 }
 
 // CarryingBridgesChange passes the NetworkBridge events that change which
 // bridges carry a node's address: Cilium is applied again then, not at
-// every status write of a bridge.
+// every status write of a bridge. It also passes the bridge of the main
+// interface becoming Ready, or no longer being it: the ClusterConfig's
+// status.features.ovsBridgeReady follows it.
 var CarryingBridgesChange = predicate.Funcs{
 	CreateFunc: func(e event.CreateEvent) bool {
 		b, ok := e.Object.(*k4allv1alpha1.NetworkBridge)
-		return ok && len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0
+		return ok && (len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0 || MainBridgeReady(b))
 	},
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		was, ok1 := e.ObjectOld.(*k4allv1alpha1.NetworkBridge)
 		is, ok2 := e.ObjectNew.(*k4allv1alpha1.NetworkBridge)
-		return ok1 && ok2 && len(carryingBridges([]k4allv1alpha1.NetworkBridge{*was})) != len(carryingBridges([]k4allv1alpha1.NetworkBridge{*is}))
+		return ok1 && ok2 && (len(carryingBridges([]k4allv1alpha1.NetworkBridge{*was})) != len(carryingBridges([]k4allv1alpha1.NetworkBridge{*is})) ||
+			MainBridgeReady(was) != MainBridgeReady(is))
 	},
 	DeleteFunc: func(e event.DeleteEvent) bool {
 		b, ok := e.Object.(*k4allv1alpha1.NetworkBridge)
-		return ok && len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0
+		return ok && (len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0 || b.Name == k4allv1alpha1.MainBridgeName)
 	},
 	GenericFunc: func(event.GenericEvent) bool { return false },
 }
