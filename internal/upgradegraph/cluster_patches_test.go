@@ -169,16 +169,77 @@ func TestPlan_AClusterPatchDoesNotComeToNodesPastItsImageRelease(t *testing.T) {
 }
 
 func TestPlan_NoWayToTheImageReleaseIsNoWayToTheClusterPatch(t *testing.T) {
-	// v2.8.3 is blocked: nodes on v2.8.0 cannot reach it, so v2.8.4 has no
-	// path for them. Nodes that run v2.8.3 already still get v2.8.4.
+	// Nodes on v2.6.0 are below the oldest release the graph can start
+	// from: they cannot reach v2.8.0, so v2.8.1 has no path for them.
+	g := parse(t, graphDoc(t, stream28, patches28()))
+	if _, err := g.Plan("v2.6.0", "v2.8.1"); !errors.Is(err, ErrNoPath) || !strings.Contains(err.Error(), "image release of cluster patch v2.8.1") {
+		t.Errorf("Plan(v2.6.0, v2.8.1): err = %v, want ErrNoPath that names the cluster patch", err)
+	}
+}
+
+// A blocked release blocks its cluster patches (k4all#300, section 1), as
+// k4all-upgrade reads it: v2.8.4 is not offered and is no target, also for
+// nodes that run v2.8.3 already. The graph still knows it, for a cluster
+// that runs it.
+func TestBlockedImageRelease_BlocksItsClusterPatches(t *testing.T) {
 	releases := append([]entry(nil), stream28...)
 	releases[2] = release("v2.8.3", "patch", "v2.8.0", "1.36.7", "1.36", 45, "blocked", true)
 	g := parse(t, graphDoc(t, releases, patches28()))
-
-	if _, err := g.Plan("v2.8.0", "v2.8.4"); !errors.Is(err, ErrNoPath) || !strings.Contains(err.Error(), "image release of cluster patch v2.8.4") {
-		t.Errorf("Plan(v2.8.0, v2.8.4): err = %v, want ErrNoPath that names the cluster patch", err)
+	if len(g.Dropped) != 0 {
+		t.Fatalf("dropped %v, want none: the entry is read, and blocked", g.Dropped)
 	}
-	expectPath(t, plan(t, g, "v2.8.3", "v2.8.4"), "v2.8.4")
+	for from, want := range map[string][]string{"v2.8.0": {"v2.8.1", "v2.8.2"}, "v2.8.3": {}} {
+		if got := clusterSteps(g.Newer(from)); !reflect.DeepEqual(got, want) {
+			t.Errorf("Newer(%s): cluster patches %v, want %v: the image release of v2.8.4 is blocked", from, got, want)
+		}
+		if _, err := g.Plan(from, "v2.8.4"); !errors.Is(err, ErrNoPath) {
+			t.Errorf("Plan(%s, v2.8.4): err = %v, want ErrNoPath", from, err)
+		}
+	}
+	if r, ok := g.Find("v2.8.4"); !ok || !r.Blocked || !r.ClusterPatch || r.ImageRelease != "v2.8.3" {
+		t.Errorf("Find(v2.8.4) = %+v, %v; want the cluster patch of v2.8.3, blocked", r, ok)
+	}
+}
+
+// An entry is read as k4all-upgrade reads it, so the operator offers what
+// the node accepts: a key counts in its exact spelling only, blocked is any
+// value that is not empty, false or zero, and notes that are no text do not
+// drop the entry.
+func TestParse_AnEntryIsReadAsTheNodeToolReadsIt(t *testing.T) {
+	doc := graphDoc(t, stream28, []interface{}{
+		// Go's JSON would take BLOCKED for blocked, and Version for version.
+		clusterPatch("v2.8.1", "v2.8.0", "BLOCKED", true, "Version", "v2.8.9", "ImageRelease", "v2.8.3", "Notes", "not these"),
+		clusterPatch("v2.8.2", "v2.8.0", "blocked", "yes", "notes", []string{"a", "list"}),
+		clusterPatch("v2.8.4", "v2.8.3", "blocked", 0, "notes", 7),
+		clusterPatch("v2.8.5", "v2.8.3", "blocked", nil, "manifestSha256", strings.Repeat("AB", 32)),
+	})
+	g := parse(t, doc)
+	if len(g.Dropped) != 0 {
+		t.Fatalf("dropped %v, want none", g.Dropped)
+	}
+	got := map[string]bool{}
+	for _, r := range g.ClusterPatches {
+		got[r.Version+" on "+r.ImageRelease+" notes="+r.Notes] = r.Blocked
+	}
+	want := map[string]bool{"v2.8.1 on v2.8.0 notes=": false, "v2.8.2 on v2.8.0 notes=": true, "v2.8.4 on v2.8.3 notes=": false,
+		"v2.8.5 on v2.8.3 notes=": false}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("cluster patches (blocked) = %v, want %v", got, want)
+	}
+
+	// The list too is read under its exact key.
+	var top map[string]interface{}
+	if err := json.Unmarshal(graphDoc(t, stream28, nil), &top); err != nil {
+		t.Fatal(err)
+	}
+	top["ClusterPatches"] = patches28()
+	other, err := json.Marshal(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := parse(t, other); len(g.ClusterPatches) != 0 || len(g.Dropped) != 0 {
+		t.Errorf("a key ClusterPatches gave %v (dropped %v), want nothing read", versions(g.ClusterPatches), g.Dropped)
+	}
 }
 
 func TestNewer_ListsTheClusterPatchesInVersionOrder(t *testing.T) {
@@ -320,9 +381,21 @@ func TestParse_ABrokenClusterPatchIsDroppedAndNodePlanningGoesOn(t *testing.T) {
 		{"an empty object", entry{}, "no version"},
 		{"a string", "v2.8.1", "not a cluster patch"},
 		{"a number", 281, "not a cluster patch"},
-		{"null", nil, "no version"},
+		{"null", nil, "not a cluster patch"},
 		{"a list", []interface{}{"v2.8.1", "v2.8.0"}, "not a cluster patch"},
-		{"a version of the wrong type", entry{"version": 2.8, "imageRelease": "v2.8.0"}, "not a cluster patch"},
+		{"a version of the wrong type", entry{"version": 2.8, "imageRelease": "v2.8.0"}, "no version"},
+		// The node downloads the manifest of a cluster patch and checks its
+		// sha256: without them the entry is no target there, so it is none
+		// here. A blocked entry may have neither.
+		{"not blocked, no manifest", entry{"version": "v2.8.1", "imageRelease": "v2.8.0"}, "has no manifest"},
+		{"not blocked, an empty manifest", clusterPatch("v2.8.1", "v2.8.0", "manifest", "  "), "has no manifest"},
+		{"not blocked, a manifest of the wrong type", clusterPatch("v2.8.1", "v2.8.0", "manifest", false), "has no manifest"},
+		{"not blocked, no sha256", entry{"version": "v2.8.1", "imageRelease": "v2.8.0", "manifest": "https://example.com/m.yaml"},
+			"no manifestSha256"},
+		{"not blocked, a sha256 that is too short", clusterPatch("v2.8.1", "v2.8.0", "manifestSha256", strings.Repeat("a", 63)), "no manifestSha256"},
+		{"not blocked, a sha256 that is no hex", clusterPatch("v2.8.1", "v2.8.0", "manifestSha256", strings.Repeat("g", 64)), "no manifestSha256"},
+		{"blocked is an empty text, so not blocked, and no manifest", clusterPatch("v2.8.1", "v2.8.0", "blocked", "", "manifest", ""),
+			"has no manifest"},
 		{"a version that is none", clusterPatch("2.8", "v2.8.0"), "not a release version"},
 		{"an image release that is none", clusterPatch("v2.8.1", "the-last-one"), "imageRelease"},
 		{"an image release that is not in releases", clusterPatch("v2.8.1", "v2.8.9"), "is not in releases"},

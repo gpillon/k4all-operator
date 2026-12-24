@@ -101,8 +101,7 @@ func Compare(a, b string) (int, error) {
 // error, as before. A broken cluster patch is dropped (Graph.Dropped).
 func Parse(data []byte) (*Graph, error) {
 	var doc struct {
-		Releases       []json.RawMessage `json:"releases"`
-		ClusterPatches json.RawMessage   `json:"clusterPatches"`
+		Releases []json.RawMessage `json:"releases"`
 	}
 	var entries []json.RawMessage
 	if err := json.Unmarshal(data, &doc); err == nil {
@@ -125,27 +124,88 @@ func Parse(data []byte) (*Graph, error) {
 	sort.SliceStable(g.Releases, func(i, j int) bool {
 		return g.Releases[i].key.LessThan(g.Releases[j].key)
 	})
-	g.readClusterPatches(doc.ClusterPatches)
+	// The key in its exact spelling only, as k4all-upgrade reads it.
+	var exact map[string]json.RawMessage
+	if json.Unmarshal(data, &exact) == nil {
+		g.readClusterPatches(exact["clusterPatches"])
+	}
 	return g, nil
 }
 
 // clusterPatchEntry is an entry of "clusterPatches" as a reader of the
-// operator uses it. The published graph has more fields (manifest,
-// manifestSha256, which k4all-upgrade reads), and may get new ones: fields
-// not named here are ignored (k4all#300, R-3). A blocked entry may have no
-// manifest fields at all.
+// operator uses it. The published graph may get new fields: those not read
+// here are ignored (k4all#300, R-3).
+//
+// It is read as k4all-upgrade reads it (load_cluster_patches), so that the
+// operator offers what the node accepts and nothing else: a key counts only
+// in its exact spelling (encoding/json would also take "BLOCKED"); blocked
+// is any value that is not empty, false or zero; notes that are no text are
+// left out and the entry stays; and an entry that is not blocked needs a
+// manifest and its sha256, which the node downloads and checks. A blocked
+// entry may have neither: its release job may never have run.
 type clusterPatchEntry struct {
-	Version      string `json:"version"`
-	ImageRelease string `json:"imageRelease"`
-	Blocked      bool   `json:"blocked"`
-	Notes        string `json:"notes"`
+	Version, ImageRelease, Notes string
+	Blocked                      bool
+	// Manifest: the entry names a manifest and 64 hex digits of sha256.
+	Manifest bool
+}
+
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// readClusterPatchEntry reads one entry of "clusterPatches".
+func readClusterPatchEntry(raw json.RawMessage) (clusterPatchEntry, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return clusterPatchEntry{}, errors.New("not a cluster patch: not an object")
+	}
+	text := func(key string) string {
+		var s string
+		_ = json.Unmarshal(fields[key], &s) // no text: ""
+		return strings.TrimSpace(s)
+	}
+	e := clusterPatchEntry{Version: text("version"), ImageRelease: text("imageRelease"), Notes: text("notes"),
+		Blocked: truthy(fields["blocked"])}
+	_, isText := jsonValue(fields["manifest"]).(string)
+	e.Manifest = truthy(fields["manifest"]) && (!isText || text("manifest") != "") &&
+		sha256Hex.MatchString(strings.ToLower(text("manifestSha256")))
+	return e, nil
+}
+
+// jsonValue is the value of raw, nil when it is absent, null or no JSON.
+func jsonValue(raw json.RawMessage) interface{} {
+	var v interface{}
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
+		return nil
+	}
+	return v
+}
+
+// truthy tells whether a JSON value counts as true the way k4all-upgrade
+// reads it (Python's bool): not absent, null, false, zero, "" or empty.
+func truthy(raw json.RawMessage) bool {
+	switch v := jsonValue(raw).(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case string:
+		return v != ""
+	case []interface{}:
+		return len(v) > 0
+	case map[string]interface{}:
+		return len(v) > 0
+	}
+	return true
 }
 
 // readClusterPatches fills g.ClusterPatches from the "clusterPatches" value
 // of the graph, and g.Dropped with the entries it cannot use: one that is no
 // object, has no version or no imageRelease, names an image release that is
-// not in "releases", is not newer than its image release, or has a version
-// that "releases" or an earlier entry has too.
+// not in "releases", is not newer than its image release, has a version
+// that "releases" or an earlier entry has too, or is not blocked and has no
+// manifest or no sha256 of it.
 func (g *Graph) readClusterPatches(raw json.RawMessage) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return
@@ -170,14 +230,14 @@ func (g *Graph) readClusterPatches(raw json.RawMessage) {
 
 // clusterPatch is the cluster patch of one entry, or why it cannot be used.
 func (g *Graph) clusterPatch(raw json.RawMessage) (Release, error) {
-	var e clusterPatchEntry
-	if err := json.Unmarshal(raw, &e); err != nil {
-		return Release{}, fmt.Errorf("not a cluster patch: %w", err)
+	e, err := readClusterPatchEntry(raw)
+	if err != nil {
+		return Release{}, err
 	}
 	switch {
-	case strings.TrimSpace(e.Version) == "":
+	case e.Version == "":
 		return Release{}, errors.New("no version")
-	case strings.TrimSpace(e.ImageRelease) == "":
+	case e.ImageRelease == "":
 		return Release{}, fmt.Errorf("cluster patch %s has no imageRelease", e.Version)
 	}
 	key, err := parseVersion(e.Version)
@@ -204,8 +264,12 @@ func (g *Graph) clusterPatch(raw json.RawMessage) (Release, error) {
 			return Release{}, fmt.Errorf("cluster patch %s is listed twice", version)
 		}
 	}
+	if !e.Blocked && !e.Manifest {
+		return Release{}, fmt.Errorf("cluster patch %s is not blocked and has no manifest, or no manifestSha256 of 64 hex digits", version)
+	}
+	// A blocked release blocks its cluster patches (k4all#300, section 1).
 	return Release{
-		Version: version, Kind: "patch", Blocked: e.Blocked, Notes: e.Notes,
+		Version: version, Kind: "patch", Blocked: e.Blocked || image.Blocked, Notes: e.Notes,
 		Kubernetes: image.Kubernetes, Crio: image.Crio, Fedora: image.Fedora,
 		ClusterPatch: true, ImageRelease: image.Version,
 		key: key, imageKey: imageKey,
