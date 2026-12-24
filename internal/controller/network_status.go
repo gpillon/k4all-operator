@@ -161,8 +161,12 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 	entry.Phase, entry.Message = v.removalOn(node)
 	// Until it is gone it may carry the node's addresses still: Cilium
 	// keeps it among its devices meanwhile.
+	// A node nmstate does not report keeps what the status said of it: the
+	// bridge leaves the devices only once no node is known to have it.
 	if state := v.world.states[node]; state != nil {
 		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
+	} else {
+		entry.CarriesNodeAddress = v.carried(bridge, node)
 	}
 	if p := v.plan.nodes[node]; p != nil && slices.Contains(p.stuck, bridge) {
 		entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonStuck
@@ -171,6 +175,22 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 		return entry, false
 	}
 	return entry, entry.Phase == k4allv1alpha1.NetworkPhaseApplying && !v.decision.nodes[node].ended
+}
+
+// carried is what the status of a bridge said last of a node: whether the
+// bridge carries the node's addresses there.
+func (v networkView) carried(bridge, node string) bool {
+	for i := range v.world.bridges {
+		if v.world.bridges[i].Name != bridge {
+			continue
+		}
+		for _, n := range v.world.bridges[i].Status.Nodes {
+			if n.Name == node {
+				return n.CarriesNodeAddress
+			}
+		}
+	}
+	return false
 }
 
 // portRemoval is the status on a node of a network's interface being

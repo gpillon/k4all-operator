@@ -667,3 +667,75 @@ func TestNetworkBusy(t *testing.T) {
 		}
 	}
 }
+
+// After a bridge left Cilium's devices the agents that have not read it are
+// restarted one node at a time, in the rollout's order, and only when
+// nothing else moves.
+func TestDecideRollout_AfterRemoval(t *testing.T) {
+	stale := func(name, kind string, edits ...func(n *rolloutNode)) rolloutNode {
+		n := rolloutNode{name: name, kind: kind, ready: true, removal: hooks.CiliumWait{Step: hooks.CiliumToRestart}}
+		for _, edit := range edits {
+			edit(&n)
+		}
+		return n
+	}
+	step := func(s hooks.CiliumStep) func(n *rolloutNode) { return func(n *rolloutNode) { n.removal.Step = s } }
+	const changed = "changed"
+	change := func(n *rolloutNode) { n.wanted, n.wantHash = true, changed }
+	applying := func(n *rolloutNode) { change(n); n.nncpHash, n.nncpState = changed, nncpProgressing }
+	failing := func(n *rolloutNode) { change(n); n.nncpHash, n.nncpState = changed, nncpFailing }
+	notReady := func(n *rolloutNode) { n.ready = false }
+	agentAway := func(n *rolloutNode) { n.agentAway = true }
+	away := func(n *rolloutNode) { n.removalAway = "the agent of node w is not ready" }
+	takes := func(n *rolloutNode) { n.cilium = hooks.CiliumWait{Step: hooks.CiliumToRestart, Message: "restarts"} }
+	tests := []struct {
+		name           string
+		nodes          []rolloutNode
+		busy           string
+		restart, apply string
+		removal        bool
+		held           string
+		goesOn         bool
+	}{
+		{name: "the worker first", nodes: []rolloutNode{stale("boot", nodeTypeBootstrap), stale("cp", nodeTypeControl), stale("w", nodeTypeWorker)},
+			restart: "w", removal: true},
+		{name: "then the control plane", nodes: []rolloutNode{stale("boot", nodeTypeBootstrap), stale("cp", nodeTypeControl),
+			stale("w", nodeTypeWorker, step(hooks.CiliumKnows))}, restart: "cp", removal: true},
+		{name: "nothing left to read", nodes: []rolloutNode{stale("cp", nodeTypeControl, step(hooks.CiliumKnows)), stale("w", nodeTypeWorker, step(hooks.CiliumKnows))}},
+		{name: "one at a time", nodes: []rolloutNode{stale("cp", nodeTypeControl), stale("w", nodeTypeWorker, step(hooks.CiliumRestarting), agentAway)},
+			goesOn: true},
+		{name: "a node that waits for the admin is passed by", nodes: []rolloutNode{stale("cp", nodeTypeControl), stale("w", nodeTypeWorker, step(hooks.CiliumWaits))},
+			restart: "cp", removal: true},
+		{name: "a node that is not ready is passed by", nodes: []rolloutNode{stale("cp", nodeTypeControl), stale("w", nodeTypeWorker, notReady)},
+			restart: "cp", removal: true},
+		{name: "not while an agent is away", nodes: []rolloutNode{stale("cp", nodeTypeControl, away), stale("w", nodeTypeWorker, away)}},
+		{name: "not while a node takes a change", nodes: []rolloutNode{stale("cp", nodeTypeControl, change), stale("w", nodeTypeWorker)}, apply: "cp"},
+		{name: "not while nmstate works on a node", nodes: []rolloutNode{stale("cp", nodeTypeControl, applying), stale("w", nodeTypeWorker)}},
+		{name: "not behind a failure", nodes: []rolloutNode{stale("cp", nodeTypeControl, failing), stale("w", nodeTypeWorker)}},
+		{name: "not while nmstate has not reported a node", nodes: []rolloutNode{stale("cp", nodeTypeControl),
+			{name: "w", kind: nodeTypeWorker, ready: true, waiting: true}}},
+		{name: "not during an upgrade", nodes: []rolloutNode{stale("cp", nodeTypeControl), stale("w", nodeTypeWorker)},
+			busy: "node cp runs the hop v2.8.0", held: "node cp runs the hop v2.8.0"},
+		{name: "not during a CNI switch", nodes: []rolloutNode{stale("w", nodeTypeWorker)},
+			busy: "a CNI switch is in work (node w)", held: "a CNI switch is in work (node w)"},
+		{name: "an upgrade holds nothing when no agent is behind", nodes: []rolloutNode{stale("w", nodeTypeWorker, step(hooks.CiliumKnows))},
+			busy: "node w runs the hop v2.8.0"},
+		{name: "a bridge that takes an address goes first", nodes: []rolloutNode{stale("cp", nodeTypeControl, takes), stale("w", nodeTypeWorker)},
+			restart: "cp"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := decideRollout(tt.nodes, tt.busy)
+			if d.restart != tt.restart || d.apply != tt.apply || d.removal != tt.removal || d.held != tt.held || d.removalGoesOn != tt.goesOn {
+				t.Errorf("restart %q (after a removal: %t, goes on: %t), apply %q, held %q; want restart %q (%t, %t), apply %q, held %q",
+					d.restart, d.removal, d.removalGoesOn, d.apply, d.held, tt.restart, tt.removal, tt.goesOn, tt.apply, tt.held)
+			}
+			// A restart of this kind is watched by the clock; one before an
+			// address moves has its own poll.
+			poll := rolloutPoll(d, networkPlan{})
+			if want := tt.removal || tt.goesOn; (tt.restart == "" || tt.removal) && want != (poll == ciliumAgentPoll) {
+				t.Errorf("looked at again in %s", poll)
+			}
+		})
+	}
+}

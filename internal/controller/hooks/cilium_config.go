@@ -46,13 +46,18 @@ const (
 	ciliumConfigChangedAtAnnotation = "k4all.magesgate.com/config-changed-at"
 	// ciliumConfigChangedKeysAnnotation is when an apply last changed each key
 	// of that data (JSON, key to RFC 3339): of the devices, ciliumBridgeKey
-	// when only NetworkBridges came or went; ciliumUnknownKey for changes
-	// nobody recorded.
+	// when only NetworkBridges came or went, and ciliumBridgeGoneKey too when
+	// one went; ciliumUnknownKey for changes nobody recorded.
 	ciliumConfigChangedKeysAnnotation = "k4all.magesgate.com/config-changed-keys"
 	ciliumBridgeKey                   = "bridge-devices"
-	ciliumUnknownKey                  = "unknown"
-	// ciliumBridgeDevicesAnnotation are the NetworkBridges k4all put among
-	// the devices at the last recorded change, joined by spaces.
+	// ciliumBridgeGoneKey is when a NetworkBridge last left the devices: no
+	// node has it any more, and k4all restarts the agents that have not read
+	// that, one node at a time (cilium_restart.go).
+	ciliumBridgeGoneKey = "bridge-devices-gone"
+	ciliumUnknownKey    = "unknown"
+	// ciliumBridgeDevicesAnnotation are the NetworkBridges k4all named among
+	// the devices at its last apply, joined by spaces: when one of them
+	// leaves the devices later, that is known to be a bridge of k4all's.
 	ciliumBridgeDevicesAnnotation = "k4all.magesgate.com/bridge-devices"
 
 	// ciliumAgentLabel and ciliumAgentContainer select the agents: the pods
@@ -146,7 +151,10 @@ func configHash(data map[string]string) string {
 // data: a hash other than the one recorded, or, on a ConfigMap no operator
 // annotated yet, other than the one before the apply. A change is recorded
 // with its time and an Event; a ConfigMap seen for the first time without a
-// change gets its hash only.
+// change gets its hash only. The NetworkBridges k4all names among the devices
+// are recorded at every apply, changed or not: a bridge may come to be named
+// by a NetworkBridge while the devices stay the same (the bridge of
+// features.ovsBridge, once a NetworkBridge has it).
 func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
 	before := h.before
 	h.before = nil
@@ -157,7 +165,7 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 	sum := configHash(cm.Data)
 	recorded := cm.Annotations[ciliumConfigHashAnnotation]
 	if recorded == sum {
-		return nil
+		return h.recordBridges(ctx, cm)
 	}
 	annotations := map[string]interface{}{ciliumConfigHashAnnotation: sum}
 	changed := recorded != "" || (before != nil && configHash(before.data) != sum)
@@ -194,6 +202,24 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 	return nil
 }
 
+// recordBridges records the NetworkBridges the apply named among the devices,
+// on a cilium-config whose data it did not change.
+func (h *CiliumHook) recordBridges(ctx context.Context, cm *corev1.ConfigMap) error {
+	bridges := strings.Join(h.bridges, " ")
+	if cm.Annotations[ciliumBridgeDevicesAnnotation] == bridges {
+		return nil
+	}
+	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
+		"annotations": map[string]interface{}{ciliumBridgeDevicesAnnotation: bridges}}})
+	if err != nil {
+		return err
+	}
+	if err := h.client.Patch(ctx, cm, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return fmt.Errorf("record the bridges among the devices of %s/%s: %w", cm.Namespace, cm.Name, err)
+	}
+	return nil
+}
+
 // changedKeys is when each key of cilium-config last changed, after an apply
 // at changedAt that found it as before.
 func (h *CiliumHook) changedKeys(cm *corev1.ConfigMap, before *ciliumConfigBefore, changedAt time.Time) map[string]string {
@@ -223,10 +249,14 @@ func (h *CiliumHook) changedKeys(cm *corev1.ConfigMap, before *ciliumConfigBefor
 		}
 		keys[key] = at
 	}
+	was, is := deviceNames(before.data), deviceNames(cm.Data)
 	switch {
 	case !devices:
-	case onlyBridges(deviceNames(before.data), deviceNames(cm.Data), append(strings.Fields(cm.Annotations[ciliumBridgeDevicesAnnotation]), h.bridges...)):
+	case onlyBridges(was, is, append(strings.Fields(cm.Annotations[ciliumBridgeDevicesAnnotation]), h.bridges...)):
 		keys[ciliumBridgeKey] = at
+		if slices.ContainsFunc(was, func(name string) bool { return !slices.Contains(is, name) }) {
+			keys[ciliumBridgeGoneKey] = at
+		}
 	default:
 		keys[ciliumDevicesKey] = at
 	}
@@ -291,12 +321,12 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 
 // staleMessage says how many Cilium agents run a configuration from before
 // the changes cilium-config records, and who restarts them; "" when none
-// does, or when what they have not read is only that bridges are gone, which
-// changes nothing for them. asks: the admin is to restart them. What waits
-// only for a bridge's turn is said by the bridge, and an agent whose node no
-// bridge touches may never restart for it: the component does not wait on
-// that. An agent not running yet takes the new one when
-// it starts.
+// does. asks: the admin is to restart them. What waits only for a bridge's
+// turn is said by the bridge, and an agent whose node no bridge touches may
+// never restart for it: the component does not wait on that. Nor does it wait
+// for the agents that have not read that a bridge left the devices: k4all
+// restarts those itself (CiliumAgents.RemovalWait). An agent not running yet
+// takes the new one when it starts.
 func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.ComponentSpec, cm *corev1.ConfigMap) (message string, asks bool, err error) {
 	changes := changesOf(cm)
 	if len(changes) == 0 {
@@ -307,7 +337,8 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 		client.MatchingLabels{ciliumAgentLabel: "cilium"}); err != nil {
 		return "", false, fmt.Errorf("list the Cilium agents: %w", err)
 	}
-	total, behind, onBridges := 0, 0, 0
+	gone, left := changes[ciliumBridgeGoneKey]
+	total, behind, onBridges, onGone := 0, 0, 0, 0
 	for i := range pods.Items {
 		if pods.Items[i].DeletionTimestamp != nil {
 			continue
@@ -321,6 +352,8 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 		switch {
 		case len(others) > 0:
 			behind++
+		case left && read.Before(gone):
+			onGone++
 		case bridges:
 			onBridges++
 		}
@@ -328,6 +361,9 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 	switch {
 	case behind > 0:
 		return staleAgentsMessage(behind, total, changes.last(), ciliumNamespaceOf(spec)), true, nil
+	case onGone > 0:
+		return fmt.Sprintf("%d of %d Cilium agents started before %s, when a bridge left Cilium's devices: no node has that bridge any more, "+
+			"and k4all restarts these agents itself, one node at a time", onGone, total, gone.UTC().Format(time.RFC3339)), false, nil
 	case onBridges > 0 && cm.Annotations[ciliumBridgeDevicesAnnotation] != "":
 		return fmt.Sprintf("%d of %d Cilium agents started before %s, when the bridges among Cilium's devices last changed: k4all restarts "+
 			"the agent of a node itself, before a bridge takes that node's address; the others need nothing, and read it at their next start",
@@ -378,7 +414,7 @@ func (c ciliumChanges) notReadBy(read time.Time) (bridges bool, others []string)
 	for key, at := range c {
 		switch {
 		case !read.Before(at):
-		case key == ciliumBridgeKey:
+		case key == ciliumBridgeKey || key == ciliumBridgeGoneKey:
 			bridges = true
 		default:
 			others = append(others, key)
@@ -404,6 +440,28 @@ func CiliumRestartCommand(namespace string) string {
 		"kubectl -n %[1]s rollout status deploy/cilium-operator && "+
 		"kubectl -n %[1]s rollout restart ds/cilium && "+
 		"kubectl -n %[1]s rollout status ds/cilium", namespace)
+}
+
+// CiliumConfigRecorded passes the events of cilium-config that say k4all
+// recorded a change of its data, in any namespace: the network rollout waits
+// for a bridge to be among the devices, and restarts the agents after one
+// left them.
+var CiliumConfigRecorded = predicate.Funcs{
+	CreateFunc: func(e event.CreateEvent) bool { return isCiliumConfig(e.Object) },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		if !isCiliumConfig(e.ObjectNew) || e.ObjectOld == nil {
+			return false
+		}
+		was, is := e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()
+		return was[ciliumConfigHashAnnotation] != is[ciliumConfigHashAnnotation] ||
+			was[ciliumConfigChangedKeysAnnotation] != is[ciliumConfigChangedKeysAnnotation]
+	},
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+}
+
+func isCiliumConfig(obj client.Object) bool {
+	return obj != nil && obj.GetName() == ciliumConfigName
 }
 
 // CiliumAgentChange passes the Pod events of the Cilium agents that can end
