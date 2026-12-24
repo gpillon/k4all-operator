@@ -742,8 +742,8 @@ func TestNetwork_InvalidNodeSelector(t *testing.T) {
 		ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != k4allv1alpha1.NetworkPhaseFailed || ready.Message != got.Status.Message {
 		t.Errorf("status = %+v", got.Status)
 	}
-	if s := networkNode(lab.network("stor"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending ||
-		!strings.Contains(s.Message, "the nodeSelector is not valid") {
+	if s := networkNode(lab.network("stor"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+		!strings.HasPrefix(s.Message, "the bridge brlab on this node: the nodeSelector is not valid") {
 		t.Errorf("the network on the node: %+v", s)
 	}
 	if lab.nncp("net-w1") != nil {
@@ -909,8 +909,8 @@ func unplannableUplink(t *testing.T, lab *networkLab, before map[string]int64) {
 			s.Message != "the node has no interface named ens91; "+keptNote || !slices.Equal(s.Uplink, []string{"ens19"}) {
 			t.Errorf("the bridge on %s: %+v", node, s)
 		}
-		if s := networkNode(lab.network("stor"), node); s.Phase != k4allv1alpha1.NetworkPhasePending ||
-			!strings.Contains(s.Message, "waits for the bridge brlab on this node: the node has no interface named ens91; "+keptNote) {
+		if s := networkNode(lab.network("stor"), node); s.Phase != k4allv1alpha1.NetworkPhaseFailed || s.Reason != k4allv1alpha1.NetworkReasonKeepsCurrent ||
+			s.Message != "the bridge brlab on this node: the node has no interface named ens91; "+keptNote {
 			t.Errorf("the network on %s: %+v", node, s)
 		}
 	}

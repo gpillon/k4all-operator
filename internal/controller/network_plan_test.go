@@ -381,9 +381,9 @@ func TestPlan_Validation(t *testing.T) {
 				agedNet(testNetwork("second", "br1", 7, staticAccess("n1", "192.168.7.11/24")), young),
 				agedNet(testNetwork("first", "br1", 7, staticAccess("n1", "192.168.7.12/24")), old)},
 			object: "second", want: "the network first gives the nodes an address on VLAN 7 of the bridge br1 already", phase: "Failed"},
-		{name: "a network waits for a bridge that failed there", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens99"))},
+		{name: "a network says the failure of its bridge there", bridges: []k4allv1alpha1.NetworkBridge{testBridge("br1", nics("ens99"))},
 			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("net", "br1", 7, staticAccess("n1", "192.168.7.11/24"))},
-			object:   "net", want: "waits for the bridge br1 on this node: the node has no interface named ens99", phase: "Pending"},
+			object:   "net", want: "the bridge br1 on this node: the node has no interface named ens99", phase: "Failed"},
 		{name: "a network named as a bridge", bridges: []k4allv1alpha1.NetworkBridge{br1},
 			networks: []k4allv1alpha1.ClusterNetwork{testNetwork("br1", "br1", 7, staticAccess("n1", "192.168.7.11/24"))},
 			object:   "br1/net", want: "would be named br1, as the bridge br1", phase: "Failed"},
@@ -530,7 +530,7 @@ func TestPlan_NodeSelector(t *testing.T) {
 				switch {
 				case tt.invalid != "":
 					if bridge.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(bridge.message, tt.invalid) ||
-						net.phase != k4allv1alpha1.NetworkPhasePending || p.desired != nil {
+						net.phase != k4allv1alpha1.NetworkPhaseFailed || net.reason != bridge.reason || p.desired != nil {
 						t.Errorf("%s: bridge %+v, network %+v, desired %v", node.name, bridge, net, p.desired)
 					}
 				case slices.Contains(tt.on, node.name):
@@ -707,8 +707,8 @@ func TestPlan_UnplannableChangeChangesNothing(t *testing.T) {
 				on.bond != labBond || !reflect.DeepEqual(on.uplink, []string{"ens19", "ens20"}) {
 				t.Errorf("the bridge on the node: %+v", on)
 			}
-			if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhasePending ||
-				!strings.Contains(net.message, "waits for the bridge brlab on this node: "+on.message) || !net.port {
+			if net := p.networks["stor7"]; net.phase != k4allv1alpha1.NetworkPhaseFailed || net.reason != on.reason ||
+				net.message != "the bridge brlab on this node: "+on.message || strings.Count(net.message, keptNote) != 1 || !net.port {
 				t.Errorf("the network on the node: %+v", net)
 			}
 		})

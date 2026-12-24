@@ -171,6 +171,8 @@ type networkOnNode struct {
 	port bool
 	// kept: the plan failed, and the node keeps the interface as it has it.
 	kept bool
+	// byBridge: it failed because its bridge's plan failed on the node.
+	byBridge bool
 }
 
 // A spec the operator cannot plan changes nothing on the nodes: the
@@ -852,7 +854,13 @@ func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck
 	case k4allv1alpha1.NetworkPhaseSkipped:
 		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseSkipped, reason: k4allv1alpha1.NetworkReasonOutsideSelector,
 			message: fmt.Sprintf("the bridge %s is not on this node", n.Spec.Bridge)}, nil
-	case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhasePending:
+	case k4allv1alpha1.NetworkPhaseFailed:
+		// The bridge cannot be made there: the network waits for nothing
+		// that is coming, and says the bridge's failure. Said as Pending
+		// it would hold an upgrade for as long as the bridge fails.
+		return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, reason: bridge.reason, byBridge: true,
+			message: fmt.Sprintf("the bridge %s on this node: %s", n.Spec.Bridge, bridge.message)}, nil
+	case k4allv1alpha1.NetworkPhasePending:
 		return networkOnNode{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForBridge,
 			message: waitsForBridgeMessage(n.Spec.Bridge, bridge.message)}, nil
 	}
@@ -905,8 +913,9 @@ func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck
 func (r *nodeRender) keepPort(n *k4allv1alpha1.ClusterNetwork, on networkOnNode, p *nodePlan,
 	applied nodeIntent) (networkOnNode, *portIntent) {
 	bridge := p.bridges[n.Spec.Bridge]
-	failed := on.phase == k4allv1alpha1.NetworkPhaseFailed
-	if !failed && (on.phase != k4allv1alpha1.NetworkPhasePending || (bridge.phase != k4allv1alpha1.NetworkPhaseFailed && !bridge.kept)) {
+	failed := on.phase == k4allv1alpha1.NetworkPhaseFailed && !on.byBridge
+	if !failed && ((on.phase != k4allv1alpha1.NetworkPhasePending && !on.byBridge) ||
+		(bridge.phase != k4allv1alpha1.NetworkPhaseFailed && !bridge.kept)) {
 		return on, nil
 	}
 	was := applied.port(networkInterfaceName(n.Name))
@@ -919,7 +928,8 @@ func (r *nodeRender) keepPort(n *k4allv1alpha1.ClusterNetwork, on networkOnNode,
 	port.Adopted = adopted
 	on.port, on.kept = true, true
 	if failed {
-		// Waiting for its bridge, the message says the bridge's note.
+		// Waiting for its bridge, or failed with it, the message says the
+		// bridge's note.
 		on.message += keepsSeparator + nodeKeepsNote
 		on.reason = k4allv1alpha1.NetworkReasonKeepsCurrent
 	}

@@ -679,3 +679,42 @@ func TestNetwork_ANetworkOnABridgeThatFailedOnANodeSaysTheFailure(t *testing.T) 
 		t.Errorf("an upgrade waits for a failure: %s", why)
 	}
 }
+
+// The same where the bridge cannot be planned on a node (its uplink names a
+// NIC that node does not have) and is made on the others: the network says
+// the bridge's failure there, and an upgrade does not wait for it.
+func TestNetwork_ANetworkOnABridgeThatCannotBeMadeOnANodeSaysTheFailure(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode(ethernet("ens91", off, off)))
+	b := testBridge(labBrlab, nics("ens91"))
+	lab.create(&b)
+	vms := testNetwork("vms", labBrlab, 20, nil)
+	lab.create(&vms)
+	lab.reconcile()
+	lab.enacts("net-w2", "Available", "")
+	lab.reconcile()
+	bridge := lab.bridge(labBrlab)
+	failed, made := bridgeNode(bridge, "net-w1"), bridgeNode(bridge, "net-w2")
+	if failed.Phase != k4allv1alpha1.NetworkPhaseFailed || failed.Message != "the node has no interface named ens91" || made.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Fatalf("the bridge: %+v; %+v", failed, made)
+	}
+	got := lab.network("vms")
+	if s := networkNode(got, "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed || s.Reason != failed.Reason ||
+		s.Message != "the bridge "+labBrlab+" on this node: "+failed.Message {
+		t.Errorf("the network where the bridge failed: %+v", s)
+	}
+	if s := networkNode(got, "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseReady || got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("the network: %s (%s); where the bridge is: %+v", got.Status.Phase, got.Status.Message, s)
+	}
+	bridges, networks := &k4allv1alpha1.NetworkBridgeList{}, &k4allv1alpha1.ClusterNetworkList{}
+	if err := lab.c.List(context.Background(), bridges); err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.c.List(context.Background(), networks); err != nil {
+		t.Fatal(err)
+	}
+	if why := clusterupgrade.NetworkBusy(networkObjects(bridges.Items, networks.Items)); why != "" {
+		t.Errorf("an upgrade waits for a failure: %s", why)
+	}
+}
