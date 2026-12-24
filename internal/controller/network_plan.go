@@ -1212,7 +1212,10 @@ func (r *nodeRender) renderAnchoring(doc *nmstateDoc, b bridgeIntent) {
 			key = ifaceKey(str(uplink, "type"), name)
 		} else if name == "" || name == b.Name || (!r.made[key] && s.iface(name, nmstateOVSInterface) == nil) {
 			// The bridge's own port, or a port that is not
-			// NetworkManager's: a pod's.
+			// NetworkManager's: a pod's. (This leans on nmstate's handler
+			// not reporting the pods' veth ends as interfaces, as k4all
+			// sets it up: one that it did report as an ovs-interface would
+			// be named here. An interface of another type never is.)
 			continue
 		}
 		kept := map[string]interface{}{"name": name}
