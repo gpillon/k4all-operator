@@ -513,6 +513,15 @@ func TestCiliumAgents_RestartAfterABridgeLeftTheDevices(t *testing.T) {
 			l.writes(with(plainConfig, "enable-hubble", "true"))
 			l.records()
 		}, step: CiliumWaits, want: "has not read other changes of kube-system/cilium-config either (enable-hubble)"},
+		// A key only cilium-operator reads (k4all restarts that one itself) is
+		// nothing an agent has not read: the agent is still k4all's to restart.
+		{name: "a setting only cilium-operator reads, in the same apply", change: func(l *ciliumLab) {
+			l.writes(onBridge, "br0")
+			l.records()
+			l.now = later
+			l.writes(with(plainConfig, ciliumLBIPAMKey, ciliumLBIPAMNone))
+			l.records()
+		}, step: CiliumToRestart},
 		// Not a change of k4all's list alone: the component asks the admin for
 		// the restart (staleMessage), and k4all does none.
 		{name: "a device of the admin's left with it", change: func(l *ciliumLab) {
