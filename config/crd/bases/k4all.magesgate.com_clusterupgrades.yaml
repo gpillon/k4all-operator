@@ -122,8 +122,10 @@ spec:
                   single node is only cordoned: its pods have nowhere to go.
                 properties:
                   confirmDisruptions:
-                    description: Wait for an answer (an approval) also for findings
-                      that only disrupt.
+                    description: |-
+                      Wait for an answer (an approval) also for findings that only disrupt:
+                      a node's before its drain, and the cluster's before a cluster patch
+                      is synced.
                     type: boolean
                   continueOnTimeout:
                     description: |-

@@ -31,17 +31,22 @@ const DefaultUpgradeGraphURL = "https://github.com/gpillon/k4all/releases/latest
 // Node annotations of the upgrade protocol between the operator and
 // k4all-upgrade on each node (fcos-k8s ai/migrazioni/contratto-host-operator.md).
 const (
-	// Written by k4all-upgrade.
+	// Written by k4all-upgrade. On the sync node upgrade-phase and
+	// upgrade-done may report the sync of a cluster patch (SYNC, HOLD; the
+	// cluster patch); release never does: it is the release of the node's
+	// OS image.
 	NodeReleaseAnnotation        = "k4all.magesgate.com/release"         // release the node runs, set at each COMMIT and at boot
 	NodeTypeAnnotation           = "k4all.magesgate.com/node-type"       // bootstrap | control | worker
 	NodeUpgradePhaseAnnotation   = "k4all.magesgate.com/upgrade-phase"   // hop phase, e.g. STAGE, REBOOT, HOLD
 	NodeUpgradeMessageAnnotation = "k4all.magesgate.com/upgrade-message" // why the hop is in HOLD
-	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop just finished
+	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop, or of the cluster patch, just finished
 	// Optional, next to HOLD: why, as a NodeUpgradeReason (TargetRejected,
 	// RollbackRebooted). Without it a HOLD is HostHold.
 	NodeUpgradeReasonAnnotation = "k4all.magesgate.com/upgrade-reason"
 
-	// Written by the operator.
+	// Written by the operator. On the sync node, and with no
+	// upgrade-cordoned, upgrade-target names a cluster patch: the manifest
+	// k4all-upgrade must sync, with no drain and no reboot.
 	NodeUpgradeTargetAnnotation   = "k4all.magesgate.com/upgrade-target"   // release of the hop the node must run
 	NodeUpgradeCordonedAnnotation = "k4all.magesgate.com/upgrade-cordoned" // the node is in its hop; values below
 	// The node's part of the readiness report (DrainReadiness, JSON), for
@@ -163,7 +168,9 @@ type DrainSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	SettleMinutes *int32 `json:"settleMinutes,omitempty"`
 
-	// Wait for an answer (an approval) also for findings that only disrupt.
+	// Wait for an answer (an approval) also for findings that only disrupt:
+	// a node's before its drain, and the cluster's before a cluster patch
+	// is synced.
 	// +optional
 	ConfirmDisruptions bool `json:"confirmDisruptions,omitempty"`
 }
@@ -623,10 +630,12 @@ const (
 	ConditionProgressing    = "Progressing"
 	ConditionSucceeded      = "Succeeded"
 	ConditionFailed         = "Failed"
-	// True while the next node waits on a blocker or an answer. Its reason is
-	// DrainBlocked, WaitingForApproval, Remediating, Restoring, RestoreFailed
-	// (the NodeUpgradeReason of the same name) or CephNotHealthy. The cluster
-	// phase stays Progressing, except for RestoreFailed (Failed).
+	// True while the next node waits on a blocker or an answer, or the
+	// cluster step waits to start. Its reason is DrainBlocked,
+	// WaitingForApproval, Remediating, Restoring, RestoreFailed (the
+	// NodeUpgradeReason of the same name), CephNotHealthy or
+	// ClusterStepWaiting. The cluster phase stays Progressing, except for
+	// RestoreFailed (Failed).
 	ConditionBlocked = "Blocked"
 	// True while an embedded readiness rule does not compile, or a rule's
 	// evaluation failed; the message names the rule ids.
@@ -636,8 +645,14 @@ const (
 // Reasons of the Blocked and RulesInvalid conditions that are no
 // NodeUpgradeReason.
 const (
-	// Blocked: Ceph is not healthy, which holds every node.
+	// Blocked: Ceph is not healthy, which holds every node, and the cluster
+	// step.
 	ReasonCephNotHealthy = "CephNotHealthy"
+	// Blocked: the cluster step (the sync of a cluster patch) waits to
+	// start. The message says for what; when cluster findings hold it, the
+	// sync node lists them in its blockers. No node is cordoned for it, and
+	// the sync node's phase stays Done: it runs the image release.
+	ReasonClusterStepWaiting = "ClusterStepWaiting"
 	// RulesInvalid: a rule did not compile.
 	ReasonRuleCompileError = "CompileError"
 	// RulesInvalid: a rule's evaluation failed.
