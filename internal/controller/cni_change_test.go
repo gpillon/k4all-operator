@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -195,6 +196,38 @@ func (l *cniLab) refusal() string {
 		l.t.Errorf("CNISwitch is %s/%s, want False/Refused", cond.Status, cond.Reason)
 	}
 	return cond.Message
+}
+
+// ready is the ReleaseManifest's Ready condition.
+func (l *cniLab) ready() metav1.Condition {
+	l.t.Helper()
+	rm := &k4allv1alpha1.ReleaseManifest{}
+	if err := l.c.Get(context.Background(), types.NamespacedName{Name: "k4all"}, rm); err != nil {
+		l.t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(rm.Status.Conditions, "Ready")
+	if cond == nil {
+		l.t.Fatal("the ReleaseManifest has no Ready condition")
+	}
+	return *cond
+}
+
+// release sets the version of components in the release, as a release sync
+// does.
+func (l *cniLab) release(version string, names ...string) {
+	l.t.Helper()
+	rm := &k4allv1alpha1.ReleaseManifest{}
+	if err := l.c.Get(context.Background(), types.NamespacedName{Name: "k4all"}, rm); err != nil {
+		l.t.Fatal(err)
+	}
+	for _, name := range names {
+		spec := rm.Spec.Components[name]
+		spec.Version = version
+		rm.Spec.Components[name] = spec
+	}
+	if err := l.c.Update(context.Background(), rm); err != nil {
+		l.t.Fatal(err)
+	}
 }
 
 // A first install: the cluster has nothing of either CNI, so the spec's CNI
@@ -434,30 +467,100 @@ func TestCNI_TheHooksGetTheCNIThatRuns(t *testing.T) {
 	}
 }
 
-// A CNI that is half removed is still on the cluster: an Installation that
-// waits on its finalizers (what the operator of v0.7.5 left when it deleted
-// the tigera operator in the same second), with a status that already says
-// Skipped. Cilium is not installed over it.
-func TestCNI_AHalfRemovedCNIStillRuns(t *testing.T) {
+// holdInstallation puts a finalizer on Calico's Installation, so that a
+// delete leaves it "being deleted", or takes the finalizer off again.
+func (l *cniLab) holdInstallation(hold bool) {
+	l.t.Helper()
+	ctx := context.Background()
+	installation := l.installation()
+	if err := l.c.Get(ctx, client.ObjectKeyFromObject(installation), installation); err != nil {
+		l.t.Fatal(err)
+	}
+	installation.SetFinalizers(nil)
+	if hold {
+		installation.SetFinalizers([]string{"tigera.io/operator-cleanup"})
+	}
+	if err := l.c.Update(ctx, installation); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// wantCalicoLeftHalfRemoved checks a cluster whose Calico is being deleted,
+// with calico and metallb Skipped in the status and Cilium asked for:
+// nothing is applied, and the ClusterConfig and the ReleaseManifest say so.
+func (l *cniLab) wantCalicoLeftHalfRemoved(when string) {
+	l.t.Helper()
+	t := l.t
+	if l.has(l.ciliumConfig()) {
+		t.Fatalf("%s: Cilium was installed over a Calico that is being deleted", when)
+	}
+	for _, name := range []string{calicoCNI, metallbComponent} {
+		if n := l.probes[name].installs; n != 0 {
+			t.Errorf("%s: %s was applied again (%d times) next to a Calico that is being deleted", when, name, n)
+		}
+		if st := l.status(name); st.State != k4allv1alpha1.ComponentStateSkipped || !strings.HasPrefix(st.Message, cniHeldPrefix) {
+			t.Errorf("%s: %s is %s (%s), want Skipped as it was, left as it is", when, name, st.State, st.Message)
+		}
+	}
+	if l.has(componentObject(metallbComponent)) {
+		t.Errorf("%s: MetalLB was installed again", when)
+	}
+	if st := l.status(ciliumCNI); st.State != k4allv1alpha1.ComponentStateSkipped || !strings.HasPrefix(st.Message, cniSwitchRefusedPrefix) {
+		t.Errorf("%s: cilium is %s (%s), want Skipped with the refusal", when, st.State, st.Message)
+	}
+	msg := l.refusal()
+	for _, want := range []string{"calico is half removed", "Installation default (being deleted)", "asks for cilium",
+		"does not apply calico again", "finish the removal by hand"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("%s: the CNISwitch condition does not say %q: %q", when, want, msg)
+		}
+	}
+	if strings.Contains(msg, "uninstalled nothing") {
+		t.Errorf("%s: the CNISwitch condition says that nothing was uninstalled, over a Calico that is being deleted: %q", when, msg)
+	}
+	if got := l.config().Status.ActiveCNI; got != calicoCNI {
+		t.Errorf("%s: status.activeCNI = %q, want calico", when, got)
+	}
+	l.wantNotReadyHeld(when, "calico, metallb")
+}
+
+// wantNotReadyHeld checks that the ReleaseManifest is not Ready, with the
+// reason of held components, and names them: components that are held are
+// not at the release's version and do not get there alone.
+func (l *cniLab) wantNotReadyHeld(when, names string) {
+	l.t.Helper()
+	if ready := l.ready(); ready.Status != metav1.ConditionFalse || ready.Reason != componentsHeldReason ||
+		!strings.Contains(ready.Message, names) {
+		l.t.Errorf("%s: the ReleaseManifest is Ready %s/%s (%s), want False/%s naming %s",
+			when, ready.Status, ready.Reason, ready.Message, componentsHeldReason, names)
+	}
+}
+
+// What the operator of v0.7.5 left when it began Calico to Cilium: an
+// Installation that waits on its finalizers (it deleted the tigera operator
+// in the same second), MetalLB uninstalled, and a status that already says
+// Skipped for both. The CNI is half removed and still on the cluster:
+// Cilium is not installed over it, and neither Calico nor MetalLB is applied
+// again next to objects that are going. The ClusterConfig says what is
+// seen, and the ReleaseManifest is not Ready.
+func TestCNI_AHalfRemovedCNIIsLeftAsItIs(t *testing.T) {
 	lab := newCNILab(t, calicoCNI)
 	lab.reconcile()
 	ctx := context.Background()
-	installation := lab.installation()
-	if err := lab.c.Get(ctx, client.ObjectKeyFromObject(installation), installation); err != nil {
+	lab.holdInstallation(true)
+	if err := lab.c.Delete(ctx, lab.installation()); err != nil {
 		t.Fatal(err)
 	}
-	installation.SetFinalizers([]string{"tigera.io/operator-cleanup"})
-	if err := lab.c.Update(ctx, installation); err != nil {
-		t.Fatal(err)
-	}
-	if err := lab.c.Delete(ctx, installation); err != nil {
+	if err := lab.c.Delete(ctx, componentObject(metallbComponent)); err != nil {
 		t.Fatal(err)
 	}
 	rm := &k4allv1alpha1.ReleaseManifest{}
 	if err := lab.c.Get(ctx, types.NamespacedName{Name: "k4all"}, rm); err != nil {
 		t.Fatal(err)
 	}
-	rm.Status.Components[calicoCNI] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateSkipped, Message: skippedMessage}
+	skipped := k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateSkipped, Message: skippedMessage}
+	rm.Status.Components[calicoCNI] = skipped
+	rm.Status.Components[metallbComponent] = skipped
 	rm.Status.Components[ciliumCNI] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateFailed, Message: "pull OCI chart"}
 	if err := lab.c.Status().Update(ctx, rm); err != nil {
 		t.Fatal(err)
@@ -465,19 +568,65 @@ func TestCNI_AHalfRemovedCNIStillRuns(t *testing.T) {
 	lab.ask(ciliumCNI)
 	lab.restart()
 
+	for _, when := range []string{"first reconcile", "second reconcile"} {
+		lab.reconcile()
+		lab.wantCalicoLeftHalfRemoved(when)
+	}
+
+	// What held the Installation goes (a person removes the finalizer):
+	// nothing of Calico is left, and the cluster is a first install of the
+	// spec's CNI. Nothing of Calico or MetalLB is there to uninstall.
+	lab.holdInstallation(false)
 	lab.reconcile()
 
+	if !lab.has(lab.ciliumConfig()) {
+		t.Error("Cilium is not installed once nothing of Calico is left")
+	}
+	if msg := lab.refusal(); msg != "" {
+		t.Errorf("nothing of Calico is left, the condition stays: %s", msg)
+	}
+	for _, name := range []string{calicoCNI, metallbComponent} {
+		if st := lab.status(name); st.State != k4allv1alpha1.ComponentStateSkipped || st.Message != skippedMessage {
+			t.Errorf("%s is %s (%s), want Skipped as any component out of the release", name, st.State, st.Message)
+		}
+		if n := lab.probes[name].cleanups; n != 0 {
+			t.Errorf("%s's Cleanup hook ran %d times for a component that was not installed", name, n)
+		}
+	}
+	if got := lab.config().Status.ActiveCNI; got != ciliumCNI {
+		t.Errorf("status.activeCNI = %q, want cilium", got)
+	}
+	if ready := lab.ready(); ready.Status != metav1.ConditionTrue {
+		t.Errorf("the ReleaseManifest is Ready %s/%s (%s), want True", ready.Status, ready.Reason, ready.Message)
+	}
+}
+
+// The same on a cluster whose spec still names the CNI that is being
+// removed (the type was put back, or a person deletes Calico under the
+// operator): it is not applied again while its objects go.
+func TestCNI_AHalfRemovedCNIIsNotAppliedAgainForItsOwnSpec(t *testing.T) {
+	lab := newCNILab(t, calicoCNI)
+	lab.reconcile()
+	lab.holdInstallation(true)
+	if err := lab.c.Delete(context.Background(), lab.installation()); err != nil {
+		t.Fatal(err)
+	}
+	// The release moves Calico and MetalLB on meanwhile.
+	lab.release("v2", calicoCNI, metallbComponent)
+
+	lab.reconcile()
+
+	for _, name := range []string{calicoCNI, metallbComponent} {
+		st := lab.status(name)
+		if st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != "v1" || !strings.HasPrefix(st.Message, cniHeldPrefix) {
+			t.Errorf("%s is %s at %q (%s), want Installed at v1, left as it is", name, st.State, st.InstalledVersion, st.Message)
+		}
+	}
+	if msg := lab.refusal(); !strings.Contains(msg, "calico is half removed") || !strings.Contains(msg, "asks for calico") {
+		t.Errorf("the CNISwitch condition does not say that Calico is half removed: %q", msg)
+	}
 	if lab.has(lab.ciliumConfig()) {
-		t.Error("Cilium was installed over a Calico that is being deleted")
-	}
-	if msg := lab.refusal(); !strings.Contains(msg, "Installation default (being deleted)") {
-		t.Errorf("the CNISwitch condition does not name the Installation that is being deleted: %q", msg)
-	}
-	if got := lab.config().Status.ActiveCNI; got != calicoCNI {
-		t.Errorf("status.activeCNI = %q, want calico", got)
-	}
-	if st := lab.status(ciliumCNI); st.State != k4allv1alpha1.ComponentStateSkipped || !strings.HasPrefix(st.Message, cniSwitchRefusedPrefix) {
-		t.Errorf("cilium is %s (%s), want Skipped with the refusal", st.State, st.Message)
+		t.Error("Cilium was installed")
 	}
 }
 
@@ -488,15 +637,18 @@ func TestCNI_WithTwoCNIsNothingIsTouched(t *testing.T) {
 	lab := newCNILab(t, calicoCNI)
 	lab.reconcile()
 	ctx := context.Background()
-	// Somebody put Cilium on the cluster, and the release moves Calico on.
+	// Somebody put Cilium on the cluster, and the release moves Calico and
+	// MetalLB on.
 	createAll(t, lab.c, lab.ciliumConfig())
 	rm := &k4allv1alpha1.ReleaseManifest{}
 	if err := lab.c.Get(ctx, types.NamespacedName{Name: "k4all"}, rm); err != nil {
 		t.Fatal(err)
 	}
-	calico := rm.Spec.Components[calicoCNI]
-	calico.Version = "v2"
-	rm.Spec.Components[calicoCNI] = calico
+	for _, name := range []string{calicoCNI, metallbComponent} {
+		spec := rm.Spec.Components[name]
+		spec.Version = "v2"
+		rm.Spec.Components[name] = spec
+	}
 	if err := lab.c.Update(ctx, rm); err != nil {
 		t.Fatal(err)
 	}
@@ -536,14 +688,17 @@ func TestCNI_WithTwoCNIsNothingIsTouched(t *testing.T) {
 		if got := lab.config().Status.ActiveCNI; got != k4allv1alpha1.ActiveCNIMixed {
 			t.Errorf("%s: status.activeCNI = %q, want %q", when, got, k4allv1alpha1.ActiveCNIMixed)
 		}
+		// MetalLB is in the release with Calico and out of it with Cilium
+		// and no dedicated ingress address: it is neither changed nor
+		// uninstalled while nothing tells what runs.
+		st = lab.status(metallbComponent)
+		if st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != "v1" || !strings.HasPrefix(st.Message, cniHeldPrefix) {
+			t.Errorf("%s: metallb is %s at %q (%s), want Installed at v1, left as it is", when, st.State, st.InstalledVersion, st.Message)
+		}
+		lab.wantNotReadyHeld(when, "calico, cilium, cilium-cli, metallb")
 	}
 	check("the spec asks for calico", calicoCNI)
-	// With Cilium and no dedicated ingress address MetalLB is out of the
-	// release: it is not uninstalled while nothing tells what runs.
 	check("the spec asks for cilium", ciliumCNI)
-	if st := lab.status(metallbComponent); st.State != k4allv1alpha1.ComponentStateInstalled || !strings.HasPrefix(st.Message, cniHeldPrefix) {
-		t.Errorf("metallb is %s (%s), want Installed, left as it is", st.State, st.Message)
-	}
 
 	// What is left of Cilium is deleted: Calico is the cluster's CNI again.
 	if err := lab.c.Delete(ctx, lab.ciliumConfig()); err != nil {
@@ -557,14 +712,123 @@ func TestCNI_WithTwoCNIsNothingIsTouched(t *testing.T) {
 	if st := lab.status(calicoCNI); st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != "v2" {
 		t.Errorf("calico is %s at %q (%s), want Installed at v2 now", st.State, st.InstalledVersion, st.Message)
 	}
-	if st := lab.status(metallbComponent); st.Message != engine.InstalledMessage {
-		t.Errorf("metallb's message is still %q", st.Message)
+	if st := lab.status(metallbComponent); st.Message != engine.InstalledMessage || st.InstalledVersion != "v2" {
+		t.Errorf("metallb is at %q with the message %q, want v2, installed", st.InstalledVersion, st.Message)
+	}
+	if ready := lab.ready(); ready.Status != metav1.ConditionTrue {
+		t.Errorf("the ReleaseManifest is Ready %s/%s (%s) with one CNI left, want True", ready.Status, ready.Reason, ready.Message)
 	}
 	if st := lab.status(ciliumCNI); st.Message != skippedMessage {
 		t.Errorf("cilium's message is still %q", st.Message)
 	}
 	if got := lab.config().Status.ActiveCNI; got != calicoCNI {
 		t.Errorf("status.activeCNI = %q, want calico", got)
+	}
+}
+
+// With two CNIs a MetalLB that is not installed is not installed either,
+// though the spec's CNI would bring it: next to a Cilium that carries the
+// pods it would announce the same addresses.
+func TestCNI_WithTwoCNIsMetalLBIsNotInstalled(t *testing.T) {
+	lab := newCNILab(t, ciliumCNI)
+	lab.reconcile()
+	if lab.has(componentObject(metallbComponent)) {
+		t.Fatal("the install with Cilium and no dedicated ingress address left a MetalLB")
+	}
+	createAll(t, lab.c, lab.installation())
+	lab.ask(calicoCNI)
+
+	lab.reconcile()
+
+	if lab.has(componentObject(metallbComponent)) || lab.probes[metallbComponent].installs != 0 {
+		t.Error("MetalLB was installed on a cluster with two CNIs")
+	}
+	if st := lab.status(metallbComponent); st.State != k4allv1alpha1.ComponentStateSkipped || !strings.HasPrefix(st.Message, cniHeldPrefix) {
+		t.Errorf("metallb is %s (%s), want Skipped, left as it is", st.State, st.Message)
+	}
+	if got := lab.config().Status.ActiveCNI; got != k4allv1alpha1.ActiveCNIMixed {
+		t.Errorf("status.activeCNI = %q, want %q", got, k4allv1alpha1.ActiveCNIMixed)
+	}
+}
+
+// A refused switch does not freeze the cluster: a release that moves the
+// components on (a sync, a hop) upgrades the CNI that runs and MetalLB, and
+// the ReleaseManifest is Ready, so nothing that waits for the release waits
+// on the refusal.
+func TestCNI_TheRunningCNIIsUpgradedWhileASwitchIsRefused(t *testing.T) {
+	lab := calicoThenCilium(t)
+	lab.reconcile()
+	lab.release("v2", calicoCNI, ciliumCNI, metallbComponent)
+
+	lab.reconcile()
+
+	for _, name := range []string{calicoCNI, metallbComponent} {
+		if st := lab.status(name); st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != "v2" {
+			t.Errorf("%s is %s at %q (%s), want Installed at v2", name, st.State, st.InstalledVersion, st.Message)
+		}
+	}
+	if st := lab.status(ciliumCNI); st.State != k4allv1alpha1.ComponentStateSkipped || !strings.HasPrefix(st.Message, cniSwitchRefusedPrefix) {
+		t.Errorf("cilium is %s (%s), want Skipped with the refusal", st.State, st.Message)
+	}
+	if lab.has(lab.ciliumConfig()) {
+		t.Error("Cilium was installed by the release that moved it on")
+	}
+	if ready := lab.ready(); ready.Status != metav1.ConditionTrue || ready.Reason != "AllComponentsReconciled" {
+		t.Errorf("the ReleaseManifest is Ready %s/%s (%s), want True/AllComponentsReconciled", ready.Status, ready.Reason, ready.Message)
+	}
+	if msg := lab.refusal(); msg == "" {
+		t.Error("the switch is not refused any more after the release moved on")
+	}
+}
+
+// What works with the CNI outside the release reconcile follows the CNI
+// that runs, in both places that ask: the network rollout reads Cilium's
+// agents only on a cluster that runs Cilium, and the maxPods check counts
+// pod addresses as the running CNI gives them. With the spec in their
+// place, a refused switch to Cilium would have the rollout wait on agents
+// that do not exist, and the check apply Cilium's pool to Calico's nodes.
+func TestRunningCNI_TheNetworkRolloutAndTheMaxPodsCheckFollowIt(t *testing.T) {
+	ctx := context.Background()
+	c := fake.NewClientBuilder().WithScheme(gateScheme(t)).Build()
+	config := func(spec, status string) *k4allv1alpha1.ClusterConfig {
+		cc := &k4allv1alpha1.ClusterConfig{}
+		cc.Spec.Networking.CNI.Type = spec
+		cc.Status.ActiveCNI = status
+		return cc
+	}
+	rollout := &NetworkReconciler{Client: c}
+	check := &NodeSettingsReconciler{Client: c, Scheme: c.Scheme()}
+
+	// Calico runs, Cilium is asked for and refused.
+	agents, err := rollout.readCilium(ctx, config(ciliumCNI, calicoCNI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agents != nil {
+		t.Error("the network rollout reads Cilium's agents on a cluster that runs Calico")
+	}
+	pods, err := check.podNetwork(ctx, config(ciliumCNI, calicoCNI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pods.Unlimited {
+		t.Errorf("the maxPods check counts pod addresses as %+v on a cluster that runs Calico, want unlimited", pods)
+	}
+
+	// Cilium runs, Calico is asked for and refused.
+	agents, err = rollout.readCilium(ctx, config(calicoCNI, ciliumCNI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agents == nil {
+		t.Error("the network rollout does not read Cilium's agents on a cluster that runs Cilium")
+	}
+	pods, err = check.podNetwork(ctx, config(calicoCNI, ciliumCNI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pods.Unlimited || pods.MaskSize == 0 {
+		t.Errorf("the maxPods check counts pod addresses as %+v on a cluster that runs Cilium, want its pool's mask", pods)
 	}
 }
 
@@ -655,6 +919,7 @@ func TestCNITraces_NamesWhatTheClusterHasOfEachCNI(t *testing.T) {
 func TestDecideCNI(t *testing.T) {
 	calico := []string{"Installation default"}
 	cilium := []string{"DaemonSet kube-system/cilium"}
+	leaving := []string{"Installation default (being deleted)", "namespace calico-system"}
 	for _, tc := range []struct {
 		name      string
 		wanted    string
@@ -672,9 +937,16 @@ func TestDecideCNI(t *testing.T) {
 			[]string{"cilium", "cilium-cli"}},
 		{"cilium to calico", calicoCNI, map[string][]string{ciliumCNI: cilium}, ciliumCNI, ciliumCNI, true, []string{"calico"}},
 		{"both, calico asked", calicoCNI, map[string][]string{calicoCNI: calico, ciliumCNI: cilium}, calicoCNI, "mixed", true,
-			[]string{"calico", "cilium", "cilium-cli"}},
+			[]string{"calico", "cilium", "cilium-cli", "metallb"}},
 		{"both, cilium asked", ciliumCNI, map[string][]string{calicoCNI: calico, ciliumCNI: cilium}, ciliumCNI, "mixed", true,
-			[]string{"calico", "cilium", "cilium-cli"}},
+			[]string{"calico", "cilium", "cilium-cli", "metallb"}},
+		{"calico half removed, cilium asked", ciliumCNI, map[string][]string{calicoCNI: leaving}, calicoCNI, calicoCNI, true,
+			[]string{"calico", "cilium", "cilium-cli", "metallb"}},
+		{"calico half removed, calico asked", calicoCNI, map[string][]string{calicoCNI: leaving}, calicoCNI, calicoCNI, true,
+			[]string{"calico", "metallb"}},
+		{"cilium half removed, calico asked", calicoCNI,
+			map[string][]string{ciliumCNI: {"DaemonSet kube-system/cilium (being deleted)"}}, ciliumCNI, ciliumCNI, true,
+			[]string{"calico", "cilium", "cilium-cli", "metallb"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := decideCNI(tc.wanted, tc.traces)
@@ -699,6 +971,24 @@ func TestDecideCNI(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Of a CNI that is half removed, the components the cluster has something
+// of keep their state; the other CNI's, which the cluster has nothing of,
+// are Skipped.
+func TestDecideCNI_AHalfRemovedCNIKeepsItsState(t *testing.T) {
+	d := decideCNI(ciliumCNI, map[string][]string{calicoCNI: {"Installation default (being deleted)"}})
+
+	for _, name := range []string{"calico", metallbComponent} {
+		if held, ok := d.held[name]; !ok || held.notInstalled || !strings.HasPrefix(held.message, cniHeldPrefix) {
+			t.Errorf("%s is held as %+v (held: %t), want left as it is", name, held, ok)
+		}
+	}
+	for _, name := range []string{"cilium", "cilium-cli"} {
+		if held, ok := d.held[name]; !ok || !held.notInstalled || !strings.HasPrefix(held.message, cniSwitchRefusedPrefix) {
+			t.Errorf("%s is held as %+v (held: %t), want not installed, with the refusal", name, held, ok)
+		}
 	}
 }
 

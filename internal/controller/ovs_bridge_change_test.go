@@ -206,6 +206,40 @@ func TestOVSBridge_AChangeOnARunningClusterIsRefused(t *testing.T) {
 	}
 }
 
+// The note is written also while the reconcile is paused for a node
+// upgrade: an operator that starts during a hop must note the install before
+// anybody edits the field, or the edit would be taken for the install.
+func TestOVSBridge_TheNoteIsWrittenWhileANodeUpgrades(t *testing.T) {
+	lab := newBridgeLab(t, true)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "bridge-note-node",
+		Annotations: map[string]string{UpgradeInProgressAnnotation: "v2.7.8->v2.8.0"}}}
+	createAll(t, lab.c, node)
+
+	lab.reconcile()
+
+	if lab.probe.installs != 0 {
+		t.Fatal("the reconcile applied a component while a node upgrades: the test does not test the pause")
+	}
+	if got := lab.config().Annotations[k4allv1alpha1.OVSBridgeInstalledAnnotation]; got != strconv.FormatBool(true) {
+		t.Errorf("the note is %q while a node upgrades, want true", got)
+	}
+
+	// The field is edited during the hop: once it is over the edit is
+	// refused, against the note.
+	lab.set(false)
+	lab.reconcile()
+	if err := lab.c.Delete(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if msg := lab.refusal(); !strings.Contains(msg, "Set the field back to true.") {
+		t.Errorf("the edit made during the hop is not refused after it: %q", msg)
+	}
+	if !lab.probe.config.Features.OVSBridge.Enabled {
+		t.Error("the hooks got ovsBridge off after the hop")
+	}
+}
+
 // A cluster whose field was turned off under an operator that removed
 // nothing still has k4all's policies for the bridge: it is noted as
 // installed with the bridge, and the field as it is now is refused.
@@ -278,8 +312,11 @@ func TestOVSBridge_TurnedOnWritesNoPolicy(t *testing.T) {
 	}
 }
 
-// On to off, on a node: the policy the node has stays, and a node that
-// joins still gets its bridge, as the cluster was installed.
+// On to off, on a node: the policy the node has stays, and a node without
+// one gets none while the field is off: it joined since, or its bridge was
+// removed by hand, and its address must not move onto a bridge nobody asked
+// for. With the field back on it gets its bridge, as the cluster was
+// installed.
 func TestOVSBridge_TurnedOffLeavesTheNodesAsTheyAre(t *testing.T) {
 	t.Run("the policy of a node stays", func(t *testing.T) {
 		c := mainBridgeNode(t, clusterConfigNoted(false, strconv.FormatBool(true)), k4allNNCP([3]string{"Available", "True", "SuccessfullyConfigured"}))
@@ -288,29 +325,48 @@ func TestOVSBridge_TurnedOffLeavesTheNodesAsTheyAre(t *testing.T) {
 			t.Fatal("the node's policy was deleted")
 		}
 	})
-	t.Run("a node that joins gets the bridge", func(t *testing.T) {
+	t.Run("a node without a policy gets none while the field is off", func(t *testing.T) {
 		c := mainBridgeNode(t, clusterConfigNoted(false, strconv.FormatBool(true)))
+		res, st, nncp := reconcileOVSNode(t, c)
+		if nncp != nil {
+			t.Fatalf("a policy was written for a node while the field is off: %v", nncp.Object["spec"])
+		}
+		if st.State != networkInterfaceReady || st.Phase != "" {
+			t.Errorf("the NodeConfig says %s/%s (%s), want Ready with no phase", st.State, st.Phase, st.Message)
+		}
+		if res.RequeueAfter != 0 {
+			t.Errorf("the reconcile comes back after %s for a bridge it does not make", res.RequeueAfter)
+		}
+	})
+	t.Run("a node without a policy gets one once the field is back on", func(t *testing.T) {
+		c := mainBridgeNode(t, clusterConfigNoted(true, strconv.FormatBool(true)))
 		_, _, nncp := reconcileOVSNode(t, c)
 		if nncp == nil {
-			t.Fatal("no policy for the node of a cluster installed with the bridge")
+			t.Fatal("no policy for the node of a cluster installed with the bridge, the field on")
 		}
 	})
 }
 
 // Without the note yet (a first install, a cluster that comes from an older
-// operator), a node gets what the note will say.
+// operator), the cluster counts as installed with what the note will say,
+// and a node gets a policy only when the field is on. A cluster that comes
+// from an older operator with the field off and a policy left on another
+// node (it is gone, or this one joined after the field went off) counts as
+// installed with the bridge, and this node still gets none: the operator's
+// upgrade must not move its address.
 func TestOVSBridgeInstalled_WithoutTheNote(t *testing.T) {
 	other := k4allNNCP()
 	other.SetName(nncpName("another-node"))
 	for _, tc := range []struct {
-		name  string
-		field bool
-		objs  []client.Object
-		want  bool
+		name   string
+		field  bool
+		objs   []client.Object
+		want   bool
+		policy bool
 	}{
-		{"the field on", true, nil, true},
-		{"the field off", false, nil, false},
-		{"the field off, a policy of k4all on a node", false, []client.Object{other}, true},
+		{"the field on", true, nil, true, true},
+		{"the field off", false, nil, false, false},
+		{"the field off, a policy of k4all on another node", false, []client.Object{other}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc := clusterConfigNoted(tc.field, "")
@@ -323,8 +379,8 @@ func TestOVSBridgeInstalled_WithoutTheNote(t *testing.T) {
 				t.Errorf("ovsBridgeInstalled = %t, want %t", got, tc.want)
 			}
 			_, _, nncp := reconcileOVSNode(t, c)
-			if (nncp != nil) != tc.want {
-				t.Errorf("the node has a policy: %t, want %t", nncp != nil, tc.want)
+			if (nncp != nil) != tc.policy {
+				t.Errorf("the node has a policy: %t, want %t", nncp != nil, tc.policy)
 			}
 		})
 	}

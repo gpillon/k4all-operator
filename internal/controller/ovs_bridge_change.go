@@ -32,6 +32,16 @@ import (
 // nothing on the nodes, in either direction, and the ClusterConfig says that
 // it is refused (ConditionMainBridge). The bridge on the nodes' main
 // interface belongs to the Network page of the console (a NetworkBridge).
+//
+// One thing still reads the field: a node that has no policy gets one only
+// when the note says "installed with the bridge" and the field is on too.
+// The note can be true for a cluster that comes from an older operator with
+// the field off, from one policy left on one node; the nodes that have none
+// (they joined since, their bridge was removed by hand) must not get a
+// bridge from the operator's upgrade.
+//
+// docs/cni-and-main-bridge.md says the same for an admin, with how to
+// correct a note that is wrong.
 
 // ovsBridgeNoted reads the note of features.ovsBridge.enabled as the cluster
 // was installed; noted is false without one, or with a value that is

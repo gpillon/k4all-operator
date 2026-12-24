@@ -149,7 +149,9 @@ const uninstallRefusedPollInterval = time.Minute
 // anyUninstallRefused tells whether a component's uninstall is refused.
 func anyUninstallRefused(rm *k4allv1alpha1.ReleaseManifest) bool {
 	for _, st := range rm.Status.Components {
-		if strings.HasPrefix(st.Message, uninstallRefusedPrefix) {
+		// A component left as it is for the CNI waits on a person too, who
+		// deletes by hand what nothing watches.
+		if strings.HasPrefix(st.Message, uninstallRefusedPrefix) || strings.HasPrefix(st.Message, cniHeldPrefix) {
 			return true
 		}
 	}
@@ -1107,6 +1109,14 @@ const uninstallRefusedPrefix = "uninstall refused: "
 // are kept, their uninstall or removal refused.
 const uninstallRefusedReason = "UninstallRefused"
 
+// componentsHeldReason is the reason of the ReleaseManifest's Ready
+// condition, False, while components are left as they are for the CNI
+// (cniHeldPrefix): the cluster has objects of two CNIs, or a CNI that is
+// half removed. They are neither upgraded nor uninstalled until a person
+// acts, so the release is not settled, and nothing that waits for it (a hop
+// of k4all-upgrade) should read it as reconciled.
+const componentsHeldReason = "ComponentsHeld"
+
 // uninstallRefusal is why the component's hook, when it is an
 // UninstallGuard, refuses to let the component be uninstalled now; empty
 // when it lets it, or has no say. A hook that cannot tell refuses. spec is
@@ -1282,6 +1292,14 @@ func (r *ReleaseReconciler) uninstallWithCleanup(
 // False. A hook that waits (hooks.Waiting) does not: its component is
 // installed as asked.
 func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount int) {
+	if held := heldForCNI(rm); len(held) > 0 {
+		// Before anything else: a held component is not at the release's
+		// version and will not get there by itself, whatever else is true.
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsHeldReason,
+			"components left as they are for the CNI, until a person acts (see their status, and the ClusterConfig's "+
+				k4allv1alpha1.ConditionCNISwitch+" condition): "+strings.Join(held, ", "))
+		return
+	}
 	installed, failed := 0, false
 	var waiting, uninstalling, refused []string
 	for name, st := range rm.Status.Components {

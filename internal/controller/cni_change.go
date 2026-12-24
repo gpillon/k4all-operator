@@ -40,13 +40,26 @@ import (
 //     carry it out (cniSwitchRefusal: not yet), it is refused: the reconcile
 //     goes on with the CNI that runs, the other one's components are not
 //     installed, and the ClusterConfig says so (ConditionCNISwitch);
+//   - one CNI that is being removed (an object of it is being deleted):
+//     something began to take it away and did not finish, as an operator
+//     before v0.8.0 did when the type changed. Applied again, it would come
+//     back next to objects that are going. So its components, the other
+//     CNI's and MetalLB are left as they are until nothing of it is left;
 //   - both: something began a switch and did not finish it (an operator
 //     before v0.8.0, a person). Nothing tells which one carries the pods, so
-//     no CNI component is installed, upgraded or uninstalled until one of
-//     the two is gone.
+//     no CNI component and no MetalLB is installed, upgraded or uninstalled
+//     until one of the two is gone.
 //
 // While a switch is refused MetalLB is not uninstalled either: its
 // uninstall deletes its CRDs, and the pools of the cluster with them.
+//
+// What this does not cover: once a person has removed every object of the
+// old CNI by hand, the cluster is a first install of the spec's CNI, and
+// MetalLB goes with Calico when the spec's is Cilium and the ingress has no
+// dedicated address. Its uninstall needs a guard of its own (objects k4all
+// did not write), which comes with the procedure of the switch: MetalLB
+// depends on both CNIs in the release, so a refused uninstall of it also
+// queues the old CNI's uninstall behind it.
 
 // The components of each CNI in a release.
 var cniComponents = map[string][]string{
@@ -68,6 +81,9 @@ const (
 	ciliumObjectName    = "cilium"
 	ciliumConfigMapName = "cilium-config"
 )
+
+// beingDeletedMark ends the name of a trace that is being deleted.
+const beingDeletedMark = " (being deleted)"
 
 // calicoInstallationGVK is the object the tigera operator installs Calico
 // from, and deletes it with: "default" is the only one it reads.
@@ -106,7 +122,7 @@ func cniTraces(ctx context.Context, c client.Reader, components map[string]k4all
 			return fmt.Errorf("read %s: %w", what, err)
 		}
 		if obj.GetDeletionTimestamp() != nil {
-			what += " (being deleted)"
+			what += beingDeletedMark
 		}
 		traces[cni] = append(traces[cni], what)
 		return nil
@@ -228,6 +244,39 @@ func (d cniDecision) found(cni string) string {
 	return strings.Join(d.traces[cni], ", ")
 }
 
+// leaving tells whether something of the CNI is being deleted: it is half
+// removed, by this operator never (it uninstalls no CNI that runs).
+func (d cniDecision) leaving(cni string) bool {
+	for _, what := range d.traces[cni] {
+		if strings.HasSuffix(what, beingDeletedMark) {
+			return true
+		}
+	}
+	return false
+}
+
+// freeze holds as they are the components of the CNIs named, and MetalLB:
+// none is installed, upgraded or uninstalled.
+func (d cniDecision) freeze(cnis ...string) {
+	for _, cni := range cnis {
+		for _, name := range cniComponents[cni] {
+			d.held[name] = heldComponent{message: cniHeldPrefix + d.refused}
+		}
+	}
+	d.held[metallbComponent] = heldComponent{message: cniHeldPrefix + d.refused}
+}
+
+// notInstalled holds the components of a CNI the cluster has nothing of:
+// they are not installed.
+func (d cniDecision) notInstalled(cni string) {
+	for _, name := range cniComponents[cni] {
+		d.held[name] = heldComponent{message: cniSwitchRefusedPrefix + d.refused, notInstalled: true}
+	}
+}
+
+// cniDocs is where the messages send the admin for the steps by hand.
+const cniDocs = "docs/cni-and-main-bridge.md in gpillon/k4all-operator"
+
 // decideCNI is what a release reconcile does about the CNI: wanted is the
 // spec's, traces what the cluster has (cniTraces).
 func decideCNI(wanted string, traces map[string][]string) cniDecision {
@@ -236,9 +285,34 @@ func decideCNI(wanted string, traces map[string][]string) cniDecision {
 	switch {
 	case len(running) == 0:
 		// A first install.
-	case len(running) == 1 && running[0] == wanted:
+	case len(running) > 1:
+		each := make([]string, 0, len(running))
+		for _, cni := range running {
+			each = append(each, fmt.Sprintf("%s (%s)", cni, d.found(cni)))
+		}
+		d.refused = fmt.Sprintf("the cluster has objects of two CNIs: %s. Nothing tells k4all-operator which one "+
+			"carries the pods, so it installs, upgrades and uninstalls neither, and leaves MetalLB as it is. Keep "+
+			"spec.networking.cni.type on the CNI the pods run on, and delete what is left of the other one (%s): "+
+			"k4all-operator goes on when the cluster has objects of one CNI only.", strings.Join(each, " and "), cniDocs)
+		d.freeze(running...)
+	case d.leaving(running[0]):
+		from := running[0]
+		// Whatever follows, the reconcile works with the CNI the cluster has.
+		d.effective = from
+		d.refused = fmt.Sprintf("the cluster's %s is half removed (%s): something began to delete it, and "+
+			"k4all-operator cannot tell what (an operator before v0.8.0 did when spec.networking.cni.type was "+
+			"changed). spec.networking.cni.type asks for %s. k4all-operator does not apply %s again, installs no "+
+			"other CNI and leaves MetalLB as it is, until nothing of %s is left: then it installs the CNI the spec "+
+			"names, as on a new cluster. An object that is being deleted cannot be kept: see %s for how to finish "+
+			"the removal by hand, and what every node needs before another CNI can run.",
+			from, d.found(from), wanted, from, from, cniDocs)
+		d.freeze(from)
+		if wanted != from {
+			d.notInstalled(wanted)
+		}
+	case running[0] == wanted:
 		// The cluster runs what the spec asks for.
-	case len(running) == 1:
+	default:
 		from := running[0]
 		// Whatever follows, the reconcile works with the CNI that runs.
 		d.effective = from
@@ -248,35 +322,23 @@ func decideCNI(wanted string, traces map[string][]string) cniDecision {
 			return d
 		}
 		d.refused = fmt.Sprintf("spec.networking.cni.type asks for %s, and the cluster runs %s (%s): the switch is "+
-			"refused. %s. Nothing of %s was uninstalled, and %s is not installed. Set spec.networking.cni.type back to %s.",
+			"refused. %s. k4all-operator uninstalled nothing of %s, and %s is not installed. Set "+
+			"spec.networking.cni.type back to %s.",
 			wanted, from, d.found(from), why, from, wanted, from)
-		for _, name := range cniComponents[wanted] {
-			d.held[name] = heldComponent{message: cniSwitchRefusedPrefix + d.refused, notInstalled: true}
-		}
-	default:
-		var each []string
-		for _, cni := range running {
-			each = append(each, fmt.Sprintf("%s (%s)", cni, d.found(cni)))
-		}
-		d.refused = fmt.Sprintf("the cluster has objects of two CNIs: %s. Nothing tells k4all-operator which one "+
-			"carries the pods, so it installs, upgrades and uninstalls neither. Keep spec.networking.cni.type on "+
-			"the CNI the pods run on, and delete what is left of the other one: k4all-operator goes on when the "+
-			"cluster has objects of one CNI only.", strings.Join(each, " and "))
-		for _, cni := range running {
-			for _, name := range cniComponents[cni] {
-				d.held[name] = heldComponent{message: cniHeldPrefix + d.refused}
-			}
-		}
+		d.notInstalled(wanted)
 	}
 	return d
 }
 
 // holdMetalLB keeps MetalLB installed while the spec's CNI is not what
 // runs, when the reconcile would uninstall it (it is out of active, and its
-// status says it is there): a refused switch takes nothing away, and a
-// cluster with two CNIs does not tell whether MetalLB still serves.
+// status says it is there): a refused switch takes nothing away. With two
+// CNIs, or one that is half removed, MetalLB is held already (freeze).
 func (d cniDecision) holdMetalLB(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1alpha1.ComponentSpec) {
 	if d.refused == "" {
+		return
+	}
+	if _, isHeld := d.held[metallbComponent]; isHeld {
 		return
 	}
 	if _, isActive := active[metallbComponent]; isActive {
@@ -289,6 +351,19 @@ func (d cniDecision) holdMetalLB(rm *k4allv1alpha1.ReleaseManifest, active map[s
 	d.held[metallbComponent] = heldComponent{message: cniHeldPrefix + "MetalLB is not uninstalled while " +
 		"spec.networking.cni.type is not the CNI the cluster runs (see the ClusterConfig's " +
 		k4allv1alpha1.ConditionCNISwitch + " condition)"}
+}
+
+// heldForCNI are the components left as they are for the CNI, sorted: the
+// ReleaseManifest is not Ready while there are some (setReadySummary).
+func heldForCNI(rm *k4allv1alpha1.ReleaseManifest) []string {
+	var names []string
+	for name, st := range rm.Status.Components {
+		if strings.HasPrefix(st.Message, cniHeldPrefix) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // heldStatus is the status of a held component after prev.
