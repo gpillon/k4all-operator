@@ -1094,3 +1094,34 @@ func TestClusterStep_WaitsWhileTheOperatorHoldsComponents(t *testing.T) {
 	_, actions = Decide(hop)
 	expectActions(t, actions, Action{Kind: Cordon, Node: opNode})
 }
+
+// A cluster patch whose version is a prerelease is synced when the
+// ClusterUpgrade names it: the sync node is asked for exactly that version,
+// and upgrade-done with that version is the answer.
+func TestClusterStep_APrereleaseNamedByTheUpgrade(t *testing.T) {
+	const rc = "v2.8.2-rc.1"
+	in := Input{Spec: target(rc), Nodes: threeNodes(imageRelease), ManifestRelease: imageRelease, Now: now,
+		Graph: stream28(t, cp("v2.8.1", imageRelease, false), cp(rc, imageRelease, false))}
+	status, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: rc})
+	if want := []string{rc + "* patch InProgress"}; !reflect.DeepEqual(pathOf(status), want) {
+		t.Errorf("path = %v, want %v", pathOf(status), want)
+	}
+
+	in.Previous = status
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, rc, k4allv1alpha1.NodeUpgradeDoneAnnotation, rc)
+	in.ManifestRelease = rc
+	status, actions = Decide(in)
+	expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+
+	in.Previous = status
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeDoneAnnotation)
+	status, actions = Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if status.CurrentRelease != rc || len(status.AvailableReleases) == 0 || status.AvailableReleases[0].Version != nodePatch {
+		t.Errorf("currentRelease %q, available %v; want the prerelease, and no older cluster patch offered", status.CurrentRelease,
+			available(status))
+	}
+}
