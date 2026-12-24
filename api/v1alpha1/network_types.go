@@ -173,10 +173,14 @@ const (
 // Reverting meanwhile, and that state holds upgrades and CNI switches.
 //
 // What is not seen: a pod whose attachment was deleted while it ran, unless
-// it asks for the bridge's ovs-cni resource (the pod of a VM does): nothing
-// in the cluster says which bridge it is on. An attachment of a ClusterNetwork
-// is not deleted under a pod (the network's own condition InUse); one written
-// by hand can be.
+// it asks for the bridge's ovs-cni resource (the pod of a VM does not):
+// nothing in the cluster says which bridge it is on. An attachment of a
+// ClusterNetwork is not deleted under a pod (the network's own condition
+// InUse); one written by hand can be.
+//
+// A pod or a VM whose bridge, or whose attachment, was removed under it does
+// not get its interface back when they return: it keeps running, with a dead
+// interface and no sign of it, until it is restarted.
 const (
 	NetworkBridgeConditionInUse = "InUse"
 	// NetworkBridgeInUseReason is the reason of the condition, and of the

@@ -185,10 +185,12 @@ func machineAttachments(vm *unstructured.Unstructured) []string {
 	return out
 }
 
-// podBridges are the bridges whose ovs-cni resource a pod asks for. KubeVirt
-// asks for it on the pod of a VM, from the attachment's resource name, and it
-// stays on the pod when the attachment is deleted: the one thing that still
-// says which bridge such a pod is on.
+// podBridges are the bridges whose ovs-cni resource a pod asks for. It stays
+// on the pod when the attachment is deleted: the one thing that still says
+// which bridge such a pod is on. Few pods have it: only those whose spec asks
+// for it, or a cluster with a webhook that adds it from the attachment's
+// resource name. KubeVirt does not put it on the pod of a VM (seen on
+// v1.9.1), so a VM is seen by its pod's networks annotation only.
 func podBridges(pod *corev1.Pod) []string {
 	var out []string
 	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
