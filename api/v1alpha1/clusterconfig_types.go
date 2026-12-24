@@ -381,6 +381,9 @@ type KubeVirtSettings struct {
 	// KubeVirt CR (set by Hangar or the admin), which stay; a gate removed
 	// from this list is removed from the CR only if k4all had added it.
 	// HotplugVolumes turns DeclarativeHotplugVolumes off: list one of them.
+	// MigrationStallDetection must be off while KubeVirt goes to 1.10: until
+	// then the operator refuses that upgrade. VGPULiveMigration is written as
+	// MDevVGPULiveMigration, its name from KubeVirt 1.10.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=64
@@ -732,7 +735,8 @@ const (
 	// the message lists what overlaps. It only reports.
 	ConditionPodNetworkOverlap = "PodNetworkOverlap"
 	// ConditionKubeVirtSettings reports spec.features.virt.kubevirt in the
-	// KubeVirt CR: refused gates, a vmStateStorageClass that does not exist.
+	// KubeVirt CR: refused gates, a vmStateStorageClass that does not exist;
+	// also a gate set there by hand by a name KubeVirt no longer has.
 	ConditionKubeVirtSettings = "KubeVirtSettings"
 	// ConditionNodeSettingsRollout reports the rollout of spec.nodes.
 	ConditionNodeSettingsRollout = "NodeSettingsRollout"

@@ -1,0 +1,95 @@
+package controller
+
+import (
+	"context"
+	goerrors "errors"
+	"fmt"
+
+	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/engine"
+)
+
+// nextStep is what to apply of spec now: the next version of its upgrade path
+// (intermediate), or spec itself. Not ok: nothing yet. The path cannot start,
+// or the component's hook refuses the step; rm says why, and the component
+// stays as it runs.
+func (r *ReleaseReconciler) nextStep(
+	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
+	spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	current k4allv1alpha1.ComponentStatus, allOK, stepsLeft *bool,
+) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool) {
+	start, err := r.upgradePathStart(ctx, name, spec, current)
+	var wait waitForStep
+	switch {
+	case goerrors.As(err, &wait):
+		*stepsLeft = true
+		if current.State != k4allv1alpha1.ComponentStateUpgrading &&
+			current.State != k4allv1alpha1.ComponentStatePending {
+			current.State = k4allv1alpha1.ComponentStatePending
+			current.LastTransitionTime = metav1.Now()
+		}
+		current.Message = wait.reason
+		rm.Status.Components[name] = current
+		return toApply, false, false
+	case err != nil:
+		log.Error(err, "the upgrade path cannot start", "name", name)
+		*allOK = false
+		// No installedVersion: the next reconcile reads what runs again.
+		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
+			State:              k4allv1alpha1.ComponentStateFailed,
+			Message:            err.Error(),
+			LastTransitionTime: metav1.Now(),
+		}
+		return toApply, false, false
+	}
+	toApply, intermediate = engine.UpgradeStep(spec, start)
+	refused := r.upgradeRefused(ctx, log, rm, name, toApply, start, config, current, allOK, stepsLeft)
+	return toApply, intermediate, !refused
+}
+
+// upgradeRefused asks the component's hook (hooks.UpgradeGuard) whether
+// toApply may be applied where installed is ("": not known). When it may not,
+// the component stays as it runs, and rm says why: Pending while the hook
+// prepares the step (stepsLeft), Failed with the reason when it refuses it or
+// cannot tell (not allOK).
+func (r *ReleaseReconciler) upgradeRefused(
+	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
+	toApply k4allv1alpha1.ComponentSpec, installed string, config k4allv1alpha1.ClusterConfigSpec,
+	current k4allv1alpha1.ComponentStatus, allOK, stepsLeft *bool,
+) bool {
+	guard, ok := r.hookReg.Get(name).(hooks.UpgradeGuard)
+	if !ok {
+		return false
+	}
+	reason, err := guard.UpgradeBlocked(ctx, toApply, installed, config)
+	if reason == "" && err == nil {
+		return false
+	}
+	state := k4allv1alpha1.ComponentStateFailed
+	var waiting hooks.Waiting
+	switch {
+	case goerrors.As(err, &waiting):
+		state = k4allv1alpha1.ComponentStatePending
+		current.Message = err.Error()
+	case err != nil:
+		current.Message = fmt.Sprintf("not upgrading to %s: cannot tell whether it is safe: %v", toApply.Version, err)
+	default:
+		current.Message = fmt.Sprintf("not upgrading to %s: %s", toApply.Version, reason)
+	}
+	log.Info("the component is not upgraded now", "name", name, "version", toApply.Version, "reason", current.Message)
+	if current.State != state {
+		current.State = state
+		current.LastTransitionTime = metav1.Now()
+	}
+	if state == k4allv1alpha1.ComponentStatePending {
+		*stepsLeft = true
+	} else {
+		*allOK = false
+	}
+	rm.Status.Components[name] = current
+	return true
+}
