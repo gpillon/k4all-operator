@@ -231,6 +231,29 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 	return nil
 }
 
+// undoes tells whether the NNCP, applied again, would take from the node an
+// interface the plan keeps: it removes one that the plan counts as k4all's
+// and does not remove. Such an NNCP is wrong though its hash is the plan's
+// (k4all before v0.8.0 removed the own-name port of a bridge without an
+// uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
+// latest when its handler starts.
+func (n *nodeNNCP) undoes(p *nodePlan) bool {
+	if n.obj == nil || p == nil {
+		return false
+	}
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	for _, i := range ifaces {
+		iface, _ := i.(map[string]interface{})
+		if str(iface, "state") != nmstateAbsent {
+			continue
+		}
+		if key := ifaceKey(str(iface, "type"), str(iface, "name")); slices.Contains(p.made, key) && !slices.Contains(p.removing, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // internals are the OVS internal interfaces the NNCP writes (ovsInternals).
 func (n *nodeNNCP) internals() []string {
 	if n.obj == nil {
@@ -501,6 +524,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.undoes = nncp.undoes(p)
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)

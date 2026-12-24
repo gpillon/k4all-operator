@@ -79,6 +79,11 @@ func TestCiliumHook_NamesTheBridgesThatCarryANodeAddress(t *testing.T) {
 	if want := []string{"br0", "bra"}; !reflect.DeepEqual(values["devices"], want) || values["forceDeviceDetection"] != true {
 		t.Errorf("devices = %v, forceDeviceDetection = %v; want %v, true", values["devices"], values["forceDeviceDetection"], want)
 	}
+	// The apply remembers the bridges that keep a node: one of them that
+	// leaves the devices is not gone.
+	if want := []string{"br0", "bra", "brstorage"}; !reflect.DeepEqual(h.staying, want) {
+		t.Errorf("the bridges that keep a node: %v, want %v", h.staying, want)
+	}
 	// Multus keeps its CNI configuration next to Cilium's.
 	if cni, _ := values["cni"].(map[string]interface{}); cni["exclusive"] != false {
 		t.Errorf("cni = %v", values["cni"])

@@ -1009,6 +1009,11 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
 		doc.ifaces = append(doc.ifaces, withMTU(r.internalWithAddresses(doc, b.Name, source), r.bridgeMTU(&b)))
+	} else if r.hasOwnPort(b.Name) {
+		// The bridge keeps the port it has: the list names it, and no
+		// interface entry is written for it (carriesInFlight).
+		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
+		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
 	}
 	brPorts = append(brPorts, portEntries(ports)...)
 	doc.ifaces = append(doc.ifaces, map[string]interface{}{
@@ -1090,6 +1095,16 @@ func renderPort(doc *nmstateDoc, port portIntent, mtu int32) {
 	}
 	entry["ipv4"], entry["ipv6"] = v4, v6
 	doc.ifaces = append(doc.ifaces, withMTU(entry, mtu))
+}
+
+// hasOwnPort tells whether the node's bridge has a port of its own name,
+// which is an internal interface: nmstate gives one to a bridge that is made
+// with no port, and it is then the port that holds the bridge. An NNCP that left it out of the port list, or removed it (k4all
+// before v0.8.0 wrote "absent" for it at the first later change of the
+// node), made nmstate delete it: the bridge went with its last port and was
+// made again, without the ports that pods had on it.
+func (r *nodeRender) hasOwnPort(bridge string) bool {
+	return slices.Contains(bridgePorts(r.state.iface(bridge, nmstateOVSBridge)), bridge)
 }
 
 // renderRemovals writes the removal of what k4all made earlier and no

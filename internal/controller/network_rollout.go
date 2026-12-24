@@ -111,6 +111,9 @@ type rolloutNode struct {
 	// (nncpNone when it has none).
 	nncpHash  string
 	nncpState string
+	// undoes: the NNCP removes an interface the plan keeps (nodeNNCP.undoes).
+	// It is written again though its hash is the plan's.
+	undoes bool
 	// message is nmstate's, for an apply that failed.
 	message string
 	// revertOnly: all the node's change puts back what nobody confirmed. It
@@ -335,7 +338,7 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		ro.d.remove = append(ro.d.remove, n.name)
 		return rolloutStep{step: rolloutDone}
 	}
-	upToDate := n.nncpHash == n.wantHash && n.nncpState != nncpNone
+	upToDate := n.nncpHash == n.wantHash && !n.undoes && n.nncpState != nncpNone
 	switch {
 	case upToDate && n.nncpState == nncpAvailable:
 		return rolloutStep{step: rolloutDone}
