@@ -10,17 +10,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // workloadCRDs serves VirtualMachine, VirtualMachineInstance and DataVolume:
@@ -33,39 +31,13 @@ var workloadCRDs = filepath.Join("testdata", "crds", "kubevirt-cdi-workloads.yam
 func virtWorkloadAPIs(t *testing.T) {
 	t.Helper()
 	cfg := envtestConfig(t)
-	crds, err := envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{Paths: []string{workloadCRDs}, ErrorIfPathMissing: true})
-	if err != nil {
+	opts := envtest.CRDInstallOptions{Paths: []string{workloadCRDs}, ErrorIfPathMissing: true}
+	if _, err := envtest.InstallCRDs(cfg, opts); err != nil {
 		t.Fatalf("install the workload CRDs: %v", err)
 	}
 	t.Cleanup(func() {
-		s := runtime.NewScheme()
-		if err := apiextensionsv1.AddToScheme(s); err != nil {
-			t.Error(err)
-			return
-		}
-		c, err := client.New(cfg, client.Options{Scheme: s})
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		ctx := context.Background()
-		for _, crd := range crds {
-			if err := c.Delete(ctx, crd); client.IgnoreNotFound(err) != nil {
-				t.Errorf("delete CRD %s: %v", crd.Name, err)
-			}
-		}
-		err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true,
-			func(ctx context.Context) (bool, error) {
-				for _, crd := range crds {
-					err := c.Get(ctx, client.ObjectKeyFromObject(crd), &apiextensionsv1.CustomResourceDefinition{})
-					if !apierrors.IsNotFound(err) {
-						return false, client.IgnoreNotFound(err)
-					}
-				}
-				return true, nil
-			})
-		if err != nil {
-			t.Errorf("the workload CRDs are still there: %v", err)
+		if err := testcrd.Uninstall(t, cfg, opts, 30*time.Second); err != nil {
+			t.Errorf("uninstall the workload CRDs: %v", err)
 		}
 	})
 }

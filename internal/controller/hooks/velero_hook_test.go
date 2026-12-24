@@ -27,7 +27,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -36,6 +35,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/engine"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // veleroRelease is the velero component of the release (testdata/release,
@@ -533,25 +533,13 @@ func withVeleroCRDs(t *testing.T) client.Client {
 	t.Helper()
 	_, cfg := envtestClient(t)
 	opts := envtest.CRDInstallOptions{Paths: veleroCRDs, ErrorIfPathMissing: true}
-	crds, err := envtest.InstallCRDs(cfg, opts)
-	if err != nil {
+	if _, err := envtest.InstallCRDs(cfg, opts); err != nil {
 		t.Fatalf("install Velero's CRDs: %v", err)
 	}
 	c, _ := envtestClient(t)
 	t.Cleanup(func() {
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, time.Minute); err != nil {
 			t.Errorf("uninstall Velero's CRDs: %v", err)
-		}
-		ctx := context.Background()
-		for _, crd := range crds {
-			u := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", crd.GetName())
-			err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(u), u)), nil
-				})
-			if err != nil {
-				t.Errorf("CRD %s still there: %v", crd.GetName(), err)
-			}
 		}
 	})
 	return c

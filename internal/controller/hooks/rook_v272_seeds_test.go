@@ -16,12 +16,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // The seeds and owned fields of k4all v2.7.2 (gpillon/k4all#122): the
@@ -343,7 +343,7 @@ func TestRookHook_FindsTheMgrPoolMadeByHand(t *testing.T) {
 
 // withMonitoringAPIs installs the Prometheus Operator's ServiceMonitor and
 // PrometheusRule CRDs for the test, and removes them when it ends.
-func withMonitoringAPIs(t *testing.T, c client.Client) {
+func withMonitoringAPIs(t *testing.T) {
 	t.Helper()
 	_, cfg := envtestClient(t)
 	opts := envtest.CRDInstallOptions{Paths: []string{
@@ -354,18 +354,8 @@ func withMonitoringAPIs(t *testing.T, c client.Client) {
 		t.Fatalf("install the monitoring CRDs: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, 30*time.Second); err != nil {
 			t.Errorf("uninstall the monitoring CRDs: %v", err)
-		}
-		for _, name := range []string{"servicemonitors.monitoring.coreos.com", "prometheusrules.monitoring.coreos.com"} {
-			crd := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", name)
-			err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 30*time.Second, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-				})
-			if err != nil {
-				t.Errorf("CRD %s still there: %v", name, err)
-			}
 		}
 	})
 }
@@ -377,7 +367,7 @@ func withMonitoringAPIs(t *testing.T, c client.Client) {
 // owns the Ceph image alone again.
 func TestRookHook_MonitoringOwnedFields(t *testing.T) {
 	c := rookEnvtest(t)
-	withMonitoringAPIs(t, c)
+	withMonitoringAPIs(t)
 	rookNodes(t, c, 3)
 	forgetRook(t, c)
 	ctx := context.Background()
