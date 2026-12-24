@@ -123,6 +123,32 @@ func TestDeploymentWaits(t *testing.T) {
 	}
 }
 
+// cilium-operator on a cluster of one node, with the one replica the hook
+// asks for there: the chart then renders a rolling update that may lack it,
+// so the old pod goes before the new one starts. One pod of the new
+// revision must still run.
+func TestDeploymentWaits_OneReplicaThatMayBeUnavailable(t *testing.T) {
+	for name, c := range map[string]struct {
+		status appsv1.DeploymentStatus
+		want   string
+	}{
+		"the new pod waits for the old one to go": {
+			appsv1.DeploymentStatus{Replicas: 2, UpdatedReplicas: 1, AvailableReplicas: 1}, "old replicas not terminated yet: 1"},
+		"the old pod is gone, the new one starts": {
+			appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1}, "0 of 1 updated replicas are available"},
+		"the new pod runs": {
+			appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}, ""},
+	} {
+		d := rolledOutDeployment(1)
+		d.Spec.Strategy = mayLack(intstr.FromString("100%"))
+		c.status.ObservedGeneration = d.Generation
+		d.Status = c.status
+		if got := deploymentWaits(d); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 func TestDaemonSetWaits(t *testing.T) {
 	rolledOut := func() *appsv1.DaemonSet {
 		return &appsv1.DaemonSet{
