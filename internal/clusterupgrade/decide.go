@@ -374,6 +374,43 @@ func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, why out
 		set(k4allv1alpha1.ConditionRulesInvalid, invalid, reason, message)
 	}
 	setBlocked(in, status, why.stepWaits)
+	setWaitingForNetwork(in, status)
+}
+
+// setWaitingForNetwork sets the condition WaitingForNetwork: a network
+// change holds the upgrade (in.NetworkBusy) and no node is in its hop or
+// asked for a sync. The network rollout waits while the upgrade is
+// Progressing or Paused, and the upgrade waits while a network change is in
+// its middle or not confirmed: with both, neither would move, and the
+// undoing of a change that nobody confirmed could not run. So the one that
+// waits says so here, and the network rollout does not wait for it
+// (WaitsForNetwork). A node in its hop, or asked for a sync, still keeps
+// the network off the nodes: its annotations say that, not this status.
+func setWaitingForNetwork(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) {
+	on := in.NetworkBusy != "" &&
+		(status.Phase == k4allv1alpha1.ClusterUpgradeProgressing || status.Phase == k4allv1alpha1.ClusterUpgradePaused)
+	for _, n := range in.Nodes {
+		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" || clusterRequest(n) {
+			on = false
+		}
+	}
+	reason, message := string(status.Phase), ""
+	if on {
+		reason, message = k4allv1alpha1.ReasonNetworkChangeInWork, in.NetworkBusy
+	}
+	if reason == "" { // a Condition reason may not be empty
+		reason = string(k4allv1alpha1.ClusterUpgradeIdle)
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: k4allv1alpha1.ConditionWaitingForNetwork,
+		Status: conditionStatus(on), Reason: reason, Message: message, ObservedGeneration: in.Generation,
+		LastTransitionTime: metav1.NewTime(in.Now)})
+}
+
+// WaitsForNetwork tells whether the upgrade with this status waits for a
+// network change (the condition WaitingForNetwork): the network rollout
+// then does not read its phase as busy nodes.
+func WaitsForNetwork(status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	return meta.IsStatusConditionTrue(status.Conditions, k4allv1alpha1.ConditionWaitingForNetwork)
 }
 
 // rulesValid is the reason of RulesInvalid False.

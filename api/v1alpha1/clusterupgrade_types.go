@@ -640,10 +640,19 @@ const (
 	// True while an embedded readiness rule does not compile, or a rule's
 	// evaluation failed; the message names the rule ids.
 	ConditionRulesInvalid = "RulesInvalid"
+	// True while a change of a NetworkBridge or ClusterNetwork holds the
+	// upgrade, and no node is in its hop or asked for a sync; the message
+	// names the object. The upgrade then waits for the network, and does not
+	// keep the network off the nodes: the network rollout reads the phase
+	// Progressing or Paused as busy nodes only while this is not True. So a
+	// network change, and the undoing of one that nobody confirmed, comes to
+	// its end, and the two never wait for each other. Reason
+	// NetworkChangeInWork when True.
+	ConditionWaitingForNetwork = "WaitingForNetwork"
 )
 
-// Reasons of the Blocked and RulesInvalid conditions that are no
-// NodeUpgradeReason.
+// Reasons of the Blocked, WaitingForNetwork and RulesInvalid conditions
+// that are no NodeUpgradeReason.
 const (
 	// Blocked: Ceph is not healthy, which holds every node, and the cluster
 	// step.
@@ -653,6 +662,8 @@ const (
 	// sync node lists them in its blockers. No node is cordoned for it, and
 	// the sync node's phase stays Done: it runs the image release.
 	ReasonClusterStepWaiting = "ClusterStepWaiting"
+	// WaitingForNetwork: a network change holds the upgrade.
+	ReasonNetworkChangeInWork = "NetworkChangeInWork"
 	// RulesInvalid: a rule did not compile.
 	ReasonRuleCompileError = "CompileError"
 	// RulesInvalid: a rule's evaluation failed.

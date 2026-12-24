@@ -791,7 +791,7 @@ func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) 
 	} else if err != nil {
 		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
 	}
-	if busy := upgradeBusy(cu, nodes); busy != "" {
+	if busy := upgradeBusyForNetwork(cu, nodes); busy != "" {
 		return busy, nil
 	}
 	for _, n := range nodes {

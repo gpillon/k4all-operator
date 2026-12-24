@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -963,5 +964,88 @@ func TestPlanReadiness_AClusterPatchAlone(t *testing.T) {
 	in.Spec.TargetRelease = nodePatch
 	if p = PlanReadiness(in); p.ClusterOnly || p.Sync != "" {
 		t.Errorf("plan = %+v; want the nodes checked", p)
+	}
+}
+
+// reverting is a NetworkBridge whose change nobody confirmed and is being
+// undone, with its nodes waiting for the upgrade: the state in which an
+// upgrade and the network would wait for each other.
+func reverting() []NetworkObject {
+	wait := func(name string) NetworkObjectNode {
+		return NetworkObjectNode{Name: name, Phase: k4allv1alpha1.NetworkPhasePending, Reason: k4allv1alpha1.NetworkReasonNodesBusy}
+	}
+	return []NetworkObject{{Kind: "NetworkBridge", Name: "br-vm", Phase: k4allv1alpha1.NetworkPhasePending, Confirmation: "Reverting",
+		Nodes: []NetworkObjectNode{wait("cp-0"), wait("cp-1"), wait("w-0")}}}
+}
+
+// An upgrade that a network change holds, with no node in its hop, says so
+// in the condition WaitingForNetwork: the network rollout waits while an
+// upgrade is Progressing or Paused, and with both waits neither would move,
+// nor could the undoing of a change that nobody confirmed run. A node in its
+// hop, or asked for a sync, keeps the network off by its own annotations,
+// and the condition is not set.
+func TestDecide_AnUpgradeHeldByTheNetworkSaysItWaitsForIt(t *testing.T) {
+	busy := NetworkBusy(reverting())
+	if !strings.Contains(busy, "the NetworkBridge br-vm") || !strings.Contains(busy, "Reverting") {
+		t.Fatalf("NetworkBusy = %q, want the bridge that is undone", busy)
+	}
+	hop := func() Input {
+		return Input{Spec: target(firstHop), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}
+	}
+	for name, tc := range map[string]struct {
+		in    func() Input
+		quiet bool // no network change
+		phase k4allv1alpha1.ClusterUpgradePhase
+		waits bool
+	}{
+		"a hop that has not started": {in: hop, phase: k4allv1alpha1.ClusterUpgradeProgressing, waits: true},
+		"between two nodes of a hop": {in: func() Input {
+			in := hop()
+			in.Nodes[2].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
+			return in
+		}, phase: k4allv1alpha1.ClusterUpgradeProgressing, waits: true},
+		"a paused upgrade": {in: func() Input {
+			in := hop()
+			in.Spec.Paused = true
+			return in
+		}, phase: k4allv1alpha1.ClusterUpgradePaused, waits: true},
+		"the cluster step, before the sync node is asked": {in: func() Input { return clusterStepInput(t) },
+			phase: k4allv1alpha1.ClusterUpgradeProgressing, waits: true},
+		"no network change":                    {in: hop, quiet: true, phase: k4allv1alpha1.ClusterUpgradeProgressing},
+		"a node in its hop":                    {in: func() Input { return upgrading(t, "v2.5.0") }, phase: k4allv1alpha1.ClusterUpgradeProgressing},
+		"the sync node is asked for the patch": {in: func() Input { return asked(t) }, phase: k4allv1alpha1.ClusterUpgradeProgressing},
+		"no upgrade is asked for":              {in: func() Input { in := hop(); in.Spec.TargetRelease = ""; return in }, phase: k4allv1alpha1.ClusterUpgradeIdle},
+		"the upgrade is over, the target is run": {in: func() Input { in := hop(); in.Nodes = threeNodes(firstHop); return in },
+			phase: k4allv1alpha1.ClusterUpgradeSucceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := tc.in()
+			if !tc.quiet {
+				in.NetworkBusy = busy
+			}
+			status, actions := Decide(in)
+			if status.Phase != tc.phase {
+				t.Fatalf("phase %s %q, want %s", status.Phase, status.Message, tc.phase)
+			}
+			if got := WaitsForNetwork(status); got != tc.waits {
+				t.Errorf("WaitsForNetwork = %v, want %v (%s %q)", got, tc.waits, status.Phase, status.Message)
+			}
+			c := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionWaitingForNetwork)
+			if c == nil {
+				t.Fatal("no condition WaitingForNetwork: it is always written, True or False")
+			}
+			if tc.waits {
+				for _, a := range actions {
+					if a.Kind == Cordon || a.Kind == SetTarget {
+						t.Errorf("action %+v while the network holds the upgrade", a)
+					}
+				}
+				if c.Reason != k4allv1alpha1.ReasonNetworkChangeInWork || c.Message != busy {
+					t.Errorf("condition %s %q, want NetworkChangeInWork with the network's message", c.Reason, c.Message)
+				}
+			} else if c.Reason == "" || c.Message != "" {
+				t.Errorf("condition False with reason %q and message %q, want the phase and no message", c.Reason, c.Message)
+			}
+		})
 	}
 }

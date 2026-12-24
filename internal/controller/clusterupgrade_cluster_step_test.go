@@ -211,3 +211,94 @@ func TestClusterUpgrade_TheClusterStepWaitsForTheNetwork(t *testing.T) {
 		t.Errorf("upgrade-target = %q, want %s once nothing is in work", got, clusterPatch)
 	}
 }
+
+// An upgrade and a network change never wait for each other. The network
+// rollout waits while a ClusterUpgrade is Progressing; the upgrade waits
+// while a network change is not confirmed, or is being undone. With both
+// objects in that state the upgrade says that it waits for the network
+// (condition WaitingForNetwork), and the network rollout no longer reads it
+// as busy nodes: the undoing of a change that nobody confirmed can run.
+// Once the network is done the upgrade starts its node, and the network
+// waits for that node.
+func TestClusterUpgrade_AnUpgradeThatWaitsForTheNetworkDoesNotHoldIt(t *testing.T) {
+	b, _ := clusterStepBed(t, "wn")
+	ctx := context.Background()
+	names := []string{"wn-cp", "wn-cp2", "wn-w"}
+	bridge := &k4allv1alpha1.NetworkBridge{ObjectMeta: metav1.ObjectMeta{Name: "wnbr"},
+		Spec: k4allv1alpha1.NetworkBridgeSpec{Uplink: &k4allv1alpha1.BridgeUplink{Interfaces: []string{"eth1"}}}}
+	if err := b.c.Create(ctx, bridge); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), bridge) })
+	// The change of the bridge was not confirmed in time: the operator put
+	// its spec back, and the nodes wait for the upgrade.
+	set := func(phase, confirmation, nodePhase, reason string) {
+		t.Helper()
+		if err := b.c.Get(ctx, types.NamespacedName{Name: bridge.Name}, bridge); err != nil {
+			t.Fatal(err)
+		}
+		bridge.Status.Phase = phase
+		bridge.Status.Confirmation = &k4allv1alpha1.NetworkConfirmation{Generation: bridge.Generation, State: confirmation}
+		bridge.Status.Nodes = nil
+		for _, name := range names {
+			bridge.Status.Nodes = append(bridge.Status.Nodes, k4allv1alpha1.BridgeNodeStatus{Name: name, Phase: nodePhase, Reason: reason})
+		}
+		if err := b.c.Status().Update(ctx, bridge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodes := func() []corev1.Node {
+		out := make([]corev1.Node, 0, len(names))
+		for _, name := range names {
+			out = append(out, *b.node(name))
+		}
+		return out
+	}
+	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
+	busyForNetwork := func() string {
+		t.Helper()
+		busy, err := network.nodesBusy(ctx, nodes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return busy
+	}
+
+	set(k4allv1alpha1.NetworkPhasePending, confirmationReverting, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonNodesBusy)
+	b.reconcile()
+	b.target("v2.8.3") // a hop: every node is on v2.8.0
+
+	cu := b.reconcile()
+	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(cu.Status.Message, "the NetworkBridge wnbr") {
+		t.Fatalf("phase %s %q, want Progressing, held by the bridge", cu.Status.Phase, cu.Status.Message)
+	}
+	for _, name := range names {
+		if n := b.node(name); n.Spec.Unschedulable || n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+			t.Fatalf("node %s is cordoned while the bridge is being undone", name)
+		}
+	}
+	if !clusterupgrade.WaitsForNetwork(cu.Status) {
+		t.Errorf("conditions %+v, want WaitingForNetwork True", cu.Status.Conditions)
+	}
+	// What the network read before: an upgrade in progress, so both waited.
+	if busy := upgradeBusy(&cu, nodes()); !strings.Contains(busy, "is progressing") {
+		t.Fatalf("upgradeBusy = %q, want the ClusterUpgrade in progress: the node-settings rollout still waits for it", busy)
+	}
+	if busy := busyForNetwork(); busy != "" {
+		t.Errorf("the network rollout waits for %q, and the upgrade waits for the network: neither moves", busy)
+	}
+
+	// The undoing reached every node: the upgrade starts, and now the
+	// network waits for the node in its hop.
+	set(k4allv1alpha1.NetworkPhaseReady, confirmationReverted, k4allv1alpha1.NetworkPhaseReady, "")
+	cu = b.reconcile()
+	if clusterupgrade.WaitsForNetwork(cu.Status) {
+		t.Errorf("conditions %+v, want WaitingForNetwork False once the network is done", cu.Status.Conditions)
+	}
+	if n := b.node("wn-cp"); !n.Spec.Unschedulable {
+		t.Fatalf("wn-cp is not cordoned once the network is done (%s %q)", cu.Status.Phase, cu.Status.Message)
+	}
+	if busy := busyForNetwork(); busy == "" {
+		t.Error("the network rollout does not wait for a node in its hop")
+	}
+}

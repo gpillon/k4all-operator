@@ -495,6 +495,19 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 	return out
 }
 
+// upgradeBusyForNetwork is upgradeBusy as the network rollout reads it. A
+// ClusterUpgrade that itself waits for a network change (the condition
+// WaitingForNetwork) is not read as busy nodes: it waits until the network
+// is done, so the network may not wait for it, or the undoing of a change
+// that nobody confirmed would never run. What a node says of itself (in its
+// hop, asked for a sync) still counts.
+func upgradeBusyForNetwork(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
+	if cu != nil && clusterupgrade.WaitsForNetwork(cu.Status) {
+		cu = nil
+	}
+	return upgradeBusy(cu, nodes)
+}
+
 // syncInWork says what of a manifest sync is in work on nodes, "" when
 // nothing (clusterupgrade.SyncInWork): the request of a cluster step, or a
 // node in the phase SYNC or HOLD. The node-settings rollout and the network
