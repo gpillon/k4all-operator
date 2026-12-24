@@ -208,6 +208,65 @@ func TestCiliumHook_CiliumOperatorRestartsOnceForItsLBIPAM(t *testing.T) {
 	}
 }
 
+// The records k4all patches on cilium-config do not move the time its data was
+// written, on a real API server: Helm writes the data under another field
+// manager (the name of the operator's binary, "manager"), so each has its own
+// managedFields entry. A cilium-operator pod that came with the data stays.
+func TestCiliumHook_ItsRecordsDoNotMoveWhenTheDataWasWritten(t *testing.T) {
+	ctx := context.Background()
+	c, _ := envtestClient(t)
+	ns := envtestNamespace("lb-ipam")
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cm := lbIPAMConfig("lbipam", "", time.Time{})
+	cm.Namespace = ns
+	helm := client.WithFieldOwner(c, "manager")
+	if err := helm.Create(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	spec := ciliumComponent
+	spec.Namespace = ns
+	h := NewCiliumHook(client.WithFieldOwner(c, engine.FieldManager), logr.Discard())
+	h.remember(h.ciliumConfig(ctx, spec))
+	cm.Data = map[string]string{ciliumLBIPAMKey: "none"}
+	if err := helm.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	pod := ciliumOperatorPod("new", time.Time{})
+	pod.Namespace, pod.UID = ns, ""
+	pod.Spec.Containers = []corev1.Container{{Name: "cilium-operator", Image: "example.test/cilium-operator"}}
+	if err := c.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	written := dataWrittenAt(cm)
+
+	time.Sleep(2100 * time.Millisecond) // managedFields has whole seconds
+	if err := h.PostInstall(ctx, spec, ciliumConfig(false, false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Sync(ctx, spec, ciliumConfig(false, false)); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := h.ciliumConfig(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, annotation := range []string{ciliumConfigChangedKeysAnnotation, ciliumOperatorLBIPAMAnnotation} {
+		if after.Annotations[annotation] == "" {
+			t.Errorf("%s is not recorded: %v", annotation, after.Annotations)
+		}
+	}
+	if got := dataWrittenAt(after); written.IsZero() || !got.Equal(written) {
+		t.Errorf("the data was written at %s, and at %s after the records", written, got)
+	}
+	left := &corev1.Pod{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(pod), left); err != nil || left.DeletionTimestamp != nil {
+		t.Errorf("the pod that came with the data was restarted: %v", err)
+	}
+}
+
 // A cilium-operator that could not be restarted is tried again: the value is
 // recorded only once it was.
 func TestCiliumHook_ARestartOfCiliumOperatorThatFailsIsTriedAgain(t *testing.T) {
