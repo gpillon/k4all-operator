@@ -572,6 +572,9 @@ spec:
                               KubeVirt CR (set by Hangar or the admin), which stay; a gate removed
                               from this list is removed from the CR only if k4all had added it.
                               HotplugVolumes turns DeclarativeHotplugVolumes off: list one of them.
+                              MigrationStallDetection must be off while KubeVirt goes to 1.10: until
+                              then the operator refuses that upgrade. VGPULiveMigration is written as
+                              MDevVGPULiveMigration, its name from KubeVirt 1.10.
                             items:
                               type: string
                             maxItems: 64
