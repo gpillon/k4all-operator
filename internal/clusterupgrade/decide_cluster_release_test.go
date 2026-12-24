@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
@@ -29,9 +30,15 @@ func cp(version, image string, blocked bool) map[string]interface{} {
 // with the given cluster patches.
 func stream28(t *testing.T, clusterPatches ...map[string]interface{}) *upgradegraph.Graph {
 	t.Helper()
+	return streamOf(t, false, clusterPatches...)
+}
+
+// streamOf is stream28, with v2.8.3 blocked or not.
+func streamOf(t *testing.T, blocked283 bool, clusterPatches ...map[string]interface{}) *upgradegraph.Graph {
+	t.Helper()
 	rel := func(version, kind, minFrom, kubernetes string) map[string]interface{} {
 		return map[string]interface{}{"version": version, "kind": kind, "minFrom": minFrom,
-			"kubernetes": kubernetes, "crio": kubernetes[:4], "fedora": 45}
+			"kubernetes": kubernetes, "crio": kubernetes[:4], "fedora": 45, "blocked": blocked283 && version == nodePatch}
 	}
 	doc, err := json.Marshal(map[string]interface{}{"schema": 1, "clusterPatches": clusterPatches, "releases": []interface{}{
 		rel("v2.7.8", "patch", "v2.7.0", "1.36.6"),
@@ -47,6 +54,12 @@ func stream28(t *testing.T, clusterPatches ...map[string]interface{}) *upgradegr
 		t.Fatal(err)
 	}
 	return g
+}
+
+// blocked283 is stream28 with the node release v2.8.3 blocked.
+func blocked283(t *testing.T, clusterPatches ...map[string]interface{}) *upgradegraph.Graph {
+	t.Helper()
+	return streamOf(t, true, clusterPatches...)
 }
 
 // graph28 has two cluster patches of v2.8.0 and one of v2.8.3.
@@ -262,6 +275,80 @@ func TestStatus_APrereleaseClusterPatchIsNotOfferedAndIsATargetByName(t *testing
 	if status.Phase != k4allv1alpha1.ClusterUpgradeIdle || len(status.Path) != 0 {
 		t.Errorf("no target: phase %s, path %v; want Idle and no path", status.Phase, pathOf(status))
 	}
+}
+
+// A ClusterUpgrade that reached its cluster patch stays Succeeded when the
+// patch is blocked afterwards, or leaves the graph: that is how a bad
+// cluster patch is taken back (k4all#300, R-9), and the clusters that
+// synced it are not Failed. Nothing is asked of a node.
+func TestDecide_AClusterPatchThatWasReachedIsNotFailedWhenItIsBlockedOrGone(t *testing.T) {
+	// The upgrade to v2.8.2 as it ended, on the graph that offered it.
+	reachedIn := Input{Spec: target(syncedPatch), Nodes: threeNodes(imageRelease), ManifestRelease: syncedPatch, Graph: graph28(t), Now: now}
+	before, _ := Decide(reachedIn)
+	if before.Phase != k4allv1alpha1.ClusterUpgradeSucceeded || !reflect.DeepEqual(pathOf(before), []string{"v2.8.2* patch Done"}) {
+		t.Fatalf("before: %s %q, path %v; want Succeeded with the cluster step done", before.Phase, before.Message, pathOf(before))
+	}
+	for name, g := range map[string]*upgradegraph.Graph{
+		"blocked":                             stream28(t, cp("v2.8.1", imageRelease, false), cp(syncedPatch, imageRelease, true)),
+		"gone from the graph":                 stream28(t, cp("v2.8.1", imageRelease, false)),
+		"no cluster patch is listed any more": stream28(t),
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := reachedIn
+			in.Graph, in.Previous, in.Now = g, before, now.Add(time.Hour)
+			status, actions := Decide(in)
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+			if status.CurrentRelease != syncedPatch || status.NodeRelease != imageRelease {
+				t.Errorf("currentRelease %q, nodeRelease %q; want v2.8.2 on v2.8.0", status.CurrentRelease, status.NodeRelease)
+			}
+			if !reflect.DeepEqual(status.Path, before.Path) {
+				t.Errorf("path = %v, want the path as it ended: %v", pathOf(status), pathOf(before))
+			}
+			// A new object that names it on a cluster that runs it: the same.
+			in.Previous = k4allv1alpha1.ClusterUpgradeStatus{}
+			status, actions = Decide(in)
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+		})
+	}
+
+	// Past it on the same image: v2.8.1 is blocked, the cluster synced v2.8.2.
+	in := reachedIn
+	in.Spec = target("v2.8.1")
+	in.Graph = stream28(t, cp("v2.8.1", imageRelease, true), cp(syncedPatch, imageRelease, false))
+	status, actions := Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+
+	// Not reached: a blocked target is still no target, and one that is not
+	// listed has no path.
+	for name, c := range map[string]struct {
+		graph    *upgradegraph.Graph
+		manifest string
+		nodes    []Node
+		target   string
+	}{
+		"blocked, the cluster is before it": {stream28(t, cp("v2.8.1", imageRelease, false), cp(syncedPatch, imageRelease, true)),
+			"v2.8.1", threeNodes(imageRelease), syncedPatch},
+		"gone, the cluster is before it": {stream28(t, cp("v2.8.1", imageRelease, false)), "v2.8.1", threeNodes(imageRelease), syncedPatch},
+		// A node release is reached by the nodes, not by the manifest.
+		"a blocked node release, the manifest is past it on an older image": {
+			blocked283(t, cp("v2.8.4", imageRelease, false)), "v2.8.4", threeNodes(imageRelease), "v2.8.3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, actions := Decide(Input{Spec: target(c.target), Nodes: c.nodes, ManifestRelease: c.manifest, Graph: c.graph, Now: now})
+			expectActions(t, actions)
+			if status.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+				t.Errorf("phase %s %q, want Failed: the cluster is not at %s", status.Phase, status.Message, c.target)
+			}
+		})
+	}
+
+	// A node release that every node runs and is then blocked: the same.
+	status, actions = Decide(Input{Spec: target("v2.8.3"), Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: blocked283(t), Now: now})
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
 }
 
 // pathOf is status.path as "release kind phase", a cluster step marked *.

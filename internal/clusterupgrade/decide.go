@@ -637,6 +637,14 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 			message: fmt.Sprintf("targetRelease %s is older than the cluster's release %s", target, status.CurrentRelease)}
 	}
 	hops, err := in.Graph.Plan(status.NodeRelease, target)
+	if err != nil && reached(in, *status, target) {
+		// No path, and none is needed. Blocking a cluster patch, or taking
+		// it out of the graph, is the way out of a bad one (k4all#300,
+		// R-9): the clusters that synced it did what was asked, and are
+		// not Failed.
+		status.Path = reachedPath(in, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+	}
 	if err != nil {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: err.Error(), reason: "NoPath"}
 	}
@@ -873,6 +881,39 @@ func hostMessage(node Node, fallback string) string {
 		return msg
 	}
 	return fallback
+}
+
+// reached tells whether the cluster is at target, or past it on the same
+// image, whatever the graph says of target now: the cluster's release
+// (status.currentRelease) is target or after it, and the nodes are not past
+// target (plan checked that). A cluster's release is after the nodes' only
+// by a cluster patch of the nodes' image, so target lies on that image too.
+// A target the graph lists as a node release is reached when every node
+// runs it.
+func reached(in Input, status k4allv1alpha1.ClusterUpgradeStatus, target string) bool {
+	if status.CurrentRelease == "" || older(status.CurrentRelease, target) {
+		return false
+	}
+	if r, ok := in.Graph.Find(target); ok && !r.ClusterPatch {
+		return same(status.NodeRelease, target)
+	}
+	return true
+}
+
+// reachedPath is the path of an upgrade whose target was reached and has no
+// path any more: the last status's, when it ended at target with every step
+// done; else none.
+func reachedPath(in Input, target string) []k4allv1alpha1.Hop {
+	path := in.Previous.Path
+	if len(path) == 0 || !same(path[len(path)-1].Release, target) {
+		return nil
+	}
+	for _, h := range path {
+		if h.Phase != k4allv1alpha1.HopDone {
+			return nil
+		}
+	}
+	return append([]k4allv1alpha1.Hop(nil), path...)
 }
 
 // doneHops keeps the hops of the previous path the nodes have finished (they
