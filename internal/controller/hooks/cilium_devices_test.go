@@ -224,6 +224,12 @@ func TestCiliumAgents_BridgeWaitUnmanaged(t *testing.T) {
 			if (tt.want == "") != (got == "") || !strings.Contains(got, tt.want) {
 				t.Errorf("BridgeWait = %q, want %q", got, tt.want)
 			}
+			// A message that asks for a restart gives the whole command, and
+			// ends with what to do when one of its steps times out.
+			if gives := strings.Contains(got, "`"+restartCilium+"`"); gives != strings.Contains(got, "kubectl") ||
+				gives != strings.HasSuffix(got, ". "+retryNote) {
+				t.Errorf("the command and what follows it: %q", got)
+			}
 		})
 	}
 }

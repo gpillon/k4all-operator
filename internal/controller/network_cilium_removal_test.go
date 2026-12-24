@@ -320,12 +320,12 @@ func TestNetwork_ABridgeThatWaitsForCNIExclusiveNamesMultus(t *testing.T) {
 	b := testBridge("brlab", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
 	lab.create(&b)
 
-	const multus = "rollout restart ds/cilium && kubectl -n kube-system rollout status ds/cilium && " +
-		"kubectl -n kube-system rollout restart ds/kube-multus-ds && kubectl -n kube-system rollout status ds/kube-multus-ds`. " +
+	const multus = "rollout restart ds/cilium && kubectl -n kube-system rollout status ds/cilium --timeout=30m && " +
+		"kubectl -n kube-system rollout restart ds/kube-multus-ds && kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=10m`. " +
 		"Until Multus has restarted after the agents"
 	lab.reconcile()
 	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); !strings.Contains(s.Message, "(cni-exclusive)") ||
-		!strings.HasSuffix(s.Message, "rollout status ds/cilium`") {
+		!strings.HasSuffix(s.Message, "rollout status ds/cilium --timeout=30m`. A step that times out stops the command; it is safe to run again") {
 		t.Errorf("without features.ovsCni: %+v", s)
 	}
 

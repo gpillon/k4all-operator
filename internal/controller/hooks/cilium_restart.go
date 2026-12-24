@@ -166,7 +166,7 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 		if thenMultus {
 			why += ". " + MultusAfterAgentsNote
 		}
-		return waitsForCilium(why)
+		return waitsForCilium(why + ". " + CiliumRestartRetryNote)
 	case !bridges:
 		return CiliumWait{}
 	case a.podAddress(pod) != "":

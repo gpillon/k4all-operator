@@ -55,9 +55,10 @@ func multusAfterAgents(multus bool, cm *corev1.ConfigMap, unread []string) bool 
 	return multus && cm != nil && cm.Data[ciliumExclusiveKey] == "false" && slices.Contains(unread, ciliumExclusiveKey)
 }
 
-// MultusRestartCommand restarts Multus, and waits for it.
+// MultusRestartCommand restarts Multus, and waits for it, for no longer than
+// its timeout.
 func MultusRestartCommand() string {
-	return fmt.Sprintf("kubectl -n %[1]s rollout restart ds/%[2]s && kubectl -n %[1]s rollout status ds/%[2]s",
+	return fmt.Sprintf("kubectl -n %[1]s rollout restart ds/%[2]s && kubectl -n %[1]s rollout status ds/%[2]s --timeout=10m",
 		multusNamespace, multusDaemonSet)
 }
 
