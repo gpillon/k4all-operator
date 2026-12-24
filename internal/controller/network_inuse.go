@@ -54,6 +54,11 @@ const (
 	bridgeInUseCondition = k4allv1alpha1.NetworkBridgeConditionInUse
 	// bridgeInUseReason is the reason of that condition and of its Event.
 	bridgeInUseReason = k4allv1alpha1.NetworkBridgeInUseReason
+	// networkInUseCondition is True on a ClusterNetwork that is being
+	// deleted while pods are attached through its attachments;
+	// networkInUseReason is its reason and its Event's.
+	networkInUseCondition = k4allv1alpha1.ClusterNetworkConditionInUse
+	networkInUseReason    = k4allv1alpha1.ClusterNetworkInUseReason
 	// bridgeUsersNamed is how many users the message names: the rest is
 	// counted.
 	bridgeUsersNamed = 10
@@ -113,28 +118,48 @@ func attachmentBridges(nad *unstructured.Unstructured) []string {
 }
 
 // attachmentRef is the namespace/name of the attachment a pod or a VM names:
-// "name" (in its own namespace), "namespace/name", with or without
-// "@interface".
+// "name" (in namespace), "namespace/name", with or without "@interface".
+// White space around each part does not count, as for Multus.
 func attachmentRef(ref, namespace string) string {
-	ref, _, _ = strings.Cut(strings.TrimSpace(ref), "@")
-	if ref == "" {
+	ref, _, _ = strings.Cut(ref, "@")
+	name := strings.TrimSpace(ref)
+	if in, rest, has := strings.Cut(ref, "/"); has {
+		namespace, name = strings.TrimSpace(in), strings.TrimSpace(rest)
+	}
+	if name == "" {
 		return ""
 	}
-	if strings.Contains(ref, "/") {
-		return ref
-	}
-	return namespace + "/" + ref
+	return namespace + "/" + name
 }
+
+// multusNamespace is Multus's own namespace: where it looks for the
+// attachment a pod names, without a namespace, in place of the cluster's pod
+// network. It is Multus's default, and where k4all runs it.
+const multusNamespace = metav1.NamespaceSystem
 
 // podAttachments are the attachments a pod asked Multus for, as
 // namespace/name: its annotation is a JSON list, or names with commas; and
-// the one it asked for in place of the cluster's pod network.
+// the one it asked for in place of the cluster's pod network. A name without
+// a namespace is in the pod's own. For the one in place of the pod network
+// Multus looks in its own namespace instead: both count here, which can only
+// hold more.
 func podAttachments(pod *corev1.Pod) []string {
-	var out []string
-	if ref := attachmentRef(pod.Annotations[podDefaultNetworkAnnotation], pod.Namespace); ref != "" {
-		out = append(out, ref)
+	instead := pod.Annotations[podDefaultNetworkAnnotation]
+	out := namedAttachments(instead, pod.Namespace)
+	for _, ref := range namedAttachments(instead, multusNamespace) {
+		if !slices.Contains(out, ref) {
+			out = append(out, ref)
+		}
 	}
-	raw := strings.TrimSpace(pod.Annotations[podNetworksAnnotation])
+	return append(out, namedAttachments(pod.Annotations[podNetworksAnnotation], pod.Namespace)...)
+}
+
+// namedAttachments are the attachments an annotation of a pod names, as
+// namespace/name: a JSON list, or names with commas. A name without a
+// namespace is in namespace.
+func namedAttachments(raw, namespace string) []string {
+	var out []string
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return out
 	}
@@ -147,18 +172,18 @@ func podAttachments(pod *corev1.Pod) []string {
 			return out
 		}
 		for _, item := range list {
-			namespace := item.Namespace
-			if namespace == "" {
-				namespace = pod.Namespace
+			in := item.Namespace
+			if in == "" {
+				in = namespace
 			}
-			if ref := attachmentRef(item.Name, namespace); ref != "" {
+			if ref := attachmentRef(item.Name, in); ref != "" {
 				out = append(out, ref)
 			}
 		}
 		return out
 	}
 	for _, item := range strings.Split(raw, ",") {
-		if ref := attachmentRef(item, pod.Namespace); ref != "" {
+		if ref := attachmentRef(item, namespace); ref != "" {
 			out = append(out, ref)
 		}
 	}
@@ -180,10 +205,12 @@ func machineAttachments(vm *unstructured.Unstructured) []string {
 	return out
 }
 
-// podBridges are the bridges whose ovs-cni resource a pod asks for. KubeVirt
-// asks for it on the pod of a VM, from the attachment's resource name, and it
-// stays on the pod when the attachment is deleted: the one thing that still
-// says which bridge such a pod is on.
+// podBridges are the bridges whose ovs-cni resource a pod asks for. It stays
+// on the pod when the attachment is deleted: the one thing that still says
+// which bridge such a pod is on. Few pods have it: only those whose spec asks
+// for it, or a cluster with a webhook that adds it from the attachment's
+// resource name. KubeVirt does not put it on the pod of a VM (seen on
+// v1.9.1), so a VM is seen by its pod's networks annotation only.
 func podBridges(pod *corev1.Pod) []string {
 	var out []string
 	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
@@ -268,6 +295,62 @@ func bridgeUsers(bridges []string, nads []unstructured.Unstructured, pods []core
 	return out
 }
 
+// networkUsers are the pods that hold each of networks, as namespace/name,
+// sorted: those that have not ended and that asked Multus for an attachment
+// k4all made for the network. The pod of a VM is one. Deleting the network
+// would delete that attachment under them, and with it the one thing that
+// says which bridge they are on.
+func networkUsers(networks []string, nads []unstructured.Unstructured, pods []corev1.Pod) map[string][]string {
+	// of: the network of each of k4all's attachments, by namespace/name.
+	of := map[string]string{}
+	for i := range nads {
+		nad := &nads[i]
+		network := nad.GetLabels()[networkNameLabel]
+		if nad.GetLabels()[k4allv1alpha1.NetworkManagedByLabel] == labelTrue && slices.Contains(networks, network) {
+			of[nad.GetNamespace()+"/"+nad.GetName()] = network
+		}
+	}
+	out := map[string][]string{}
+	if len(of) == 0 {
+		return out
+	}
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		name := pod.Namespace + "/" + pod.Name
+		for _, ref := range podAttachments(pod) {
+			if network, ok := of[ref]; ok && !slices.Contains(out[network], name) {
+				out[network] = append(out[network], name)
+			}
+		}
+	}
+	for network := range out {
+		sort.Strings(out[network])
+	}
+	return out
+}
+
+// networkInUseMessage says why a network that is being deleted stays: the
+// pods attached through its attachments, at most bridgeUsersNamed by name.
+// "" when none is.
+func networkInUseMessage(pods []string) string {
+	if len(pods) == 0 {
+		return ""
+	}
+	named := pods[:min(len(pods), bridgeUsersNamed)]
+	kind, verb := "pods", "are attached to it"
+	if len(pods) == 1 {
+		kind, verb = "pod", "is attached to it"
+	}
+	list := fmt.Sprintf("the %s %s", kind, strings.Join(named, ", "))
+	if len(named) < len(pods) {
+		list += fmt.Sprintf(" and %d more", len(pods)-len(named))
+	}
+	return "the network is not removed: " + list + " " + verb + "; delete them, or take them off the network, first" + heldDeleteNote
+}
+
 // inUseMessage says why a bridge that is being deleted stays: what is on it,
 // at most bridgeUsersNamed by name and the rest counted. "" when nothing is.
 func inUseMessage(networks []string, use bridgeUse) string {
@@ -314,14 +397,10 @@ func inUseMessage(networks []string, use bridgeUse) string {
 	if len(parts) == 0 {
 		return ""
 	}
+	// In any order: a network that is deleted before its pods waits for
+	// them, and holds the bridge meanwhile (networkUsers).
 	end := "delete them first"
-	switch workloads := len(use.machines)+len(use.pods) > 0; {
-	case workloads && len(networks) > 0:
-		// A network that is deleted takes its attachments with it, and what
-		// is attached through them then holds the bridge no longer.
-		end = "delete the pods and VirtualMachines, or take them off the bridge, first, and the networks only after them: " +
-			"once a network is deleted, what is attached through it no longer holds the bridge"
-	case workloads:
+	if len(use.machines)+len(use.pods) > 0 {
 		end = "delete them, or take them off the bridge, first"
 	}
 	return "the bridge is not removed: " + strings.Join(parts, "; ") + "; " + end + heldDeleteNote
@@ -333,8 +412,12 @@ const heldDeleteNote = ". The delete waits for that, and cannot be taken back"
 
 // heldRevertNote is added for a new bridge nobody confirmed, which the
 // operator deleted to undo it: while it is held it stays Reverting, and that
-// state holds every upgrade and CNI switch.
-const heldRevertNote = ". The bridge was not confirmed and is being undone: until it is gone, upgrades and CNI switches wait"
+// state holds every upgrade and CNI switch. heldNetworkRevertNote is the same
+// for a new network.
+const (
+	heldRevertNote        = ". The bridge was not confirmed and is being undone: until it is gone, upgrades and CNI switches wait"
+	heldNetworkRevertNote = ". The network was not confirmed and is being undone: until it is gone, upgrades and CNI switches wait"
+)
 
 // The CRDs of the kinds a bridge's users are read from.
 const (
@@ -360,8 +443,8 @@ func (r *NetworkReconciler) kindAbsent(ctx context.Context, crd string, listErr 
 	return false, fmt.Errorf("%w, though the cluster has the kind (CustomResourceDefinition %s)", listErr, crd)
 }
 
-// readBridgeUse reads what uses the bridges that are being deleted, into the
-// world: nothing is read while no bridge is. A cluster without Multus's kind
+// readBridgeUse reads what uses the bridges and the networks that are being
+// deleted, into the world: nothing is read while none is. A cluster without Multus's kind
 // has no attachment, and one without KubeVirt's no VirtualMachine: that is no
 // error (kindAbsent). Any other read that fails is one: the reconcile ends
 // there, nothing is written, and the bridges stay.
@@ -372,7 +455,13 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 			deleting = append(deleting, w.bridges[i].Name)
 		}
 	}
-	if len(deleting) == 0 {
+	var deletingNetworks []string
+	for i := range w.networks {
+		if !w.networks[i].DeletionTimestamp.IsZero() {
+			deletingNetworks = append(deletingNetworks, w.networks[i].Name)
+		}
+	}
+	if len(deleting)+len(deletingNetworks) == 0 {
 		return nil
 	}
 	list := func(gvk schema.GroupVersionKind, crd string) ([]unstructured.Unstructured, error) {
@@ -399,6 +488,10 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.UnsafeDisableDeepCopy); err != nil {
 		return fmt.Errorf("list Pods: %w", err)
+	}
+	w.networkUse = networkUsers(deletingNetworks, nads, pods.Items)
+	if len(deleting) == 0 {
+		return nil
 	}
 	// A VirtualMachine names its bridge through an attachment only.
 	var vms []unstructured.Unstructured
