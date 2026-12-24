@@ -14,16 +14,15 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // nfsCRDs are the APIs the NFS hook uses besides Kubernetes' own: CDI's
@@ -32,12 +31,6 @@ var nfsCRDs = []string{
 	filepath.Join("testdata", "crds", "cdi.kubevirt.io_storageprofiles.yaml"),
 	filepath.Join("testdata", "crds", "snapshot.storage.k8s.io_volumesnapshotclasses.yaml"),
 	filepath.Join("testdata", "crds", "snapshot.storage.k8s.io_volumesnapshotcontents.yaml"),
-}
-
-var nfsCRDNames = []string{
-	"storageprofiles.cdi.kubevirt.io",
-	"volumesnapshotclasses.snapshot.storage.k8s.io",
-	"volumesnapshotcontents.snapshot.storage.k8s.io",
 }
 
 // nfsEnvtest is the package's envtest with the csi-nfs namespace and, for
@@ -85,18 +78,8 @@ func nfsEnvtest(t *testing.T) client.Client {
 				_ = c.Delete(ctx, obj, client.GracePeriodSeconds(0))
 			}
 		}
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, time.Minute); err != nil {
 			t.Errorf("uninstall the NFS hook's CRDs: %v", err)
-		}
-		for _, name := range nfsCRDNames {
-			crd := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", name)
-			err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-				})
-			if err != nil {
-				t.Errorf("CRD %s still there: %v", name, err)
-			}
 		}
 	})
 	return c

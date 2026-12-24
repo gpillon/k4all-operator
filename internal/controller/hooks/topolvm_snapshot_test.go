@@ -13,11 +13,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // topolvmSeedEnvtest is the package's envtest with the topolvm-system
@@ -76,7 +76,7 @@ func TestTopolvmHook_SeedsTheVolumeSnapshotClassOnce(t *testing.T) {
 		t.Fatalf("seed record %v without the snapshot API, want none", data)
 	}
 
-	withOptionalAPIs(t, c)
+	withOptionalAPIs(t)
 	c, _ = envtestClient(t) // maps the snapshot API
 	syncTopolvm(t, c)
 	vsc := getObject(t, c, snapshotAPIVersion, snapshotClassKind, "", topolvmSnapshotClassName)
@@ -115,7 +115,7 @@ func TestTopolvmHook_SeedsTheVolumeSnapshotClassOnce(t *testing.T) {
 // dropped then, and the class is created again, as a seed, once the API is
 // back: a backup of the default class needs it.
 func TestTopolvmHook_SeedsTheClassAgainWhenTheSnapshotAPIComesBack(t *testing.T) {
-	c := topolvmSeedEnvtest(t)
+	topolvmSeedEnvtest(t)
 	_, cfg := envtestClient(t)
 	opts := envtest.CRDInstallOptions{
 		Paths:              []string{filepath.Join("testdata", "crds", "snapshot.storage.k8s.io_volumesnapshotclasses.yaml")},
@@ -131,24 +131,20 @@ func TestTopolvmHook_SeedsTheClassAgainWhenTheSnapshotAPIComesBack(t *testing.T)
 	}
 	uninstall := func() client.Client {
 		t.Helper()
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, time.Minute); err != nil {
 			t.Fatalf("uninstall the VolumeSnapshotClass CRD: %v", err)
-		}
-		crd := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", "volumesnapshotclasses.snapshot.storage.k8s.io")
-		err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, time.Minute, true,
-			func(ctx context.Context) (bool, error) {
-				return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-			})
-		if err != nil {
-			t.Fatalf("CRD still there: %v", err)
 		}
 		c, _ := envtestClient(t)
 		return c
 	}
-	t.Cleanup(func() { _ = envtest.UninstallCRDs(cfg, opts) })
+	t.Cleanup(func() {
+		if err := testcrd.Uninstall(t, cfg, opts, time.Minute); err != nil {
+			t.Errorf("uninstall the VolumeSnapshotClass CRD: %v", err)
+		}
+	})
 	key := seedKey(snapshotClassKind, topolvmSnapshotClassName)
 
-	c = install()
+	c := install()
 	syncTopolvm(t, c)
 	isSeed(t, getObject(t, c, snapshotAPIVersion, snapshotClassKind, "", topolvmSnapshotClassName))
 
@@ -169,9 +165,9 @@ func TestTopolvmHook_SeedsTheClassAgainWhenTheSnapshotAPIComesBack(t *testing.T)
 // A class of that name already there (made by hand from TopoLVM's docs) is
 // recorded as found and left as it is.
 func TestTopolvmHook_LeavesAVolumeSnapshotClassFound(t *testing.T) {
-	c := topolvmSeedEnvtest(t)
-	withOptionalAPIs(t, c)
-	c, _ = envtestClient(t)
+	topolvmSeedEnvtest(t)
+	withOptionalAPIs(t)
+	c, _ := envtestClient(t)
 	mine := newObject(snapshotAPIVersion, snapshotClassKind, "", topolvmSnapshotClassName)
 	mine.Object["driver"] = topolvmDriver
 	mine.Object["deletionPolicy"] = reclaimRetain

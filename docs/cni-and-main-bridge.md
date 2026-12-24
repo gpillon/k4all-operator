@@ -35,6 +35,10 @@ The spec names one CNI and the cluster runs the other, whole.
   with `CNI switch refused:`.
 - The CNI that runs, MetalLB and every other component are reconciled and upgraded as usual. The ReleaseManifest
   stays Ready, so an upgrade does not wait on the refusal.
+- One exception: an edit that asks for the other CNI and takes MetalLB out of the release in the same change
+  (Cilium runs with a dedicated ingress address; the edit asks for Calico and removes the address). MetalLB is then
+  left as it is, and the ReleaseManifest is not Ready, with the reason `ComponentsHeld` and `metallb` in its
+  message, until the type is put back.
 
 What to do: set `spec.networking.cni.type` back to the CNI that runs. The condition goes at the next reconcile.
 
@@ -46,7 +50,8 @@ type was changed: an Installation that waits on its finalizers, with the tigera 
 - The condition `CNISwitch` says that the CNI is half removed and names the objects.
 - The operator applies nothing of that CNI again, installs no other CNI, and neither installs, upgrades nor
   uninstalls MetalLB. Their status message starts with `left as it is:`.
-- The ReleaseManifest is not Ready, with the reason `ComponentsHeld`.
+- The ReleaseManifest is not Ready, with the reason `ComponentsHeld`. While components are held this is the reason
+  also when another component failed: the components' own states still say which.
 
 An object that is being deleted cannot be kept, so the only way on is to finish the removal by hand:
 
@@ -65,6 +70,14 @@ An object that is being deleted cannot be kept, so the only way on is to finish 
    the node. A node that keeps the old CNI's file gives its new pods no network, whatever the operator installs.
 4. When no object of the old CNI is left, the operator installs the CNI the spec names, as on a new cluster. It
    looks again within a minute.
+5. One case needs one more command: the spec names the CNI that was removed, and its component still says
+   `Installed` in the ReleaseManifest (a person deleted its objects, or the type was put back). The operator
+   applied that component already and does not apply it again: `status.activeCNI` says `none` and the
+   ReleaseManifest says Ready. Ask for the component again (`calico`, or `cilium`):
+
+   ```sh
+   kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
+   ```
 
 Before step 2, when the new CNI is Cilium: MetalLB is in the release with Calico, and with Cilium only while the
 ingress has a dedicated address. Without one the operator uninstalls MetalLB with Calico, and MetalLB's CRDs go
@@ -100,6 +113,29 @@ kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
 
 To leave Calico for good, delete the namespace too.
 
+## MetalLB next to Cilium
+
+On Cilium, k4all runs MetalLB only for the ingress's dedicated address (`spec.ingress.traefik.dedicatedIP`).
+Cilium has an address allocator of its own, LB IPAM, which starts with the first CiliumLoadBalancerIPPool. Both take
+the LoadBalancer Services without a `loadBalancerClass`, and then rewrite their status without end (k4all#176). So:
+
+- **While k4all runs MetalLB, Services without a class are MetalLB's.** The operator gives Cilium the Helm value
+  `defaultLBServiceIPAM: none`. Cilium's LB IPAM then serves only the Services with one of Cilium's classes:
+  `io.cilium/l2-announcer`, with `networking.cni.cilium.l2announcements` on, or `io.cilium/bgp-control-plane`, with
+  Cilium's BGP control plane on.
+- **Without MetalLB the value is Cilium's default again** (`lbipam`): its LB IPAM serves both. While a MetalLB that is
+  no longer wanted is still there (its uninstall failed, or is held), the value stays `none`.
+- `defaultLBServiceIPAM` in `componentOverrides.cilium` wins over both. Where Cilium is `Unmanaged`, set it by hand
+  and restart cilium-operator.
+
+Only cilium-operator allocates addresses, and it reads the value when it starts. The operator restarts its pods once
+when the value changes, and records that in the annotation `k4all.magesgate.com/operator-lb-ipam` of `cilium-config`.
+The agents are not restarted, and nobody has to restart them for this.
+
+A Service without a class that has its address from a Cilium pool gets none from Cilium any more. Give it Cilium's
+class (the field cannot be changed on a LoadBalancer Service: create the Service again), or make a MetalLB
+IPAddressPool, with its L2Advertisement, for it.
+
 ## The main bridge
 
 ### The note
@@ -127,6 +163,10 @@ The operator works with the note, not with the field:
 When the field differs from the note, the ClusterConfig has the condition `MainBridge`, status `False`, reason
 `Refused`, and nothing changes on any node. Set the field back to the value the message names. To change the
 bridge of the main interface, use the Network page of the console.
+
+Setting the field back to `true` is not always without effect: every node that has no policy then gets its bridge
+at once, and its address moves onto it. If some nodes must stay without a bridge, leave the field off and keep the
+condition, or correct the note.
 
 ### Correcting the note
 
