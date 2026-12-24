@@ -359,7 +359,7 @@ func TestReconcile_AFeatureGoesInReverseDependencyOrder(t *testing.T) {
 // while a CephCluster exists (rook-ceph and ceph-csi-drivers both refuse).
 func TestReconcile_RookGoesCairnFirstOnceNoCephClusterIsLeft(t *testing.T) {
 	c, r := groupsOnEnvtest(t, rookGroup())
-	withCephClusterCRD(t, c)
+	withCephClusterCRD(t)
 	cluster := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "ceph.rook.io/v1",
 		"kind":       "CephCluster",

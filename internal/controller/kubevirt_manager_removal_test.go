@@ -31,7 +31,7 @@ func kubevirtManagerRemoved(t *testing.T, status k4allv1alpha1.ComponentStatus) 
 		Version: "v1.5.4", FeatureGate: "virt", Namespace: "kubevirt-manager",
 	}
 	c, r := componentOnEnvtest(t, "kubevirt-manager", spec, status)
-	withTestCRD(t, c, "kubevirt-manager.io_images.yaml", imageCatalogCRD)
+	withTestCRD(t, "kubevirt-manager.io_images.yaml", imageCatalogCRD)
 	r.Client = operatorClient(t)
 	return c, r
 }

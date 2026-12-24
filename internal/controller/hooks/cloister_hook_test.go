@@ -13,16 +13,15 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/operatorscheme"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // withCloisterAPIs installs the CRDs the cloister hook reads for the test,
@@ -35,22 +34,12 @@ func withCloisterAPIs(t *testing.T) client.Client {
 		Paths:              []string{filepath.Join("testdata", "crds", "cloister-cut-down.yaml")},
 		ErrorIfPathMissing: true,
 	}
-	crds, err := envtest.InstallCRDs(cfg, opts)
-	if err != nil {
+	if _, err := envtest.InstallCRDs(cfg, opts); err != nil {
 		t.Fatalf("install Cloister's CRDs: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, 30*time.Second); err != nil {
 			t.Errorf("uninstall Cloister's CRDs: %v", err)
-		}
-		for _, crd := range crds {
-			err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 30*time.Second, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-				})
-			if err != nil {
-				t.Errorf("CRD %s still there: %v", crd.Name, err)
-			}
 		}
 	})
 	return c
