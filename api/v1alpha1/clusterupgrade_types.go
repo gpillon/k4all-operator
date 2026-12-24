@@ -31,17 +31,22 @@ const DefaultUpgradeGraphURL = "https://github.com/gpillon/k4all/releases/latest
 // Node annotations of the upgrade protocol between the operator and
 // k4all-upgrade on each node (fcos-k8s ai/migrazioni/contratto-host-operator.md).
 const (
-	// Written by k4all-upgrade.
+	// Written by k4all-upgrade. On the sync node upgrade-phase and
+	// upgrade-done may report the sync of a cluster patch (SYNC, HOLD; the
+	// cluster patch); release never does: it is the release of the node's
+	// OS image.
 	NodeReleaseAnnotation        = "k4all.magesgate.com/release"         // release the node runs, set at each COMMIT and at boot
 	NodeTypeAnnotation           = "k4all.magesgate.com/node-type"       // bootstrap | control | worker
 	NodeUpgradePhaseAnnotation   = "k4all.magesgate.com/upgrade-phase"   // hop phase, e.g. STAGE, REBOOT, HOLD
 	NodeUpgradeMessageAnnotation = "k4all.magesgate.com/upgrade-message" // why the hop is in HOLD
-	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop just finished
+	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop, or of the cluster patch, just finished
 	// Optional, next to HOLD: why, as a NodeUpgradeReason (TargetRejected,
 	// RollbackRebooted). Without it a HOLD is HostHold.
 	NodeUpgradeReasonAnnotation = "k4all.magesgate.com/upgrade-reason"
 
-	// Written by the operator.
+	// Written by the operator. On the sync node, and with no
+	// upgrade-cordoned, upgrade-target names a cluster patch: the manifest
+	// k4all-upgrade must sync, with no drain and no reboot.
 	NodeUpgradeTargetAnnotation   = "k4all.magesgate.com/upgrade-target"   // release of the hop the node must run
 	NodeUpgradeCordonedAnnotation = "k4all.magesgate.com/upgrade-cordoned" // the node is in its hop; values below
 	// The node's part of the readiness report (DrainReadiness, JSON), for
@@ -113,7 +118,10 @@ const (
 type ClusterUpgradeSpec struct {
 	// Release to bring every node to, e.g. v2.7.0. Empty means no upgrade is
 	// requested. Lowering it, or emptying it, stops the upgrade after the
-	// node in progress.
+	// node in progress. A release older than the cluster's is refused
+	// (Failed, reason Downgrade). A release the cluster went past another
+	// way, after the upgrade to it was planned or done, is no failure: the
+	// upgrade is Succeeded, and its message says what the cluster runs.
 	// +optional
 	// +kubebuilder:validation:Pattern=`^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)?$`
 	TargetRelease string `json:"targetRelease,omitempty"`
@@ -163,7 +171,9 @@ type DrainSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	SettleMinutes *int32 `json:"settleMinutes,omitempty"`
 
-	// Wait for an answer (an approval) also for findings that only disrupt.
+	// Wait for an answer (an approval) also for findings that only disrupt:
+	// a node's before its drain, and the cluster's before a cluster patch
+	// is synced.
 	// +optional
 	ConfirmDisruptions bool `json:"confirmDisruptions,omitempty"`
 }
@@ -237,7 +247,9 @@ const (
 	ClusterUpgradePaused ClusterUpgradePhase = "Paused"
 	// Nodes are being upgraded, or wait for their turn.
 	ClusterUpgradeProgressing ClusterUpgradePhase = "Progressing"
-	// Every node runs targetRelease.
+	// Every node runs targetRelease. For a targetRelease that is a cluster
+	// patch: every node runs its image release, and the cluster's
+	// ReleaseManifest is at the cluster patch or after it.
 	ClusterUpgradeSucceeded ClusterUpgradePhase = "Succeeded"
 	// Stopped: see message. A node in HOLD goes on by itself once
 	// k4all-upgrade resumes it; a failed drain needs the retry annotation.
@@ -313,10 +325,16 @@ type Hop struct {
 	Release string   `json:"release"`
 	Kind    string   `json:"kind,omitempty"` // minor | patch
 	Phase   HopPhase `json:"phase"`
+	// The release is a cluster patch: this step is the cluster step, always
+	// the last of a path. The sync node applies the release's manifest; no
+	// node is cordoned, drained or rebooted for it. Its kind is patch.
+	// +optional
+	ClusterPatch bool `json:"clusterPatch,omitempty"`
 	// When the hop became InProgress.
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
-	// When every node had run it.
+	// When every node had run it; for the cluster step, when the cluster's
+	// ReleaseManifest was at it.
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
@@ -330,8 +348,16 @@ type ReleaseInfo struct {
 	Crio       string `json:"crio,omitempty"`       // CRI-O minor in the image
 	Fedora     int32  `json:"fedora,omitempty"`
 	Notes      string `json:"notes,omitempty"`
-	// Hops from currentRelease to this release, as the operator would plan
-	// them; empty when the graph has no way there. Only in availableReleases.
+	// The release is a cluster patch: it changes the cluster's components
+	// and keeps the OS image of its image release, so no node reboots for
+	// it. Its kind is patch, it has no minFrom, and kubernetes, crio and
+	// fedora are its image release's.
+	// +optional
+	ClusterPatch bool `json:"clusterPatch,omitempty"`
+	// Hops from nodeRelease to this release, as the operator would plan
+	// them; empty when the graph has no way there. For a cluster patch: the
+	// hops to its image release, then the cluster patch itself. Only in
+	// availableReleases.
 	// +optional
 	Path []string `json:"path,omitempty"`
 }
@@ -545,21 +571,35 @@ type ClusterUpgradeStatus struct {
 	// What the upgrade waits for, or why it stopped.
 	// +optional
 	Message string `json:"message,omitempty"`
-	// The oldest release among the nodes: the one the whole cluster runs.
+	// The cluster's release: the release whose manifest the cluster last
+	// synced. It is the imageTag of the cluster's ReleaseManifest when that
+	// is a cluster patch of nodeRelease (an entry of the graph's
+	// clusterPatches with that image release, blocked or not; or, when the
+	// graph does not list it, a version after nodeRelease and before the
+	// next node release), else nodeRelease. So it never names a cluster
+	// patch the cluster did not sync. Before v0.8.0 it was the oldest
+	// release among the nodes, which is nodeRelease now.
 	// +optional
 	CurrentRelease string `json:"currentRelease,omitempty"`
+	// The oldest release among the nodes: the OS image the whole cluster
+	// runs. Hops are planned from it.
+	// +optional
+	NodeRelease string `json:"nodeRelease,omitempty"`
 	// The graph's entry for currentRelease (Kubernetes, CRI-O, Fedora).
 	// +optional
 	CurrentReleaseInfo *ReleaseInfo `json:"currentReleaseInfo,omitempty"`
-	// Release of the hop in progress.
+	// Release of the hop in progress, or of the cluster step.
 	// +optional
 	CurrentHop string `json:"currentHop,omitempty"`
 	// Hops from the release the upgrade started at to targetRelease, in
-	// order. All nodes finish a hop before any node starts the next.
+	// order. All nodes finish a hop before any node starts the next. When
+	// targetRelease is a cluster patch the path ends with the cluster step.
 	// +optional
 	Path []Hop `json:"path,omitempty"`
-	// Releases newer than currentRelease that targetRelease can name, oldest
-	// first. Blocked releases are left out.
+	// Releases that targetRelease can name, oldest first: the node releases
+	// newer than nodeRelease, and the cluster patches newer than the
+	// cluster's ReleaseManifest whose image release is nodeRelease or a
+	// newer release. Blocked releases are left out.
 	// +optional
 	AvailableReleases []ReleaseInfo `json:"availableReleases,omitempty"`
 	// +optional
@@ -593,21 +633,40 @@ const (
 	ConditionProgressing    = "Progressing"
 	ConditionSucceeded      = "Succeeded"
 	ConditionFailed         = "Failed"
-	// True while the next node waits on a blocker or an answer. Its reason is
-	// DrainBlocked, WaitingForApproval, Remediating, Restoring, RestoreFailed
-	// (the NodeUpgradeReason of the same name) or CephNotHealthy. The cluster
-	// phase stays Progressing, except for RestoreFailed (Failed).
+	// True while the next node waits on a blocker or an answer, or the
+	// cluster step waits to start. Its reason is DrainBlocked,
+	// WaitingForApproval, Remediating, Restoring, RestoreFailed (the
+	// NodeUpgradeReason of the same name), CephNotHealthy or
+	// ClusterStepWaiting. The cluster phase stays Progressing, except for
+	// RestoreFailed (Failed).
 	ConditionBlocked = "Blocked"
 	// True while an embedded readiness rule does not compile, or a rule's
 	// evaluation failed; the message names the rule ids.
 	ConditionRulesInvalid = "RulesInvalid"
+	// True while a change of a NetworkBridge or ClusterNetwork holds the
+	// upgrade, and no node is in its hop or asked for a sync; the message
+	// names the object. The upgrade then waits for the network, and does not
+	// keep the network off the nodes: the network rollout reads the phase
+	// Progressing or Paused as busy nodes only while this is not True. So a
+	// network change, and the undoing of one that nobody confirmed, comes to
+	// its end, and the two never wait for each other. Reason
+	// NetworkChangeInWork when True.
+	ConditionWaitingForNetwork = "WaitingForNetwork"
 )
 
-// Reasons of the Blocked and RulesInvalid conditions that are no
-// NodeUpgradeReason.
+// Reasons of the Blocked, WaitingForNetwork and RulesInvalid conditions
+// that are no NodeUpgradeReason.
 const (
-	// Blocked: Ceph is not healthy, which holds every node.
+	// Blocked: Ceph is not healthy, which holds every node, and the cluster
+	// step.
 	ReasonCephNotHealthy = "CephNotHealthy"
+	// Blocked: the cluster step (the sync of a cluster patch) waits to
+	// start. The message says for what; when cluster findings hold it, the
+	// sync node lists them in its blockers. No node is cordoned for it, and
+	// the sync node's phase stays Done: it runs the image release.
+	ReasonClusterStepWaiting = "ClusterStepWaiting"
+	// WaitingForNetwork: a network change holds the upgrade.
+	ReasonNetworkChangeInWork = "NetworkChangeInWork"
 	// RulesInvalid: a rule did not compile.
 	ReasonRuleCompileError = "CompileError"
 	// RulesInvalid: a rule's evaluation failed.

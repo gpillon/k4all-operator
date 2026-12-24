@@ -294,7 +294,8 @@ func (st *state) protected(occupants []occupant, allowed map[*budget]int32) map[
 
 // preemptionFindings are the Disrupts Capacity findings about the victims
 // of p on target: one per VM, about the VM, and one about target for the
-// other pods.
+// other pods. Nothing gives a preempted VM its room back when the drained
+// node returns: p stays where it went, and the finding says so (k4all#226).
 func preemptionFindings(p *simPod, target string, victims []*simPod, roomNow bool) []Finding {
 	why := "the pods that move with it can fill " + target + " first"
 	if !roomNow {
@@ -308,7 +309,8 @@ func preemptionFindings(p *simPod, target string, victims []*simPod, roomNow boo
 			continue
 		}
 		f := finding(k4allv1alpha1.FindingDisrupts, KindCapacity, v.vm.key.ref(), fmt.Sprintf(
-			"the drain may preempt VM %s on %s: pod %s has no other node, and %s", v.vm.key, target, p.key, why))
+			"the drain may preempt VM %s on %s: pod %s has no other node, and %s; the VM then stays down until room frees on %s, also after the drained node is back",
+			v.vm.key, target, p.key, why, target))
 		f.Pods = []string{p.key}
 		out = append(out, f)
 	}

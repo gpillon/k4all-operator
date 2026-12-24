@@ -26,6 +26,10 @@ type Node struct {
 	Annotations   map[string]string
 	Ready         bool
 	Unschedulable bool
+	// ControlPlane: the Node has the label node-role.kubernetes.io/control-plane.
+	// Deleting: it has a deletionTimestamp. Only SyncNode reads the two.
+	ControlPlane bool
+	Deleting     bool
 }
 
 // ActionKind is a change the controller makes to a Node.
@@ -36,7 +40,9 @@ const (
 	Cordon ActionKind = "Cordon"
 	// Evict the pods the drain moves off the node.
 	Evict ActionKind = "Evict"
-	// Write upgrade-target: Release, the hop k4all-upgrade runs.
+	// Write upgrade-target: Release, the hop k4all-upgrade runs. For a
+	// cluster step, on the sync node and alone: Release is the cluster patch
+	// whose manifest k4all-upgrade syncs, with no Cordon before it.
 	SetTarget ActionKind = "SetTarget"
 	// Uncordon the node past its reboot, mark it upgrade-cordoned: released
 	// and remove the draining label.
@@ -54,6 +60,10 @@ const (
 	// RestoreRemediation puts back what Record changed on its target
 	// (compare and restore) and removes the record.
 	RestoreRemediation ActionKind = "RestoreRemediation"
+	// ClearRequest removes upgrade-target and upgrade-done from the node
+	// that was asked for a cluster patch, and touches nothing else there:
+	// that node was never cordoned, marked or labeled for it.
+	ClearRequest ActionKind = "ClearRequest"
 )
 
 // Action is one change to one Node.
@@ -125,39 +135,91 @@ type Input struct {
 	// targets: no node starts until the rollout has put them back (the two
 	// never run together). "" when there are none.
 	RolloutBusy string
+	// ManifestRelease is spec.osImage.imageTag of the cluster's
+	// ReleaseManifest: the release whose manifest the cluster last synced.
+	// "" when there is no ReleaseManifest, or it names none.
+	ManifestRelease string
+	// ManifestHeld is the message of the ReleaseManifest's Ready condition
+	// while it is False with the reason ManifestHeldReason: the operator
+	// leaves components as they are (a CNI half removed, two CNIs present)
+	// until a person acts, so the release is not settled. The cluster step
+	// waits with that message: it does not start, and it is not done. ""
+	// when nothing is held.
+	ManifestHeld string
+	// ManifestUnsettled is the reason and message of the ReleaseManifest's
+	// Ready condition while it is False for components that failed or
+	// still change (ManifestUnsettled). k4all-upgrade waits for them before
+	// it answers upgrade-done; it answers at once when the cluster already
+	// runs the cluster patch (a request made again after a sync that was
+	// abandoned with failed components). So the answer does not end the
+	// cluster step while this says something. It does not hold the start:
+	// the cluster patch may be what repairs the component.
+	ManifestUnsettled string
+	// NetworkBusy says which NetworkBridge or ClusterNetwork is in the
+	// middle of a change (NetworkBusy): no node starts a hop and the cluster
+	// step does not start until it is over. "" when none is.
+	NetworkBusy string
+}
+
+// ManifestHeldReason is the reason of a ReleaseManifest's Ready condition,
+// False, while the release controller holds components (its
+// componentsHeldReason, which a test of the controller compares with this):
+// see Input.ManifestHeld.
+const ManifestHeldReason = "ComponentsHeld"
+
+// ManifestUnsettled tells whether reason is one the release controller gives
+// a ReleaseManifest's Ready condition, False, while a component failed or
+// still changes: see Input.ManifestUnsettled. UninstallRefused is none: that
+// component waits for a person, and k4all-upgrade takes it as settled.
+func ManifestUnsettled(reason string) bool {
+	switch reason {
+	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling":
+		return true
+	}
+	return false
 }
 
 var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
 
 // Decide returns the ClusterUpgrade status and the actions to run now. It
 // moves at most one node: the one the operator cordoned, or else the next
-// one behind the current hop.
+// one behind the current hop. The last step of a path to a cluster patch is
+// the cluster step (clusterstep.go): the sync node is asked for it, and no
+// node is cordoned.
 func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
-	status, actions, reason := decide(in)
+	status, actions, why := decide(in)
 	// The last report stays until a new check.
 	status.Readiness = in.Previous.Readiness
 	if in.Readiness != nil {
 		report := in.Readiness.Report
 		status.Readiness = &report
 	}
-	setConditions(in, &status, reason)
+	setConditions(in, &status, why)
 	return status, actions
 }
 
-// decide returns the status, the actions and, for a Failed upgrade with no
-// failed node, the reason of the Failed condition.
-func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, string) {
+// decide returns the status, the actions and what the conditions need
+// besides the status.
+func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 	nodes := sortedNodes(in.Nodes, in.SelfNode)
 	status := observe(in, nodes)
 
-	inFlight := -1
+	// In flight: for a hop, the node the operator cordoned; for a cluster
+	// step, which cordons nothing, the node that carries its request.
+	inFlight, syncing := -1, -1
 	for i, n := range nodes {
-		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+		switch {
+		case n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "":
 			inFlight = i
+		case clusterRequest(n):
+			syncing = i
 		}
 	}
 
-	hop, phase, message, reason := plan(in, &status)
+	next := plan(in, &status)
+	// The cluster step is no hop: no node is behind it, none is cordoned for
+	// it, and the records of the hops before it are put back.
+	hop := next.hop
 	if hop != "" {
 		for i := range status.Nodes {
 			if older(status.Nodes[i].Release, hop) {
@@ -166,19 +228,78 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, string) {
 		}
 	}
 
-	status.Phase, status.Message = phase, message
+	status.Phase, status.Message = next.phase, next.message
 	rm := newRemediations(in, hop)
-	actions, reason := advance(in, nodes, inFlight, hop, &status, rm, reason)
+	actions, why := advance(in, nodes, flight{hop: inFlight, sync: syncing}, next, &status, rm)
 	rm.finish(&status)
-	return status, append(rm.actions(), actions...), reason
+	return status, append(rm.actions(), actions...), why
 }
 
+// outcome is what the conditions need besides the status: for a Failed
+// upgrade with no failed node, the reason of the Failed condition (failed);
+// and whether the cluster step waits (stepWaits), to start, or after the
+// node's answer for a release that is not settled, which the condition
+// Blocked says.
+type outcome struct {
+	failed    string
+	stepWaits bool
+}
+
+// nextStep is what plan found to run next: a hop (hop), the cluster step
+// (clusterPatch), or neither, with the phase and message of the upgrade and,
+// for a Failed one with no failed node, the reason.
+type nextStep struct {
+	hop, clusterPatch string
+	phase             k4allv1alpha1.ClusterUpgradePhase
+	message, reason   string
+	// passed: every node runs a release after the target.
+	passed bool
+}
+
+// flight is the index of the node in flight for a hop (cordoned) and of the
+// node that carries the request of a cluster step; -1 when there is none.
+type flight struct{ hop, sync int }
+
 // advance moves the node in flight on, or starts the next one, and returns
-// the node actions and the reason of a Failed upgrade with no failed node.
-func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1alpha1.ClusterUpgradeStatus,
-	rm *remediations, reason string) ([]Action, string) {
-	if inFlight >= 0 {
-		return moveInFlight(in, nodes[inFlight], status, inFlight, hop, rm), reason
+// the node actions and what the conditions need.
+func advance(in Input, nodes []Node, at flight, next nextStep, status *k4allv1alpha1.ClusterUpgradeStatus,
+	rm *remediations) ([]Action, outcome) {
+	if at.hop < 0 && at.sync < 0 && next.clusterPatch != "" {
+		actions, waits := startClusterStep(in, nodes, status, next.clusterPatch, rm)
+		return actions, outcome{stepWaits: waits}
+	}
+	if release := pathClusterPatch(*status); at.hop < 0 && at.sync < 0 && next.phase == k4allv1alpha1.ClusterUpgradeSucceeded &&
+		!next.passed && release != "" && (abandonedAfterApply(in, nodes, release) || neverSettled(in, nodes, release)) {
+		// The manifest names the cluster patch, and the step is not done:
+		// the node gave the sync up (clear-hold --abandon, after an apply
+		// whose components failed), and nothing is asked until a person
+		// retries; or the step never was done, the release is not settled
+		// and a node still says HOLD or ABANDONED, and the node is asked. It
+		// is open again in the path. Not for a target the nodes went past:
+		// that cluster patch no longer comes to them.
+		reopenClusterStep(in, status, release)
+		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
+		actions, waits := startClusterStep(in, nodes, status, release, rm)
+		return actions, outcome{stepWaits: waits}
+	}
+	if at.hop < 0 && at.sync >= 0 {
+		// The request of a cluster step comes to its end, or is taken back,
+		// before anything else starts.
+		actions, waits := moveClusterStep(in, nodes[at.sync], status, at.sync, pathClusterPatch(*status))
+		return actions, outcome{failed: next.reason, stepWaits: waits}
+	}
+	actions, reason := advanceHop(in, nodes, at, next, status, rm)
+	return actions, outcome{failed: reason}
+}
+
+// advanceHop is advance for everything but the start of the cluster step.
+func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv1alpha1.ClusterUpgradeStatus,
+	rm *remediations) ([]Action, string) {
+	hop, reason := next.hop, next.reason
+	if at.hop >= 0 {
+		// Before the cluster step a node still cordoned is let go, or
+		// finishes its hop, as when the upgrade has no hop left.
+		return moveInFlight(in, nodes[at.hop], status, at.hop, hop, rm), reason
 	}
 	if hop == "" {
 		return nil, reason
@@ -189,7 +310,7 @@ func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1al
 	}
 	if wait, i := waitFor(nodes); wait != "" {
 		status.Message = hop + ": " + wait
-		if !nodes[i].Ready {
+		if i >= 0 && !nodes[i].Ready {
 			status.Nodes[i].Reason = k4allv1alpha1.NodeReasonNotReady
 		}
 		return nil, ""
@@ -204,6 +325,13 @@ func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1al
 			status.Nodes[i].Message = cut(msg)
 		}
 		status.Message = hop + ": " + msg
+		return nil, ""
+	}
+	if in.NetworkBusy != "" {
+		if i := nextPending(*status); i >= 0 {
+			status.Nodes[i].Message = cut(in.NetworkBusy)
+		}
+		status.Message = hop + ": " + in.NetworkBusy
 		return nil, ""
 	}
 	// A restore that failed stops the upgrade: nothing new is applied, no
@@ -258,7 +386,8 @@ func DrainSettings(spec k4allv1alpha1.ClusterUpgradeSpec) drainpkg.Settings {
 
 // setConditions derives the conditions from the phase, keeping the
 // transition times of the previous ones.
-func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, reason string) {
+func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, why outcome) {
+	reason := why.failed
 	status.Conditions = append([]metav1.Condition(nil), in.Previous.Conditions...)
 	set := func(typ string, on bool, reason, message string) {
 		c := metav1.Condition{Type: typ, Status: metav1.ConditionFalse, Reason: reason, Message: message,
@@ -296,7 +425,44 @@ func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, reason 
 		}
 		set(k4allv1alpha1.ConditionRulesInvalid, invalid, reason, message)
 	}
-	setBlocked(in, status)
+	setBlocked(in, status, why.stepWaits)
+	setWaitingForNetwork(in, status)
+}
+
+// setWaitingForNetwork sets the condition WaitingForNetwork: a network
+// change holds the upgrade (in.NetworkBusy) and no node is in its hop or
+// asked for a sync. The network rollout waits while the upgrade is
+// Progressing or Paused, and the upgrade waits while a network change is in
+// its middle or not confirmed: with both, neither would move, and the
+// undoing of a change that nobody confirmed could not run. So the one that
+// waits says so here, and the network rollout does not wait for it
+// (WaitsForNetwork). A node in its hop, or asked for a sync, still keeps
+// the network off the nodes: its annotations say that, not this status.
+func setWaitingForNetwork(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) {
+	on := in.NetworkBusy != "" &&
+		(status.Phase == k4allv1alpha1.ClusterUpgradeProgressing || status.Phase == k4allv1alpha1.ClusterUpgradePaused)
+	for _, n := range in.Nodes {
+		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" || clusterRequest(n) {
+			on = false
+		}
+	}
+	reason, message := string(status.Phase), ""
+	if on {
+		reason, message = k4allv1alpha1.ReasonNetworkChangeInWork, in.NetworkBusy
+	}
+	if reason == "" { // a Condition reason may not be empty
+		reason = string(k4allv1alpha1.ClusterUpgradeIdle)
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: k4allv1alpha1.ConditionWaitingForNetwork,
+		Status: conditionStatus(on), Reason: reason, Message: message, ObservedGeneration: in.Generation,
+		LastTransitionTime: metav1.NewTime(in.Now)})
+}
+
+// WaitsForNetwork tells whether the upgrade with this status waits for a
+// network change (the condition WaitingForNetwork): the network rollout
+// then does not read its phase as busy nodes.
+func WaitsForNetwork(status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	return meta.IsStatusConditionTrue(status.Conditions, k4allv1alpha1.ConditionWaitingForNetwork)
 }
 
 // rulesValid is the reason of RulesInvalid False.
@@ -309,8 +475,11 @@ const rulesValid = "Valid"
 // refused (NoteRefusedEvictions). The remediations (OP-06) add Remediating
 // (Pending), Restoring (Done) and RestoreFailed: a node whose restore failed
 // is Failed with reason RestoreFailed, the upgrade Failed, so that neither it
-// nor the next node goes on until the retry or restore annotation.
-func setBlocked(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) {
+// nor the next node goes on until the retry or restore annotation. While the
+// cluster step waits to start (stepWaits) it is True too, with the reason
+// ClusterStepWaiting, or CephNotHealthy when only Ceph holds the step: the
+// sync node lists the findings that hold it.
+func setBlocked(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, stepWaits bool) {
 	on, reason := false, string(status.Phase)
 	for _, n := range status.Nodes {
 		switch n.Reason {
@@ -323,6 +492,14 @@ func setBlocked(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) {
 		}
 		if on {
 			break
+		}
+	}
+	if !on && stepWaits {
+		on, reason = true, k4allv1alpha1.ReasonClusterStepWaiting
+		for _, n := range status.Nodes {
+			if n.Reason == "" && onlyCeph(n.Blockers) {
+				reason = k4allv1alpha1.ReasonCephNotHealthy
+			}
 		}
 	}
 	if reason == "" { // a Condition reason may not be empty
@@ -372,18 +549,26 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			StartedAt:   prev.StartedAt,
 			CompletedAt: completedAt(in, n, prev),
 		})
-		if release != "" && (status.CurrentRelease == "" || older(release, status.CurrentRelease)) {
-			status.CurrentRelease = release
+		if release != "" && (status.NodeRelease == "" || older(release, status.NodeRelease)) {
+			status.NodeRelease = release
 		}
 	}
-	if in.Graph != nil && status.CurrentRelease != "" {
+	status.CurrentRelease = clusterRelease(in, status.NodeRelease)
+	if in.Graph != nil && status.NodeRelease != "" {
 		if r, ok := in.Graph.Find(status.CurrentRelease); ok {
 			info := releaseInfo(r)
 			status.CurrentReleaseInfo = &info
 		}
-		for _, r := range in.Graph.Newer(status.CurrentRelease) {
+		synced := syncedRelease(in, status.NodeRelease)
+		for _, r := range in.Graph.Newer(status.NodeRelease) {
+			if r.ClusterPatch && (!older(synced, r.Version) || after(status.NodeRelease, r.ImageRelease)) {
+				// The cluster's manifest is at it, or past it: no sync
+				// moves the cluster's release back. Or the nodes are past
+				// its image release: it never comes to them.
+				continue
+			}
 			info := releaseInfo(r)
-			if hops, err := in.Graph.Plan(status.CurrentRelease, r.Version); err == nil {
+			if hops, err := in.Graph.Plan(status.NodeRelease, r.Version); err == nil {
 				for _, h := range hops {
 					info.Path = append(info.Path, h.Version)
 				}
@@ -392,6 +577,64 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 		}
 	}
 	return status
+}
+
+// clusterRelease is the cluster's release (status.currentRelease), with
+// nodeRelease the oldest release among the nodes: the ReleaseManifest's
+// imageTag when that is a cluster patch of nodeRelease, else nodeRelease
+// (k4all#300, section 4). A cluster patch of nodeRelease is an entry of the
+// graph's clusterPatches with that image release, blocked or not; or, when
+// the graph lists the version in neither list (the release that listed it is
+// no longer Latest), a version after nodeRelease and before the next node
+// release. So the status never names a cluster patch the cluster did not
+// sync: in the middle of a hop the ReleaseManifest is at the new node
+// release, which is no cluster patch, and the cluster's release stays
+// nodeRelease until every node runs it.
+//
+// Without a graph nothing tells a cluster patch from a node release: the
+// last status's answer stays while neither the nodes' release nor the
+// imageTag moved, else it is nodeRelease.
+func clusterRelease(in Input, nodeRelease string) string {
+	tag := in.ManifestRelease
+	if nodeRelease == "" || !after(tag, nodeRelease) {
+		return nodeRelease
+	}
+	if in.Graph == nil {
+		if same(in.Previous.NodeRelease, nodeRelease) && same(in.Previous.CurrentRelease, tag) {
+			return in.Previous.CurrentRelease
+		}
+		return nodeRelease
+	}
+	if r, ok := in.Graph.Find(tag); ok {
+		if r.ClusterPatch && same(r.ImageRelease, nodeRelease) {
+			return r.Version
+		}
+		return nodeRelease
+	}
+	if next, ok := in.Graph.NextNodeRelease(nodeRelease); ok && !older(tag, next.Version) {
+		return nodeRelease
+	}
+	for _, n := range in.Nodes {
+		// A node runs a release after nodeRelease that is the tag or before
+		// it: that one is an OS image, and the tag is its release or a
+		// cluster patch of it, not of nodeRelease. So it is in the middle of
+		// a hop to a release the graph no longer lists.
+		if r := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; after(r, nodeRelease) && !after(r, tag) {
+			return nodeRelease
+		}
+	}
+	return tag
+}
+
+// syncedRelease is the release the cluster's manifest is at, whatever kind
+// of release that is: the ReleaseManifest's imageTag when it is a version
+// after nodeRelease, else nodeRelease. A cluster patch at or before it has
+// nothing left to sync.
+func syncedRelease(in Input, nodeRelease string) string {
+	if after(in.ManifestRelease, nodeRelease) {
+		return in.ManifestRelease
+	}
+	return nodeRelease
 }
 
 // completedAt is the node's completedAt: the last status's, or now when the
@@ -405,7 +648,7 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 func completedAt(in Input, node Node, prev k4allv1alpha1.NodeUpgradeStatus) *metav1.Time {
 	moving := prev.Phase == k4allv1alpha1.NodeUpgradeDraining || prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading
 	open := prev.CompletedAt == nil || (prev.StartedAt != nil && prev.CompletedAt.Before(prev.StartedAt))
-	if !moving || !open || node.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+	if !moving || !open || node.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" || clusterRequest(node) {
 		return prev.CompletedAt
 	}
 	completed := metav1.NewTime(in.Now)
@@ -415,42 +658,68 @@ func completedAt(in Input, node Node, prev k4allv1alpha1.NodeUpgradeStatus) *met
 func releaseInfo(r upgradegraph.Release) k4allv1alpha1.ReleaseInfo {
 	return k4allv1alpha1.ReleaseInfo{
 		Version: r.Version, Kind: r.Kind, MinFrom: r.MinFrom, Kubernetes: r.Kubernetes, Crio: r.Crio,
-		Fedora: int32(r.Fedora), Notes: r.Notes,
+		Fedora: int32(r.Fedora), Notes: r.Notes, ClusterPatch: r.ClusterPatch,
 	}
 }
 
-// plan sets the path towards spec.targetRelease and returns its first hop,
-// or "" with the phase and message of an upgrade that has no hop to run, and
-// the reason when that phase is Failed.
-func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) (string, k4allv1alpha1.ClusterUpgradePhase, string, string) {
+// plan sets the path towards spec.targetRelease and returns its first step,
+// a hop or the cluster step, or neither with the phase and message of an
+// upgrade that has nothing to run, and the reason when that phase is Failed.
+// Hops are planned from the nodes' release (status.nodeRelease). The cluster
+// step, the last one of a path to a cluster patch, is done once the
+// cluster's manifest is at the cluster patch or after it.
+func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 	target := in.Spec.TargetRelease
 	noGraph := fmt.Sprintf("cannot read the upgrade graph: %v", in.GraphErr)
 	switch {
 	case target == "" && in.Graph == nil:
-		return "", k4allv1alpha1.ClusterUpgradeIdle, noGraph, ""
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle, message: noGraph}
 	case target == "":
-		return "", k4allv1alpha1.ClusterUpgradeIdle, "", ""
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
 	case missingAnnotation(in.Nodes) != "":
-		return "", k4allv1alpha1.ClusterUpgradeFailed, missingAnnotation(in.Nodes), "NodeNotReported"
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
+	case older(target, status.NodeRelease) && accepted(in, target):
+		// Every node went past the target another way (k4all-upgrade run on
+		// the nodes): the upgrade is done, and nothing is asked of a node.
+		// No graph is needed to say so.
+		status.Path = passedPath(in, status.NodeRelease, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
+			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
 	case in.Graph == nil:
-		return "", k4allv1alpha1.ClusterUpgradeProgressing, noGraph, ""
-	case older(target, status.CurrentRelease):
-		return "", k4allv1alpha1.ClusterUpgradeFailed,
-			fmt.Sprintf("targetRelease %s is older than the cluster's release %s", target, status.CurrentRelease), "Downgrade"
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
+	case older(target, status.NodeRelease):
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "Downgrade",
+			message: fmt.Sprintf("targetRelease %s is older than the cluster's release %s", target, status.CurrentRelease)}
 	}
-	hops, err := in.Graph.Plan(status.CurrentRelease, target)
+	hops, err := in.Graph.Plan(status.NodeRelease, target)
+	if err != nil && reached(in, *status, target) {
+		// No path, and none is needed. Blocking a cluster patch, or taking
+		// it out of the graph, is the way out of a bad one (k4all#300,
+		// R-9): the clusters that synced it did what was asked, and are
+		// not Failed.
+		status.Path = reachedPath(in, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+	}
 	if err != nil {
-		return "", k4allv1alpha1.ClusterUpgradeFailed, err.Error(), "NoPath"
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: err.Error(), reason: "NoPath"}
 	}
-	status.Path = doneHops(in, status.CurrentRelease, target)
-	if len(hops) == 0 {
-		return "", k4allv1alpha1.ClusterUpgradeSucceeded, "", ""
-	}
+	synced := syncedRelease(in, status.NodeRelease)
+	status.Path = doneHops(in, status.NodeRelease, target)
+	var first *upgradegraph.Release
 	for i, r := range hops {
-		hop := k4allv1alpha1.Hop{Release: r.Version, Kind: r.Kind, Phase: k4allv1alpha1.HopPending}
-		if i == 0 {
+		hop := k4allv1alpha1.Hop{Release: r.Version, Kind: r.Kind, ClusterPatch: r.ClusterPatch, Phase: k4allv1alpha1.HopPending}
+		prev := previousHop(in, r.Version)
+		switch {
+		case r.ClusterPatch && !older(synced, r.Version):
+			hop.Phase, hop.StartedAt, hop.CompletedAt = k4allv1alpha1.HopDone, prev.StartedAt, prev.CompletedAt
+			if prev.Phase != k4allv1alpha1.HopDone || hop.CompletedAt == nil {
+				completed := metav1.NewTime(in.Now)
+				hop.CompletedAt = &completed
+			}
+		case first == nil:
+			first = &hops[i]
 			hop.Phase = k4allv1alpha1.HopInProgress
-			hop.StartedAt = previousHop(in, r.Version).StartedAt
+			hop.StartedAt = prev.StartedAt
 			if hop.StartedAt == nil {
 				started := metav1.NewTime(in.Now)
 				hop.StartedAt = &started
@@ -458,8 +727,58 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) (string, k4allv1
 		}
 		status.Path = append(status.Path, hop)
 	}
-	status.CurrentHop = hops[0].Version
-	return hops[0].Version, k4allv1alpha1.ClusterUpgradeProgressing, "", ""
+	if first == nil {
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+	}
+	status.CurrentHop = first.Version
+	if first.ClusterPatch {
+		return nextStep{clusterPatch: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+	}
+	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+}
+
+// pathClusterPatch is the cluster patch the path ends with, done or not; ""
+// when the path has no cluster step.
+func pathClusterPatch(status k4allv1alpha1.ClusterUpgradeStatus) string {
+	for _, h := range status.Path {
+		if h.ClusterPatch {
+			return h.Release
+		}
+	}
+	return ""
+}
+
+// accepted tells whether target was a legal target when the operator first
+// saw it, from the last status alone: a path to it was planned (the last
+// path ends with it), or the upgrade to it succeeded and the spec has not
+// changed since (the Succeeded condition is True for this generation). A
+// target older than the release every node runs is then a target the
+// cluster has passed, not a request to go back. Without either sign it is a downgrade
+// request, and it is refused: a status that already says so has neither.
+func accepted(in Input, target string) bool {
+	if path := in.Previous.Path; len(path) > 0 && path[len(path)-1].Release == target {
+		return true
+	}
+	c := meta.FindStatusCondition(in.Previous.Conditions, k4allv1alpha1.ConditionSucceeded)
+	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == in.Generation
+}
+
+// passedPath is the path of an upgrade whose target the nodes went past: the
+// last path when it ended at target, with its hops done (doneHops) and its
+// cluster step as it ended. The path stays, so that the next status still
+// tells a target that was passed from a request to go back (accepted).
+func passedPath(in Input, current, target string) []k4allv1alpha1.Hop {
+	path := doneHops(in, current, target)
+	if prev := in.Previous.Path; len(prev) > 0 && prev[len(prev)-1].ClusterPatch && same(prev[len(prev)-1].Release, target) {
+		step := prev[len(prev)-1]
+		if step.Phase != k4allv1alpha1.HopDone {
+			// It never came to its end, and it no longer comes to these
+			// nodes: nothing of it is in progress.
+			step.Phase, step.StartedAt, step.CompletedAt = k4allv1alpha1.HopPending, nil, nil
+		}
+		path = append(path, step)
+	}
+	return path
 }
 
 // previousHop is the hop of the previous path with that release.
@@ -520,6 +839,15 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		status.Message = fmt.Sprintf("%s: draining %s, %s", hop, n.Name, n.Message)
 	case n.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
 		status.Message = fmt.Sprintf("%s: %s is upgrading %s", askedHop(node, hop), n.Name, n.HostPhase)
+		// What k4all-upgrade says next to a phase that is no HOLD: why the
+		// hop has not started ("waiting: ...", in PREFLIGHT, with the node
+		// cordoned and drained already), or what it asks to fix meanwhile.
+		if says := node.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]; says != "" {
+			status.Message += ": " + says
+			if n.Message == "" {
+				n.Message = cut(says)
+			}
+		}
 	}
 	return actions
 }
@@ -538,11 +866,14 @@ func askedHop(node Node, hop string) string {
 	return hop
 }
 
-// waitFor says what keeps the next node from starting, and which node: one
-// not Ready, one running a hop of its own, or one in a node-settings step
-// (a ClusterUpgrade and the node-settings rollout never change two nodes at
-// once).
+// waitFor says what keeps the next node, or the cluster step, from starting,
+// and which node: a CNI switch in work (no node: -1), a node not Ready, one
+// running a hop of its own, or one in a node-settings step (a ClusterUpgrade
+// and the node-settings rollout never change two nodes at once).
 func waitFor(nodes []Node) (string, int) {
+	if wait := CNISwitchInWork(nodes); wait != "" {
+		return wait, -1
+	}
 	for i, n := range nodes {
 		if !n.Ready {
 			return "waiting for " + n.Name + " to be Ready", i
@@ -636,6 +967,9 @@ const (
 	hostHold      = "HOLD"
 	hostAbandoned = "ABANDONED"
 	hostSync      = "SYNC"
+	// A hop that has not started: nothing changed on the node yet, and it
+	// may be waiting.
+	hostPreflight = "PREFLIGHT"
 	hostCommit    = "COMMIT"
 )
 
@@ -646,8 +980,58 @@ func hostMessage(node Node, fallback string) string {
 	return fallback
 }
 
-// doneHops keeps the hops of the previous path the cluster has finished,
-// as long as the path still leads to target.
+// reached tells whether the cluster is at target, or past it on the same
+// image, whatever the graph says of target now: the cluster's release
+// (status.currentRelease) is target or after it, and the nodes are not past
+// target (plan checked that). A cluster's release is after the nodes' only
+// by a cluster patch of the nodes' image, so target lies on that image too.
+//
+// A node release is reached by the nodes, never by the manifest: when every
+// node runs it. The first node of a hop writes the manifest, and the others
+// still run the release before (k4all#300: the fast stop of a bad release
+// takes it out of the graph in the middle of its rollout). Target is a node
+// release when the graph lists it so; or, when the graph does not list it
+// any more, when the last path had it as a hop, or when a node runs target
+// or a release after it: that node runs another image, and then nothing
+// tells that target was a cluster patch.
+func reached(in Input, status k4allv1alpha1.ClusterUpgradeStatus, target string) bool {
+	if status.CurrentRelease == "" || older(status.CurrentRelease, target) {
+		return false
+	}
+	everyNode := same(status.NodeRelease, target)
+	if r, ok := in.Graph.Find(target); ok {
+		return r.ClusterPatch || everyNode
+	}
+	if h := previousHop(in, target); h.Phase != "" && !h.ClusterPatch {
+		return everyNode
+	}
+	for _, n := range in.Nodes {
+		if !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], target) {
+			return everyNode
+		}
+	}
+	return true
+}
+
+// reachedPath is the path of an upgrade whose target was reached and has no
+// path any more: the last status's, when it ended at target with every step
+// done; else none.
+func reachedPath(in Input, target string) []k4allv1alpha1.Hop {
+	path := in.Previous.Path
+	if len(path) == 0 || !same(path[len(path)-1].Release, target) {
+		return nil
+	}
+	for _, h := range path {
+		if h.Phase != k4allv1alpha1.HopDone {
+			return nil
+		}
+	}
+	return append([]k4allv1alpha1.Hop(nil), path...)
+}
+
+// doneHops keeps the hops of the previous path the nodes have finished (they
+// run current or a newer release), as long as the path still leads to
+// target. The cluster step is not one of them: plan adds it, done or not.
 func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 	path := in.Previous.Path
 	if len(path) == 0 || path[len(path)-1].Release != target {
@@ -655,7 +1039,7 @@ func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 	}
 	var done []k4allv1alpha1.Hop
 	for _, h := range path {
-		if !older(current, h.Release) {
+		if !h.ClusterPatch && !older(current, h.Release) {
 			if h.Phase != k4allv1alpha1.HopDone || h.CompletedAt == nil {
 				completed := metav1.NewTime(in.Now)
 				h.CompletedAt = &completed
@@ -754,7 +1138,7 @@ func NoteRefusedEvictions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, 
 			n.Reason = k4allv1alpha1.NodeReasonDrainBlocked
 		}
 	}
-	setBlocked(in, status)
+	setBlocked(in, status, false)
 }
 
 // backMessagePrefix starts the node message that names the pods put back on
@@ -800,4 +1184,16 @@ func sortedNodes(nodes []Node, self string) []Node {
 func older(a, b string) bool {
 	c, err := upgradegraph.Compare(a, b)
 	return err != nil || c < 0
+}
+
+// after tells whether a and b are release versions and a comes after b.
+func after(a, b string) bool {
+	c, err := upgradegraph.Compare(a, b)
+	return err == nil && c > 0
+}
+
+// same tells whether a and b are the same release version.
+func same(a, b string) bool {
+	c, err := upgradegraph.Compare(a, b)
+	return err == nil && c == 0
 }

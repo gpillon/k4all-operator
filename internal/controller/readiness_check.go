@@ -108,13 +108,22 @@ func (d drainer) dryRunEvict(ctx context.Context, namespace, name string) (readi
 // targetRelease, none available: one asked for with check-readiness, or one
 // awaiting a record's conditions) writes none: a verdict is about the drain
 // for a release, and the nodes keep their last one there too.
-func writeDrainReadiness(ctx context.Context, c client.Writer, res *readiness.Result, nodes []corev1.Node) error {
+//
+// The check for a cluster patch alone (readiness.Options.ClusterOnly) looked
+// at no node: its verdict, the cluster findings for the cluster patch's
+// version, goes to the sync node only, where k4all-upgrade reads it before
+// a sync (k4all#300). The other nodes keep their last one.
+func writeDrainReadiness(ctx context.Context, c client.Writer, res *readiness.Result, nodes []corev1.Node, sync string) error {
 	if res == nil || res.Report.Release == "" {
 		return nil
 	}
 	log := logf.FromContext(ctx)
+	cluster, clusterOnly := res.ClusterReadiness()
 	for _, n := range nodes {
 		d, ok := res.DrainReadiness(n.Name)
+		if clusterOnly {
+			d, ok = cluster, n.Name == sync
+		}
 		if !ok {
 			continue
 		}
