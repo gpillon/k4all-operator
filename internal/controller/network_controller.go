@@ -231,6 +231,53 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 	return nil
 }
 
+// settlesIn is when the first NNCP stops counting as asked for the clock's
+// sake (asked): until then a node's state may be read from the middle of its
+// apply, and the status says what the NNCP asks for. Nothing else brings a
+// reconcile at that moment, so the statuses would keep what was said in
+// flight. Zero when every NNCP is older.
+func (w *networkWorld) settlesIn(now time.Time) time.Duration {
+	var next time.Duration
+	for _, nncp := range w.nncps {
+		if left := networkApplyTimeout - now.Sub(nncp.writtenAt); left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+	}
+	return next
+}
+
+// undoes tells whether the NNCP, applied again, would take from the node an
+// interface the plan keeps: it removes one that the plan counts as k4all's
+// and does not remove. Such an NNCP is wrong though its hash is the plan's
+// (k4all before v0.8.0 removed the own-name port of a bridge without an
+// uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
+// latest when its handler starts.
+func (n *nodeNNCP) undoes(p *nodePlan) bool {
+	if n.obj == nil || p == nil {
+		return false
+	}
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	for _, i := range ifaces {
+		iface, _ := i.(map[string]interface{})
+		if str(iface, "state") != nmstateAbsent {
+			continue
+		}
+		if key := ifaceKey(str(iface, "type"), str(iface, "name")); slices.Contains(p.made, key) && !slices.Contains(p.removing, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// internals are the OVS internal interfaces the NNCP writes (ovsInternals).
+func (n *nodeNNCP) internals() []string {
+	if n.obj == nil {
+		return nil
+	}
+	desired, _, _ := unstructured.NestedMap(n.obj.Object, "spec", "desiredState")
+	return ovsInternals(desired)
+}
+
 // networkWorld is the cluster as one reconcile reads it.
 type networkWorld struct {
 	bridges  []k4allv1alpha1.NetworkBridge
@@ -366,6 +413,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		requeue = sooner(requeue, nmstatePoll)
 	}
 	requeue = sooner(requeue, rolloutPoll(decision, plan))
+	requeue = sooner(requeue, w.settlesIn(r.now()))
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
@@ -492,6 +540,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.undoes = nncp.undoes(p)
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
@@ -612,6 +661,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
+			pn.internals = nncp.internals()
 			if nncp.state != nncpParked {
 				pn.written = nncp.written
 			}

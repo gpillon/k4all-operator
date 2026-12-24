@@ -82,18 +82,47 @@ func carryingBridges(bridges []k4allv1alpha1.NetworkBridge) []string {
 // bridgeDevices reads the NetworkBridges that carry a node's address;
 // none on a cluster that does not serve the kind.
 func (h *CiliumHook) bridgeDevices(ctx context.Context) ([]string, error) {
+	carrying, _, err := h.readBridges(ctx)
+	return carrying, err
+}
+
+// readBridges reads the NetworkBridges: those that carry a node's address
+// (carryingBridges), and those that keep a node (stays). None on a cluster
+// that does not serve the kind.
+func (h *CiliumHook) readBridges(ctx context.Context) (carrying, staying []string, err error) {
 	if h.client == nil {
-		return nil, nil // a hook without a cluster: nothing to read
+		return nil, nil, nil // a hook without a cluster: nothing to read
 	}
 	list := &k4allv1alpha1.NetworkBridgeList{}
 	if err := h.client.List(ctx, list); err != nil {
 		// A client that does not know the kind stands for such a cluster.
 		if kindNotServed(err) || runtime.IsNotRegisteredError(err) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("list NetworkBridges: %w", err)
+		return nil, nil, fmt.Errorf("list NetworkBridges: %w", err)
 	}
-	return carryingBridges(list.Items), nil
+	for i := range list.Items {
+		if stays(&list.Items[i]) {
+			staying = append(staying, list.Items[i].Name)
+		}
+	}
+	return carryingBridges(list.Items), staying, nil
+}
+
+// stays tells whether a NetworkBridge keeps a node: it is not being deleted,
+// and its status has a node that is to have it, which is every node but one
+// its nodeSelector leaves out (Skipped, or OutsideSelector while the bridge
+// is taken off it).
+func stays(b *k4allv1alpha1.NetworkBridge) bool {
+	if !b.DeletionTimestamp.IsZero() {
+		return false
+	}
+	for _, n := range b.Status.Nodes {
+		if n.Phase != k4allv1alpha1.NetworkPhaseSkipped && n.Reason != k4allv1alpha1.NetworkReasonOutsideSelector {
+			return true
+		}
+	}
+	return false
 }
 
 // setCiliumDevices writes devices and forceDeviceDetection into Cilium's

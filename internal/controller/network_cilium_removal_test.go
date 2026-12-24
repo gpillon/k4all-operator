@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +98,55 @@ func (l *networkLab) agentGone(pod *corev1.Pod) bool {
 	}
 	_ = l.c.Delete(ctx, got, client.GracePeriodSeconds(0))
 	return true
+}
+
+// A bridge without an uplink never carries a node's address, so its status
+// never says so: not while nmstate makes it, and not in the minutes after,
+// when the node has the internal interface nmstate gave it. Cilium's devices
+// are read from that status: the bridge does not enter them, so it does not
+// leave them, and no agent is restarted. A status that says so, left by k4all
+// before v0.8.0 during the same minutes, is put right at once.
+func TestNetwork_ABridgeWithoutAnUplinkNeverCarriesTheNodesAddress(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.managedCilium("", nil)
+	agent := lab.agent("net-w1", "cilium-w1", lab.now.Add(-time.Hour))
+	lab.reports("net-w1", plainNode())
+	b := testBridge(labBrlab, nil)
+	lab.create(&b)
+	look := func(step string) {
+		t.Helper()
+		requeue := lab.reconcile()
+		if s := bridgeNode(lab.bridge(labBrlab), "net-w1"); s.CarriesNodeAddress {
+			t.Fatalf("%s: the status says the bridge carries the node's address: %+v", step, s)
+		}
+		if lab.agentGone(agent) || requeue == ciliumAgentPoll {
+			t.Fatalf("%s: the node's Cilium agent was restarted (looked at again in %s)", step, requeue)
+		}
+	}
+	look("the bridge is new")
+	if lab.nncp("net-w1") == nil {
+		t.Fatal("the node has no NNCP")
+	}
+	look("nmstate applies it")
+	lab.enacts("net-w1", "Available", "")
+	written := planOne(t, []k4allv1alpha1.NetworkBridge{b}, nil, plainNode())
+	lab.reports("net-w1", standaloneNode(t, plainNode(), written, labBrlab))
+	look("nmstate applied it")
+
+	older := lab.bridge(labBrlab)
+	for i := range older.Status.Nodes {
+		older.Status.Nodes[i].CarriesNodeAddress = true
+	}
+	if err := lab.c.Status().Update(context.Background(), older); err != nil {
+		t.Fatal(err)
+	}
+	for minute := 0; minute <= 12; minute++ {
+		look(fmt.Sprintf("%d minutes after nmstate applied it", minute))
+		lab.now = lab.now.Add(time.Minute)
+	}
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("the bridge: %s (%s)", got.Status.Phase, got.Status.Message)
+	}
 }
 
 // Once the last bridge left Cilium's devices, with no NetworkBridge left at

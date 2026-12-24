@@ -268,7 +268,11 @@ type NetworkBridgeSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=256
 	Nodes []BridgeNodeUplink `json:"nodes,omitempty"`
-	// MTU of the bridge and of its uplink. Absent: the uplink's.
+	// MTU of the bridge and of its uplink. Absent: the uplink's. On a node
+	// where the bridge has no uplink and does not carry the node's
+	// addresses, nothing of the bridge itself takes it: it is then only the
+	// MTU of the bridge's ClusterNetworks that name none, on their node
+	// interfaces and attachments.
 	// +optional
 	// +kubebuilder:validation:Minimum=576
 	// +kubebuilder:validation:Maximum=9216
