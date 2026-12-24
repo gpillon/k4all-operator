@@ -1165,10 +1165,9 @@ func TestPlan_ABridgeGetsItsOwnPortFirst_Edges(t *testing.T) {
 func TestNetwork_AReportWithoutTheBridgeIsNotFollowedByTheSecond(t *testing.T) {
 	const rolledBack = "error reconciling: failed runnig probes after network changes: rolling back desired state configuration"
 	port := networkInterfaceName("stor7")
-	// The last two are what a node was seen to report in the rounds of a
-	// failing removal, while Open vSwitch had no bridge at all: the bridge
-	// listed, with a port list that is null or not there, and nothing of
-	// the network. The plan reads a bridge without its own port there, and
+	// The last three are a bridge the node lists with no port, and nothing
+	// of the network: what a node was seen to report in the rounds of a
+	// failing removal, while Open vSwitch had no bridge at all. The plan reads a bridge without its own port there, and
 	// is the first of the two NNCPs again.
 	listed := func(ports bool) *networkState {
 		bridge := ovsBridgeIface(labBrlab, "up")
@@ -1185,6 +1184,9 @@ func TestNetwork_AReportWithoutTheBridgeIsNotFollowedByTheSecond(t *testing.T) {
 		"the network's interface alone":          func() *networkState { return plainNode(ovsInternal(port, "up", static4("192.168.77.10"))) },
 		"the bridge listed, its port list null":  func() *networkState { return listed(true) },
 		"the bridge listed, without a port list": func() *networkState { return listed(false) },
+		// And what the node reported in truth, from its raw
+		// NodeNetworkState: no "bridge" section at all, and no marker.
+		"the bridge listed, with no bridge section": func() *networkState { return plainNode(seenIface(t, seenBridgeInARound, labBrlab)) },
 	}
 	for what, report := range reports {
 		for _, enacted := range []string{"Failing", "Available"} {
