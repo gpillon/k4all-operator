@@ -1134,3 +1134,128 @@ func TestPlan_ABridgeGetsItsOwnPortFirst_Edges(t *testing.T) {
 		t.Errorf("a network that comes from another bridge, the second NNCP: anchoring %v, ports %v, removes %v", second.anchoring, here, removedBy(second))
 	}
 }
+
+// The first of the two NNCPs is stored, and the node's report does not list
+// the bridge at all: it is from a moment when the bridge was away, or older
+// than the bridge. The plan reads "the node has no such bridge" and writes
+// it whole, own port made and last port removed in one NNCP: that is not
+// written. Not when nmstate failed the first NNCP, and not when it applied
+// it: the node then waits for a report that lists the bridge.
+func TestNetwork_AReportWithoutTheBridgeIsNotFollowedByTheSecond(t *testing.T) {
+	const rolledBack = "error reconciling: failed runnig probes after network changes: rolling back desired state configuration"
+	port := networkInterfaceName("stor7")
+	reports := map[string]func() *networkState{
+		"nothing of the bridge":         func() *networkState { return plainNode() },
+		"the network's interface alone": func() *networkState { return plainNode(ovsInternal(port, "up", static4("192.168.77.10"))) },
+	}
+	for what, report := range reports {
+		for _, enacted := range []string{"Failing", "Available"} {
+			t.Run(what+", the first NNCP "+enacted, func(t *testing.T) {
+				lab, has := lastPortLab(t)
+				if err := lab.c.Delete(context.Background(), lab.network("stor7")); err != nil {
+					t.Fatal(err)
+				}
+				lab.reconcile()
+				lab.reconcile()
+				lab.keepsOwnPort("the first NNCP", labBrlab, port)
+				first, at := lab.generations("net-w1"), lab.lastWrite()
+
+				lab.reports("net-w1", report())
+				message := ""
+				if enacted == "Failing" {
+					message = rolledBack
+				}
+				lab.enacts("net-w1", enacted, message)
+				for i := 0; i < 3; i++ {
+					lab.now = lab.now.Add(time.Minute)
+					lab.reconcile()
+				}
+				if got := lab.generations("net-w1"); got["net-w1"] != first["net-w1"] || lab.lastWrite() != at {
+					t.Fatalf("an NNCP was written on a report without the bridge: generation %d, then %d: removes %v: %v", first["net-w1"],
+						got["net-w1"], removedBy(lab.written()), lab.written().desired)
+				}
+				lab.keepsOwnPort("on a report without the bridge", labBrlab, port)
+				// What the network says where the node still has its interface
+				// (with nothing of it in the report, the network is gone).
+				says := func() k4allv1alpha1.NetworkNodeStatus {
+					if what == "nothing of the bridge" {
+						return k4allv1alpha1.NetworkNodeStatus{}
+					}
+					return networkNode(lab.network("stor7"), "net-w1")
+				}
+				s := says()
+				switch {
+				case enacted == "Failing":
+					if s.Name != "" && (s.Phase == k4allv1alpha1.NetworkPhaseReady || !strings.Contains(s.Message, "rolling back")) {
+						t.Errorf("the network on the node: %+v", s)
+					}
+				default:
+					// The node waits, for the time an apply has.
+					if s.Name != "" && (s.Phase != k4allv1alpha1.NetworkPhaseApplying || !strings.Contains(s.Message, "the rest of the change follows once")) {
+						t.Errorf("the network on the node: %+v", s)
+					}
+					lab.now = lab.now.Add(networkApplyTimeout)
+					lab.reconcile()
+					if s := says(); lab.lastWrite() != at || (s.Name != "" && (s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
+						!strings.Contains(s.Message, "has not reported that port in"))) {
+						t.Errorf("after the time an apply has: written again (%v); the network on the node: %+v", lab.lastWrite() != at, s)
+					}
+					// The report that lists the bridge with its own port:
+					// the second NNCP.
+					lab.reports("net-w1", asReported(t, has, lab.written()))
+					lab.reconcile()
+					second := lab.written()
+					if got := lab.generations("net-w1"); got["net-w1"] != first["net-w1"]+1 || !reflect.DeepEqual(removedBy(second), []string{ifaceKey(nmstateOVSInterface, port)}) {
+						t.Errorf("the second NNCP: generation %d, removes %v", got["net-w1"], removedBy(second))
+					}
+					lab.whole("the second NNCP")
+				}
+			})
+		}
+	}
+}
+
+// What the NNCP after the first of the two waits for: nmstate applied the
+// first, and the node reports the bridge with its own port. A bridge that
+// is deleted meanwhile is not waited for.
+func TestNetwork_WhatTheSecondNNCPWaitsFor(t *testing.T) {
+	const name = "br-lab"
+	alone := []k4allv1alpha1.NetworkBridge{testBridge(name, nil)}
+	bridgeKey := ifaceKey(nmstateOVSBridge, name)
+	hit := plainNode(ovsBridgeIface(name, "up"))
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: hit, made: []string{bridgeKey}}
+	first := planOf(alone, nil, node)
+	if !reflect.DeepEqual(first.anchoring, []string{name}) {
+		t.Fatalf("the lab: anchoring %v", first.anchoring)
+	}
+	obj := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	_ = unstructured.SetNestedMap(obj.Object, first.desired, "spec", "desiredState")
+	stored := &nodeNNCP{obj: obj, state: nncpAvailable, hash: first.hash, anchoring: first.anchoring}
+	if got := stored.waitsForOwnPort(first); got != name || stored.followsUp(first) {
+		t.Errorf("before the node's report: waits for %q, the next NNCP is due: %v", got, stored.followsUp(first))
+	}
+	node.made = first.made
+	gone := planOf(nil, nil, node)
+	if got := stored.waitsForOwnPort(gone); got != "" || len(stored.unsettled(gone)) != 0 || !slices.Contains(removedBy(gone), bridgeKey) {
+		t.Errorf("the bridge goes: waits for %q, unsettled %v, removes %v", got, stored.unsettled(gone), removedBy(gone))
+	}
+	// The report does not list the bridge: nothing of it is decided.
+	node.state = plainNode()
+	away := planOf(alone, nil, node)
+	if got := stored.waitsForOwnPort(away); got != name || stored.followsUp(away) || len(away.anchoring) != 0 {
+		t.Errorf("a report without the bridge: waits for %q, the next NNCP is due: %v, anchoring %v", got, stored.followsUp(away), away.anchoring)
+	}
+	// The node reports the bridge with its own port: the next NNCP is due
+	// when nmstate applied this one, and not when it failed it, whatever
+	// the plan was told.
+	node.state, node.anchored = asReported(t, hit, first), []string{name}
+	whole := planOf(alone, nil, node)
+	if len(whole.anchoring) != 0 || !stored.followsUp(whole) || stored.waitsForOwnPort(whole) != "" {
+		t.Errorf("the node reports the own port: anchoring %v, the next NNCP is due: %v, waits for %q", whole.anchoring, stored.followsUp(whole),
+			stored.waitsForOwnPort(whole))
+	}
+	stored.state = nncpFailing
+	if stored.followsUp(whole) || !reflect.DeepEqual(stored.unsettled(whole), []string{name}) {
+		t.Errorf("nmstate failed the first NNCP: the next is due: %v, unsettled %v", stored.followsUp(whole), stored.unsettled(whole))
+	}
+}

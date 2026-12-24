@@ -301,14 +301,18 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 
 // followsUp tells whether the NNCP that comes after this one is due though
 // its hash is the plan's: this one only gave a bridge a port of its own
-// name (anchoring), and the plan now writes that bridge whole, because
-// nmstate applied this one and the node reports the port; or the bridge
-// goes. It is so once: the NNCP written then has no such bridge. It is also
-// due when this one only names that port and the node turns out not to have
-// it (the report it was written on was old): the plan then writes the port
-// itself, once.
+// name (anchoring), nmstate applied it, and the plan now writes that bridge
+// whole because the node reports the bridge with that port. It is so once:
+// the NNCP written then has no such bridge. It is also due when this one
+// only names that port and the node turns out not to have it (the report it
+// was written on was old): the plan, which still writes the bridge so,
+// then writes the port itself, once.
+//
+// It is not due while the plan writes one of those bridges whole for
+// another reason (unsettled): on such a report the whole plan would make
+// the bridge's own port and take its last port in one NNCP.
 func (n *nodeNNCP) followsUp(p *nodePlan) bool {
-	if n.obj == nil || p == nil {
+	if n.obj == nil || p == nil || len(n.unsettled(p)) > 0 {
 		return false
 	}
 	for _, bridge := range n.anchoring {
@@ -322,16 +326,38 @@ func (n *nodeNNCP) followsUp(p *nodePlan) bool {
 	return false
 }
 
+// unsettled are the bridges the NNCP only gave a port of their own name
+// that the plan writes whole though nothing says that port is there:
+// nmstate has not applied this NNCP, or the node's report has no such port
+// (the plan writes its interface). The node's report does not list the
+// bridge, then: it is from a moment when the bridge was away, or older than
+// the bridge, and nothing of the bridge is decided on it.
+func (n *nodeNNCP) unsettled(p *nodePlan) []string {
+	var out []string
+	for _, bridge := range n.anchoring {
+		if p.intent.bridge(bridge) == nil || slices.Contains(p.anchoring, bridge) {
+			// The bridge goes, or is still written so.
+			continue
+		}
+		if n.state != nncpAvailable || p.writes(bridge, nmstateOVSInterface) {
+			out = append(out, bridge)
+		}
+	}
+	return out
+}
+
 // waitsForOwnPort are the bridges the NNCP only gave a port of their own
-// name and the plan still writes so: nmstate applied it, and the node has
-// not reported the port. "" when none.
+// name, when nmstate applied it and the node has not reported the bridge
+// with that port: the plan still writes them so, or the report does not
+// list them (unsettled). "" when none.
 func (n *nodeNNCP) waitsForOwnPort(p *nodePlan) string {
-	if p == nil || n.state != nncpAvailable {
+	if n.obj == nil || p == nil || n.state != nncpAvailable {
 		return ""
 	}
+	unsettled := n.unsettled(p)
 	var waits []string
 	for _, bridge := range n.anchoring {
-		if slices.Contains(p.anchoring, bridge) {
+		if slices.Contains(p.anchoring, bridge) || slices.Contains(unsettled, bridge) {
 			waits = append(waits, bridge)
 		}
 	}
