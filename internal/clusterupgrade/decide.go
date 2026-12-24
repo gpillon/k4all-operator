@@ -252,6 +252,8 @@ type nextStep struct {
 	hop, clusterPatch string
 	phase             k4allv1alpha1.ClusterUpgradePhase
 	message, reason   string
+	// passed: every node runs a release after the target.
+	passed bool
 }
 
 // flight is the index of the node in flight for a hop (cordoned) and of the
@@ -267,13 +269,14 @@ func advance(in Input, nodes []Node, at flight, next nextStep, status *k4allv1al
 		return actions, outcome{stepWaits: waits}
 	}
 	if release := pathClusterPatch(*status); at.hop < 0 && at.sync < 0 && next.phase == k4allv1alpha1.ClusterUpgradeSucceeded &&
-		release != "" && (abandonedAfterApply(in, nodes, release) || neverSettled(in, nodes, release)) {
+		!next.passed && release != "" && (abandonedAfterApply(in, nodes, release) || neverSettled(in, nodes, release)) {
 		// The manifest names the cluster patch, and the step is not done:
 		// the node gave the sync up (clear-hold --abandon, after an apply
 		// whose components failed), and nothing is asked until a person
 		// retries; or the step never was done, the release is not settled
 		// and a node still says HOLD or ABANDONED, and the node is asked. It
-		// is open again in the path.
+		// is open again in the path. Not for a target the nodes went past:
+		// that cluster patch no longer comes to them.
 		reopenClusterStep(in, status, release)
 		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
 		actions, waits := startClusterStep(in, nodes, status, release, rm)
@@ -680,7 +683,7 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		// the nodes): the upgrade is done, and nothing is asked of a node.
 		// No graph is needed to say so.
 		status.Path = passedPath(in, status.NodeRelease, target)
-		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded,
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
 			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
@@ -767,7 +770,13 @@ func accepted(in Input, target string) bool {
 func passedPath(in Input, current, target string) []k4allv1alpha1.Hop {
 	path := doneHops(in, current, target)
 	if prev := in.Previous.Path; len(prev) > 0 && prev[len(prev)-1].ClusterPatch && same(prev[len(prev)-1].Release, target) {
-		path = append(path, prev[len(prev)-1])
+		step := prev[len(prev)-1]
+		if step.Phase != k4allv1alpha1.HopDone {
+			// It never came to its end, and it no longer comes to these
+			// nodes: nothing of it is in progress.
+			step.Phase, step.StartedAt, step.CompletedAt = k4allv1alpha1.HopPending, nil, nil
+		}
+		path = append(path, step)
 	}
 	return path
 }

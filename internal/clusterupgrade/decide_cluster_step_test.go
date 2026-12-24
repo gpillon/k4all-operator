@@ -1553,3 +1553,34 @@ func TestManifestUnsettled(t *testing.T) {
 		}
 	}
 }
+
+// A sync that was abandoned on the node, and then every node hopped past the
+// cluster patch on its own: the target was passed, and that wins. The step
+// that never came to its end stays in the path, with nothing in progress.
+func TestClusterStep_APassedTargetWinsOverAnAbandonedSync(t *testing.T) {
+	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold, k4allv1alpha1.NodeUpgradeMessageAnnotation, "cluster patch v2.8.2: metallb failed")
+	in.ManifestRelease = wantedPatch
+	held, _ := Decide(in)
+	in.Previous = held
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned)
+	abandoned, _ := Decide(in)
+	if abandoned.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+		t.Fatalf("phase %s %q, want Failed: the sync was abandoned", abandoned.Phase, abandoned.Message)
+	}
+
+	in.Previous = abandoned
+	for i := range in.Nodes {
+		in.Nodes[i].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = nodePatch
+	}
+	in.ManifestRelease, in.ManifestUnsettled = nodePatch, "ComponentsFailed: one or more components failed to reconcile"
+	for i := 0; i < 2; i++ {
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "the cluster runs v2.8.3, past targetRelease v2.8.2: nothing to do")
+		if got := pathOf(status); !reflect.DeepEqual(got, []string{"v2.8.2* patch Pending"}) {
+			t.Errorf("pass %d: path = %v, want the cluster step kept, and not in progress", i, got)
+		}
+		in.Previous = status
+	}
+}
