@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/readiness"
@@ -390,9 +391,18 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 		return takeBack
 	}
 	stillWanted := same(wanted, target) || graphUnreadable(in)
+	// How long the request has been on the node, as far as the status
+	// tells. Before one period of the agent the node may not have read it:
+	// a HOLD it shows is what an earlier sync left, with that sync's
+	// message, and no answer to this request.
+	var waited time.Duration
+	if n.StartedAt != nil {
+		waited = in.Now.Sub(n.StartedAt.Time)
+	}
+	unread := n.StartedAt != nil && waited < agentPeriod
 	// ABANDONED is what an earlier hop left on the node: no answer to this
 	// request.
-	held := n.HostPhase == hostHold
+	held := n.HostPhase == hostHold && !unread
 	running := n.HostPhase != "" && n.HostPhase != hostHold && n.HostPhase != hostAbandoned && n.HostPhase != hostPreflight
 	rejected := k4allv1alpha1.NodeUpgradeReason(node.Annotations[k4allv1alpha1.NodeUpgradeReasonAnnotation]) == k4allv1alpha1.NodeReasonTargetRejected
 	switch {
@@ -430,14 +440,53 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 		// A sync that waits on the node sets no phase: it says why in
 		// upgrade-message.
 		status.Message = fmt.Sprintf("%s: waiting for %s to start the sync of the cluster patch", target, n.Name)
-		if why := node.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]; why != "" {
+		if why := node.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]; why != "" && n.HostPhase != hostHold {
 			n.Message = cut(why)
 			status.Message = fmt.Sprintf("%s: %s has not started the sync of the cluster patch: %s", target, n.Name, why)
 		}
+		status.Message += noAnswer(node, waited)
 	default:
 		status.Message = fmt.Sprintf("%s: %s syncs the cluster patch (%s)", target, n.Name, n.HostPhase)
 	}
 	return nil
+}
+
+// agentPeriod is the longest time between two passes of k4all-upgrade's agent
+// on a node: its timer runs every minute, with a delay of up to 20 seconds.
+const agentPeriod = 90 * time.Second
+
+// noAnswer is what the message of a request that has not started adds: that
+// the node is not Ready, and, once the agent had two periods to answer, how
+// long the request has waited and how it is taken back. Nothing gives the
+// request up by time: the node may be off for an hour and sync when it is
+// back.
+func noAnswer(node Node, waited time.Duration) string {
+	out := ""
+	if !node.Ready {
+		out = fmt.Sprintf("; %s is not Ready", node.Name)
+	}
+	if waited < 2*agentPeriod {
+		return out
+	}
+	return out + fmt.Sprintf("; asked %s ago (emptying spec.targetRelease takes the request back)", ago(waited))
+}
+
+// ago is d in whole minutes, hours from one hour on, days from two days on:
+// a message with it changes that often.
+func ago(d time.Duration) string {
+	count := func(n int, unit string) string {
+		if n == 1 {
+			return "1 " + unit
+		}
+		return fmt.Sprintf("%d %ss", n, unit)
+	}
+	switch {
+	case d < time.Hour:
+		return count(int(d/time.Minute), "minute")
+	case d < 48*time.Hour:
+		return count(int(d/time.Hour), "hour")
+	}
+	return count(int(d/(24*time.Hour)), "day")
 }
 
 // reopenClusterStep keeps the cluster step to release in progress in the

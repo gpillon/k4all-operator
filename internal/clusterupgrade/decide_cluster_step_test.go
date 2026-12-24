@@ -201,8 +201,8 @@ func annotate(t *testing.T, in *Input, name string, kv ...string) {
 }
 
 // asked is clusterStepInput after the reconcile that asked cp-0 for
-// wantedPatch: the request is on the node, and the status is the previous
-// one.
+// wantedPatch: the request is on the node, the status is the previous one,
+// and the agent had the time of a pass (what the node says is its answer).
 func asked(t *testing.T, kv ...string) Input {
 	t.Helper()
 	in := clusterStepInput(t)
@@ -210,7 +210,7 @@ func asked(t *testing.T, kv ...string) Input {
 	expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
 	in.Previous = status
 	annotate(t, &in, opNode, append([]string{k4allv1alpha1.NodeUpgradeTargetAnnotation, wantedPatch}, kv...)...)
-	in.Now = now.Add(time.Minute)
+	in.Now = now.Add(2 * time.Minute)
 	return in
 }
 
@@ -734,7 +734,7 @@ func TestClusterStep_AHeldSyncIsSuperseded(t *testing.T) {
 	in.Spec.TargetRelease = olderPatch
 	status, actions := Decide(in)
 	expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: olderPatch})
-	in.Previous = status
+	in.Previous, in.Now = status, now.Add(2*time.Minute)
 	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, olderPatch, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold,
 		k4allv1alpha1.NodeUpgradeMessageAnnotation, "the components did not settle")
 	status, _ = Decide(in)
@@ -755,6 +755,69 @@ func TestClusterStep_AHeldSyncIsSuperseded(t *testing.T) {
 	status, actions = Decide(in)
 	expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: asked cp-0 to sync the cluster patch")
+
+	// Until the agent's next pass the node shows the HOLD of the sync of
+	// v2.8.1, with its message: that is no answer to the request for v2.8.2.
+	in.Previous = status
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, wantedPatch)
+	for _, later := range []time.Duration{0, 30 * time.Second, 89 * time.Second} {
+		in.Now = now.Add(2*time.Minute + later)
+		status, actions = Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: waiting for cp-0 to start the sync of the cluster patch")
+		if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeUpgrading || n.Reason != "" ||
+			strings.Contains(n.Message, "did not settle") {
+			t.Errorf("%s after the request: cp-0 = %s/%s %q, want Upgrading and not the old sync's message", later, n.Phase, n.Reason, n.Message)
+		}
+		in.Previous = status
+	}
+	// After a pass of the agent a HOLD is the node's answer.
+	in.Now = now.Add(2*time.Minute + agentPeriod)
+	status, _ = Decide(in)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "cp-0: HOLD: the components did not settle")
+}
+
+// A request that gets no answer waits, with no end by time: the message says
+// that the node is not Ready, how long the request has waited, and how it is
+// taken back.
+func TestClusterStep_ARequestWithNoAnswerSaysHowLongAndWhy(t *testing.T) {
+	const (
+		waiting  = "v2.8.2: waiting for cp-0 to start the sync of the cluster patch"
+		takeBack = " (emptying spec.targetRelease takes the request back)"
+		nodeSays = "waiting: cluster patch v2.8.2 waits: node w-0 is not Ready"
+	)
+	for name, tc := range map[string]struct {
+		after    time.Duration
+		notReady bool
+		why      string
+		want     string
+	}{
+		"just asked":            {after: time.Minute, want: waiting},
+		"three minutes":         {after: 3 * time.Minute, want: waiting + "; asked 3 minutes ago" + takeBack},
+		"the node is not Ready": {after: time.Minute, notReady: true, want: waiting + "; cp-0 is not Ready"},
+		"not Ready for an hour": {after: 61 * time.Minute, notReady: true,
+			want: waiting + "; cp-0 is not Ready; asked 1 hour ago" + takeBack},
+		"thirty days": {after: 30 * 24 * time.Hour, want: waiting + "; asked 30 days ago" + takeBack},
+		"the node says it waits": {after: 10 * time.Minute, why: nodeSays,
+			want: "v2.8.2: cp-0 has not started the sync of the cluster patch: " + nodeSays + "; asked 10 minutes ago" + takeBack},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := asked(t, k4allv1alpha1.NodeUpgradeMessageAnnotation, tc.why)
+			in.Now = now.Add(tc.after)
+			for i := range in.Nodes {
+				if in.Nodes[i].Name == opNode {
+					in.Nodes[i].Ready = !tc.notReady
+				}
+			}
+			status, actions := Decide(in)
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, tc.want)
+			// The time the request was written stays through the wait.
+			in.Previous = status
+			again, _ := Decide(in)
+			expectPhase(t, again, k4allv1alpha1.ClusterUpgradeProgressing, tc.want)
+		})
+	}
 }
 
 // A request the plan no longer makes: one that has not started, or that
