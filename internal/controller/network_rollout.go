@@ -56,6 +56,11 @@ import (
 // restarted that does not come back stops the rollout, with the address where
 // it was.
 //
+// After a bridge left Cilium's devices, because no node has it any more, the
+// agents that have not read that are restarted too (afterRemoval): one node
+// at a time, in the same order, and only as the last thing, once no node has
+// a change to take or waits for anything.
+//
 // A failure does not hold the undoing of a change nobody confirmed: a node
 // whose whole change is that goes past it, one node at a time. It goes past a
 // node that waits for Cilium too: that may take an admin.
@@ -130,6 +135,12 @@ type rolloutNode struct {
 	// agentsAway says which agent is not ready, or that the agents are being
 	// rolled out: no address moves and no agent is restarted meanwhile.
 	agentsAway string
+	// removal is where the node's Cilium agent is with the bridges that left
+	// Cilium's devices (hooks.CiliumKnows when it read that, or none left);
+	// removalAway says which agent is not ready, or that the agents are being
+	// rolled out: none is restarted for it meanwhile.
+	removal     hooks.CiliumWait
+	removalAway string
 	// vipTo: nmstate is done, and the API VIP has still to follow the
 	// node's address to this interface; vipSays is where it is.
 	vipTo, vipSays string
@@ -157,11 +168,16 @@ const (
 	rolloutAbsent = "Absent"
 )
 
-// The messages of the nodes the rollout cannot wait for.
+// The messages of the nodes the rollout cannot wait for. An upgrade waits
+// for a bridge or a network that some nodes have and such a node has not
+// (it is Pending, with a node that changed): each message says the two ways
+// out, and the object's own message repeats it with the node's name.
 const (
-	notReadyMessage   = "the node is not ready: it gets its configuration once it is back; the rollout goes on without it"
+	passedByWaysOut = ". While other nodes have the change and this one has not, an upgrade waits: bring the node back, " +
+		"or remove its Node object when it is gone for good"
+	notReadyMessage   = "the node is not ready: it gets its configuration once it is back; the rollout goes on without it" + passedByWaysOut
 	unreportedMessage = "nmstate has not reported this node's network: it gets its configuration once nmstate does; " +
-		"the rollout goes on without it"
+		"the rollout goes on without it" + passedByWaysOut
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
 	// Said also when some nodes have moved.
@@ -175,8 +191,12 @@ type rolloutDecision struct {
 	// apply names the node whose NNCP is written now; "" for none.
 	apply string
 	// restart names the node whose Cilium agent is restarted now; "" for
-	// none. Never with apply.
+	// none. Never with apply. removal: because a bridge left Cilium's
+	// devices, not for a bridge that takes the node's address next.
 	restart string
+	removal bool
+	// removalGoesOn: an agent restarted for that is not ready yet.
+	removalGoesOn bool
 	// remove are the nodes whose NNCP goes: it has nothing left to say.
 	// Deleting a policy leaves the node as it is.
 	remove []string
@@ -271,7 +291,32 @@ func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
 			ro.d.cilium[n.name] = ro.ciliumTurn(n, step)
 		}
 	}
+	ro.afterRemoval(ordered)
 	return ro.d
+}
+
+// afterRemoval restarts the Cilium agent of the first node in the order that
+// has not read that a bridge left Cilium's devices. It is the last thing a
+// rollout does: no node is at work or has a change to take, none waits for
+// its turn, for Cilium or behind a failure, nothing else changes a node, and
+// no agent is away.
+func (ro *rollout) afterRemoval(ordered []rolloutNode) {
+	for _, n := range ordered {
+		ro.d.removalGoesOn = ro.d.removalGoesOn || n.removal.Step == hooks.CiliumRestarting
+	}
+	for _, n := range ordered {
+		if n.removal.Step != hooks.CiliumToRestart || !n.ready {
+			continue
+		}
+		switch {
+		case ro.d.apply != "" || ro.d.restart != "" || ro.inProgress != "" || ro.stopped != "" || n.removalAway != "":
+		case ro.busy != "":
+			ro.d.held = ro.busy
+		default:
+			ro.d.restart, ro.d.removal = n.name, true
+		}
+		return
+	}
 }
 
 // take is the step of the next node in the order.
