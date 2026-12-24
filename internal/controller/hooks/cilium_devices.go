@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -87,6 +90,15 @@ func carryingBridges(bridges []k4allv1alpha1.NetworkBridge) []string {
 // bridgeDevices reads the NetworkBridges that carry a node's address, and
 // whether the cluster decided about the one of the main interface (seeded);
 // none, and not seeded, on a cluster that does not serve the kinds.
+//
+// The bridge of the main interface is among them on a cluster installed with
+// it (the seed's mark says true) for as long as its NetworkBridge exists, or
+// a node has the policy an older k4all made for it: whatever the object's
+// status says of a node. An agent whose devices lost the bridge under the
+// node's address does not start again, and a status can be wrong for a
+// moment (a node nmstate does not report, a plan that fails). Only the
+// removal an admin asked for, once it is over on every node and the object is
+// gone, takes the bridge out.
 func (h *CiliumHook) bridgeDevices(ctx context.Context) (bridges []string, seeded bool, err error) {
 	if h.client == nil {
 		return nil, false, nil // a hook without a cluster: nothing to read
@@ -108,10 +120,50 @@ func (h *CiliumHook) bridgeDevices(ctx context.Context) (bridges []string, seede
 	}
 	// The ClusterConfig every reconciler works with: the first by name.
 	sort.Slice(configs.Items, func(a, b int) bool { return configs.Items[a].Name < configs.Items[b].Name })
+	mark := ""
 	if len(configs.Items) > 0 {
-		_, seeded = configs.Items[0].Annotations[k4allv1alpha1.MainBridgeSeededAnnotation]
+		mark, seeded = configs.Items[0].Annotations[k4allv1alpha1.MainBridgeSeededAnnotation]
 	}
-	return carryingBridges(list.Items), seeded, nil
+	bridges = carryingBridges(list.Items)
+	if mark != strconv.FormatBool(true) || slices.Contains(bridges, k4allv1alpha1.MainBridgeName) {
+		return bridges, seeded, nil
+	}
+	has := slices.ContainsFunc(list.Items, func(b k4allv1alpha1.NetworkBridge) bool { return b.Name == k4allv1alpha1.MainBridgeName })
+	if !has {
+		if has, err = h.olderMainBridge(ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	if has {
+		bridges = append(bridges, k4allv1alpha1.MainBridgeName)
+		sort.Strings(bridges)
+	}
+	return bridges, seeded, nil
+}
+
+// nncpListGVK is the list of nmstate's policies.
+var nncpListGVK = schema.GroupVersionKind{Group: "nmstate.io", Version: "v1", Kind: "NodeNetworkConfigurationPolicyList"}
+
+// olderMainBridge tells whether a node has the policy an older k4all made
+// for the bridge of its main interface: ovs-bridge-<node>, labelled as
+// k4all's, and not one of the network rollout's. None on a cluster without
+// nmstate.
+func (h *CiliumHook) olderMainBridge(ctx context.Context) (bool, error) {
+	policies := &unstructured.UnstructuredList{}
+	policies.SetGroupVersionKind(nncpListGVK)
+	if err := h.client.List(ctx, policies, client.MatchingLabels{"app.kubernetes.io/managed-by": "k4all-operator"}); err != nil {
+		if kindNotServed(err) || runtime.IsNotRegisteredError(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("list NodeNetworkConfigurationPolicies: %w", err)
+	}
+	for i := range policies.Items {
+		p := &policies.Items[i]
+		if strings.HasPrefix(p.GetName(), ovsBridgeDevice+"-") && p.GetLabels()[k4allv1alpha1.NetworkManagedByLabel] == "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // setCiliumDevices writes devices and forceDeviceDetection into Cilium's
@@ -170,7 +222,7 @@ func MainBridgeReady(b *k4allv1alpha1.NetworkBridge) bool {
 var CarryingBridgesChange = predicate.Funcs{
 	CreateFunc: func(e event.CreateEvent) bool {
 		b, ok := e.Object.(*k4allv1alpha1.NetworkBridge)
-		return ok && (len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0 || MainBridgeReady(b))
+		return ok && (len(carryingBridges([]k4allv1alpha1.NetworkBridge{*b})) > 0 || b.Name == k4allv1alpha1.MainBridgeName)
 	},
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		was, ok1 := e.ObjectOld.(*k4allv1alpha1.NetworkBridge)

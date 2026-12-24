@@ -11,6 +11,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -120,6 +122,12 @@ func TestCiliumHook_NamesTheBridgesThatCarryANodeAddress(t *testing.T) {
 // bridge no NetworkBridge has yet); with it, "true" or "false", the devices
 // are the NetworkBridges that carry a node's address. Cilium is applied again
 // when the mark comes.
+//
+// On a cluster installed with the bridge (the mark says true) ovs-bridge
+// stays among the devices while its NetworkBridge exists or a node has the
+// policy of an older k4all, whatever the object's status says of its nodes:
+// an agent whose devices lost the bridge under the node's address does not
+// start again. Only a removal that is over takes it out.
 func TestCiliumHook_TheFlagNamesTheMainBridgeUntilTheSeed(t *testing.T) {
 	ctx := context.Background()
 	flagOn := ciliumConfig(false, false)
@@ -143,9 +151,20 @@ func TestCiliumHook_TheFlagNamesTheMainBridgeUntilTheSeed(t *testing.T) {
 			"bridge-devices=ovs-bridge"},
 		{"seeded, the NetworkBridge carries", cluster("true", carrying("ovs-bridge", true, true)), []string{"ovs-bridge"},
 			"bridge-devices=ovs-bridge;main-bridge-seeded"},
-		{"seeded, the NetworkBridge is gone", cluster("true"), nil, "main-bridge-seeded"},
-		{"seeded, the NetworkBridge carries nowhere any more", cluster("true", carrying("ovs-bridge", false)), nil, "main-bridge-seeded"},
+		{"seeded, the NetworkBridge is gone and no node has a policy of an older k4all: the removal is over",
+			cluster("true", oldPolicy("ovs-bridge-n1", nil), oldPolicy("k4all-network-n1", k4allPolicy), oldPolicy("brdata-n1", k4allPolicy)),
+			nil, "main-bridge-seeded"},
+		{"seeded, the status of the NetworkBridge says of no node that it carries (a plan that fails, nodes not reported)",
+			cluster("true", carrying("ovs-bridge", false)), []string{"ovs-bridge"}, "bridge-devices=ovs-bridge;main-bridge-seeded"},
+		{"seeded, the NetworkBridge has no status yet", cluster("true", carrying("ovs-bridge")), []string{"ovs-bridge"},
+			"bridge-devices=ovs-bridge;main-bridge-seeded"},
+		{"seeded, the NetworkBridge is gone, a node still has the policy of an older k4all",
+			cluster("true", oldPolicy("ovs-bridge-n1", k4allPolicy)), []string{"ovs-bridge"}, "bridge-devices=ovs-bridge;main-bridge-seeded"},
+		{"seeded, another bridge carries and the main one's status says none", cluster("true", carrying("br0", true), carrying("ovs-bridge", false)),
+			[]string{"br0", "ovs-bridge"}, "bridge-devices=br0,ovs-bridge;main-bridge-seeded"},
 		{"seeded with none", cluster("false"), nil, "main-bridge-seeded"},
+		{"seeded with none, a NetworkBridge of that name made later is a bridge as any other",
+			cluster("false", carrying("ovs-bridge", false), oldPolicy("ovs-bridge-n1", k4allPolicy)), nil, "main-bridge-seeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values, err := tc.hook.PreInstall(ctx, "cilium", ciliumComponent, flagOn, map[string]interface{}{})
@@ -169,6 +188,19 @@ func TestCiliumHook_TheFlagNamesTheMainBridgeUntilTheSeed(t *testing.T) {
 	if inputs, err := cluster("false").ClusterInputs(ctx, ciliumComponent, ciliumConfig(false, false)); err != nil || inputs != "" {
 		t.Errorf("without the flag, ClusterInputs = %q, %v", inputs, err)
 	}
+}
+
+// k4allPolicy are the labels of a policy the node settings of an older k4all
+// made.
+var k4allPolicy = map[string]string{"app.kubernetes.io/managed-by": "k4all-operator"}
+
+// oldPolicy is a NodeNetworkConfigurationPolicy.
+func oldPolicy(name string, labels map[string]string) client.Object {
+	p := &unstructured.Unstructured{}
+	p.SetGroupVersionKind(schema.GroupVersionKind{Group: "nmstate.io", Version: "v1", Kind: "NodeNetworkConfigurationPolicy"})
+	p.SetName(name)
+	p.SetLabels(labels)
+	return p
 }
 
 // Cilium is applied again when a bridge starts or stops carrying a node's
