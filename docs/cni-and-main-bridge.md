@@ -238,8 +238,15 @@ ReleaseManifest says `multus-cni` is `Installed`, or k4all applied the DaemonSet
   there, whatever the ReleaseManifest's status says.
 - A Multus that somebody else installed, or a `multus-cni` that the release marks `Unmanaged`, is not held.
 
-Not covered: `management: Removed` set by hand on `multus-cni` in the ReleaseManifest still uninstalls it, with the
-same result on the nodes.
+Three ways around the refusal, to keep away from:
+
+- **Do not delete `ds/kube-multus-ds` by hand while the edit is refused**, for example to restart Multus. Without
+  the DaemonSet nothing is held: the next reconcile uninstalls the rest, the NetworkAttachmentDefinition kind with
+  every attachment included. Set the field back to `true` first.
+- **Set the field back to `true` before a rollback of the operator.** While the edit is refused the spec still says
+  `false`, and an operator before v0.8.0 acts on it: it uninstalls Multus.
+- **`management: Removed` set by hand on `multus-cni` in the ReleaseManifest still uninstalls it**, with the same
+  result on the nodes. The operator does not hold a Multus marked so, and the ClusterConfig gets no condition.
 
 ### A cluster an earlier operator left without Multus
 

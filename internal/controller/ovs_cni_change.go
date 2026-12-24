@@ -60,11 +60,14 @@ const (
 // and that has no DaemonSet must never get Multus again from this rule,
 // whatever a stale status says (an operator that stopped between the
 // uninstall and its status). A Multus somebody else installed, or one the
-// release leaves to the admin (Unmanaged), is not k4all's to keep.
+// release leaves to the admin (Unmanaged), is not k4all's to keep. Nor is
+// one the release marks Removed: k4all uninstalls it then, whatever the
+// feature says, and a condition that says it stays would not be true.
 func multusInstalled(ctx context.Context, c client.Reader, rm *k4allv1alpha1.ReleaseManifest) (bool, error) {
 	spec, listed := rm.Spec.Components[multusComponent]
 	status := rm.Status.Components[multusComponent]
-	if !listed || spec.Management == k4allv1alpha1.ComponentManagementUnmanaged || status.State == k4allv1alpha1.ComponentStateUnmanaged {
+	if !listed || spec.Management == k4allv1alpha1.ComponentManagementUnmanaged ||
+		spec.Management == k4allv1alpha1.ComponentManagementRemoved || status.State == k4allv1alpha1.ComponentStateUnmanaged {
 		return false, nil
 	}
 	ds := &appsv1.DaemonSet{}
