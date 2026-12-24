@@ -1354,6 +1354,7 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(ctx context.Context, confi
 	}
 	r.setKubeVirtSettings(ctx, config)
 	setUnknownRemediation(config)
+	setUnsupportedHA(config)
 	if cond, ok := metadataServiceCondition(config, rm); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {

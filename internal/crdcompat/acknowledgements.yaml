@@ -24,4 +24,13 @@
 # An entry that matches no change is stale, and an error. So is every entry
 # once its release is tagged: the first commit after the release removes it,
 # and the tests of every pull request are red until then.
-acknowledgements: []
+acknowledgements:
+  - crd: clusterconfigs.k4all.magesgate.com
+    release: v0.8.0
+    change: 'v1alpha1 .spec.cluster.ha.type: the enum value "keepalived" is removed (or renamed)'
+    reason: >-
+      k4all v2.8.0 has no keepalived, and v2.7.8 starts no hop into it on a
+      node that finds it. A ClusterConfig that carries the value anyway can
+      still be written while the value stays, and the operator reports it
+      (UnsupportedHA).
+    decidedBy: "k4all v2.8.0 plan, decision D3"

@@ -301,7 +301,7 @@ func TestCiliumHook_KubeProxyReplacementNextToKubeProxyWithoutEndpointIsApplied(
 }
 
 // Without kube-proxy the agents get kubeadm's controlPlaneEndpoint: the API
-// VIP with kube-vip or keepalived, or a custom endpoint, as a 1.x install
+// VIP with kube-vip, or a custom endpoint, as a 1.x install
 // gave its release.
 func TestCiliumHook_WithoutKubeProxyNamesTheControlPlaneEndpoint(t *testing.T) {
 	for _, tc := range []struct {

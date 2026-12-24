@@ -97,7 +97,7 @@ func runsKubeProxy(ctx context.Context, c client.Reader) (bool, error) {
 // ciliumAPIServer returns the endpoint the Cilium agents and operator are
 // given (k8sServiceHost, k8sServicePort). The endpoint is kubeadm's: the
 // controlPlaneEndpoint of kube-system/kubeadm-config (the API VIP with
-// kube-vip or keepalived, a custom endpoint), else, with a single control
+// kube-vip, a custom endpoint), else, with a single control
 // plane, the address its kube-apiserver advertises. A cluster restored from
 // k4all 1.x has them too, its etcd and static pods are its own. Without
 // them errNoAPIServerEndpoint: the endpoint is never guessed. Any other read
