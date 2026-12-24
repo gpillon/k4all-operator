@@ -332,6 +332,7 @@ spec:
                       - NoAddress
                       - Removing
                       - Adopted
+                      - WaitsForTakeOver
                       - Unreported
                       - NoNmstate
                       - NotReady

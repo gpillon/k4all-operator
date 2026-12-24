@@ -275,12 +275,123 @@ k4all.magesgate.com/ovs-bridge-installed: "true" | "false"
   turned off under an operator that removed nothing).
 - `"false"` otherwise.
 
-The operator works with the note, not with the field:
+The operator works with the note, not with the field, until it has made the bridge a NetworkBridge (below):
 
 - Cilium's `devices` name `ovs-bridge` when the note is `"true"`.
-- The policies the nodes have stay, and are looked after, whatever the field says.
-- A node that has no policy gets one only when the note is `"true"` **and** the field is on. With the field off,
-  a node that joined later, or whose bridge was removed by hand, keeps its address on its NIC.
+- The policies the nodes have stay, whatever the field says.
+- No node gets a policy `ovs-bridge-<node>` any more: the bridge of a node is made by the NetworkBridge
+  `ovs-bridge`.
+
+### The NetworkBridge `ovs-bridge`
+
+The bridge on the main interface is a NetworkBridge like any other, named `ovs-bridge`, with
+`uplink.defaultRoute: true`. On a cluster installed with the bridge the operator creates that object once, and
+then writes down that it decided, in a second annotation of the ClusterConfig:
+
+```
+network.k4all.magesgate.com/main-bridge-seeded: "true" | "false"
+```
+
+- `"true"`: the cluster has the object (or had it: an admin who deletes it gets no new one).
+- `"false"`: the cluster was installed without the bridge, and nothing was made.
+- The object is made for every node when the note is `"true"` and the field is on. With the field off and a bridge
+  on some nodes, it is made with a `nodeSelector` that names those nodes: a node that joins gets none.
+- The annotation is written only after the object exists and its status has an entry for every node.
+
+From then on that annotation is what the operator works with, in place of the note: the refusal of an edit of the
+field compares the field with it, and Cilium's `devices` come from the NetworkBridges that carry a node's address.
+The bridge itself is changed and removed as a NetworkBridge (the Network page, or `kubectl`), with no edit of the
+field and no refusal.
+
+Removing the bridge, or adding it again, moves each node's address between the bridge and the NIC, one node at a
+time. On control planes with kube-vip the API address can be away for up to about 25 s at a control plane's turn;
+each node's own API server, etcd and the workloads go on. A pod or a VM attached to the bridge holds the removal
+(the object's condition `InUse`).
+
+### A cluster that comes from an older k4all
+
+A cluster installed before v0.8.0 has a policy `ovs-bridge-<node>` on each node, which the node settings wrote
+once. The upgrade changes nothing there. The operator makes the NetworkBridge `ovs-bridge` (or keeps the one an
+admin made), and leaves every node as it is:
+
+```sh
+kubectl get networkbridge ovs-bridge -o jsonpath='{range .status.nodes[*]}{.name}{" "}{.phase}{" "}{.reason}{"\n"}{end}'
+kubectl get networkbridge ovs-bridge -o jsonpath='{.status.conditions[?(@.type=="WaitsForTakeOver")].message}'
+```
+
+Each such node says `Adopted` with the reason `WaitsForTakeOver`, the object is `Ready`, and its condition
+`WaitsForTakeOver` (status `True`, reason `OnDemand`) says how many nodes that is and what to do. Nothing waits for
+it: upgrades, node settings and CNI switches go on, and so does everything on the bridge:
+
+| On `ovs-bridge`, on a node that was not taken over | |
+|---|---|
+| A ClusterNetwork without `nodeAccess` (a VLAN for VMs and pods), existing or new | Works. Nothing of it is on a node: its attachments are made, changed and removed as on any bridge. |
+| A ClusterNetwork with `nodeAccess`, existing, new, changed or deleted | Works as before v0.8.0. The node's interface is written into the node's policy `k4all-network-<node>`, next to the old policy `ovs-bridge-<node>`, which stays. |
+| Hand-made attachments, pods and VMs on the bridge | Work, and hold a delete of the bridge (`InUse`) as on any bridge. |
+| Another NetworkBridge, on another NIC | Is rolled out; the policy `ovs-bridge-<node>` stays. |
+| A node that joins | Gets its bridge from the NetworkBridge, as on a fresh install. It needs no take-over, and a node whose take-over failed does not hold it. |
+| The bridge itself: its uplink, its MTU, its removal | Needs the take-over. |
+
+The take-over makes the node's own policy `k4all-network-<node>` name the bridge and deletes the old policy.
+**It changes nothing on the node.** It is asked for in one of three ways:
+
+- The annotation, on the object: `kubectl annotate networkbridge ovs-bridge network.k4all.magesgate.com/take-over=true`
+- A change of the object's spec (an uplink, an MTU, a `nodeSelector`): the spec is what the nodes are to have, and
+  the operator makes it so only on a bridge it took over. It counts changes from the generation it found the object
+  at (the annotation `network.k4all.magesgate.com/as-found-generation`). A spec changed in the moments before the
+  new operator's first look is not seen as one, and a spec the operator put back because nobody confirmed a change
+  is none: use the annotation then.
+- A delete of the object, once nothing uses the bridge: it first takes every node over, then removes the bridge.
+  While a network, a pod, a hand-made attachment or a VM holds the delete (`InUse`), no node changes.
+
+A network on the bridge does not ask for it.
+
+Then the nodes are taken over one at a time, in the order of a network rollout (workers, control planes by name,
+the bootstrap node last), and not during an upgrade hop, a node-settings step or a CNI switch:
+
+- `Adopted` with the reason `WaitsForTakeOver`: the node waits for its turn. Nothing moves on it.
+- `Applying`, then `Ready`: the node's own policy names the bridge, and the old policy is deleted once nmstate
+  applied the new one and the node is ready. On the control plane that holds the API address, that address can be
+  away for a second or two and comes back by itself.
+- `Failed` with the reason `KeepsCurrent`: **the take-over of this node was refused, and nothing was written.** The
+  spec does not describe the bridge the node has, and the take-over changes nothing. The message names what
+  differs:
+  - another MTU (`spec.mtu` of an object made before v0.8.0 was never applied to this bridge): take `spec.mtu`
+    out, let the node be taken over, and change the MTU after, as a second step, with a confirm timeout like any
+    change. That `spec.mtu` did reach one thing: the node interfaces of the ClusterNetworks on the bridge that set
+    no MTU of their own. Give each such network the same `spec.mtu` first (nothing is written then: it is what its
+    interfaces have), or its interfaces are written again without an MTU when the bridge's goes;
+  - another uplink: give the object `uplink.defaultRoute: true`, or the uplink the bridge has;
+  - a port on the bridge that k4all did not make (an internal interface added by hand): remove it from the node. A
+    ClusterNetwork with `nodeAccess` makes such an interface as k4all's.
+
+  For the first two the message carries the `kubectl patch` command, ready to paste. The take-over of that node goes on by itself once the spec and the node agree. Or leave the node as it is: its
+  bridge works. Such a node holds no other node. Deleting the object is no way out: the delete first takes the
+  node over, with the same spec. The spec can still be changed while the object is being deleted.
+- `Failed` with the reason `ApplyFailed`: nmstate could not apply the node's policy, and put the node back as it
+  was, with its bridge and its old policy. The nodes after it are not taken over (a node that joins still gets its
+  bridge). To try again, delete the policy `k4all-network-<node>`: the operator writes it again. On the control
+  plane that holds the API address, move the address to another control plane first (on that node, move kube-vip's
+  manifest out of `/etc/kubernetes/manifests`, wait until the address answers from another control plane, and move
+  it back), then delete the policy.
+
+Removing the annotation after the take-over started does not undo it: the nodes that were taken over stay so, the
+node whose policy is written is finished, and the others wait again.
+
+Do not remove the object's finalizer by hand to end a delete that waits: the nodes would keep their bridges with no
+NetworkBridge.
+
+Cilium's `devices` name `ovs-bridge`, on a cluster installed with it, for as long as the NetworkBridge exists or a
+node has a policy `ovs-bridge-<node>`, whatever the object's status says of a node. Only a removal that is over
+takes it out; the operator then restarts the agents one node at a time.
+
+On a cluster installed with static node addresses and an API VIP, the old policy of the node that was installed
+first can name the VIP among the bridge's own addresses (it copied the NIC's addresses while kube-vip had the VIP
+there). That node then keeps the VIP on its bridge whoever holds it. The take-over ends that, and it is the one
+thing it takes off a node: the node's own policy names the node's address alone, and the VIP leaves that bridge at
+the node's turn. If the node holds the VIP at that moment, kube-vip puts it back within a second or two. Without
+the take-over, remove the VIP from the old policy by hand (`kubectl edit nncp ovs-bridge-<node>`, the address under
+the interface `ovs-bridge`).
 
 ### An edit that is refused
 
@@ -305,3 +416,5 @@ kubectl annotate clusterconfig k4all-cluster-config k4all.magesgate.com/ovs-brid
 Check the nodes first (`kubectl get nncp`, and `ovs-vsctl show` on a node). With the note `"false"` Cilium's
 `devices` lose `ovs-bridge` at the next reconcile: on a node whose address is on the bridge, the agent then finds
 no device and stops.
+
+Once the annotation `main-bridge-seeded` is there the note is no longer read: correct the NetworkBridge instead.

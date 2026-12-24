@@ -85,7 +85,7 @@ var networkRequest = reconcile.Request{NamespacedName: types.NamespacedName{Name
 // networkNNCPName is the name of a node's NNCP for bridges and networks.
 func networkNNCPName(node string) string { return "k4all-network-" + node }
 
-// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges/status;clusternetworks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges/finalizers;clusternetworks/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nmstate.io,resources=nodenetworkconfigurationenactments,verbs=get;list;watch
@@ -99,7 +99,7 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // (pods, above), which is recorded on cilium-config.
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get
-// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list;watch;patch
 
 // NetworkReconciler turns the NetworkBridges and the ClusterNetworks into
 // one nmstate NodeNetworkConfigurationPolicy per node, applied one node at
@@ -119,6 +119,10 @@ type NetworkReconciler struct {
 	Runner *NodeRunner
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
+	// Lock is shared with the controllers that change nodes one at a time
+	// (ClusterUpgrade, node settings): a network change of a node, the
+	// take-over of its main bridge included, starts with it held.
+	Lock *NodeLock
 
 	// late watches the kinds of nmstate and of Multus.
 	late lateWatch
@@ -143,6 +147,10 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesRawSource(source.Channel(start, all)).
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.NetworkBridge{}), all)).
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.ClusterNetwork{}), all)).
+		// The ClusterConfig: the seed of the main bridge runs once it is
+		// there, and reads the note of what the cluster was installed with.
+		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&k4allv1alpha1.ClusterConfig{}), all,
+			predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}))).
 		// A Node's status changes all the time: its labels, its annotations
 		// and whether it is ready are what the rollout reads.
 		WatchesRawSource(source.Kind(mgr.GetCache(), client.Object(&corev1.Node{}), all,
@@ -252,6 +260,11 @@ type networkWorld struct {
 	// inUse is what uses each bridge that is being deleted, besides the
 	// ClusterNetworks on it (network_inuse.go).
 	inUse map[string]bridgeUse
+	// config is the ClusterConfig, nil without one; legacy are the policies
+	// an older k4all made for the main bridge, by node
+	// (network_main_bridge.go).
+	config *k4allv1alpha1.ClusterConfig
+	legacy map[string]*unstructured.Unstructured
 	// networkUse are the pods attached through the attachments of each
 	// network that is being deleted.
 	networkUse map[string][]string
@@ -312,7 +325,20 @@ func (w *networkWorld) ciliumWaitOf(p *nodePlan, node string) hooks.CiliumWait {
 func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	watching := r.watchLate(ctx)
+	// One node at a time, across the controllers that change nodes: the
+	// Nodes are read from the API server with the lock held, so what an
+	// upgrade or the node settings wrote last is seen (nodesBusy).
+	unlock := r.Lock.lock()
+	defer unlock()
+	if r.Lock.left() {
+		// The operator evicted its own pod: the next one goes on.
+		return ctrl.Result{}, nil
+	}
 	w, err := r.read(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	seeding, err := r.seed(ctx, w)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -325,14 +351,20 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	// Nothing to do without a bridge, a network or an NNCP, but for the
 	// Cilium agents that have not read that the last bridge left the devices.
 	if len(w.bridges) == 0 && len(w.networks) == 0 && len(w.nncps) == 0 && !w.cilium.RemovalOwed() {
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.endTakeOvers(ctx, w)
 	}
 	if err := r.addFinalizers(ctx, w); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.noteAsFound(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
 	// What nmstate applied, before the plan: a bridge or a network whose
 	// plan fails stays on a node as it was applied there.
 	if err := r.recordApplied(ctx, w); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.endTakeOvers(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -364,6 +396,10 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 
 	if !watching {
 		requeue = sooner(requeue, nmstatePoll)
+	}
+	if seeding {
+		// The seed's note waits for the status this reconcile wrote.
+		requeue = sooner(requeue, mainBridgeSeedPoll)
 	}
 	requeue = sooner(requeue, rolloutPoll(decision, plan))
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
@@ -485,7 +521,8 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
 			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes, gives: p.gives,
-			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
+			takeOver: p.bridges[k4allv1alpha1.MainBridgeName].takenOver || (takenOverBy(w.nncps[node.Name]) && w.legacy[node.Name] != nil),
+			cilium:   w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
 			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
@@ -603,13 +640,13 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		}
 	}
 	for _, b := range w.bridges {
-		if b.DeletionTimestamp.IsZero() || len(networksOn[b.Name]) > 0 || w.inUse[b.Name].any() {
+		if b.DeletionTimestamp.IsZero() || len(networksOn[b.Name]) > 0 || w.inUse[b.Name].any() || len(w.takeOverLeft(&b)) > 0 {
 			bridges = append(bridges, b)
 		}
 	}
 	nodes = make([]planNode, 0, len(w.nodes))
 	for _, n := range w.nodes {
-		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
+		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name], takeOver: w.takesOver(n.Name)}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			if nncp.state != nncpParked {
@@ -652,6 +689,10 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	sort.Slice(w.nodes, func(a, b int) bool { return w.nodes[a].Name < w.nodes[b].Name })
 	config, err := r.readClusterConfig(ctx)
 	if err != nil {
+		return nil, err
+	}
+	w.config = config
+	if err := r.readLegacyPolicies(ctx, w); err != nil {
 		return nil, err
 	}
 	if w.cilium, err = r.readCilium(ctx, config); err != nil {
@@ -850,7 +891,7 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 // nodesBusy says what else changes a node now, "" when nothing (networkBusy).
 func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
-	if err := r.Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
 		cu = nil
 	} else if err != nil {
 		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
@@ -923,6 +964,21 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		return nil
 	}
 	p := plan.nodes[d.apply]
+	// The policy of an older k4all goes before any write that is not the
+	// take-over itself: two policies never say different things of a bridge.
+	// That is a write which names the main bridge as k4all's, or comes after
+	// one that did. On a node that keeps that bridge as it is (nobody asked
+	// for the take-over, or it cannot be planned there, or the node is
+	// outside the bridge's nodeSelector), what is written (a network's
+	// interface on the bridge, another bridge) leaves the bridge the node's
+	// own, next to the policy of the older k4all, as k4all did before it
+	// could take a bridge over. Were that policy deleted, nothing would say
+	// any more that the bridge is k4all's, and no take-over could come.
+	if main := k4allv1alpha1.MainBridgeName; !p.bridges[main].takenOver && (p.intent.bridge(main) != nil || takenOverBy(w.nncps[d.apply])) {
+		if err := r.deleteLegacyPolicy(ctx, w, d.apply, "the node's network changes"); err != nil {
+			return err
+		}
+	}
 	hostname := d.apply
 	for _, n := range w.nodes {
 		if n.Name == d.apply && n.Labels[corev1.LabelHostname] != "" {

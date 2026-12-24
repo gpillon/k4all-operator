@@ -3,8 +3,9 @@ package controller
 import "sync"
 
 // NodeLock is shared by the controllers that change nodes one at a time: the
-// ClusterUpgrade and the node-settings rollout. Neither starts a node while
-// the other has one in its step (they read that from the Node annotations),
+// ClusterUpgrade, the node-settings rollout and the network rollout (which
+// takes the main bridge over, a node at a time). None starts a node while
+// another has one in its step (they read that from the Node annotations),
 // and each holds the lock for a whole reconcile, reading the Nodes from the
 // API server, not the cache: the other's last write is always seen.
 //

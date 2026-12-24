@@ -312,11 +312,10 @@ func TestOVSBridge_TurnedOnWritesNoPolicy(t *testing.T) {
 	}
 }
 
-// On to off, on a node: the policy the node has stays, and a node without
-// one gets none while the field is off: it joined since, or its bridge was
-// removed by hand, and its address must not move onto a bridge nobody asked
-// for. With the field back on it gets its bridge, as the cluster was
-// installed.
+// On to off, on a node: the policy the node has stays. A node that joins
+// gets no policy here any more, with the field off or on: its bridge is the
+// NetworkBridge's to make (TestDecideSeed,
+// TestMainBridge_FieldOffSeedsTheNodesThatHaveIt).
 func TestOVSBridge_TurnedOffLeavesTheNodesAsTheyAre(t *testing.T) {
 	t.Run("the policy of a node stays", func(t *testing.T) {
 		c := mainBridgeNode(t, clusterConfigNoted(false, strconv.FormatBool(true)), k4allNNCP([3]string{"Available", "True", "SuccessfullyConfigured"}))
@@ -325,7 +324,7 @@ func TestOVSBridge_TurnedOffLeavesTheNodesAsTheyAre(t *testing.T) {
 			t.Fatal("the node's policy was deleted")
 		}
 	})
-	t.Run("a node without a policy gets none while the field is off", func(t *testing.T) {
+	t.Run("a node that joins gets no policy from the NodeConfig reconcile", func(t *testing.T) {
 		c := mainBridgeNode(t, clusterConfigNoted(false, strconv.FormatBool(true)))
 		res, st, nncp := reconcileOVSNode(t, c)
 		if nncp != nil {
@@ -338,35 +337,29 @@ func TestOVSBridge_TurnedOffLeavesTheNodesAsTheyAre(t *testing.T) {
 			t.Errorf("the reconcile comes back after %s for a bridge it does not make", res.RequeueAfter)
 		}
 	})
-	t.Run("a node without a policy gets one once the field is back on", func(t *testing.T) {
+	t.Run("nor once the field is back on", func(t *testing.T) {
 		c := mainBridgeNode(t, clusterConfigNoted(true, strconv.FormatBool(true)))
 		_, _, nncp := reconcileOVSNode(t, c)
-		if nncp == nil {
-			t.Fatal("no policy for the node of a cluster installed with the bridge, the field on")
+		if nncp != nil {
+			t.Fatalf("the NodeConfig reconcile wrote a policy for the main bridge: %v", nncp.Object["spec"])
 		}
 	})
 }
 
 // Without the note yet (a first install, a cluster that comes from an older
-// operator), the cluster counts as installed with what the note will say,
-// and a node gets a policy only when the field is on. A cluster that comes
-// from an older operator with the field off and a policy left on another
-// node (it is gone, or this one joined after the field went off) counts as
-// installed with the bridge, and this node still gets none: the operator's
-// upgrade must not move its address.
+// operator), the cluster counts as installed with what the note will say.
 func TestOVSBridgeInstalled_WithoutTheNote(t *testing.T) {
 	other := k4allNNCP()
 	other.SetName(nncpName("another-node"))
 	for _, tc := range []struct {
-		name   string
-		field  bool
-		objs   []client.Object
-		want   bool
-		policy bool
+		name  string
+		field bool
+		objs  []client.Object
+		want  bool
 	}{
-		{"the field on", true, nil, true, true},
-		{"the field off", false, nil, false, false},
-		{"the field off, a policy of k4all on another node", false, []client.Object{other}, true, false},
+		{"the field on", true, nil, true},
+		{"the field off", false, nil, false},
+		{"the field off, a policy of k4all on another node", false, []client.Object{other}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc := clusterConfigNoted(tc.field, "")
@@ -378,9 +371,43 @@ func TestOVSBridgeInstalled_WithoutTheNote(t *testing.T) {
 			if got != tc.want {
 				t.Errorf("ovsBridgeInstalled = %t, want %t", got, tc.want)
 			}
-			_, _, nncp := reconcileOVSNode(t, c)
-			if (nncp != nil) != tc.policy {
-				t.Errorf("the node has a policy: %t, want %t", nncp != nil, tc.policy)
+		})
+	}
+}
+
+// Once the network reconciler decided about the NetworkBridge of the main
+// interface, what it decided is the reference of the refusal, whatever the
+// note of the install and the policies say: the bridge is a NetworkBridge
+// from then on, and the admin who removes it on the Network page changes no
+// field and is refused nothing.
+func TestOVSBridgeInstalled_TheSeedIsTheReference(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mark, note string
+		field      bool
+		want       bool
+		refused    bool
+	}{
+		{name: "seeded with the bridge, the field on", mark: "true", note: "true", field: true, want: true},
+		{name: "seeded with the bridge, the field turned off: refused", mark: "true", note: "true", field: false, want: true, refused: true},
+		{name: "seeded with the bridge on a cluster noted without", mark: "true", note: "false", field: true, want: true},
+		{name: "seeded with none, the note says installed: the field off is as the cluster is", mark: "false", note: "true", want: false},
+		{name: "seeded with none, the field turned on: refused", mark: "false", note: "false", field: true, want: false, refused: true},
+		{name: "a mark that is no value is no mark: the note", mark: "yes", note: "true", field: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := clusterConfigNoted(tc.field, tc.note)
+			cc.Annotations[k4allv1alpha1.MainBridgeSeededAnnotation] = tc.mark
+			c := mainBridgeNode(t, cc)
+			got, err := ovsBridgeInstalled(context.Background(), c, cc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("ovsBridgeInstalled = %t, want %t", got, tc.want)
+			}
+			if d := decideOVSBridge(tc.field, got); (d.refused != "") != tc.refused {
+				t.Errorf("refused: %q, want refused %t", d.refused, tc.refused)
 			}
 		})
 	}
@@ -408,5 +435,78 @@ func TestDecideOVSBridge(t *testing.T) {
 		if _, has := d.condition(1); has != (tc.back != "") {
 			t.Errorf("wanted %t, installed %t: the condition is there: %t", tc.wanted, tc.installed, has)
 		}
+	}
+}
+
+// status.features.ovsBridgeReady of the ClusterConfig is the NetworkBridge of
+// the main interface being Ready, whatever features.ovsBridge says: the
+// bridge is that object's. (It was declared, and never written.)
+func TestOVSBridge_ReadyIsTheNetworkBridgeBeingReady(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		field bool
+		phase string // "" for no NetworkBridge
+		want  bool
+	}{
+		{"the bridge is Ready", true, k4allv1alpha1.NetworkPhaseReady, true},
+		{"the bridge is Ready, the cluster was installed without it", false, k4allv1alpha1.NetworkPhaseReady, true},
+		{"the bridge is being applied", true, k4allv1alpha1.NetworkPhaseApplying, false},
+		{"the bridge failed", true, k4allv1alpha1.NetworkPhaseFailed, false},
+		{"no NetworkBridge: the admin removed it", true, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newBridgeLab(t, tc.field)
+			if tc.phase != "" {
+				b := &k4allv1alpha1.NetworkBridge{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.MainBridgeName},
+					Spec: k4allv1alpha1.NetworkBridgeSpec{Uplink: &k4allv1alpha1.BridgeUplink{DefaultRoute: true}}}
+				if err := lab.c.Create(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = lab.c.Delete(ctx, b) })
+				b.Status.Phase = tc.phase
+				if err := lab.c.Status().Update(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			lab.reconcile()
+
+			if got := lab.config().Status.Features.OVSBridgeReady; got != tc.want {
+				t.Errorf("status.features.ovsBridgeReady = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// After the seed the bridge is a NetworkBridge: the admin who removes it on
+// the Network page edits no field, and nothing is refused, though no node
+// has a bridge and no policy names one. The field itself still only says
+// what the install started with: an edit of it is refused, against what the
+// seed decided.
+func TestOVSBridge_AfterTheSeedRemovingTheBridgeIsNoChange(t *testing.T) {
+	lab := newBridgeLab(t, true)
+	lab.reconcile()
+	cc := lab.config()
+	cc.Annotations[k4allv1alpha1.MainBridgeSeededAnnotation] = strconv.FormatBool(true)
+	if err := lab.c.Update(context.Background(), cc); err != nil {
+		t.Fatal(err)
+	}
+
+	// No NetworkBridge ovs-bridge exists: removed.
+	lab.reapply("v2")
+	lab.reconcile()
+	if msg := lab.refusal(); msg != "" {
+		t.Errorf("a removed bridge is refused as a change of the field: %s", msg)
+	}
+	if lab.config().Status.Features.OVSBridgeReady {
+		t.Error("status.features.ovsBridgeReady is true without the NetworkBridge")
+	}
+
+	lab.set(false)
+	lab.reapply("v3")
+	lab.reconcile()
+	if msg := lab.refusal(); !strings.Contains(msg, "Set the field back to true.") {
+		t.Errorf("the field turned off after the seed is not refused: %q", msg)
 	}
 }

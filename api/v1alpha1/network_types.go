@@ -65,6 +65,41 @@ const (
 	NetworkManagedByLabel = "network.k4all.magesgate.com/managed"
 )
 
+// The bridge on the nodes' main interface.
+const (
+	// MainBridgeName is the name of the NetworkBridge on the nodes' main
+	// interface, and of the bridge on the nodes: host scripts name it.
+	MainBridgeName = "ovs-bridge"
+	// MainBridgeSeededAnnotation on the ClusterConfig says that the operator
+	// decided, once, whether the cluster starts with the NetworkBridge
+	// MainBridgeName: "true" when it made sure the object exists (the
+	// cluster was installed with features.ovsBridge), "false" when it made
+	// none. It never decides again: an admin who removes the bridge keeps it
+	// removed, and features.ovsBridge.enabled only says what the install
+	// started with.
+	MainBridgeSeededAnnotation = "network.k4all.magesgate.com/main-bridge-seeded"
+	// MainBridgeTakeOverAnnotation on the NetworkBridge MainBridgeName asks
+	// k4all, with the value "true", to take over the bridge on the nodes
+	// that have it from an install before v0.8.0: one node at a time, the
+	// node's own policy names the bridge and the policy of the older k4all
+	// is deleted. Without it k4all leaves those nodes as they are until the
+	// NetworkBridge's spec is changed or the NetworkBridge is deleted, which
+	// ask for the same.
+	MainBridgeTakeOverAnnotation = "network.k4all.magesgate.com/take-over"
+	// MainBridgeAsFoundAnnotation on the NetworkBridge MainBridgeName is the
+	// generation it had when k4all first found it on a cluster whose nodes
+	// have the bridge from an install before v0.8.0. A later generation is a
+	// change of its spec: it asks for the take-over.
+	MainBridgeAsFoundAnnotation = "network.k4all.magesgate.com/as-found-generation"
+	// NetworkConditionWaitsForTakeOver is the condition (True) of the
+	// NetworkBridge MainBridgeName while nodes have the bridge from an
+	// install before v0.8.0 and nobody asked for the take-over. Its message
+	// says how many nodes, and how to ask. Nothing waits for it.
+	NetworkConditionWaitsForTakeOver = "WaitsForTakeOver"
+	// NetworkTakeOverOnDemandReason is the reason of that condition.
+	NetworkTakeOverOnDemandReason = "OnDemand"
+)
+
 // Phases of a bridge or a network, cluster-wide and per node.
 const (
 	NetworkPhasePending    = "Pending"
@@ -93,8 +128,15 @@ const (
 	NetworkReasonNoAddress = "NoAddress"
 	// The object is being deleted, and is being removed from the node.
 	NetworkReasonRemoving = "Removing"
-	// The bridge was on the node before k4all managed it (Adopted).
+	// The bridge was on the node before k4all managed it, made by hand:
+	// k4all leaves it as it is (Adopted).
 	NetworkReasonAdopted = "Adopted"
+	// The bridge is the one an older k4all made on the node's main interface
+	// (its policy ovs-bridge-<node> is still there). The NetworkBridge takes
+	// it over once that was asked for (MainBridgeTakeOverAnnotation), at the
+	// node's turn; until then the node says Adopted with this reason: nothing
+	// moves on the node, and nothing waits for it.
+	NetworkReasonWaitsForTakeOver = "WaitsForTakeOver"
 	// nmstate has not reported the node's network (Pending). Once it had the
 	// time to and did not, the rollout goes on without the node.
 	NetworkReasonUnreported = "Unreported"
@@ -220,6 +262,7 @@ const (
 // NetworkNodeReasons are the reasons a node's entry can have, each once.
 var NetworkNodeReasons = []string{
 	NetworkReasonOutsideSelector, NetworkReasonNoAddress, NetworkReasonRemoving, NetworkReasonAdopted,
+	NetworkReasonWaitsForTakeOver,
 	NetworkReasonUnreported, NetworkReasonNoNmstate, NetworkReasonNotReady, NetworkReasonWaitsForCilium,
 	NetworkReasonRestartsCilium, NetworkReasonCiliumNotReady,
 	NetworkReasonWaitsForBridge, NetworkReasonWaitsForTurn, NetworkReasonNodesBusy, NetworkReasonStoppedByFailure,
@@ -371,7 +414,7 @@ type BridgeNodeStatus struct {
 	// Why the node is in its phase (NetworkNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;WaitsForTakeOver;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
@@ -578,7 +621,7 @@ type NetworkNodeStatus struct {
 	// Why the node is in its phase (NetworkNodeReasons); empty when there
 	// is nothing to say.
 	// +optional
-	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
+	// +kubebuilder:validation:Enum=OutsideSelector;NoAddress;Removing;Adopted;WaitsForTakeOver;Unreported;NoNmstate;NotReady;WaitsForCilium;RestartsCilium;CiliumNotReady;WaitsForBridge;WaitsForTurn;NodesBusy;StoppedByFailure;Applying;ApplyFailed;Lost;Timeout;Unplannable;KeepsCurrent;NameTaken;Stuck;VIPRefused;MovesVIP;VIPNotMoved
 	Reason string `json:"reason,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`

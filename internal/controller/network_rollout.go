@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 	"strings"
@@ -93,6 +94,10 @@ const (
 // rolloutNode is a node as the rollout sees it.
 type rolloutNode struct {
 	name string
+	// takeOver: the node's change is the take-over of the main bridge it has
+	// from an older k4all: its plan claims the bridge now, or its policy did
+	// and the policy of the older k4all is still there.
+	takeOver bool
 	// kind is worker, control or bootstrap.
 	kind string
 	// ready: the node's Ready condition is True.
@@ -264,6 +269,12 @@ type rollout struct {
 	forCilium bool
 	// addressesStay says why no node gives its address to a bridge now.
 	addressesStay string
+	// takeOverFailed says at which node the take-over of the main bridge
+	// failed: the nodes after it are not taken over. nmstate put that node
+	// back as it was, with the bridge and the policy of the older k4all, so
+	// it holds nothing else: a node that joins gets its bridge, and another
+	// bridge goes on.
+	takeOverFailed string
 }
 
 // decideRollout is the rollout's next step. busy, when not empty, says
@@ -339,6 +350,11 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 	switch {
 	case upToDate && n.nncpState == nncpAvailable:
 		return rolloutStep{step: rolloutDone}
+	case upToDate && n.nncpState == nncpFailing && n.takeOver:
+		if ro.takeOverFailed == "" {
+			ro.takeOverFailed = fmt.Sprintf("the take-over stopped at node %s, where it failed", n.name)
+		}
+		return rolloutStep{step: rolloutFailed, message: n.message, reason: k4allv1alpha1.NetworkReasonApplyFailed}
 	case upToDate && n.nncpState == nncpFailing:
 		return ro.fail(n, n.message, "where the change failed", k4allv1alpha1.NetworkReasonApplyFailed)
 	case !n.ready:
@@ -437,6 +453,8 @@ func (ro *rollout) waitForCilium(n rolloutNode, why string) rolloutStep {
 // move.
 func (ro *rollout) waits(n rolloutNode, moves bool) (step rolloutStep, waits bool) {
 	switch {
+	case ro.takeOverFailed != "" && n.takeOver:
+		return rolloutStep{step: rolloutPending, message: ro.takeOverFailed, reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}, true
 	case ro.stopped != "" && ((!ro.failed && !ro.forCilium) || !n.revertOnly):
 		// Behind a node that waits for Cilium the rollout has ended too, for
 		// now: it may take an admin, and the change of another object that
@@ -470,7 +488,7 @@ func (ro *rollout) ciliumTurn(n rolloutNode, other rolloutStep) rolloutStep {
 	case !n.ready:
 		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	case other.step == rolloutFailed:
-		return rolloutStep{step: rolloutPending, message: ro.stopped, reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}
+		return rolloutStep{step: rolloutPending, message: cmp.Or(ro.stopped, ro.takeOverFailed), reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}
 	case other.step == rolloutPending:
 		return other
 	case other.step != rolloutDone:

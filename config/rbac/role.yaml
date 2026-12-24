@@ -248,8 +248,12 @@ rules:
   - k4all.magesgate.com
   resources:
   - clusternetworks
+  - clusterupgrades
   - networkbridges
+  - nodeconfigs
+  - releasemanifests
   verbs:
+  - create
   - delete
   - get
   - list
@@ -265,20 +269,6 @@ rules:
   - releasemanifests/finalizers
   verbs:
   - update
-- apiGroups:
-  - k4all.magesgate.com
-  resources:
-  - clusterupgrades
-  - nodeconfigs
-  - releasemanifests
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - k4all.magesgate.com
   resources:
