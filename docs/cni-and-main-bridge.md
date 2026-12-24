@@ -1,0 +1,143 @@
+# The CNI and the main bridge on a running cluster
+
+Two fields of the ClusterConfig say what a cluster is installed with: `spec.networking.cni.type` and
+`spec.features.ovsBridge.enabled`. From v0.8.0 the operator refuses an edit of either on a running cluster, because
+it has no safe way to carry the change out: an earlier operator acted on the edit at once and left the cluster
+without a pod network, or moved every node's address at the same moment.
+
+This page says what the operator reads, what it writes when it refuses, and what to do in each state.
+
+## The CNI
+
+### What the operator reads
+
+The operator reads from the API server which CNI the cluster has. It does not read the nodes.
+
+| CNI | Objects that count |
+|---|---|
+| Calico | the Installation `default`, the namespace `calico-system`, the namespace `tigera-operator` |
+| Cilium | in Cilium's namespace (`kube-system`): the DaemonSet `cilium`, the ConfigMap `cilium-config`, the Helm release `cilium` |
+
+- One object is enough: a namespace alone counts as "the cluster has this CNI".
+- An object that is being deleted still counts. A CNI is gone only when none of its objects is left.
+- CRDs and their objects (CiliumNode, Calico's IPPool) do not count.
+
+`status.activeCNI` of the ClusterConfig is the result: `calico`, `cilium`, `none` (no object of either) or `mixed`
+(objects of both). It is never a copy of the spec.
+
+### A switch that is refused
+
+The spec names one CNI and the cluster runs the other, whole.
+
+- The ClusterConfig has the condition `CNISwitch`, status `False`, reason `Refused`. Its message names the objects
+  the operator found.
+- Nothing is uninstalled. The other CNI is not installed: its components are `Skipped` with a message that starts
+  with `CNI switch refused:`.
+- The CNI that runs, MetalLB and every other component are reconciled and upgraded as usual. The ReleaseManifest
+  stays Ready, so an upgrade does not wait on the refusal.
+
+What to do: set `spec.networking.cni.type` back to the CNI that runs. The condition goes at the next reconcile.
+
+### A CNI that is half removed
+
+One CNI, and at least one of its objects is being deleted. This is what an operator before v0.8.0 left when the
+type was changed: an Installation that waits on its finalizers, with the tigera operator already gone.
+
+- The condition `CNISwitch` says that the CNI is half removed and names the objects.
+- The operator applies nothing of that CNI again, installs no other CNI, and neither installs, upgrades nor
+  uninstalls MetalLB. Their status message starts with `left as it is:`.
+- The ReleaseManifest is not Ready, with the reason `ComponentsHeld`.
+
+An object that is being deleted cannot be kept, so the only way on is to finish the removal by hand:
+
+1. Decide which CNI the cluster will run, and set `spec.networking.cni.type` to it.
+2. Remove what is left of the old CNI. For Calico:
+
+   ```sh
+   kubectl get installation default -o jsonpath='{.metadata.finalizers}'
+   kubectl patch installation default --type=merge -p '{"metadata":{"finalizers":null}}'
+   kubectl delete namespace calico-system tigera-operator
+   ```
+
+   Both namespaces must go: `tigera-operator` alone still counts as Calico. For Cilium: `helm uninstall cilium -n
+   kube-system`, then check that the DaemonSet `cilium` and the ConfigMap `cilium-config` are gone.
+3. On every node, remove what the old CNI left (its file in `/etc/cni/net.d`, its interfaces and rules) and reboot
+   the node. A node that keeps the old CNI's file gives its new pods no network, whatever the operator installs.
+4. When no object of the old CNI is left, the operator installs the CNI the spec names, as on a new cluster. It
+   looks again within a minute.
+
+Before step 2, when the new CNI is Cilium: MetalLB is in the release with Calico, and with Cilium only while the
+ingress has a dedicated address. Without one the operator uninstalls MetalLB with Calico, and MetalLB's CRDs go
+with every pool and advertisement of the cluster. Save your own first:
+
+```sh
+kubectl get ipaddresspools,l2advertisements,bgppeers,bgpadvertisements -A -o yaml > metallb-objects.yaml
+```
+
+### Two CNIs (`mixed`)
+
+The cluster has objects of both CNIs: a switch was begun and not finished, or something of the other CNI was left
+behind.
+
+- `status.activeCNI` is `mixed`, and the condition `CNISwitch` names the objects of each CNI.
+- The operator installs, upgrades and uninstalls no component of either CNI, and leaves MetalLB as it is.
+- The ReleaseManifest is not Ready, with the reason `ComponentsHeld`. An upgrade that moves the version of a held
+  component waits for it and then stops: clean up before an upgrade.
+
+What to do: keep `spec.networking.cni.type` on the CNI the pods run on, and delete every object of the other one
+(the table above; an Installation that does not go needs its finalizers removed, as in step 2). The operator goes
+on within a minute of the last object going.
+
+### Only a namespace is left
+
+The Installation was deleted by hand and `tigera-operator` is still there. The operator counts the cluster as
+running Calico. With the type on `calico` it reports `calico` as `Installed` and does not write the Installation
+again, because it applied that component already. To have it applied again:
+
+```sh
+kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
+```
+
+To leave Calico for good, delete the namespace too.
+
+## The main bridge
+
+### The note
+
+`spec.features.ovsBridge.enabled` says what the install started with: an OVS bridge on the main interface of every
+node, or none. At its first reconcile the operator writes that down once, in an annotation of the ClusterConfig:
+
+```
+k4all.magesgate.com/ovs-bridge-installed: "true" | "false"
+```
+
+- `"true"` when the field is on, or when a node has a policy `ovs-bridge-<node>` that k4all wrote (the field was
+  turned off under an operator that removed nothing).
+- `"false"` otherwise.
+
+The operator works with the note, not with the field:
+
+- Cilium's `devices` name `ovs-bridge` when the note is `"true"`.
+- The policies the nodes have stay, and are looked after, whatever the field says.
+- A node that has no policy gets one only when the note is `"true"` **and** the field is on. With the field off,
+  a node that joined later, or whose bridge was removed by hand, keeps its address on its NIC.
+
+### An edit that is refused
+
+When the field differs from the note, the ClusterConfig has the condition `MainBridge`, status `False`, reason
+`Refused`, and nothing changes on any node. Set the field back to the value the message names. To change the
+bridge of the main interface, use the Network page of the console.
+
+### Correcting the note
+
+Nothing rewrites the note. It can be wrong in two cases: the field was edited in the moments before the operator
+that writes it started, or a policy of a node that no longer exists made it `"true"` on a cluster whose nodes have
+no bridge. To correct it:
+
+```sh
+kubectl annotate clusterconfig k4all-cluster-config k4all.magesgate.com/ovs-bridge-installed=false --overwrite
+```
+
+Check the nodes first (`kubectl get nncp`, and `ovs-vsctl show` on a node). With the note `"false"` Cilium's
+`devices` lose `ovs-bridge` at the next reconcile: on a node whose address is on the bridge, the agent then finds
+no device and stops.

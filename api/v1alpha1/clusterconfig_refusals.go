@@ -1,0 +1,40 @@
+package v1alpha1
+
+// ClusterConfig condition types for a change of the spec on a running
+// cluster that k4all does not carry out. Each is there, False with reason
+// Refused, while the spec asks for what the cluster does not have; its
+// message says what is refused, why, and what to do. It is removed when the
+// spec is what the cluster has again.
+const (
+	// ConditionCNISwitch: spec.networking.cni.type is not the CNI the
+	// cluster runs (status.activeCNI). While it is refused k4all uninstalls
+	// no CNI, installs none, and keeps MetalLB.
+	ConditionCNISwitch = "CNISwitch"
+	// ConditionMainBridge: spec.features.ovsBridge.enabled is not what the
+	// cluster was installed with (OVSBridgeInstalledAnnotation). The field
+	// only says what the install starts with: while the edit is refused
+	// k4all changes nothing on the nodes' network.
+	ConditionMainBridge = "MainBridge"
+)
+
+// ReasonRefused is the reason of ConditionCNISwitch and
+// ConditionMainBridge while k4all does not carry the change out.
+const ReasonRefused = "Refused"
+
+// The values of ClusterConfig.status.activeCNI besides a CNI's name
+// ("calico", "cilium"): what the cluster runs, never a copy of the spec.
+const (
+	// ActiveCNINone: the cluster has no CNI yet (a first install).
+	ActiveCNINone = "none"
+	// ActiveCNIMixed: the cluster has objects of Calico and of Cilium, and
+	// nothing tells which one carries the pods.
+	ActiveCNIMixed = "mixed"
+)
+
+// OVSBridgeInstalledAnnotation on the ClusterConfig is k4all's note of
+// spec.features.ovsBridge.enabled as the cluster was installed: "true" or
+// "false". The operator writes it once, the first time it sees the
+// ClusterConfig, and works with it from then on: the field only says what
+// the install starts with, and a later edit of it is refused
+// (ConditionMainBridge).
+const OVSBridgeInstalledAnnotation = "k4all.magesgate.com/ovs-bridge-installed"

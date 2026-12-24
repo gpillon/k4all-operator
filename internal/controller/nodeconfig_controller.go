@@ -252,8 +252,12 @@ func (r *NodeConfigReconciler) getClusterConfig(ctx context.Context) (*k4allv1al
 	return &list.Items[0], nil
 }
 
-// reconcileOVSBridge gives the node the OVS bridge when the feature is on
-// (k4all#116):
+// reconcileOVSBridge gives the node the OVS bridge when the cluster was
+// installed with the feature on (ovsBridgeInstalled; k4all#116) and the
+// field is still on. With the field turned off since (an edit that is
+// refused), the bridges and policies the nodes have stay and are looked
+// after, and no node gets a new one: a node that joined meanwhile, or whose
+// bridge an admin removed, keeps its address on its NIC.
 //   - a node that has the bridge already (a node restored from 1.x, set up
 //     by hand) is adopted: no NNCP is written, and the NodeConfig says so;
 //   - a k4all NNCP that failed to configure while the bridge is up is
@@ -272,9 +276,20 @@ func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.
 		return ovsBridgeOutcome{}, nil
 	}
 
-	if !config.Spec.Features.OVSBridge.Enabled {
+	// The bridge the cluster was installed with, not the field as it is
+	// now: an edit of features.ovsBridge on a running cluster is refused
+	// (ovs_bridge_change.go), and changes nothing on a node.
+	installed, err := ovsBridgeInstalled(ctx, r.APIReader, config)
+	if err != nil {
+		return ovsBridgeOutcome{}, err
+	}
+	if !installed {
 		return ovsBridgeOutcome{}, nil
 	}
+	// A node gets a bridge it does not have only while the field is on too.
+	// "Installed with the bridge" can come from one policy an older operator
+	// left on another node: it must never move this node's address.
+	mayCreate := config.Spec.Features.OVSBridge.Enabled
 
 	name := nncpName(node.Name)
 	existing := &unstructured.Unstructured{}
@@ -290,6 +305,11 @@ func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.
 	}
 
 	if existing != nil && (!managedByOperator(existing) || !nncpFailed(existing)) {
+		return ovsBridgeOutcome{}, nil
+	}
+	if existing == nil && !mayCreate {
+		// Nothing to look after and nothing to make: the node is left alone,
+		// as an operator before v0.8.0 left it with the field off.
 		return ovsBridgeOutcome{}, nil
 	}
 	state, err := r.nodeNetworkState(ctx, node.Name)
@@ -321,6 +341,9 @@ func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.
 		}, nil
 	}
 
+	if !mayCreate {
+		return ovsBridgeOutcome{}, nil
+	}
 	uplink := state.defaultRouteInterface()
 	if uplink == "" {
 		log.Info("no default route interface found in NodeNetworkState yet, OVS bridge waits", "node", node.Name)
