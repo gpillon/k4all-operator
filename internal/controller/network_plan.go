@@ -3,6 +3,7 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -463,6 +464,49 @@ func failedUplink(format string, args ...interface{}) (bridgeOnNode, bool) {
 	return on, false
 }
 
+// takenOverAsItIs refuses the take-over of the main bridge on a node where
+// the first policy k4all writes for it would change something: the bridge's
+// MTU, or a port on it that k4all did not make and that the policy would not
+// name. The take-over changes nothing on a node, so that it can be asked for
+// without a risk; what the spec wants beyond what the node has is a change
+// like any other, made after. (An uplink that is not the bridge's: see
+// addressSource.) ok is false with why; true for a bridge that is not being
+// taken over.
+func (r *nodeRender) takenOverAsItIs(b *k4allv1alpha1.NetworkBridge, existing map[string]interface{}, uplink []string) (bridgeOnNode, bool) {
+	if b.Name != r.takeOver || !r.takenOver {
+		return bridgeOnNode{}, true
+	}
+	s := r.state
+	for _, port := range adoptedPorts(s, existing) {
+		name := str(port, "name")
+		if name == b.Name || slices.Contains(uplink, name) || r.made[ifaceKey(nmstateOVSInterface, name)] {
+			continue
+		}
+		return failedUplink("the bridge on the node has the port %s, which k4all did not make: the node's policy would not name it, "+
+			"and nmstate would take it off the bridge. k4all wrote nothing here. Remove the port from the node, and the take-over goes on; "+
+			"a ClusterNetwork with nodeAccess makes such an interface again, as k4all's", name)
+	}
+	if b.Spec.MTU == nil {
+		return bridgeOnNode{}, true
+	}
+	has := map[string]map[string]interface{}{b.Name: s.iface(b.Name, nmstateOVSInterface)}
+	for _, port := range uplink {
+		has[port] = s.uplinkIface(port)
+	}
+	for _, name := range slices.Sorted(maps.Keys(has)) {
+		if mtu, reported := num(has[name], "mtu"); reported && mtu != int64(*b.Spec.MTU) {
+			// A network that sets no MTU has the bridge's on its node
+			// interfaces, also on a bridge k4all did not make: that is the
+			// one thing this spec.mtu did, and what goes with it.
+			return failedUplink("the NetworkBridge asks for the MTU %d, and %s on the node has %d. To take the bridge over as it is, "+
+				"take spec.mtu out: %s . A ClusterNetwork on this bridge that sets no MTU has %d on its node interfaces from this "+
+				"spec.mtu: give that network spec.mtu: %d first to keep it there, or its interfaces are written again without an MTU, "+
+				"a change on a running network."+takeOverAsItIsNote, *b.Spec.MTU, name, mtu, takeOverMTUCommand, *b.Spec.MTU, *b.Spec.MTU)
+		}
+	}
+	return bridgeOnNode{}, true
+}
+
 // bridge plans a NetworkBridge on the node: what its status says there,
 // and what goes into the NNCP (nil when nothing does).
 func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridgeOnNode, *bridgeIntent) {
@@ -488,6 +532,9 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 		// Read in the middle of the apply that gives the bridge this uplink:
 		// that nmstate does not list it yet is no change of it.
 		current = []string{asked.Port}
+	}
+	if failed, ok := r.takenOverAsItIs(b, existing, current); !ok {
+		return failed, nil
 	}
 	if failed, ok := r.uplinkOf(b, uplinkOn(b, node), current, intent); !ok {
 		return failed, nil
@@ -603,6 +650,14 @@ func (r *nodeRender) addressSource(intent *bridgeIntent, exists bool, current []
 	s := r.state
 	if exists && addressed(s.iface(intent.Name, nmstateOVSInterface)) {
 		if (len(current) != 0 || intent.Port != "") && (len(current) != 1 || current[0] != intent.Port) {
+			if intent.Name == r.takeOver {
+				// Deleting this one would first take it over, which this
+				// very spec stops: the way on is the spec.
+				failed, ok := failedUplink("the bridge on the node has the uplink %s, and the uplink of the NetworkBridge says "+
+					"otherwise. To take the bridge over as it is, give it uplink.defaultRoute: %s ."+takeOverAsItIsNote,
+					strings.Join(current, ", "), takeOverUplinkCommand)
+				return "", failed, ok
+			}
 			failed, ok := failedUplink("the bridge carries the node's addresses, so its uplink (%s) cannot change: delete "+
 				"the bridge, which gives the addresses back to the uplink, then make it again", strings.Join(current, ", "))
 			return "", failed, ok
@@ -709,9 +764,15 @@ func (r *nodeRender) keep(name string, failed bridgeOnNode, applied nodeIntent) 
 	was := applied.bridge(name)
 	if was == nil {
 		if _, marked := r.marked[ifaceKey(nmstateOVSBridge, name)]; marked {
-			// Its NNCP went with the Node: the bridge stays as it is
-			// (releaseUnplanned).
-			failed.message, failed.reason = note, k4allv1alpha1.NetworkReasonKeepsCurrent
+			// Its NNCP went with the Node, or it is the bridge of an older
+			// k4all whose take-over cannot be planned: the bridge stays as
+			// it is (releaseUnplanned), with its uplink, the node's
+			// addresses and the networks' interfaces on it.
+			failed.message, failed.reason, failed.kept = note, k4allv1alpha1.NetworkReasonKeepsCurrent, true
+			failed.uplink, failed.carries = s.uplinkPorts(existing), addressed(internal)
+			for _, nic := range failed.uplink {
+				r.taken[nic] = name
+			}
 		}
 		return failed, nil
 	}

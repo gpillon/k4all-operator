@@ -83,6 +83,39 @@ func (v networkView) pendingOn(node, message, reason string) (string, string, bo
 
 // bridgeOn is the status of a bridge of the plan on a node.
 func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
+	entry, moving = v.bridgeOnPlan(bridge, node)
+	// Whether the bridge carries the node's address is, beyond what the
+	// plan makes of the spec, what the node has: Cilium's devices follow it,
+	// and a bridge that leaves them under a node's address stops the agent
+	// there at its next start. A plan that fails, a node outside the
+	// bridge's nodeSelector that still has the bridge of an older k4all, and
+	// a node nmstate does not report say nothing of it by themselves.
+	switch state := v.world.states[node]; {
+	case entry.CarriesNodeAddress:
+	case state == nil:
+		entry.CarriesNodeAddress = v.carried(bridge, node) ||
+			(bridge == k4allv1alpha1.MainBridgeName && v.world.hasLegacyBridge(node))
+	default:
+		entry.CarriesNodeAddress = state.iface(bridge, nmstateOVSBridge) != nil && addressed(state.iface(bridge, nmstateOVSInterface))
+	}
+	if entry.Reason == k4allv1alpha1.NetworkReasonApplyFailed && bridge == k4allv1alpha1.MainBridgeName &&
+		takenOverBy(v.world.nncps[node]) && v.world.legacy[node] != nil {
+		entry.Message += takeOverFailedNote(node)
+	}
+	return entry, moving
+}
+
+// takeOverFailedNote says, of a node where nmstate failed to apply the
+// take-over of the main bridge, how to go on.
+func takeOverFailedNote(node string) string {
+	return fmt.Sprintf(". nmstate put the node back as it was: it keeps the bridge, with the policy of the older k4all, and works. "+
+		"The nodes after it are not taken over. To try again, delete the policy %s: k4all writes it again "+
+		"(on the node that holds the API VIP, move the VIP to another node first)", networkNNCPName(node))
+}
+
+// bridgeOnPlan is the status of a bridge on a node as the plan and the
+// rollout say it.
+func (v networkView) bridgeOnPlan(bridge, node string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
 	p := v.plan.nodes[node]
 	on := p.bridges[bridge]
 	entry = k4allv1alpha1.BridgeNodeStatus{Name: node, Phase: on.phase, Message: on.message, Reason: on.reason,
@@ -300,11 +333,29 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	}
 	status.Phase = networkPhaseOf(phases)
 	status.Message = summary(status.Phase, names, phases, messages)
+	// Nodes that have the main bridge from an older k4all, while nobody
+	// asked for the take-over.
+	waits := ""
+	if b.Name == k4allv1alpha1.MainBridgeName && bridgeConfirmed(b) && !v.world.takeOverAsked(b) {
+		adopted := 0
+		for _, entry := range status.Nodes {
+			if entry.Phase == k4allv1alpha1.NetworkPhaseAdopted && entry.Reason == k4allv1alpha1.NetworkReasonWaitsForTakeOver {
+				adopted++
+			}
+		}
+		if adopted > 0 {
+			waits = fmt.Sprintf("%d of %d nodes have this bridge from an install before v0.8.0, and k4all leaves it as it is there: "+
+				"what is on it works as before. k4all takes it over, one node at a time and without moving a node's address, when this "+
+				"NetworkBridge is changed or deleted, or when asked: %s", adopted, len(status.Nodes), takeOverCommand)
+		}
+	}
 	switch {
 	case held != "":
 		status.Message = held
 	case finishing != "":
-		status.Message = finishing
+		status.Message = finishing + takeOverRetryNote
+	case waits != "" && status.Phase == k4allv1alpha1.NetworkPhaseReady:
+		status.Message = waits
 	case deleting && left == 0:
 		gone = true
 		status.Message = "removed from every node"
@@ -325,7 +376,24 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	} else {
 		meta.RemoveStatusCondition(&status.Conditions, bridgeInUseCondition)
 	}
+	setWaitsForTakeOver(&status.Conditions, waits, b.Generation)
 	return status, settled, gone
+}
+
+// takeOverRetryNote ends the message of a main bridge whose delete first
+// finishes the take-over: what to do when a node does not get there.
+const takeOverRetryNote = ". A node whose take-over failed says in its entry why, and how to go on; " +
+	"the spec of this object can still be changed while it is being deleted"
+
+// setWaitsForTakeOver sets or removes the condition of an object that waits
+// for the take-over of the main bridge to be asked for.
+func setWaitsForTakeOver(conditions *[]metav1.Condition, message string, generation int64) {
+	if message == "" {
+		meta.RemoveStatusCondition(conditions, k4allv1alpha1.NetworkConditionWaitsForTakeOver)
+		return
+	}
+	meta.SetStatusCondition(conditions, metav1.Condition{Type: k4allv1alpha1.NetworkConditionWaitsForTakeOver, Status: metav1.ConditionTrue,
+		Reason: k4allv1alpha1.NetworkTakeOverOnDemandReason, Message: message, ObservedGeneration: generation})
 }
 
 // networkStatus is a network's status but its confirmation; settled and

@@ -124,14 +124,63 @@ func (w *networkWorld) mainBridge() *k4allv1alpha1.NetworkBridge {
 	return nil
 }
 
+// takeOverCommand is what an admin runs to ask for the take-over.
+const takeOverCommand = "kubectl annotate networkbridge " + k4allv1alpha1.MainBridgeName + " " +
+	k4allv1alpha1.MainBridgeTakeOverAnnotation + "=true"
+
+// takeOverAsked tells whether the take-over of the main bridge b was asked
+// for. k4all does not start it by itself: an upgrade would then write the
+// policy of every node's main interface with nobody asking. It is asked for
+// by the annotation, by a change of the spec since k4all found the object
+// (asFound), or by a delete, which first takes the nodes over and then
+// removes the bridge. A delete that waits for what uses the bridge (inUse)
+// asks for nothing yet: nothing changes on a node while it waits. Nor does a
+// spec the operator put back because nobody confirmed a change of it: that
+// is the spec of before.
+func (w *networkWorld) takeOverAsked(b *k4allv1alpha1.NetworkBridge) bool {
+	if b == nil || b.Name != k4allv1alpha1.MainBridgeName {
+		return false
+	}
+	if b.Annotations[k4allv1alpha1.MainBridgeTakeOverAnnotation] == strconv.FormatBool(true) {
+		return true
+	}
+	if !b.DeletionTimestamp.IsZero() {
+		return !w.bridgeUsed(b.Name)
+	}
+	found, err := strconv.ParseInt(b.Annotations[k4allv1alpha1.MainBridgeAsFoundAnnotation], 10, 64)
+	return err == nil && b.Generation > found && !putBack(b)
+}
+
+// putBack tells whether the spec of a bridge is the one the operator put
+// back after a change nobody confirmed: the write that did it made the
+// generation after the change's.
+func putBack(b *k4allv1alpha1.NetworkBridge) bool {
+	c := b.Status.Confirmation
+	return c != nil && (c.State == confirmationReverting || c.State == confirmationReverted) && b.Generation == c.Generation+1
+}
+
+// bridgeUsed tells whether something uses a bridge: a network that stays, or
+// what holds a bridge that is being deleted (readBridgeUse).
+func (w *networkWorld) bridgeUsed(bridge string) bool {
+	if w.inUse[bridge].any() {
+		return true
+	}
+	for i := range w.networks {
+		if n := &w.networks[i]; n.Spec.Bridge == bridge && !w.networkGoes(n) {
+			return true
+		}
+	}
+	return false
+}
+
 // takesOver tells whether the main bridge of a node is to be taken over: the
-// node has the policy of the older k4all, and the NetworkBridge is there and
-// confirmed. One that waits for its confirmation takes nothing over: its
-// undo, which deletes a new object nobody confirmed, would then remove the
-// bridge from the nodes instead of leaving them as they were.
+// node has the policy of the older k4all, the take-over was asked for, and
+// the NetworkBridge is confirmed. One that waits for its confirmation takes
+// nothing over: its undo, which deletes a new object nobody confirmed, would
+// then remove the bridge from the nodes instead of leaving them as they were.
 func (w *networkWorld) takesOver(node string) bool {
 	b := w.mainBridge()
-	return b != nil && w.hasLegacyBridge(node) && bridgeConfirmed(b)
+	return b != nil && w.hasLegacyBridge(node) && bridgeConfirmed(b) && w.takeOverAsked(b)
 }
 
 // waitsForConfirmation says, of a node the main bridge adopts, that its
@@ -141,9 +190,34 @@ func (w *networkWorld) waitsForConfirmation(bridge, node string) string {
 	if bridge != k4allv1alpha1.MainBridgeName || !w.hasLegacyBridge(node) {
 		return ""
 	}
+	if b := w.mainBridge(); b != nil && bridgeConfirmed(b) && !w.takeOverAsked(b) {
+		return takeOverOnDemandNote
+	}
 	return "the node has this bridge from an older k4all: the NetworkBridge takes it over once its spec is confirmed, " +
 		"and nothing moves on the node"
 }
+
+// takeOverOnDemandNote is said of a node that has the main bridge from an
+// older k4all while nobody asked for the take-over.
+const takeOverOnDemandNote = "the node has this bridge from an install before v0.8.0, and k4all leaves it as it is. " +
+	"k4all takes it over, one node at a time and changing nothing on the node, when the NetworkBridge is changed or deleted, " +
+	"or when asked: " + takeOverCommand
+
+// The commands that make the spec of the main bridge say what a node has:
+// what the message of a refused take-over gives, ready to paste. A bridge an
+// older k4all made is on the interface of the node's default route, and has
+// the MTU nobody set.
+const (
+	takeOverUplinkCommand = `kubectl patch networkbridge ovs-bridge --type merge -p '{"spec":{"uplink":{"defaultRoute":true,"interfaces":null,"bond":null}}}'`
+	takeOverMTUCommand    = `kubectl patch networkbridge ovs-bridge --type merge -p '{"spec":{"mtu":null}}'`
+)
+
+// takeOverAsItIsNote ends the message of a node whose bridge the
+// NetworkBridge's spec does not describe: the take-over is refused there
+// before anything is written.
+const takeOverAsItIsNote = " k4all changes nothing on a node when it takes its bridge over, and wrote nothing here. " +
+	"Make the spec say what the node has, and the take-over goes on; make the change as a second step, " +
+	"once the bridge is taken over. Or leave the node as it is: its bridge works"
 
 // hasLegacyBridge tells whether a node has the policy of the older k4all,
 // which nmstate did not fail to apply, and, as far as nmstate reports the
@@ -164,7 +238,7 @@ func (w *networkWorld) hasLegacyBridge(node string) bool {
 // and its policy, and so does every node of an object that was not confirmed
 // (takesOver): deleting that one changes no node.
 func (w *networkWorld) takeOverLeft(b *k4allv1alpha1.NetworkBridge) []string {
-	if b.Name != k4allv1alpha1.MainBridgeName || !bridgeConfirmed(b) {
+	if b.Name != k4allv1alpha1.MainBridgeName || !bridgeConfirmed(b) || !w.takeOverAsked(b) {
 		return nil
 	}
 	selector, err := nodeSelectorOf(b.Spec.NodeSelector)
@@ -221,6 +295,12 @@ func decideSeed(config *k4allv1alpha1.ClusterConfig, installed bool, existing *k
 	}
 	if !installed {
 		return seedDecision{mark: strconv.FormatBool(false)}
+	}
+	if existing != nil && !bridgeConfirmed(existing) {
+		// An object an admin made and has not confirmed may be deleted by
+		// its own undo: nothing is decided on it. Were it noted now, the
+		// cluster would be left with no object and none made again.
+		return seedDecision{}
 	}
 	if existing != nil && !existing.DeletionTimestamp.IsZero() {
 		// The admin removes it already: that is decided, and nothing is made
@@ -313,6 +393,31 @@ func (r *NetworkReconciler) seed(ctx context.Context, w *networkWorld) (waits bo
 	log.Info("decided what the cluster starts with on the nodes' main interface", "bridge", d.mark,
 		"annotation", k4allv1alpha1.MainBridgeSeededAnnotation)
 	return false, nil
+}
+
+// noteAsFound writes down, once, the generation the NetworkBridge of the main
+// interface has when k4all finds it on a cluster whose nodes have the bridge
+// from an older k4all: the one the seed made, or one an admin made before.
+// A later generation is a change of its spec, which asks for the take-over
+// (takeOverAsked); what an admin changed before, under a k4all that left the
+// bridge as it was whatever the spec said, asks for nothing.
+func (r *NetworkReconciler) noteAsFound(ctx context.Context, w *networkWorld) error {
+	b := w.mainBridge()
+	if b == nil || len(w.legacy) == 0 || !b.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if _, noted := b.Annotations[k4allv1alpha1.MainBridgeAsFoundAnnotation]; noted {
+		return nil
+	}
+	patch := client.MergeFrom(b.DeepCopy())
+	if b.Annotations == nil {
+		b.Annotations = map[string]string{}
+	}
+	b.Annotations[k4allv1alpha1.MainBridgeAsFoundAnnotation] = strconv.FormatInt(b.Generation, 10)
+	if err := r.Patch(ctx, b, patch); err != nil {
+		return fmt.Errorf("note the generation of the NetworkBridge %s as it was found: %w", b.Name, err)
+	}
+	return nil
 }
 
 // legacyPolicyOver says why the policy of the older k4all on a node says

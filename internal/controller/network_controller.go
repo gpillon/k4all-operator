@@ -356,6 +356,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err := r.addFinalizers(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.noteAsFound(ctx, w); err != nil {
+		return ctrl.Result{}, err
+	}
 	// What nmstate applied, before the plan: a bridge or a network whose
 	// plan fails stays on a node as it was applied there.
 	if err := r.recordApplied(ctx, w); err != nil {
@@ -518,7 +521,8 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
 			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes, gives: p.gives,
-			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
+			takeOver: p.bridges[k4allv1alpha1.MainBridgeName].takenOver || (takenOverBy(w.nncps[node.Name]) && w.legacy[node.Name] != nil),
+			cilium:   w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
 			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
@@ -956,7 +960,15 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	p := plan.nodes[d.apply]
 	// The policy of an older k4all goes before any write that is not the
 	// take-over itself: two policies never say different things of a bridge.
-	if !p.bridges[k4allv1alpha1.MainBridgeName].takenOver {
+	// That is a write which names the main bridge as k4all's, or comes after
+	// one that did. On a node that keeps that bridge as it is (nobody asked
+	// for the take-over, or it cannot be planned there, or the node is
+	// outside the bridge's nodeSelector), what is written (a network's
+	// interface on the bridge, another bridge) leaves the bridge the node's
+	// own, next to the policy of the older k4all, as k4all did before it
+	// could take a bridge over. Were that policy deleted, nothing would say
+	// any more that the bridge is k4all's, and no take-over could come.
+	if main := k4allv1alpha1.MainBridgeName; !p.bridges[main].takenOver && (p.intent.bridge(main) != nil || takenOverBy(w.nncps[d.apply])) {
 		if err := r.deleteLegacyPolicy(ctx, w, d.apply, "the node's network changes"); err != nil {
 			return err
 		}

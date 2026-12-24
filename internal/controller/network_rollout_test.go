@@ -739,3 +739,50 @@ func TestDecideRollout_AfterRemoval(t *testing.T) {
 		})
 	}
 }
+
+// The take-over of the main bridge that nmstate failed to apply on a node
+// stops the take-over: the nodes after it keep their bridge as it is. nmstate
+// put the failed node back as it was, with the bridge and the policy of the
+// older k4all, so nothing is half way there: a node that joins gets its
+// bridge, and another change goes on. Any other failure stops every node
+// after it, as before.
+func TestDecideRollout_AFailedTakeOver(t *testing.T) {
+	node := func(name string, takeOver bool, nncpHash, nncpState string) rolloutNode {
+		return rolloutNode{name: name, kind: nodeTypeWorker, ready: true, wantHash: "h2", wanted: true, takeOver: takeOver,
+			nncpHash: nncpHash, nncpState: nncpState, message: "rolled back"}
+	}
+	failed := node("w1", true, "h2", nncpFailing)
+
+	d := decideRollout([]rolloutNode{failed, node("w2", true, "", nncpNone), node("w9", false, "", nncpNone)}, "")
+	if step := d.nodes["w1"]; step.step != rolloutFailed || step.message != "rolled back" || step.reason != k4allv1alpha1.NetworkReasonApplyFailed {
+		t.Errorf("the node whose take-over failed: %+v", step)
+	}
+	if step := d.nodes["w2"]; step.step != rolloutPending || step.reason != k4allv1alpha1.NetworkReasonStoppedByFailure || !step.ended ||
+		!strings.Contains(step.message, "the take-over stopped at node w1") {
+		t.Errorf("the next node to take over: %+v", step)
+	}
+	if d.apply != "w9" || d.nodes["w9"].step != rolloutApplying {
+		t.Errorf("the node that joined: apply %q, %+v", d.apply, d.nodes["w9"])
+	}
+
+	// Its own turn over, the node that joined holds nobody, and the nodes to
+	// take over still wait.
+	d = decideRollout([]rolloutNode{failed, node("w2", true, "", nncpNone), node("w9", false, "h2", nncpAvailable)}, "")
+	if d.apply != "" || d.nodes["w2"].step != rolloutPending || d.nodes["w9"].step != rolloutDone {
+		t.Errorf("after the node that joined: apply %q, %+v", d.apply, d.nodes)
+	}
+
+	// A failure that is no take-over holds the node that joins, too.
+	other := failed
+	other.takeOver = false
+	d = decideRollout([]rolloutNode{other, node("w9", false, "", nncpNone)}, "")
+	if d.apply != "" || d.nodes["w9"].step != rolloutPending || !strings.Contains(d.nodes["w9"].message, "the rollout stopped at node w1") {
+		t.Errorf("behind another failure: apply %q, %+v", d.apply, d.nodes["w9"])
+	}
+
+	// A node that joined and failed stops the take-overs after it.
+	d = decideRollout([]rolloutNode{node("w0", false, "h2", nncpFailing), node("w2", true, "", nncpNone)}, "")
+	if d.apply != "" || d.nodes["w2"].step != rolloutPending {
+		t.Errorf("a take-over behind another failure: apply %q, %+v", d.apply, d.nodes["w2"])
+	}
+}

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -35,6 +38,43 @@ func (l *networkLab) clusterConfig(field bool, annotations map[string]string) {
 	l.t.Cleanup(func() { _ = l.c.Delete(context.Background(), cc) })
 }
 
+// asksTakeOver asks for the take-over of the main bridge, as an admin does:
+// the annotation on the NetworkBridge.
+func (l *networkLab) asksTakeOver() {
+	l.t.Helper()
+	b := l.bridge(mainBridgeName)
+	if b.Annotations == nil {
+		b.Annotations = map[string]string{}
+	}
+	b.Annotations[k4allv1alpha1.MainBridgeTakeOverAnnotation] = seededYes
+	l.update(b)
+}
+
+// asLeft checks that the nodes are as an older k4all left them: each has
+// its old policy, none has a policy of the rollout, and the NetworkBridge
+// says so of each (Adopted, WaitsForTakeOver, the bridge carries the node's
+// address), is Ready, and says how to ask for the take-over.
+func (l *networkLab) asLeft(step string, nodes ...string) {
+	l.t.Helper()
+	b := l.bridge(mainBridgeName)
+	for _, node := range nodes {
+		entry := bridgeNode(b, node)
+		if l.nncp(node) != nil || l.legacyPolicy(node) == nil {
+			l.t.Errorf("%s: %s: a policy of the rollout %t, its old policy %t", step, node, l.nncp(node) != nil, l.legacyPolicy(node) != nil)
+		}
+		if entry.Phase != k4allv1alpha1.NetworkPhaseAdopted || entry.Reason != k4allv1alpha1.NetworkReasonWaitsForTakeOver ||
+			!entry.CarriesNodeAddress || !strings.Contains(entry.Message, takeOverCommand) {
+			l.t.Errorf("%s: %s: %+v", step, node, entry)
+		}
+	}
+	c := meta.FindStatusCondition(b.Status.Conditions, k4allv1alpha1.NetworkConditionWaitsForTakeOver)
+	if b.Status.Phase != k4allv1alpha1.NetworkPhaseReady || c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != k4allv1alpha1.NetworkTakeOverOnDemandReason || !strings.Contains(c.Message, takeOverCommand) ||
+		b.Status.Message != c.Message {
+		l.t.Errorf("%s: the object is %s (%s), its condition %+v", step, b.Status.Phase, b.Status.Message, c)
+	}
+}
+
 // seedMark is the seed's mark on the lab's ClusterConfig; "" for none.
 func (l *networkLab) seedMark() string {
 	l.t.Helper()
@@ -43,6 +83,53 @@ func (l *networkLab) seedMark() string {
 		l.t.Fatal(err)
 	}
 	return cc.Annotations[k4allv1alpha1.MainBridgeSeededAnnotation]
+}
+
+// A main bridge the admin removed stays removed. The cluster still says it
+// was installed with the bridge (the note of the install, the field on), and
+// neither that nor a node that joins makes the object or the bridge again:
+// the seed decided once.
+func TestMainBridge_ARemovedBridgeIsNotMadeAgain(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("mb-w1", false))
+	lab.clusterConfig(true, map[string]string{k4allv1alpha1.OVSBridgeInstalledAnnotation: seededYes})
+	lab.reports("mb-w1", plainNode())
+	lab.reconcile()
+	lab.reconcile()
+	if !marks(lab.nncp("mb-w1")) || lab.seedMark() != seededYes {
+		t.Fatalf("the install: the policy makes the bridge %t, the mark %q", marks(lab.nncp("mb-w1")), lab.seedMark())
+	}
+	with := lab.applies("mb-w1", plainNode())
+	lab.reconcile()
+
+	if err := lab.c.Delete(context.Background(), lab.bridge(mainBridgeName)); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if absent := absentIn(lab.nncp("mb-w1")); !slices.Contains(absent, ifaceKey(nmstateOVSBridge, mainBridgeName)) {
+		t.Fatalf("the node's policy does not remove the bridge: %v", absent)
+	}
+	lab.applies("mb-w1", with)
+	lab.reconcile()
+
+	joins := labNode("mb-w2", false)
+	lab.create(joins)
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), joins) })
+	lab.setReady("mb-w2", true)
+	lab.reports("mb-w2", plainNode())
+	for range 4 {
+		lab.reconcile()
+		if err := lab.c.Get(context.Background(), types.NamespacedName{Name: mainBridgeName}, &k4allv1alpha1.NetworkBridge{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("the removed bridge is there again, or still: %v", err)
+		}
+		for _, node := range []string{"mb-w1", "mb-w2"} {
+			if marks(lab.nncp(node)) || lab.legacyPolicy(node) != nil {
+				t.Fatalf("a policy makes the removed bridge again on %s", node)
+			}
+		}
+	}
+	if mark := lab.seedMark(); mark != seededYes {
+		t.Errorf("the mark is %q after the removal, want true: it says what was decided once", mark)
+	}
 }
 
 // legacy gives a node the policy an older k4all wrote for its main bridge,
@@ -156,12 +243,13 @@ func (l *networkLab) takeOverIs(step string, nodes []string, taken map[string]bo
 // A cluster that comes from an older k4all, with features.ovsBridge on: every
 // node has the bridge and the policy of that k4all. The operator makes the
 // NetworkBridge once, born confirmed, and notes that it decided only when
-// the object's status says every node. Then it takes the nodes over one at a
-// time, the worker before the control planes: one write of a policy per
-// node, which marks the bridge; the node's old policy stays until nmstate
-// applied the new one and the node is ready, and is deleted then. A node
-// that waits for its turn is Adopted (WaitsForTakeOver): nothing waits for
-// it.
+// the object's status says every node. It changes no node by itself: an
+// upgrade writes the policy of nobody's main interface. Once the take-over
+// is asked for, it takes the nodes over one at a time, the worker before the
+// control planes: one write of a policy per node, which marks the bridge; the
+// node's old policy stays until nmstate applied the new one and the node is
+// ready, and is deleted then. A node that waits for its turn is Adopted
+// (WaitsForTakeOver): nothing waits for it.
 func TestMainBridge_SeedAndTakeOverOneNodeAtATime(t *testing.T) {
 	nodes := []string{"mb-w1", "mb-c1", "mb-c2"}
 	lab := newNetworkLab(t, true, labNode("mb-w1", false), labNode("mb-c1", true), labNode("mb-c2", true))
@@ -195,12 +283,28 @@ func TestMainBridge_SeedAndTakeOverOneNodeAtATime(t *testing.T) {
 		t.Helper()
 		lab.takeOverIs(step, nodes, taken, applying)
 	}
-	check("the first reconcile", "mb-w1")
+	lab.asLeft("the first reconcile", nodes...)
 
 	lab.reconcile()
 	if mark := lab.seedMark(); mark != seededYes {
 		t.Fatalf("the mark is %q once the status says every node, want true", mark)
 	}
+	// Nobody asked: however often it looks, it writes and deletes nothing.
+	for range 3 {
+		lab.reconcile()
+	}
+	lab.asLeft("nobody asked for the take-over", nodes...)
+	if found := lab.bridge(mainBridgeName).Annotations[k4allv1alpha1.MainBridgeAsFoundAnnotation]; found != "1" {
+		t.Errorf("the generation the object was found at: %q, want 1", found)
+	}
+
+	lab.asksTakeOver()
+	lab.reconcile()
+	if c := meta.FindStatusCondition(lab.bridge(mainBridgeName).Status.Conditions, k4allv1alpha1.NetworkConditionWaitsForTakeOver); c != nil {
+		t.Errorf("the object still says it waits to be asked: %+v", c)
+	}
+	check("asked for", "mb-w1")
+	lab.reconcile()
 	check("nmstate has not applied the first node yet", "mb-w1")
 
 	for i, node := range nodes {
@@ -316,8 +420,12 @@ func TestMainBridge_FieldOffSeedsTheNodesThatHaveIt(t *testing.T) {
 	if mark := lab.seedMark(); mark != seededYes {
 		t.Errorf("the mark is %q, want true", mark)
 	}
+	lab.asLeft("nobody asked for the take-over", "mb-w1")
+	lab.asksTakeOver()
+	lab.reconcile()
+	b = lab.bridge(mainBridgeName)
 	if !marks(lab.nncp("mb-w1")) {
-		t.Error("the node that has the bridge is not taken over")
+		t.Error("the node that has the bridge is not taken over once that is asked for")
 	}
 	if entry := bridgeNode(b, "mb-w2"); lab.nncp("mb-w2") != nil || entry.Phase != k4allv1alpha1.NetworkPhaseSkipped {
 		t.Errorf("the node without the bridge: %+v, a policy %t", entry, lab.nncp("mb-w2") != nil)
@@ -381,7 +489,7 @@ func TestMainBridge_TakeOverWaitsWhileANodeIsBusy(t *testing.T) {
 		lab.reports(node, legacyNode(dhcp4))
 		lab.legacy(node, policyApplied...)
 	}
-	b := seedBridge()
+	b := askedBridge()
 	lab.create(&b)
 	lab.switches("mb-w2", `{"id":"0a1b2c3d","from":"calico","step":"Pending","bootID":""}`)
 
@@ -419,7 +527,7 @@ func TestMainBridge_AFailedTakeOverLeavesEverything(t *testing.T) {
 		lab.reports(node, legacyNode(dhcp4))
 		lab.legacy(node, policyApplied...)
 	}
-	b := seedBridge()
+	b := askedBridge()
 	lab.create(&b)
 	lab.reconcile()
 	lab.enacts("mb-w1", "Failing", "error reconciling NodeNetworkConfigurationPolicy: rolled back")
@@ -469,7 +577,7 @@ func TestMainBridge_TakeOverLeavesTheAPIVIPToKubeVIP(t *testing.T) {
 		lab.reports(node, state)
 		lab.legacy(node, policyApplied...)
 	}
-	b := seedBridge()
+	b := askedBridge()
 	lab.create(&b)
 	lab.reconcile()
 
@@ -572,8 +680,8 @@ func TestMainBridge_AnUnconfirmedObjectTakesNothingOver(t *testing.T) {
 		lab := newNetworkLab(t, true, labNode("mb-w1", false))
 		lab.reports("mb-w1", legacyNode(dhcp4))
 		lab.legacy("mb-w1", policyApplied...)
-		b := seedBridge()
-		b.Annotations = confirmTimeout("2m")
+		b := askedBridge()
+		maps.Copy(b.Annotations, confirmTimeout("2m"))
 		lab.create(&b)
 		lab.reconcile()
 		lab.reconcile()
@@ -728,6 +836,8 @@ func TestMainBridge_NothingStartsOnceTheOperatorLeaves(t *testing.T) {
 	// again after the reconcile.
 	lab.r.Lock = &NodeLock{}
 	lab.reconcile()
+	lab.asksTakeOver()
+	lab.reconcile()
 	if !marks(lab.nncp("mb-w1")) {
 		t.Error("the node is not taken over")
 	}
@@ -748,7 +858,7 @@ func TestMainBridge_TakeOverOnCiliumRestartsNoAgent(t *testing.T) {
 		lab.reports(node, legacyNode(dhcp4))
 		lab.legacy(node, policyApplied...)
 	}
-	b := seedBridge()
+	b := askedBridge()
 	lab.create(&b)
 
 	for _, node := range []string{"mb-w1", "mb-w2"} {

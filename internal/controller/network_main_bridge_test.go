@@ -22,6 +22,13 @@ func seedBridge() k4allv1alpha1.NetworkBridge {
 	return testBridge(mainBridgeName, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
 }
 
+// askedBridge is seedBridge with the take-over asked for by its annotation.
+func askedBridge() k4allv1alpha1.NetworkBridge {
+	b := seedBridge()
+	b.Annotations = map[string]string{k4allv1alpha1.MainBridgeTakeOverAnnotation: seededYes}
+	return b
+}
+
 // legacyNode is a node as an install of k4all up to v2.7 leaves it:
 // ovs-bridge on the NIC ens18, the node's address (ipv4) on the bridge's
 // internal interface, the default route through it, and no marker.
@@ -251,6 +258,8 @@ func TestDecideSeed(t *testing.T) {
 	deleting := existing(nil)
 	now := metav1.Now()
 	deleting.DeletionTimestamp = &now
+	unconfirmedGoing := existing(confirmTimeout("2m"), "n1", "n2")
+	unconfirmedGoing.DeletionTimestamp = &now
 	const everyNode, none = "*", "-"
 	for _, tc := range []struct {
 		name      string
@@ -283,8 +292,12 @@ func TestDecideSeed(t *testing.T) {
 			config: seedConfig(true, nil), installed: true, existing: existing(nil, "n1"), creates: none},
 		{name: "the object is there, its status says every node: decided",
 			config: seedConfig(true, nil), installed: true, existing: existing(nil, "n2", "n1"), mark: seededYes, creates: none},
-		{name: "an object the admin made, not confirmed yet, is kept as it is",
-			config: seedConfig(true, nil), installed: true, existing: existing(confirmTimeout("2m"), "n1", "n2"), mark: seededYes, creates: none},
+		// Its own undo may delete it: were the mark written now, the cluster
+		// would end with no object and none made again.
+		{name: "an object the admin made, not confirmed yet: wait",
+			config: seedConfig(true, nil), installed: true, existing: existing(confirmTimeout("2m"), "n1", "n2"), creates: none},
+		{name: "an object nobody confirmed, deleted by its undo: wait, and the next one is the seed's",
+			config: seedConfig(true, nil), installed: true, existing: unconfirmedGoing, creates: none},
 		{name: "an object that is being deleted is not made again",
 			config: seedConfig(true, nil), installed: true, existing: deleting, mark: seededYes, creates: none},
 	} {
@@ -362,5 +375,241 @@ func TestLegacyPolicyNode(t *testing.T) {
 		if got := legacyPolicyNode(tc.policy); got != tc.want {
 			t.Errorf("legacyPolicyNode(%s, %v) = %q, want %q", tc.policy.GetName(), tc.policy.GetLabels(), got, tc.want)
 		}
+	}
+}
+
+// withPort adds a port to the main bridge a node reports, and its interface
+// when kind is not "".
+func withPort(state *networkState, name, kind string) *networkState {
+	ifaces := state.current["interfaces"].([]interface{})
+	for _, i := range ifaces {
+		iface := i.(map[string]interface{})
+		if iface["name"] != mainBridgeName || iface["type"] != nmstateOVSBridge {
+			continue
+		}
+		bridge := iface["bridge"].(map[string]interface{})
+		bridge["port"] = append(bridge["port"].([]interface{}), map[string]interface{}{"name": name})
+	}
+	if kind != "" {
+		ifaces = append(ifaces, map[string]interface{}{"name": name, "type": kind, "state": "up", "ipv4": map[string]interface{}{"enabled": false}})
+	}
+	state.current["interfaces"] = ifaces
+	return state
+}
+
+// The take-over changes nothing on a node: the first policy k4all writes for
+// the bridge says what the node has. Where the NetworkBridge's spec says
+// something else (another MTU, another uplink), or the bridge has a port the
+// policy would not name, the take-over of that node is refused before
+// anything is written: the node says what differs and how to go on, keeps the
+// bridge as it is, and the interfaces of the networks on it stay in its
+// policy as they were (no write for them either).
+func TestPlan_TheTakeOverChangesNothing(t *testing.T) {
+	mtu := func(v int32) k4allv1alpha1.NetworkBridge {
+		b := seedBridge()
+		b.Spec.MTU = &v
+		return b
+	}
+	reported := func() *networkState {
+		return withMTUs(legacyNode(dhcp4), map[string]int64{"ens18": 1500, mainBridgeName: 1500})
+	}
+	storage := testNetwork("storage", mainBridgeName, 20, staticAccess("n1", "192.168.20.11/24"))
+	// The interface of the network storage, as k4all v0.7.5 wrote it on a
+	// bridge it did not make.
+	applied := nodeIntent{Ports: []portIntent{{Name: "storage", Bridge: mainBridgeName, VLAN: 20, Address: "192.168.20.11/24", Adopted: true}}}
+	withStorage := func(s *networkState) *networkState { return withPort(s, "storage", nmstateOVSInterface) }
+
+	for _, tc := range []struct {
+		name    string
+		bridge  k4allv1alpha1.NetworkBridge
+		state   *networkState
+		network bool
+		refused []string // what the node's message says; nil: taken over
+	}{
+		{name: "the spec says nothing of the MTU", bridge: seedBridge(), state: reported()},
+		{name: "the spec's MTU is the node's", bridge: mtu(1500), state: reported()},
+		{name: "the spec asks for another MTU", bridge: mtu(9000), state: reported(),
+			refused: []string{"asks for the MTU 9000", "on the node has 1500", takeOverMTUCommand, "give that network spec.mtu: 9000 first",
+				"a change on a running network", "wrote nothing here", "as a second step"}},
+		{name: "the spec's MTU is the bridge's, and not the uplink's", bridge: mtu(9000),
+			state:   withMTUs(legacyNode(dhcp4), map[string]int64{"ens18": 1500, mainBridgeName: 9000}),
+			refused: []string{"asks for the MTU 9000", "ens18 on the node has 1500"}},
+		{name: "the spec names another uplink", bridge: testBridge(mainBridgeName, nics("ens19")), state: reported(),
+			refused: []string{"has the uplink ens18", takeOverUplinkCommand, "wrote nothing here", "as a second step"}},
+		{name: "the spec names no uplink", bridge: testBridge(mainBridgeName, nil), state: reported(),
+			refused: []string{"has the uplink ens18", takeOverUplinkCommand}},
+		{name: "a port made by hand on the bridge", bridge: seedBridge(), state: withPort(reported(), "backup0", nmstateOVSInterface),
+			refused: []string{"has the port backup0", "k4all did not make", "Remove the port"}},
+		{name: "the port of a pod, which nmstate does not report as an interface", bridge: seedBridge(),
+			state: withPort(reported(), "veth1a2b3c4d", "")},
+		{name: "the port of a pod, reported as a veth", bridge: seedBridge(), state: withPort(reported(), "veth1a2b3c4d", "veth")},
+		{name: "the interface of a network k4all made on the bridge is no port made by hand", bridge: seedBridge(),
+			state: withStorage(reported()), network: true},
+		{name: "refused, with the interface of a network on the bridge: it stays in the node's policy as it was", bridge: mtu(9000),
+			state: withStorage(reported()), network: true, refused: []string{"asks for the MTU 9000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := planNode{name: "n1", kind: "worker", state: tc.state, takeOver: true, labels: map[string]string{corev1.LabelHostname: "n1"}}
+			var networks []k4allv1alpha1.ClusterNetwork
+			if tc.network {
+				networks = []k4allv1alpha1.ClusterNetwork{storage}
+				node.applied, node.made = applied, []string{ifaceKey(nmstateOVSInterface, "storage")}
+			}
+			p := planNetwork([]k4allv1alpha1.NetworkBridge{tc.bridge}, networks, []planNode{node}).nodes["n1"]
+			on := p.bridges[mainBridgeName]
+			if tc.refused == nil {
+				if on.phase != "" || !on.takenOver || p.intent.bridge(mainBridgeName) == nil {
+					t.Fatalf("the bridge is not taken over: %+v", on)
+				}
+				if tc.network && (p.intent.port("storage") == nil || p.intent.port("storage").Adopted) {
+					t.Errorf("the network's interface after the take-over: %+v", p.intent.Ports)
+				}
+				return
+			}
+			if on.phase != k4allv1alpha1.NetworkPhaseFailed || on.reason != k4allv1alpha1.NetworkReasonKeepsCurrent || on.takenOver {
+				t.Fatalf("the bridge on the node: %+v", on)
+			}
+			for _, says := range tc.refused {
+				if !strings.Contains(on.message, says) {
+					t.Errorf("the node does not say %q: %q", says, on.message)
+				}
+			}
+			if strings.Contains(on.message, "delete the bridge") {
+				t.Errorf("the node says to delete the bridge, which first takes it over: %q", on.message)
+			}
+			if !on.carries || !on.kept || !reflect.DeepEqual(on.uplink, []string{"ens18"}) {
+				t.Errorf("the bridge the node keeps: carries %t, kept %t, uplink %v", on.carries, on.kept, on.uplink)
+			}
+			if p.intent.bridge(mainBridgeName) != nil || slices.Contains(p.made, ifaceKey(nmstateOVSBridge, mainBridgeName)) || len(p.removing) != 0 {
+				t.Errorf("the node changes: intent %+v, made %v, removing %v", p.intent, p.made, p.removing)
+			}
+			if !tc.network {
+				if p.desired != nil {
+					t.Errorf("a policy is written: %v", p.desired)
+				}
+				return
+			}
+			if p.hash != applied.hash() {
+				t.Errorf("the node's policy is written again for a take-over that is refused: it names %+v, and named %+v", p.intent, applied)
+			}
+			if net := p.networks["storage"]; !net.port || net.phase == k4allv1alpha1.NetworkPhaseFailed {
+				t.Errorf("the network on the node: %+v", net)
+			}
+		})
+	}
+}
+
+// An MTU typed into the main bridge's object before v0.8.0 never reached the
+// bridge, and did reach the node interfaces of the networks on it that set
+// none. Such a cluster comes to the take-over with the spec at 9000, the
+// bridge at 1500 and a network's interface at 9000. Nobody asking, the node's
+// policy is the one of before. The way to a take-over that changes nothing:
+// the network says 9000 itself (the same policy: no write), then spec.mtu
+// goes from the bridge, and the take-over leaves the interface its MTU.
+func TestPlan_TheTakeOverKeepsTheMTUANetworkHas(t *testing.T) {
+	jumbo := int32(9000)
+	state := withPort(withMTUs(legacyNode(dhcp4), map[string]int64{"ens18": 1500, mainBridgeName: 1500}), "storage", nmstateOVSInterface)
+	applied := nodeIntent{Ports: []portIntent{{Name: "storage", Bridge: mainBridgeName, VLAN: 20, MTU: jumbo, Address: "192.168.20.11/24",
+		Adopted: true}}}
+	plan := func(bridgeMTU, networkMTU *int32, takeOver bool) *nodePlan {
+		b := seedBridge()
+		b.Spec.MTU = bridgeMTU
+		n := testNetwork("storage", mainBridgeName, 20, staticAccess("n1", "192.168.20.11/24"))
+		n.Spec.MTU = networkMTU
+		node := planNode{name: "n1", kind: "worker", state: state, takeOver: takeOver, labels: map[string]string{corev1.LabelHostname: "n1"},
+			applied: applied, made: []string{ifaceKey(nmstateOVSInterface, "storage")}}
+		return planNetwork([]k4allv1alpha1.NetworkBridge{b}, []k4allv1alpha1.ClusterNetwork{n}, []planNode{node}).nodes["n1"]
+	}
+
+	if p := plan(&jumbo, nil, false); p.hash != applied.hash() {
+		t.Errorf("nobody asked: the node's policy would be written again: %+v, was %+v", p.intent, applied)
+	}
+	if p := plan(&jumbo, &jumbo, false); p.hash != applied.hash() {
+		t.Errorf("the network says the MTU its interface has: the node's policy would be written again: %+v, was %+v", p.intent, applied)
+	}
+	p := plan(nil, &jumbo, true)
+	if on := p.bridges[mainBridgeName]; !on.takenOver {
+		t.Fatalf("the bridge is not taken over: %+v", on)
+	}
+	if port := p.intent.port("storage"); port == nil || port.MTU != jumbo || port.Adopted {
+		t.Errorf("the network's interface after the take-over: %+v", p.intent.Ports)
+	}
+	// Without that, the take-over takes the MTU out of the policy: the
+	// refusal's message says so beforehand.
+	if port := plan(nil, nil, true).intent.port("storage"); port == nil || port.MTU != 0 {
+		t.Errorf("the network's interface when neither says an MTU: %+v", port)
+	}
+}
+
+// A node that is taken over has a second OVS bridge, made by hand, which has
+// a NetworkBridge too: the take-over claims the main bridge alone. The other
+// stays the admin's (Adopted): k4all never writes it, and never removes it.
+func TestPlan_TheTakeOverClaimsTheMainBridgeAlone(t *testing.T) {
+	state := legacyNode(dhcp4)
+	nic := state.iface("ens19", "ethernet")
+	nic["controller"] = "brhand"
+	state.current["interfaces"] = append(state.current["interfaces"].([]interface{}),
+		ovsBridgeIface("brhand", "up", "ens19", "brhand"), ovsInternal("brhand", "up", static4("203.0.113.10")))
+	bridges := []k4allv1alpha1.NetworkBridge{seedBridge(), testBridge("brhand", nics("ens19"))}
+
+	p := planTakeOver(bridges, state, true)
+
+	if on := p.bridges[mainBridgeName]; on.phase != "" || !on.takenOver {
+		t.Fatalf("the main bridge: %+v", on)
+	}
+	if on := p.bridges["brhand"]; on.phase != k4allv1alpha1.NetworkPhaseAdopted || on.takenOver {
+		t.Errorf("the bridge made by hand: %+v, want Adopted", on)
+	}
+	if want := []string{"ovs-bridge/ovs-bridge", "ovs-interface/ovs-bridge"}; !reflect.DeepEqual(p.made, want) {
+		t.Errorf("made = %v, want %v: k4all would own the bridge made by hand, rewrite it and one day remove it", p.made, want)
+	}
+	if p.intent.bridge("brhand") != nil {
+		t.Errorf("the node's policy names the bridge made by hand: %+v", p.intent)
+	}
+	for _, i := range p.desired["interfaces"].([]interface{}) {
+		if name := str(i.(map[string]interface{}), "name"); name == "brhand" || name == "ens19" {
+			t.Errorf("the node's policy writes %s", name)
+		}
+	}
+}
+
+// A node has the main bridge of an older k4all when it has that k4all's
+// policy, nmstate did not fail to apply it, and the node has the bridge as
+// far as nmstate reports the node. A node nmstate does not report counts:
+// a delete of the NetworkBridge must not forget it and leave its bridge
+// behind.
+func TestHasLegacyBridge(t *testing.T) {
+	applied, failed := legacyBridgePolicy("n1", "ens18", policyApplied...), legacyBridgePolicy("n1", "ens18", policyFailed...)
+	for _, tc := range []struct {
+		name   string
+		policy *unstructured.Unstructured
+		state  *networkState
+		want   bool
+	}{
+		{name: "no policy", state: legacyNode(dhcp4)},
+		{name: "the policy, and the bridge", policy: applied, state: legacyNode(dhcp4), want: true},
+		{name: "the policy, and nmstate does not report the node", policy: applied, want: true},
+		{name: "the policy, and no bridge on the node", policy: applied, state: plainNode()},
+		{name: "a policy nmstate failed to apply, and the bridge", policy: failed, state: legacyNode(dhcp4)},
+		{name: "a policy nmstate failed to apply, the node not reported", policy: failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &networkWorld{legacy: map[string]*unstructured.Unstructured{}, states: map[string]*networkState{}}
+			if tc.policy != nil {
+				w.legacy["n1"] = tc.policy
+			}
+			if tc.state != nil {
+				w.states["n1"] = tc.state
+			}
+			if got := w.hasLegacyBridge("n1"); got != tc.want {
+				t.Errorf("hasLegacyBridge = %t, want %t", got, tc.want)
+			}
+			b := askedBridge()
+			w.bridges = []k4allv1alpha1.NetworkBridge{b}
+			w.nodes = []corev1.Node{*labNode("n1", false)}
+			if left := w.takeOverLeft(&w.bridges[0]); (len(left) == 1) != tc.want {
+				t.Errorf("the nodes a delete first takes over: %v, want n1 %t", left, tc.want)
+			}
+		})
 	}
 }
