@@ -794,6 +794,22 @@ func TestNetworkStatus_LeavingCarryingBridgeStillCarries(t *testing.T) {
 	if entry, moving = v.bridgeOn(labBridge, "n1"); entry.Phase != k4allv1alpha1.NetworkPhaseSkipped || entry.CarriesNodeAddress || moving {
 		t.Errorf("once gone: %+v, moving %v", entry, moving)
 	}
+
+	// A node nmstate does not report (any more) keeps what the status said:
+	// nobody saw the bridge give the addresses back.
+	delete(v.world.states, "n1")
+	if entry, _ = v.bridgeRemoval(labBridge, "n1", k4allv1alpha1.NetworkReasonRemoving); entry.CarriesNodeAddress {
+		t.Errorf("not reported, and never said to carry: %+v", entry)
+	}
+	said := b
+	said.Status.Nodes = []k4allv1alpha1.BridgeNodeStatus{{Name: "n0"}, {Name: "n1", CarriesNodeAddress: true}}
+	v.world.bridges = []k4allv1alpha1.NetworkBridge{testBridge("other", nics("ens19")), said}
+	if entry, _ = v.bridgeRemoval(labBridge, "n1", k4allv1alpha1.NetworkReasonRemoving); !entry.CarriesNodeAddress {
+		t.Errorf("not reported, and said to carry: %+v", entry)
+	}
+	if entry, _ = v.bridgeRemoval(labBridge, "n0", k4allv1alpha1.NetworkReasonRemoving); entry.CarriesNodeAddress {
+		t.Errorf("not reported, and said not to carry: %+v", entry)
+	}
 }
 
 // generations are the generations of the nodes' NNCPs: an NNCP written
@@ -1139,6 +1155,18 @@ func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
 	}
 	if got.Status.Phase != k4allv1alpha1.NetworkPhasePending || !strings.Contains(got.Status.Message, "net-w1") {
 		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
+	}
+	// An upgrade waits for a bridge that is on some nodes and not on one that
+	// was passed by: the bridge's own message names the node and the two ways
+	// out.
+	for _, want := range []string{"2 of 3 nodes ready; node net-w1: the node is not ready", "an upgrade waits",
+		"bring the node back", "remove its Node object when it is gone for good"} {
+		if !strings.Contains(got.Status.Message, want) {
+			t.Errorf("the message of a bridge with a node passed by lacks %q: %q", want, got.Status.Message)
+		}
+	}
+	if !strings.HasSuffix(unreportedMessage, passedByWaysOut) || !strings.HasSuffix(notReadyMessage, passedByWaysOut) {
+		t.Error("a node passed by does not say the ways out")
 	}
 
 	lab.setReady("net-w1", true)

@@ -29,6 +29,15 @@ import (
 	utiljson "k8s.io/apimachinery/pkg/util/json"
 )
 
+// NodeCNISwitchAnnotation is on every Node while a CNI switch is in work.
+// The operator writes it on every Node before it removes anything of the old
+// CNI, and removes it from every Node as the last act of the switch; a
+// switch that stalls keeps it. Readers (the ClusterUpgrade, the
+// node-settings rollout, the network rollout, k4all-upgrade on the nodes)
+// test its presence with a non-empty value on any Node, and never parse the
+// value.
+const NodeCNISwitchAnnotation = "k4all.magesgate.com/cni-switch"
+
 // The JSON values of two annotations of the upgrade readiness. They are no
 // part of a CRD: other programs read them (k4all-upgrade reads
 // drain-readiness), so their formats are API like the CRDs. A field is never

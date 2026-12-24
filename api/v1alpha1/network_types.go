@@ -117,7 +117,12 @@ const (
 	NetworkReasonWaitsForBridge = "WaitsForBridge"
 	// Another node goes first: one node at a time (Pending).
 	NetworkReasonWaitsForTurn = "WaitsForTurn"
-	// An upgrade hop or a node-settings step changes a node now (Pending).
+	// A CNI switch, an upgrade hop or a node-settings step changes a node now
+	// (Pending): the rollout goes on by itself once that is over. A network
+	// that waits for its bridge on a node where the bridge waits for this has
+	// the same reason. An object that is Pending and whose Pending nodes all
+	// have this reason waits for the other change, and must not hold it: an
+	// upgrade that waited for such an object would wait for ever.
 	NetworkReasonNodesBusy = "NodesBusy"
 	// The rollout stopped at a node where the change failed (Pending): it
 	// goes on once the bridges or the networks change.
