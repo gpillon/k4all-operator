@@ -466,3 +466,250 @@ func TestCiliumAgentReady(t *testing.T) {
 		t.Errorf("%v, want %v", got, want)
 	}
 }
+
+// removal is what the agent of a node waits for once a bridge left the
+// devices.
+func (l *ciliumLab) removal(node string) CiliumWait {
+	l.t.Helper()
+	return l.agents().RemovalWait(node)
+}
+
+// After a bridge left the devices, k4all restarts the agents that have not
+// read that, under the rules of a restart before a bridge takes an address:
+// only when all an agent has not read is k4all's own list of bridges.
+func TestCiliumAgents_RestartAfterABridgeLeftTheDevices(t *testing.T) {
+	later := configChange.Add(time.Hour)
+	base := func() *corev1.ConfigMap { return recordedConfig(plainConfig) }
+	// left: br0 came at configChange, and left an hour later.
+	left := func(l *ciliumLab) {
+		l.writes(onBridge, "br0")
+		l.records()
+		l.now = later
+		l.writes(plainConfig)
+		l.records()
+	}
+	tests := []struct {
+		name    string
+		change  func(l *ciliumLab)
+		agent   *corev1.Pod
+		objects []client.Object
+		step    CiliumStep
+		want    string
+	}{
+		{name: "the bridge left", change: left, step: CiliumToRestart},
+		{name: "a bridge came, and none left", change: func(l *ciliumLab) { l.writes(onBridge, "br0"); l.records() }},
+		{name: "nothing changed", change: func(*ciliumLab) {}},
+		{name: "one of two left", change: func(l *ciliumLab) {
+			l.writes(with(onBridge, ciliumDevicesKey, "br0 br1"), "br0", "br1")
+			l.records()
+			l.now = later
+			l.writes(onBridge, "br0")
+			l.records()
+		}, step: CiliumToRestart},
+		{name: "a setting in the same apply", change: func(l *ciliumLab) {
+			l.writes(onBridge, "br0")
+			l.records()
+			l.now = later
+			l.writes(with(plainConfig, "enable-hubble", "true"))
+			l.records()
+		}, step: CiliumWaits, want: "has not read other changes of kube-system/cilium-config either (enable-hubble)"},
+		// A key only cilium-operator reads (k4all restarts that one itself) is
+		// nothing an agent has not read: the agent is still k4all's to restart.
+		{name: "a setting only cilium-operator reads, in the same apply", change: func(l *ciliumLab) {
+			l.writes(onBridge, "br0")
+			l.records()
+			l.now = later
+			l.writes(with(plainConfig, ciliumLBIPAMKey, ciliumLBIPAMNone))
+			l.records()
+		}, step: CiliumToRestart},
+		// Not a change of k4all's list alone: the component asks the admin for
+		// the restart (staleMessage), and k4all does none.
+		{name: "a device of the admin's left with it", change: func(l *ciliumLab) {
+			l.writes(with(onBridge, ciliumDevicesKey, "eth9 br0"), "br0")
+			l.records()
+			l.now = later
+			l.writes(plainConfig)
+			l.records()
+		}},
+		{name: "the agent read it", change: left, agent: agentOn("n1", "a", later.Add(time.Minute))},
+		{name: "an agent that is not ready", change: left,
+			agent: func() *corev1.Pod { p := agentOn("n1", "a", agentsStart); p.Status.Conditions = nil; return p }(),
+			step:  CiliumWaits, want: "is not ready; k4all does not restart it"},
+		{name: "no agent on the node", change: left, agent: agentOn("n2", "a", later.Add(time.Minute))},
+		{name: "changed by hand after it", change: func(l *ciliumLab) {
+			left(l)
+			setData(l.t, l.c, with(plainConfig, "debug", "true"))
+		}, step: CiliumWaits, want: "has not recorded the last change"},
+		{name: "a DaemonSet being rolled out", change: left, objects: []client.Object{&appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium"},
+			Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 3, UpdatedNumberScheduled: 1}}},
+			step: CiliumWaits, want: "is being rolled out (1 of 3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agent := tt.agent
+			if agent == nil {
+				agent = agentOn("n1", "a", agentsStart)
+			}
+			l := newCiliumLab(t, append([]client.Object{base(), agent}, tt.objects...)...)
+			l.writtenAt = agentsStart.Add(-time.Hour)
+			tt.change(l)
+			got := l.removal("n1")
+			if got.Step != tt.step || !strings.Contains(got.Message, tt.want) || (tt.step != CiliumKnows) != (got.Message != "") {
+				t.Errorf("%+v, want %q with %q", got, tt.step, tt.want)
+			}
+			if owed := l.agents().RemovalOwed(); owed != (tt.step != CiliumKnows) {
+				t.Errorf("owed: %t, with %+v", owed, got)
+			}
+			// Where k4all does not manage Cilium, it restarts nothing.
+			unmanaged, err := ReadCiliumAgents(context.Background(), l.c, "", false, l.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := unmanaged.RemovalWait("n1"); got.Step != CiliumKnows || unmanaged.RemovalOwed() {
+				t.Errorf("a Cilium k4all does not manage: %+v", got)
+			}
+		})
+	}
+	if got := (*CiliumAgents)(nil).RemovalWait("n1"); got.Step != CiliumKnows || (*CiliumAgents)(nil).RemovalOwed() || (*CiliumAgents)(nil).Names("br0") {
+		t.Errorf("without Cilium: %+v", got)
+	}
+}
+
+// The restart after a bridge left is recorded as any restart: it goes on
+// until the new agent is ready, fails when that takes too long, and the
+// other nodes wait for their own.
+func TestCiliumAgents_RestartOfAnAgentAfterABridgeLeft(t *testing.T) {
+	ctx := context.Background()
+	l := newCiliumLab(t, recordedConfig(plainConfig), agentOn("n1", "old", agentsStart), agentOn("n2", "other", agentsStart))
+	l.writtenAt = agentsStart.Add(-time.Hour)
+	l.writes(onBridge, "br0")
+	l.records()
+	l.now = l.now.Add(time.Hour)
+	l.writes(plainConfig)
+	l.records()
+	if a := l.agents(); a.Names("br0") || !a.RemovalOwed() {
+		t.Errorf("the devices: %v", a.devices)
+	}
+	if err := l.agents().RestartAgent(ctx, l.c, "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.removal("n1"); got.Step != CiliumRestarting || got.Message != RemovalRestartingMessage || !l.agents().RestartGoesOn("n1") {
+		t.Errorf("without a pod: %+v", got)
+	}
+	if got := l.removal("n2"); got.Step != CiliumToRestart {
+		t.Errorf("the other node: %+v", got)
+	}
+	// The clock of the node is behind: the new agent says it started before
+	// the bridge left.
+	fresh := agentOn("n1", "new", agentsStart)
+	fresh.Status.Conditions = nil
+	if err := l.c.Create(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.removal("n1"); got.Step != CiliumRestarting {
+		t.Errorf("before it is ready: %+v", got)
+	}
+	l.now = l.now.Add(CiliumAgentTimeout)
+	if got := l.removal("n1"); got.Step != CiliumFailed || !strings.Contains(got.Message, "logs cilium-new") || l.agents().RestartGoesOn("n1") {
+		t.Errorf("too late: %+v", got)
+	}
+	fresh.Status.Conditions = agentOn("n1", "new", agentsStart).Status.Conditions
+	if err := l.c.Status().Update(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.removal("n1"); got.Step != CiliumKnows {
+		t.Errorf("once it is ready: %+v", got)
+	}
+	if !l.agents().RemovalOwed() {
+		t.Error("n2 has not read it yet")
+	}
+	// n2 is restarted in its turn: what was recorded for n1 stays.
+	if err := l.agents().RestartAgent(ctx, l.c, "n2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.c.Create(ctx, agentOn("n2", "newer", l.now)); err != nil {
+		t.Fatal(err)
+	}
+	if a := l.agents(); a.RemovalOwed() || a.RemovalWait("n1").Step != CiliumKnows || a.RemovalWait("n2").Step != CiliumKnows {
+		t.Errorf("both restarted: n1 %+v, n2 %+v", a.RemovalWait("n1"), a.RemovalWait("n2"))
+	}
+}
+
+// The bridge of features.ovsBridge is among the devices from the install.
+// Once a NetworkBridge has it, k4all records it as one of its bridges with
+// no change of cilium-config; when it leaves the devices later, that is a
+// change of k4all's own list, and k4all restarts the agents. A device no
+// NetworkBridge ever had is the admin's, as before (k4all#312, trap 5).
+func TestCiliumHook_TheMainBridgeIsRecordedOnceANetworkBridgeHasIt(t *testing.T) {
+	ctx := context.Background()
+	main := with(plainConfig, ciliumDevicesKey, ovsBridgeDevice, ciliumForceDetectionKey, "true")
+	for name, taken := range map[string]bool{"a NetworkBridge has it": true, "no NetworkBridge ever had it": false} {
+		t.Run(name, func(t *testing.T) {
+			l := newCiliumLab(t, recordedConfig(main), agentOn("n1", "a", agentsStart))
+			l.writtenAt = agentsStart.Add(-time.Hour)
+			if taken {
+				// An apply that names it for a NetworkBridge, and changes nothing.
+				l.writes(main, ovsBridgeDevice)
+				l.records()
+				cm := readCiliumConfig(t, l.c)
+				if cm.Annotations[ciliumBridgeDevicesAnnotation] != ovsBridgeDevice || cm.Annotations[ciliumConfigChangedAtAnnotation] != "" {
+					t.Fatalf("an apply that changed no data: %v", cm.Annotations)
+				}
+			}
+			l.now = l.now.Add(time.Hour)
+			l.writes(plainConfig)
+			l.records()
+			changes := changesOf(readCiliumConfig(t, l.c))
+			_, gone := changes[ciliumBridgeGoneKey]
+			_, devices := changes[ciliumDevicesKey]
+			message, asks, err := l.h.staleMessage(ctx, ciliumComponent, readCiliumConfig(t, l.c))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if taken {
+				if !gone || devices || asks || !strings.Contains(message, "k4all restarts these agents itself, one node at a time") ||
+					strings.Contains(message, "kubectl") || l.removal("n1").Step != CiliumToRestart {
+					t.Errorf("recorded %v; message %q, asks %t; %+v", changes, message, asks, l.removal("n1"))
+				}
+				return
+			}
+			if gone || !devices || !asks || !strings.Contains(message, restartCilium) || l.removal("n1").Step != CiliumKnows {
+				t.Errorf("recorded %v; message %q, asks %t; %+v", changes, message, asks, l.removal("n1"))
+			}
+		})
+	}
+}
+
+func TestCiliumConfigRecorded(t *testing.T) {
+	recorded := recordedConfig(plainConfig)
+	again := recordedConfig(onBridge)
+	keys := recordedConfig(plainConfig)
+	keys.Annotations[ciliumConfigChangedKeysAnnotation] = `{"bridge-devices-gone":"2026-11-28T10:30:00Z"}`
+	restarted := recordedConfig(plainConfig)
+	restarted.Annotations[ciliumAgentRestartsAnnotation] = `{"n1":{"uid":"a"}}`
+	written := recordedConfig(plainConfig)
+	written.Data = onBridge
+	other := recordedConfig(plainConfig)
+	other.Name = "kubeadm-config"
+	elsewhere := recordedConfig(plainConfig)
+	elsewhere.Namespace = "cilium"
+	for name, tc := range map[string]struct {
+		got, want bool
+	}{
+		"cilium-config created":            {CiliumConfigRecorded.Create(event.CreateEvent{Object: recorded}), true},
+		"in another namespace":             {CiliumConfigRecorded.Create(event.CreateEvent{Object: elsewhere}), true},
+		"another ConfigMap created":        {CiliumConfigRecorded.Create(event.CreateEvent{Object: other}), false},
+		"a change recorded":                {CiliumConfigRecorded.Update(event.UpdateEvent{ObjectOld: recorded, ObjectNew: again}), true},
+		"its keys recorded":                {CiliumConfigRecorded.Update(event.UpdateEvent{ObjectOld: recorded, ObjectNew: keys}), true},
+		"data written, not recorded yet":   {CiliumConfigRecorded.Update(event.UpdateEvent{ObjectOld: recorded, ObjectNew: written}), false},
+		"a restart recorded":               {CiliumConfigRecorded.Update(event.UpdateEvent{ObjectOld: recorded, ObjectNew: restarted}), false},
+		"another ConfigMap changed":        {CiliumConfigRecorded.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: other}), false},
+		"cilium-config deleted":            {CiliumConfigRecorded.Delete(event.DeleteEvent{Object: recorded}), false},
+		"a generic event of cilium-config": {CiliumConfigRecorded.Generic(event.GenericEvent{Object: recorded}), false},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %v, want %v", name, tc.got, tc.want)
+		}
+	}
+}

@@ -34,6 +34,7 @@ func TestMetalLBWanted(t *testing.T) {
 	}{
 		{"Calico", "calico", "", true},
 		{"Calico with a dedicated IP", "calico", "198.51.100.193", true},
+		{"no CNI of k4all's", "none", "", true},
 		{"Cilium", "cilium", "", false},
 		{"Cilium with a dedicated IP", "cilium", "198.51.100.193", true},
 	} {
