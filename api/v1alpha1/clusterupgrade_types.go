@@ -118,7 +118,10 @@ const (
 type ClusterUpgradeSpec struct {
 	// Release to bring every node to, e.g. v2.7.0. Empty means no upgrade is
 	// requested. Lowering it, or emptying it, stops the upgrade after the
-	// node in progress.
+	// node in progress. A release older than the cluster's is refused
+	// (Failed, reason Downgrade). A release the cluster went past another
+	// way, after the upgrade to it was planned or done, is no failure: the
+	// upgrade is Succeeded, and its message says what the cluster runs.
 	// +optional
 	// +kubebuilder:validation:Pattern=`^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)?$`
 	TargetRelease string `json:"targetRelease,omitempty"`
