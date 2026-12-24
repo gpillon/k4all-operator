@@ -78,9 +78,12 @@ spec:
                         type: string
                       type:
                         default: none
+                        description: |-
+                          How the control planes share the API address: not at all, or with
+                          kube-vip. keepalived is not supported from k4all v2.8.0: see
+                          https://github.com/gpillon/k4all/wiki/Keepalived-to-kube-vip.
                         enum:
                         - none
-                        - keepalived
                         - kubevip
                         type: string
                     type: object
@@ -654,25 +657,10 @@ spec:
                         description: Dedicated LoadBalancer IP for Cilium ingress
                         type: string
                     type: object
-                  nginx:
-                    description: |-
-                      Deprecated since k4all v2.6.0: use ingress.traefik. From v2.6.0 the
-                      operator moves these settings to ingress.traefik and removes this key.
-                    properties:
-                      dedicatedIP:
-                        description: Dedicated LoadBalancer IP; leave empty to use
-                          the node IP directly
-                        type: string
-                      isDefault:
-                        default: true
-                        description: Whether NGINX should be the default IngressClass.
-                          Left out, it is.
-                        type: boolean
-                    type: object
                   traefik:
                     description: |-
-                      Traefik replaces NGINX from k4all v2.6.0. When absent, Traefik takes the
-                      nginx settings, so clusters installed earlier keep their IP and default.
+                      Traefik is k4all's ingress controller. When absent, it has no dedicated
+                      IP and is not the default IngressClass.
                     properties:
                       dedicatedIP:
                         description: Dedicated LoadBalancer IP; leave empty to use

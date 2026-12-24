@@ -1,0 +1,44 @@
+# The acknowledgements: CRD changes that are not additive, and that a human
+# decided to ship in a minor (k4all ADR-0001). crdcompat still lists them, and
+# no longer refuses them. Every other change that is not additive stays
+# refused.
+#
+#   acknowledgements:
+#     - crd: clusterconfigs.k4all.magesgate.com
+#       release: v0.8.0
+#       change: 'v1alpha1 .spec.cluster.ha.type: the enum value "x" is removed (or renamed)'
+#       reason: k4all v2.8.0 has no x
+#       decidedBy: "#123"
+#
+#   crd        the CRD's name
+#   release    the k4all-operator minor that ships the change, vX.Y.0. In any
+#              other release the change is refused.
+#   change     the change, exactly as the failing test names it: one entry for
+#              each
+#   reason     why the minor may do it, and what happens to the objects that
+#              exist
+#   decidedBy  the person, the issue or the pull request that decided. Quote a
+#              "#123": a bare # starts a comment.
+#
+# All five are required. The unit tests of internal/crdcompat check this file.
+# An entry that matches no change is stale, and an error. So is every entry
+# once its release is tagged: the first commit after the release removes it,
+# and the tests of every pull request are red until then.
+acknowledgements:
+  - crd: clusterconfigs.k4all.magesgate.com
+    release: v0.8.0
+    change: 'v1alpha1 .spec.cluster.ha.type: the enum value "keepalived" is removed (or renamed)'
+    reason: >-
+      k4all v2.8.0 has no keepalived, and v2.7.8 starts no hop into it on a
+      node that finds it. A ClusterConfig that carries the value anyway can
+      still be written while the value stays, and the operator reports it
+      (UnsupportedHA).
+    decidedBy: "k4all v2.8.0 plan, decision D3"
+  - crd: clusterconfigs.k4all.magesgate.com
+    release: v0.8.0
+    change: 'v1alpha1 .spec.ingress.nginx: the field is removed'
+    reason: >-
+      Deprecated since k4all v2.4.0, a mandatory stop where the operator moved
+      it to ingress.traefik. One written after that is dropped by the API
+      server; the migration traefik-settings keeps Traefik as it runs.
+    decidedBy: "k4all v2.8.0 plan, decision D9"

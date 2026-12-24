@@ -178,9 +178,7 @@ func TestChartSchemas_TraefikTakesTheHooksValues(t *testing.T) {
 		config  k4allv1alpha1.ClusterConfigSpec
 		objects []client.Object
 	}{
-		{"the node's ports (nginx settings)", k4allv1alpha1.ClusterConfigSpec{
-			Ingress: k4allv1alpha1.IngressConfig{Nginx: &k4allv1alpha1.NginxIngressConfig{IsDefault: true}},
-		}, []client.Object{node}},
+		{"no settings", k4allv1alpha1.ClusterConfigSpec{}, []client.Object{node}},
 		{"the node's ports", k4allv1alpha1.ClusterConfigSpec{
 			Ingress: k4allv1alpha1.IngressConfig{Traefik: &k4allv1alpha1.TraefikIngressConfig{IsDefault: true}},
 		}, []client.Object{node}},

@@ -60,8 +60,8 @@ var root string
 // as successive k4all releases sync them on an existing cluster.
 // clusterConfigFile is the ClusterConfig the cluster was installed with.
 var (
-	clusterConfigFile   = envOr("E2E_CLUSTER_CONFIG", "test/e2e/testdata/clusterconfig.yaml")
-	releaseManifestFile = envOr("E2E_RELEASE_MANIFEST", "test/e2e/testdata/releasemanifest.yaml")
+	clusterConfigFile   = envOr("E2E_CLUSTER_CONFIG", "test/e2e/testdata/clusterconfig-v2.6.yaml")
+	releaseManifestFile = envOr("E2E_RELEASE_MANIFEST", "test/e2e/testdata/releasemanifest-v2.4.yaml")
 	upgradeChain        = splitList(os.Getenv("E2E_UPGRADE_TO"))
 )
 
@@ -179,10 +179,8 @@ func activeComponents(rm *k4allv1alpha1.ReleaseManifest) []string {
 
 // ingressController is the controller serving the k4all routes once rm is installed.
 func ingressController(rm *k4allv1alpha1.ReleaseManifest) string {
-	for _, name := range []string{"traefik", "ingress-nginx"} {
-		if spec, ok := rm.Spec.Components[name]; ok && managed(spec) {
-			return strings.TrimPrefix(name, "ingress-")
-		}
+	if spec, ok := rm.Spec.Components[traefikController]; ok && managed(spec) {
+		return traefikController
 	}
 	return ""
 }
@@ -215,7 +213,6 @@ const (
 // defaultCertSubject is the certificate each controller serves when it
 // terminates TLS for a host without a secret of its own.
 var defaultCertSubject = map[string]string{
-	"nginx":   "Kubernetes Ingress Controller Fake Certificate",
 	"traefik": "TRAEFIK DEFAULT CERT",
 }
 
@@ -228,29 +225,17 @@ func nodeInternalIP() string {
 		"-o", `jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}`)
 }
 
-// dedicatedIP is the ingress.*.dedicatedIP controller is published on, or ""
-// when it listens on the node IP.
-func dedicatedIP(controller string) string {
-	if controller == traefikController {
-		return expectedTraefik().DedicatedIP
-	}
-	return mustReadClusterConfig(clusterConfigFile).Spec.Ingress.NginxSettings().DedicatedIP
-}
-
-// expectedTraefik is ingress.traefik as the operator has it from k4all
-// v2.4.0: the one of the testdata ClusterConfig, or else its ingress.nginx,
-// which the operator moves there.
+// expectedTraefik is ingress.traefik of the testdata ClusterConfig.
 func expectedTraefik() k4allv1alpha1.TraefikIngressConfig {
-	ingress := mustReadClusterConfig(clusterConfigFile).Spec.Ingress
-	if ingress.Traefik != nil {
-		return *ingress.Traefik
+	if traefik := mustReadClusterConfig(clusterConfigFile).Spec.Ingress.Traefik; traefik != nil {
+		return *traefik
 	}
-	return k4allv1alpha1.TraefikIngressConfig(ingress.NginxSettings())
+	return k4allv1alpha1.TraefikIngressConfig{}
 }
 
-// routesIP is the address the k4all routes are published on through controller.
-func routesIP(controller string) string {
-	if ip := dedicatedIP(controller); ip != "" {
+// routesIP is the address the k4all routes are published on.
+func routesIP() string {
+	if ip := expectedTraefik().DedicatedIP; ip != "" {
 		return ip
 	}
 	return nodeInternalIP()
@@ -279,7 +264,7 @@ func routeRequest(ip, scheme, host string, curlArgs ...string) (string, error) {
 }
 
 // expectRoutesServedBy checks the three k4all route shapes (testdata/ingress-routes.yaml)
-// through controller ("nginx" or "traefik").
+// through controller.
 func expectRoutesServedBy(controller string) {
 	By("deploying the k4all route shapes")
 	// The operator reports a Helm component Installed without waiting for
@@ -300,7 +285,7 @@ func expectRoutesServedBy(controller string) {
 		out, _ := kubectl("get", "pod", "client", "-n", routesNamespace, "-o", "jsonpath={.status.phase}")
 		return out
 	}, 3*time.Minute, pollInterval).Should(Equal("Running"))
-	ip := routesIP(controller)
+	ip := routesIP()
 
 	By("http-backend (headlamp shape): plain HTTP is redirected to HTTPS")
 	Eventually(func(g Gomega) {
@@ -334,66 +319,28 @@ func expectRoutesServedBy(controller string) {
 	}, 2*time.Minute, pollInterval).Should(Succeed())
 }
 
-// expectNginxHandedOverToTraefik checks what the switch must leave behind for
-// the routes existing clusters already have.
-func expectNginxHandedOverToTraefik() {
-	By("keeping the nginx IngressClass the routes refer to")
-	Eventually(func() string {
-		out, _ := kubectl("get", "ingressclass", "nginx", "-o", "jsonpath={.spec.controller}")
-		return out
-	}, 5*time.Minute, pollInterval).Should(Equal("k8s.io/ingress-nginx"))
-
-	By("making Traefik's own class the default instead, if ingress.traefik.isDefault")
-	const isDefault = `{.metadata.annotations.ingressclass\.kubernetes\.io/is-default-class}`
-	defaults := kubectlMustSucceed("get", "ingressclass", "-o",
-		`jsonpath={range .items[*]}{.metadata.name}=`+isDefault+`{" "}{end}`)
-	if expectedTraefik().IsDefault {
-		Expect(defaults).To(ContainSubstring("traefik=true"))
-	} else {
-		Expect(defaults).NotTo(ContainSubstring("traefik=true"))
-	}
-	Expect(defaults).NotTo(ContainSubstring("nginx=true"))
-
-	By("labelling the Traefik service for check-ip.sh")
-	Expect(kubectlMustSucceed("get", "svc", "-n", "traefik", "-l", "k4all-ingress=traefik",
-		"-o", "jsonpath={.items[*].metadata.name}")).NotTo(BeEmpty())
-
-	By("removing ingress-nginx and its admission webhook")
-	Eventually(func() string {
-		out, _ := kubectl("get", "pods", "-n", "ingress-nginx", "-o", "jsonpath={.items[*].metadata.name}")
-		return out
-	}, 5*time.Minute, pollInterval).Should(BeEmpty())
-	out, err := kubectl("get", "validatingwebhookconfiguration", "ingress-nginx-admission")
-	Expect(err).To(HaveOccurred(), "admission webhook still there: %s", out)
-
-	By("deleting the ingress-nginx namespace, with what the release left outside it")
-	Eventually(func() error {
-		_, err := kubectl("get", "namespace", "ingress-nginx")
-		return err
-	}, 5*time.Minute, pollInterval).Should(HaveOccurred(), func() string {
-		left, _ := kubectl("get", "all,secrets,configmaps,serviceaccounts,leases,jobs", "-n", "ingress-nginx")
-		return "namespace ingress-nginx kept, holding:\n" + left
-	})
-
-	By("accepting Ingress updates, as update-routes.sh makes them")
-	kubectlMustSucceed("annotate", "ingress", "passthrough", "-n", routesNamespace,
-		"k4all-e2e/touched="+time.Now().Format("150405"), "--overwrite")
-}
-
-// expectNginxSettingsMovedToTraefik checks the ClusterConfig migration of
-// k4all v2.4.0: ingress.traefik set, ingress.nginx gone.
-func expectNginxSettingsMovedToTraefik() {
+// expectTraefikSettingsReadBack checks the migration of operator v0.8.0
+// (internal/migrations, traefik-settings) against the Traefik the operator
+// installed: a ClusterConfig that had its settings under the ingress.nginx the
+// CRD dropped has no ingress.traefik, and gets it back.
+func expectTraefikSettingsReadBack() {
 	want := expectedTraefik()
+	By("waiting for Traefik")
+	Eventually(func() string {
+		return componentState(traefikController)
+	}, testTimeout, pollInterval).Should(Equal("Installed"))
+
+	By("taking ingress.traefik away, as before the migration")
+	kubectlMustSucceed("patch", "clusterconfig", clusterConfigName, "--type=merge", "-p",
+		`{"metadata":{"annotations":{"k4all.magesgate.com/migrations":"2"}},"spec":{"ingress":{"traefik":null}}}`)
+
 	Eventually(func(g Gomega) {
 		out, err := kubectl("get", "clusterconfig", clusterConfigName, "-o", "json")
 		g.Expect(err).NotTo(HaveOccurred(), out)
 		cc := &k4allv1alpha1.ClusterConfig{}
 		g.Expect(json.Unmarshal([]byte(out), cc)).To(Succeed())
-		g.Expect(cc.Spec.Ingress.Nginx).To(BeNil(), "ingress.nginx is still there")
 		g.Expect(cc.Spec.Ingress.Traefik).To(Equal(&want))
-		// 1 moves the settings at the sync, 2 (the ingress-nginx namespace)
-		// follows once ingress-nginx is uninstalled.
-		g.Expect(cc.Annotations).To(HaveKeyWithValue("k4all.magesgate.com/migrations", "2"))
+		g.Expect(cc.Annotations).To(HaveKeyWithValue("k4all.magesgate.com/migrations", "3"))
 	}, 5*time.Minute, pollInterval).Should(Succeed())
 }
 
@@ -408,7 +355,7 @@ func installsHeadlamp(rm *k4allv1alpha1.ReleaseManifest) bool {
 // Traefik plain HTTP goes to HTTPS (the Middleware traefik/redirect-https).
 // It needs the client pod of expectRoutesServedBy.
 func expectDashboardServedBy(controller string) {
-	ip := routesIP(controller)
+	ip := routesIP()
 	var host string
 	By("publishing the dashboard on the " + controller + " class")
 	Eventually(func(g Gomega) {
@@ -420,16 +367,6 @@ func expectDashboardServedBy(controller string) {
 		host = owned
 		g.Expect(host).NotTo(BeEmpty())
 	}, 5*time.Minute, pollInterval).Should(Succeed())
-
-	if controller != traefikController {
-		By("dashboard: HTTP reaches headlamp")
-		Eventually(func(g Gomega) {
-			out, err := routeRequest(ip, "http", host, "-o", "/dev/null", "-w", "%{http_code}")
-			g.Expect(err).NotTo(HaveOccurred(), out)
-			g.Expect(out).To(Equal("200"))
-		}, 5*time.Minute, pollInterval).Should(Succeed())
-		return
-	}
 
 	Expect(host).To(Equal("dashboard." + ip + ".nip.io"))
 	By("dashboard: plain HTTP is redirected to HTTPS")
@@ -733,10 +670,13 @@ var _ = Describe("K4All Operator", Ordered, func() {
 	// ── Ingress routes ──────────────────────────────────────────────────
 
 	Context("Ingress routes", func() {
-		if ip := dedicatedIP(traefikController); ingressController(initial) == traefikController && ip != "" {
+		if ip := expectedTraefik().DedicatedIP; ingressController(initial) == traefikController && ip != "" {
 			It("should give Traefik its dedicated IP through MetalLB", func() {
 				expectTraefikOnDedicatedIP(ip)
 			})
+		}
+		if ingressController(initial) == traefikController {
+			It("should read a lost ingress.traefik back from the running Traefik", expectTraefikSettingsReadBack)
 		}
 		It("should serve the k4all route shapes", func() {
 			controller := ingressController(initial)
@@ -881,15 +821,6 @@ var _ = Describe("K4All Operator", Ordered, func() {
 			It("should bring every component to its new version through upgradePath", func() {
 				upgradeTo(file, from, to)
 			})
-			if ingressController(from) == "nginx" && ingressController(to) == traefikController {
-				It("should move ingress.nginx to ingress.traefik", expectNginxSettingsMovedToTraefik)
-				It("should hand the nginx routes over to Traefik", expectNginxHandedOverToTraefik)
-				if ip := dedicatedIP(traefikController); ip != "" {
-					It("should give Traefik the dedicated IP through MetalLB", func() {
-						expectTraefikOnDedicatedIP(ip)
-					})
-				}
-			}
 			if controller := ingressController(to); controller != "" {
 				It("should serve the k4all route shapes through "+controller, func() {
 					expectRoutesServedBy(controller)
