@@ -319,6 +319,75 @@ func TestNodeConfig_TheBridgeKeepsAStaticAddress(t *testing.T) {
 	}
 }
 
+// The control plane that holds the API VIP has it on its NIC, next to its
+// own static address. The bridge takes the node's address and not the VIP:
+// the policy is written once, so a VIP in it would stay on this node's
+// bridge for ever, whoever holds it, and answer ARP for it from there.
+func TestNodeConfig_TheBridgeLeavesTheAPIVIPToKubeVIP(t *testing.T) {
+	address := func(ip string, prefix int64) interface{} {
+		return map[string]interface{}{"ip": ip, "prefix-length": prefix}
+	}
+	const vip4, vip6 = "192.0.2.200", "2001:db8::200"
+	tests := []struct {
+		name string
+		ha   k4allv1alpha1.HAConfig
+		// v4 and v6 are the addresses of the NIC; want4 and want6 those the
+		// bridge gets.
+		v4, v6, want4, want6 []interface{}
+	}{
+		{name: "kube-vip holds the VIP on the NIC", ha: k4allv1alpha1.HAConfig{Type: haKubeVIP, ApiControlEndpoint: vip4},
+			v4: []interface{}{address("192.0.2.10", 24), address(vip4, 32)}, want4: []interface{}{address("192.0.2.10", 24)}},
+		{name: "the VIP first, and with the prefix of the network", ha: k4allv1alpha1.HAConfig{Type: haKubeVIP, ApiControlEndpoint: vip4},
+			v4: []interface{}{address(vip4, 24), address("192.0.2.10", 24)}, want4: []interface{}{address("192.0.2.10", 24)}},
+		{name: "an IPv6 VIP", ha: k4allv1alpha1.HAConfig{Type: haKubeVIP, ApiControlEndpoint: vip6},
+			v4:    []interface{}{address("192.0.2.10", 24)},
+			v6:    []interface{}{address("2001:db8::10", 64), address(vip6, 128)},
+			want4: []interface{}{address("192.0.2.10", 24)}, want6: []interface{}{address("2001:db8::10", 64)}},
+		{name: "keepalived holds it", ha: k4allv1alpha1.HAConfig{Type: haKeepalived, ApiControlEndpoint: vip4},
+			v4: []interface{}{address("192.0.2.10", 24), address(vip4, 32)}, want4: []interface{}{address("192.0.2.10", 24)}},
+		// Without a VIP of the cluster a second address is the node's own.
+		{name: "a second address of the node", ha: k4allv1alpha1.HAConfig{},
+			v4:    []interface{}{address("192.0.2.10", 24), address(vip4, 32)},
+			want4: []interface{}{address("192.0.2.10", 24), address(vip4, 32)}},
+		{name: "another address than the VIP", ha: k4allv1alpha1.HAConfig{Type: haKubeVIP, ApiControlEndpoint: "192.0.2.201"},
+			v4:    []interface{}{address("192.0.2.10", 24), address(vip4, 32)},
+			want4: []interface{}{address("192.0.2.10", 24), address(vip4, 32)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ipv6 := off
+			if tt.v6 != nil {
+				ipv6 = map[string]interface{}{"enabled": true, "dhcp": false, "autoconf": false, "address": tt.v6}
+			}
+			state := currentState([]interface{}{ethernet("eno1",
+				map[string]interface{}{"enabled": true, "dhcp": false, "address": tt.v4}, ipv6)},
+				[]interface{}{defaultRoute("eno1", "192.0.2.1")}, nil, nil)
+			c := nmstateCluster(t, nodeNetworkState(state))
+			cc := &k4allv1alpha1.ClusterConfig{}
+			if err := c.Get(context.Background(), types.NamespacedName{Name: "k4all-cluster-config"}, cc); err != nil {
+				t.Fatal(err)
+			}
+			cc.Spec.Cluster.HA = tt.ha
+			if err := c.Update(context.Background(), cc); err != nil {
+				t.Fatal(err)
+			}
+
+			_, st, nncp := reconcileOVSNode(t, c)
+
+			if nncp == nil {
+				t.Fatalf("no NNCP (networkInterface %s/%s %q)", st.State, st.Phase, st.Message)
+			}
+			br := ovsBridgeInterface(t, nncp)
+			if got, _, _ := unstructured.NestedSlice(br, "ipv4", "address"); !reflect.DeepEqual(got, tt.want4) {
+				t.Errorf("the bridge's IPv4 addresses = %v, want %v", got, tt.want4)
+			}
+			if got, _, _ := unstructured.NestedSlice(br, "ipv6", "address"); !reflect.DeepEqual(got, tt.want6) {
+				t.Errorf("the bridge's IPv6 addresses = %v, want %v", got, tt.want6)
+			}
+		})
+	}
+}
+
 // An uplink on DHCP: the bridge asks DHCP too, with the uplink's MAC, and
 // carries no lease as a static address.
 func TestNodeConfig_TheBridgeKeepsDHCP(t *testing.T) {
