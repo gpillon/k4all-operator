@@ -299,13 +299,21 @@ func decideCNI(wanted string, traces map[string][]string) cniDecision {
 		from := running[0]
 		// Whatever follows, the reconcile works with the CNI the cluster has.
 		d.effective = from
+		// The engine takes a component's status for what is installed: a
+		// CNI that says Installed is not applied again when its objects are
+		// gone, unless a person asks for it.
+		after := fmt.Sprintf("then it installs %s, as on a new cluster", wanted)
+		if wanted == from {
+			after = fmt.Sprintf("to have %s installed again then, annotate the ReleaseManifest with %s=%s",
+				from, ForceResyncAnnotation, from)
+		}
 		d.refused = fmt.Sprintf("the cluster's %s is half removed (%s): something began to delete it, and "+
 			"k4all-operator cannot tell what (an operator before v0.8.0 did when spec.networking.cni.type was "+
 			"changed). spec.networking.cni.type asks for %s. k4all-operator does not apply %s again, installs no "+
-			"other CNI and leaves MetalLB as it is, until nothing of %s is left: then it installs the CNI the spec "+
-			"names, as on a new cluster. An object that is being deleted cannot be kept: see %s for how to finish "+
-			"the removal by hand, and what every node needs before another CNI can run.",
-			from, d.found(from), wanted, from, from, cniDocs)
+			"other CNI and leaves MetalLB as it is, until nothing of %s is left: %s. An object that is being "+
+			"deleted cannot be kept: see %s for how to finish the removal by hand, and what every node needs "+
+			"before another CNI can run.",
+			from, d.found(from), wanted, from, from, after, cniDocs)
 		d.freeze(from)
 		if wanted != from {
 			d.notInstalled(wanted)
