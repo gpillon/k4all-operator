@@ -153,6 +153,20 @@ const (
 	NetworkReasonVIPNotMoved = "VIPNotMoved"
 )
 
+// The condition InUse of a NetworkBridge (status.conditions). It is there,
+// and True, on a bridge that is being deleted while something uses it: a
+// ClusterNetwork on it, a NetworkAttachmentDefinition k4all did not make
+// whose configuration names it, a pod attached through an attachment that
+// names it, or a VirtualMachine whose spec names one. The bridge stays on its
+// nodes meanwhile, and the message lists what uses it. A bridge that is not
+// being deleted has no such condition: nothing is looked up for it.
+const (
+	NetworkBridgeConditionInUse = "InUse"
+	// NetworkBridgeInUseReason is the reason of the condition, and of the
+	// Warning Event written when what uses the bridge changes.
+	NetworkBridgeInUseReason = "BridgeInUse"
+)
+
 // NetworkNodeReasons are the reasons a node's entry can have, each once.
 var NetworkNodeReasons = []string{
 	NetworkReasonOutsideSelector, NetworkReasonNoAddress, NetworkReasonRemoving, NetworkReasonAdopted,
@@ -275,6 +289,10 @@ type NetworkBridgeStatus struct {
 	// The change that waits for its confirmation, or the last one.
 	// +optional
 	Confirmation *NetworkConfirmation `json:"confirmation,omitempty"`
+	// Ready: the bridge is on its nodes as its spec says. InUse, on a bridge
+	// that is being deleted: something uses it, so it stays on its nodes, and
+	// the message lists what (ClusterNetworks, NetworkAttachmentDefinitions
+	// k4all did not make, pods, VirtualMachines).
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -342,7 +360,9 @@ type NetworkConfirmation struct {
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 15",message="a bridge name has at most 15 characters, as a Linux interface"
 
-// NetworkBridge is an OVS bridge on the nodes: its name is the bridge's.
+// NetworkBridge is an OVS bridge on the nodes: its name is the bridge's. A
+// bridge that is deleted is removed from the nodes one at a time, and not
+// while something uses it (its condition InUse).
 type NetworkBridge struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
