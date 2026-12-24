@@ -238,8 +238,15 @@ ReleaseManifest says `multus-cni` is `Installed`, or k4all applied the DaemonSet
   there, whatever the ReleaseManifest's status says.
 - A Multus that somebody else installed, or a `multus-cni` that the release marks `Unmanaged`, is not held.
 
-Not covered: `management: Removed` set by hand on `multus-cni` in the ReleaseManifest still uninstalls it, with the
-same result on the nodes.
+Three ways around the refusal, to keep away from:
+
+- **Do not delete `ds/kube-multus-ds` by hand while the edit is refused**, for example to restart Multus. Without
+  the DaemonSet nothing is held: the next reconcile uninstalls the rest, the NetworkAttachmentDefinition kind with
+  every attachment included. Set the field back to `true` first.
+- **Set the field back to `true` before a rollback of the operator.** While the edit is refused the spec still says
+  `false`, and an operator before v0.8.0 acts on it: it uninstalls Multus.
+- **`management: Removed` set by hand on `multus-cni` in the ReleaseManifest still uninstalls it**, with the same
+  result on the nodes. The operator does not hold a Multus marked so, and the ClusterConfig gets no condition.
 
 ### A cluster an earlier operator left without Multus
 
@@ -285,8 +292,12 @@ The operator works with the note, not with the field:
 ### An edit that is refused
 
 When the field differs from the note, the ClusterConfig has the condition `MainBridge`, status `False`, reason
-`Refused`, and nothing changes on any node. Set the field back to the value the message names. To change the
-bridge of the main interface, use the Network page of the console.
+`Refused`, and nothing changes on any node. Set the field back to the value the message names.
+
+The field only says what the install started with. On a cluster installed with the bridge, the main bridge cannot
+be changed or removed in this version. The Network page of the console does not manage it either: a NetworkBridge
+made by hand for it is only shown as `Adopted`. On a cluster installed without the bridge, the field does not add
+one.
 
 Setting the field back to `true` is not always without effect: every node that has no policy then gets its bridge
 at once, and its address moves onto it. If some nodes must stay without a bridge, leave the field off and keep the

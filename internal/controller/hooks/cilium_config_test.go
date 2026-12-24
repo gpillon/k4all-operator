@@ -455,3 +455,27 @@ func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffNamesMultus(t *testing.T) {
 		t.Errorf("Events %q", got)
 	}
 }
+
+// Agents that have not read different keys: one misses cni-exclusive and
+// another only a later change. Multus must restart after the agents as soon
+// as one of them misses it, whichever the API server lists last.
+func TestCiliumHook_OneAgentThatMissesCNIExclusiveIsEnoughForMultus(t *testing.T) {
+	const keys = `{"cni-exclusive":"2026-11-25T00:00:00Z","enable-hubble":"2026-11-28T10:30:00Z"}`
+	missesBoth, missesHubble := agentsStart, time.Date(2026, 11, 26, 8, 0, 0, 0, time.UTC)
+	want := "2 of 2 Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new " +
+		"one at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartThenMultus + "`). " +
+		"cni-exclusive is among what has not been read: an agent that has not read it renames Multus's CNI configuration, " +
+		"and Multus writes it only when it starts. " + multusNote
+	for name, started := range map[string][2]time.Time{
+		"the one that misses it is listed first": {missesBoth, missesHubble},
+		"the one that misses it is listed last":  {missesHubble, missesBoth},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _, _ := ciliumConfigHook(exclusiveConfig("false", keys),
+				ciliumAgent("cilium-a", started[0]), ciliumAgent("cilium-b", started[1]))
+			if got := syncReason(t, h, ciliumConfig(false, true)); got != want {
+				t.Errorf("reason %q, want %q", got, want)
+			}
+		})
+	}
+}

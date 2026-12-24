@@ -340,6 +340,7 @@ func TestMultusInstalled(t *testing.T) {
 	leaving.DeletionTimestamp, leaving.Finalizers = &now, []string{"test/hold"}
 	managed := k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeManifest}
 	unmanaged := k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeManifest, Management: k4allv1alpha1.ComponentManagementUnmanaged}
+	removed := k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeManifest, Management: k4allv1alpha1.ComponentManagementRemoved}
 	for name, tc := range map[string]struct {
 		spec  *k4allv1alpha1.ComponentSpec
 		state k4allv1alpha1.ComponentState
@@ -356,6 +357,7 @@ func TestMultusInstalled(t *testing.T) {
 		"somebody else's Multus":                       {&managed, k4allv1alpha1.ComponentStateSkipped, daemonSet(byHand), false},
 		"left to the admin in the release":             {&unmanaged, k4allv1alpha1.ComponentStateInstalled, daemonSet(applied), false},
 		"reported as Unmanaged":                        {&managed, k4allv1alpha1.ComponentStateUnmanaged, daemonSet(applied), false},
+		"marked Removed in the release":                {&removed, k4allv1alpha1.ComponentStateInstalled, daemonSet(applied), false},
 		"not in the release":                           {nil, "", daemonSet(applied), false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -432,5 +434,126 @@ func TestOVSCNI_TheConditionIsTheReleaseReconcilers(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("%s is not among releaseConditionTypes", k4allv1alpha1.ConditionSecondaryNetworks)
+	}
+}
+
+// multusReadFails gives the lab's operator a client whose read of Multus's
+// DaemonSet answers with answer; every other call goes to the API server.
+func (l *secondaryLab) multusReadFails(answer error) client.Client {
+	l.t.Helper()
+	watching, err := client.NewWithWatch(envtestConfig(l.t), client.Options{Scheme: gateScheme(l.t)})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return interceptor.NewClient(watching, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isDaemonSet := obj.(*appsv1.DaemonSet); isDaemonSet && key.Name == multusDaemonSet {
+				return answer
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+// A cluster where Multus's DaemonSet cannot be read is not taken for one
+// without Multus: with the feature turned off, the reconcile stops with the
+// error of the read, at every try, and uninstalls nothing.
+func TestOVSCNI_NothingIsUninstalledWhenMultusCannotBeRead(t *testing.T) {
+	lab := newSecondaryLab(t, true)
+	lab.reconcile()
+	ds := lab.multus()
+	if ds == nil {
+		t.Fatal("the feature did not install Multus")
+	}
+	lab.set(false)
+	lab.restart()
+	lab.r.Client = lab.multusReadFails(errors.New("the API server is away"))
+
+	for try := 1; try <= 3; try++ {
+		_, err := lab.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "k4all"}})
+		if err == nil || !strings.Contains(err.Error(), "cannot tell whether Multus is installed") {
+			t.Fatalf("try %d: Reconcile returned %v, want the error of the read", try, err)
+		}
+		if now := lab.multus(); now == nil || now.UID != ds.UID || now.DeletionTimestamp != nil {
+			t.Fatalf("try %d: Multus's DaemonSet was touched: %+v", try, now)
+		}
+		if err := lab.c.Get(context.Background(), client.ObjectKeyFromObject(componentObject("ovs-cni")), componentObject("ovs-cni")); err != nil {
+			t.Fatalf("try %d: OVS CNI's object: %v", try, err)
+		}
+		for _, name := range []string{multusComponent, "ovs-cni"} {
+			if st := componentStatus(t, lab.c, name); st.State != k4allv1alpha1.ComponentStateInstalled {
+				t.Errorf("try %d: %s is %s (%s), want Installed", try, name, st.State, st.Message)
+			}
+		}
+		rm := &k4allv1alpha1.ReleaseManifest{}
+		if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "k4all"}, rm); err != nil {
+			t.Fatal(err)
+		}
+		if cond := meta.FindStatusCondition(rm.Status.Conditions, "Ready"); cond == nil || cond.Status != metav1.ConditionFalse ||
+			!strings.Contains(cond.Message, "cannot tell whether Multus is installed") {
+			t.Errorf("try %d: the release's Ready is %+v, want False with the error of the read", try, cond)
+		}
+	}
+
+	// The read works again: the edit is refused, as if nothing had happened.
+	lab.restart()
+	lab.reconcile()
+	lab.wantInstalled("once the read works again", ds.UID)
+	if got := lab.refusal(); got != secondaryRefusal {
+		t.Errorf("condition %q, want %q", got, secondaryRefusal)
+	}
+}
+
+// Whether Multus is installed is read from the API server, not from a cache
+// that has not seen the DaemonSet yet: an operator that has just started
+// would otherwise uninstall Multus on what its cache does not have.
+func TestOVSCNI_MultusIsReadPastTheCache(t *testing.T) {
+	lab := newSecondaryLab(t, true)
+	lab.reconcile()
+	ds := lab.multus()
+	if ds == nil {
+		t.Fatal("the feature did not install Multus")
+	}
+	lab.set(false)
+	lab.restart()
+	lab.r.APIReader = lab.c
+	lab.r.Client = lab.multusReadFails(apierrors.NewNotFound(appsv1.Resource("daemonsets"), multusDaemonSet))
+
+	lab.reconcile()
+
+	lab.wantInstalled("with a cache that has no DaemonSet", ds.UID)
+	if got := lab.refusal(); got != secondaryRefusal {
+		t.Errorf("condition %q, want %q", got, secondaryRefusal)
+	}
+}
+
+// multus-cni marked Removed in the release, by hand, with the feature off:
+// k4all uninstalls it, as it does any component marked so, and the
+// ClusterConfig does not say that Multus stays.
+func TestOVSCNI_AMultusMarkedRemovedIsNotSaidToStay(t *testing.T) {
+	lab := newSecondaryLab(t, true)
+	lab.reconcile()
+	if lab.multus() == nil {
+		t.Fatal("the feature did not install Multus")
+	}
+	rm := &k4allv1alpha1.ReleaseManifest{}
+	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "k4all"}, rm); err != nil {
+		t.Fatal(err)
+	}
+	spec := rm.Spec.Components[multusComponent]
+	spec.Management = k4allv1alpha1.ComponentManagementRemoved
+	rm.Spec.Components[multusComponent] = spec
+	if err := lab.c.Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	lab.set(false)
+
+	lab.reconcile()
+
+	if got := lab.refusal(); got != "" {
+		t.Errorf("condition %q while Multus is being removed", got)
+	}
+	if ds := lab.multus(); ds != nil && ds.DeletionTimestamp == nil {
+		t.Errorf("Multus marked Removed is still there: %+v", ds.ObjectMeta)
 	}
 }

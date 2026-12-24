@@ -152,16 +152,20 @@ func TestOVSBridge_TheInstallIsNoted(t *testing.T) {
 
 // The field edited on a running cluster, in either direction: refused. The
 // note stays, the hooks (Cilium's devices) keep the bridge of the install,
-// and the message names the Network page and the value to put back; also
-// for an operator that starts in that state.
+// and the message says what this version cannot do and the value to put
+// back, word for word; also for an operator that starts in that state. It
+// does not send the admin to the Network page, which cannot change the
+// bridge of an install.
 func TestOVSBridge_AChangeOnARunningClusterIsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		installed bool
-		says      []string
+		says      string
 	}{
-		{"on to off", true, []string{"only says what the install started with", "on the Network page", "Set the field back to true."}},
-		{"off to on", false, []string{"only says what the install started with", "on the Network page", "Set the field back to false."}},
+		{"on to off", true, "features.ovsBridge.enabled only says what the install started with. The main bridge of this install " +
+			"cannot be changed or removed in this version. Set the field back to true."},
+		{"off to on", false, "features.ovsBridge.enabled only says what the install started with. This install has no main bridge, " +
+			"and the field does not add one to a running cluster. Set the field back to false."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lab := newBridgeLab(t, tc.installed)
@@ -172,11 +176,8 @@ func TestOVSBridge_AChangeOnARunningClusterIsRefused(t *testing.T) {
 				t.Helper()
 				lab.reapply(version)
 				lab.reconcile()
-				msg := lab.refusal()
-				for _, want := range tc.says {
-					if !strings.Contains(msg, want) {
-						t.Errorf("%s: the MainBridge condition does not say %q: %q", when, want, msg)
-					}
+				if msg := lab.refusal(); msg != tc.says {
+					t.Errorf("%s: the MainBridge condition says %q, want %q", when, msg, tc.says)
 				}
 				if lab.probe.installs != 1 {
 					t.Fatalf("%s: the probe was applied %d times, want once", when, lab.probe.installs)
