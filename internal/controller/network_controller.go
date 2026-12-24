@@ -231,6 +231,15 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 	return nil
 }
 
+// internals are the OVS internal interfaces the NNCP writes (ovsInternals).
+func (n *nodeNNCP) internals() []string {
+	if n.obj == nil {
+		return nil
+	}
+	desired, _, _ := unstructured.NestedMap(n.obj.Object, "spec", "desiredState")
+	return ovsInternals(desired)
+}
+
 // networkWorld is the cluster as one reconcile reads it.
 type networkWorld struct {
 	bridges  []k4allv1alpha1.NetworkBridge
@@ -612,6 +621,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
+			pn.internals = nncp.internals()
 			if nncp.state != nncpParked {
 				pn.written = nncp.written
 			}

@@ -50,9 +50,9 @@ const (
 	// one went; ciliumUnknownKey for changes nobody recorded.
 	ciliumConfigChangedKeysAnnotation = "k4all.magesgate.com/config-changed-keys"
 	ciliumBridgeKey                   = "bridge-devices"
-	// ciliumBridgeGoneKey is when a NetworkBridge last left the devices: no
-	// node has it any more, and k4all restarts the agents that have not read
-	// that, one node at a time (cilium_restart.go).
+	// ciliumBridgeGoneKey is when a NetworkBridge that no node is to have
+	// any more (deleted, or selecting none) last left the devices, and k4all restarts the agents
+	// that have not read that, one node at a time (cilium_restart.go).
 	ciliumBridgeGoneKey = "bridge-devices-gone"
 	ciliumUnknownKey    = "unknown"
 	// ciliumBridgeDevicesAnnotation are the NetworkBridges k4all named among
@@ -254,7 +254,14 @@ func (h *CiliumHook) changedKeys(cm *corev1.ConfigMap, before *ciliumConfigBefor
 	case !devices:
 	case onlyBridges(was, is, append(strings.Fields(cm.Annotations[ciliumBridgeDevicesAnnotation]), h.bridges...)):
 		keys[ciliumBridgeKey] = at
-		if slices.ContainsFunc(was, func(name string) bool { return !slices.Contains(is, name) }) {
+		// A bridge is gone when no node is to have it any more: its
+		// NetworkBridge is deleted, or selects no node. One that leaves the
+		// devices while it keeps a node (h.staying) was named there by a
+		// status that said so only for the time of an apply (k4all before
+		// v0.8.0 said it of every bridge it made), or carries no address
+		// any more on nodes that still have it: the agents keep a name
+		// that is harmless to them, and k4all restarts none.
+		if slices.ContainsFunc(was, func(name string) bool { return !slices.Contains(is, name) && !slices.Contains(h.staying, name) }) {
 			keys[ciliumBridgeGoneKey] = at
 		}
 	default:

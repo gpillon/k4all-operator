@@ -682,6 +682,80 @@ func TestCiliumHook_TheMainBridgeIsRecordedOnceANetworkBridgeHasIt(t *testing.T)
 	}
 }
 
+// A bridge that leaves the devices is gone, and k4all restarts the agents for
+// it, only when no node is to have it any more: its NetworkBridge is deleted
+// or being deleted, or its nodeSelector leaves every node out. One that keeps
+// a node was named among the devices without carrying an address for good:
+// k4all before v0.8.0 said that of every bridge it made, for the minutes of
+// its apply. Its name leaves the devices, and no agent is restarted.
+func TestCiliumHook_ABridgeThatKeepsANodeIsNotGone(t *testing.T) {
+	ctx := context.Background()
+	bridge := func(nodes ...k4allv1alpha1.BridgeNodeStatus) *k4allv1alpha1.NetworkBridge {
+		b := &k4allv1alpha1.NetworkBridge{ObjectMeta: metav1.ObjectMeta{Name: "br0"}}
+		b.Status.Nodes = nodes
+		return b
+	}
+	deleting := bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseReady})
+	deleting.Finalizers, deleting.DeletionTimestamp = []string{"k4all.magesgate.com/test"}, &metav1.Time{Time: agentsStart}
+	another := bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseReady})
+	another.Name = "br1"
+	for name, tc := range map[string]struct {
+		bridge *k4allv1alpha1.NetworkBridge
+		gone   bool
+	}{
+		"it is ready on its node": {bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseReady}), false},
+		"its apply failed on its node": {bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseFailed,
+			Reason: k4allv1alpha1.NetworkReasonApplyFailed}), false},
+		"it keeps one node of two": {bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseSkipped},
+			k4allv1alpha1.BridgeNodeStatus{Name: "n2", Phase: k4allv1alpha1.NetworkPhaseApplying}), false},
+		"its nodeSelector leaves every node out": {bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseSkipped}), true},
+		"it is taken off its last node": {bridge(k4allv1alpha1.BridgeNodeStatus{Name: "n1", Phase: k4allv1alpha1.NetworkPhaseApplying,
+			Reason: k4allv1alpha1.NetworkReasonOutsideSelector}), true},
+		"its status has no node":      {bridge(), true},
+		"it is being deleted":         {deleting, true},
+		"it is deleted":               {nil, true},
+		"another bridge keeps a node": {another, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := []client.Object{recordedConfig(onBridge), agentOn("n1", "a", agentsStart)}
+			if tc.bridge != nil {
+				objs = append(objs, tc.bridge)
+			}
+			l := newCiliumLab(t, objs...)
+			l.writtenAt = agentsStart.Add(-time.Hour)
+			l.writes(onBridge, "br0")
+			l.records()
+			l.now = l.now.Add(time.Hour)
+			// The apply that no longer names it reads the NetworkBridges first.
+			carrying, staying, err := l.h.readBridges(ctx)
+			if err != nil || len(carrying) != 0 {
+				t.Fatalf("the bridges that carry an address: %v, %v", carrying, err)
+			}
+			l.writes(plainConfig)
+			l.h.staying = staying
+			l.records()
+			changes := changesOf(readCiliumConfig(t, l.c))
+			_, gone := changes[ciliumBridgeGoneKey]
+			_, bridges := changes[ciliumBridgeKey]
+			_, devices := changes[ciliumDevicesKey]
+			message, asks, err := l.h.staleMessage(ctx, ciliumComponent, readCiliumConfig(t, l.c), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			step := CiliumKnows
+			if tc.gone {
+				step = CiliumToRestart
+			}
+			if gone != tc.gone || !bridges || devices || asks || strings.Contains(message, "kubectl") || l.removal("n1").Step != step {
+				t.Errorf("recorded %v; message %q, asks %t; %+v", changes, message, asks, l.removal("n1"))
+			}
+			if !tc.gone && (message != "" || l.agents().RemovalOwed()) {
+				t.Errorf("a restart is owed, or said: %q", message)
+			}
+		})
+	}
+}
+
 func TestCiliumConfigRecorded(t *testing.T) {
 	recorded := recordedConfig(plainConfig)
 	again := recordedConfig(onBridge)

@@ -33,6 +33,10 @@ type CiliumHook struct {
 	// bridges are the NetworkBridges the apply under way names among the
 	// devices.
 	bridges []string
+	// staying are the NetworkBridges that keep a node at the apply under way
+	// (stays): one of them that leaves the devices is still on its nodes,
+	// and no agent is restarted for it (changedKeys).
+	staying []string
 	// now is the clock; time.Now when nil (tests set it).
 	now func() time.Time
 }
@@ -66,7 +70,7 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 		return nil, err
 	}
 	extra := BuildCiliumValues(config)
-	bridges, err := h.bridgeDevices(ctx)
+	bridges, staying, err := h.readBridges(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +89,7 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 	for k, v := range extra {
 		values[k] = v
 	}
-	h.bridges = bridges
+	h.bridges, h.staying = bridges, staying
 	h.remember(h.ciliumConfig(ctx, spec))
 	return values, nil
 }

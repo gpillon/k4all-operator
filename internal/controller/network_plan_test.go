@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1006,6 +1007,122 @@ func TestPlan_BridgeTakingTheAddressesWaitsForTheCNI(t *testing.T) {
 	})
 }
 
+// standaloneNode is before once nmstate applied p, where the bridges named
+// have no port: nmstate gives such a bridge an internal interface of its own
+// name, which no NNCP names.
+func standaloneNode(t *testing.T, before *networkState, p *nodePlan, bridges ...string) *networkState {
+	t.Helper()
+	s := asReported(t, before, p)
+	list := s.current["interfaces"].([]interface{})
+	for _, name := range bridges {
+		br := s.iface(name, nmstateOVSBridge)
+		if br == nil || s.iface(name, nmstateOVSInterface) != nil {
+			t.Fatalf("the node as reported has no bridge %s without an interface of its own: %v", name, list)
+		}
+		ports, _ := br["bridge"].(map[string]interface{})["port"].([]interface{})
+		br["bridge"].(map[string]interface{})["port"] = append([]interface{}{map[string]interface{}{"name": name}}, ports...)
+		list = append(list, ovsInternal(name, "up", off))
+	}
+	s.current["interfaces"] = list
+	return s
+}
+
+// removingInternal is p as k4all before v0.8.0 wrote it for a node whose
+// bridge has an internal interface no NNCP named: with that interface
+// removed, and remembered as made.
+func removingInternal(p *nodePlan, bridge string) *nodePlan {
+	old := *p
+	old.desired = map[string]interface{}{}
+	for k, v := range p.desired {
+		old.desired[k] = v
+	}
+	key := ifaceKey(nmstateOVSInterface, bridge)
+	ifaces, _ := p.desired["interfaces"].([]interface{})
+	if !slices.ContainsFunc(ifaces, func(i interface{}) bool {
+		iface := i.(map[string]interface{})
+		return str(iface, "name") == bridge && str(iface, "type") == nmstateOVSInterface
+	}) {
+		ifaces = append(slices.Clone(ifaces), map[string]interface{}{"name": bridge, "type": nmstateOVSInterface, "state": nmstateAbsent})
+	}
+	old.desired["interfaces"] = ifaces
+	if !slices.Contains(old.made, key) {
+		old.made = append(slices.Clone(old.made), key)
+		sort.Strings(old.made)
+	}
+	return &old
+}
+
+// While nmstate applies a node's NNCP, and a moment longer, a bridge may
+// carry the node's addresses though the node shows them nowhere. That is
+// said only of a bridge the NNCP gives the addresses: not of one without an
+// uplink, which has an internal interface too (nmstate's), and not of one
+// whose internal interface an NNCP of k4all before v0.8.0 removed. Cilium's
+// devices are the bridges that carry an address: any other bridge entered
+// them for the time of its apply, and its leaving restarted the agents.
+func TestPlan_OnlyABridgeGivenTheNodesAddressesCarriesThemInFlight(t *testing.T) {
+	alone := []k4allv1alpha1.NetworkBridge{testBridge(labBridge, nil)}
+	first := planOne(t, alone, nil, plainNode())
+	has := standaloneNode(t, plainNode(), first, labBridge)
+	inFlight := func(state *networkState, written *nodePlan) planNode {
+		return planNode{name: "n1", kind: nodeTypeWorker, state: state, made: written.made, asked: &written.intent,
+			internals: ovsInternals(written.desired)}
+	}
+
+	t.Run("a new bridge without an uplink", func(t *testing.T) {
+		for name, state := range map[string]*networkState{"before nmstate made it": plainNode(), "once nmstate made it": has} {
+			p := planOf(alone, nil, inFlight(state, first))
+			if on := p.bridges[labBridge]; on.phase != "" || on.carries || p.hash != first.hash {
+				t.Errorf("%s: %+v, hash %s, want %s", name, on, p.hash, first.hash)
+			}
+		}
+	})
+	t.Run("a bridge on a NIC without the node's addresses", func(t *testing.T) {
+		bridges := []k4allv1alpha1.NetworkBridge{testBridge(labBridge, nics("ens19"))}
+		written := planOne(t, bridges, nil, plainNode())
+		p := planOf(bridges, nil, inFlight(asReported(t, plainNode(), written), written))
+		if on := p.bridges[labBridge]; on.phase != "" || on.carries || p.hash != written.hash {
+			t.Errorf("the bridge on the node: %+v, hash %s, want %s", on, p.hash, written.hash)
+		}
+	})
+	t.Run("a bridge whose internal interface an older k4all removed", func(t *testing.T) {
+		networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", labBridge, 7, staticAccess("n1", "192.168.77.10/24"))}
+		written := removingInternal(planOne(t, alone, networks, has, first.made...), labBridge)
+		hit := asReported(t, has, written)
+		if hit.iface(labBridge, nmstateOVSInterface) != nil || hit.iface(labBridge, nmstateOVSBridge) == nil {
+			t.Fatalf("the node after that NNCP: %v", hit.current["interfaces"])
+		}
+		p := planOf(alone, networks, inFlight(hit, written))
+		if on := p.bridges[labBridge]; on.phase != "" || on.carries || p.hash != written.hash {
+			t.Errorf("the bridge on the node: %+v, hash %s, want %s", on, p.hash, written.hash)
+		}
+	})
+	t.Run("a bridge that takes the node's addresses", func(t *testing.T) {
+		bridges := []k4allv1alpha1.NetworkBridge{testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+		written := planOne(t, bridges, nil, plainNode())
+		// The NIC gave the addresses, the bridge has none yet.
+		nowhere := carryingNode()
+		for _, i := range nowhere.current["interfaces"].([]interface{}) {
+			if iface := i.(map[string]interface{}); str(iface, "type") == nmstateOVSInterface {
+				iface["ipv4"], iface["ipv6"] = off, off
+			}
+		}
+		node := inFlight(nowhere, written)
+		if on := planOf(bridges, nil, node).bridges[labBridge]; on.phase != "" || !on.carries {
+			t.Errorf("while nmstate moves them: %+v", on)
+		}
+		// Not by what the node remembers as made: by what the NNCP writes.
+		node.internals = nil
+		if on := planOf(bridges, nil, node).bridges[labBridge]; on.carries {
+			t.Errorf("with an NNCP that does not write the bridge's interface: %+v", on)
+		}
+		node = inFlight(nowhere, written)
+		node.asked = nil
+		if on := planOf(bridges, nil, node).bridges[labBridge]; on.carries {
+			t.Errorf("with no apply under way: %+v", on)
+		}
+	})
+}
+
 // asReported is the node nmstate reports once it applied a plan: what the
 // desiredState has, over what the node had.
 func asReported(t *testing.T, before *networkState, p *nodePlan) *networkState {
@@ -1370,14 +1487,14 @@ func TestPlan_HalfAppliedBridgeIsNotRefused(t *testing.T) {
 	}
 	for name, state := range map[string]*networkState{"the route on the bridge": halfDone(), "the route still on the NIC": oldRoute,
 		"the bridge not listed yet": noBridge, "the addresses nowhere": noAddress} {
-		node := planNode{name: "n1", kind: nodeTypeWorker, state: state, made: first.made, asked: &first.intent}
+		node := planNode{name: "n1", kind: nodeTypeWorker, state: state, made: first.made, asked: &first.intent, internals: ovsInternals(first.desired)}
 		p := planOf(bridges, nil, node)
 		if on := p.bridges[labBridge]; on.phase != "" || !on.carries || p.hash != first.hash {
 			t.Errorf("%s: %+v, hash %s, want %s", name, on, p.hash, first.hash)
 		}
 	}
 
-	node := planNode{name: "n1", kind: nodeTypeWorker, state: halfDone(), made: first.made, asked: &first.intent}
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: halfDone(), made: first.made, asked: &first.intent, internals: ovsInternals(first.desired)}
 	other := planOf([]k4allv1alpha1.NetworkBridge{testBridge(labBridge, nics("ens19"))}, nil, node)
 	if on := other.bridges[labBridge]; on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(on.message, "its uplink (ens18) cannot change") {
 		t.Errorf("another uplink meanwhile: %+v", on)
