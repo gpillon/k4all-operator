@@ -765,7 +765,11 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	return hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	agents, err := hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	if err != nil {
+		return nil, err
+	}
+	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled), nil
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a

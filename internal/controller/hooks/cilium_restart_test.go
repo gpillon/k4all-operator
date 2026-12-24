@@ -433,7 +433,7 @@ func TestCiliumHook_MessageOfAgentsBehindOnBridges(t *testing.T) {
 	l.writtenAt = agentsStart.Add(-time.Hour)
 	l.writes(onBridge, "br0")
 	l.records()
-	got, asks, err := l.h.staleMessage(ctx, ciliumComponent, readCiliumConfig(t, l.c))
+	got, asks, err := l.h.staleMessage(ctx, ciliumComponent, readCiliumConfig(t, l.c), false)
 	if err != nil || asks || !strings.HasPrefix(got, "1 of 2 Cilium agents started before 2026-11-28T10:30:00Z") || strings.Contains(got, "kubectl") {
 		t.Errorf("with a bridge: %q, asks %t, %v", got, asks, err)
 	}
@@ -663,7 +663,7 @@ func TestCiliumHook_TheMainBridgeIsRecordedOnceANetworkBridgeHasIt(t *testing.T)
 			changes := changesOf(readCiliumConfig(t, l.c))
 			_, gone := changes[ciliumBridgeGoneKey]
 			_, devices := changes[ciliumDevicesKey]
-			message, asks, err := l.h.staleMessage(ctx, ciliumComponent, readCiliumConfig(t, l.c))
+			message, asks, err := l.h.staleMessage(ctx, ciliumComponent, readCiliumConfig(t, l.c), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -711,5 +711,36 @@ func TestCiliumConfigRecorded(t *testing.T) {
 		if tc.got != tc.want {
 			t.Errorf("%s: %v, want %v", name, tc.got, tc.want)
 		}
+	}
+}
+
+// A bridge that waits for an admin's restart of Cilium, cni-exclusive turned
+// off being among what the node's agent has not read: where k4all runs Multus
+// the command ends with Multus's restart; elsewhere it is as it was.
+func TestCiliumAgents_TheCommandOfABridgeEndsWithMultusWhenCNIExclusiveIsToRead(t *testing.T) {
+	l := newCiliumLab(t, recordedConfig(with(plainConfig, "cni-exclusive", "true")), agentOn("n1", "a", agentsStart))
+	l.writtenAt = agentsStart.Add(-time.Hour)
+	l.writes(with(onBridge, "cni-exclusive", "false"), "br0")
+	l.records()
+
+	asBefore := "waits for Cilium: the agent on this node has not read other changes of kube-system/cilium-config either " +
+		"(cni-exclusive), which a restart would activate: k4all does not do that by itself. Restart Cilium when these changes " +
+		"may take effect: `"
+	for name, tc := range map[string]struct {
+		multus bool
+		want   string
+	}{
+		"k4all runs Multus":    {true, asBefore + restartThenMultus + "`. " + multusNote},
+		"k4all runs no Multus": {false, asBefore + restartCilium + "`"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := l.agents().WithMultus(tc.multus).BridgeWait("br0", "n1", false)
+			if got.Step != CiliumWaits || got.Message != tc.want {
+				t.Errorf("%+v, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := (*CiliumAgents)(nil).WithMultus(true); got != nil {
+		t.Errorf("no agents read: %+v", got)
 	}
 }

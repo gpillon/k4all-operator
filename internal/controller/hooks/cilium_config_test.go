@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
 var (
@@ -263,6 +266,10 @@ func TestCiliumHook_NamesTheClusterConfigFieldOfAValue(t *testing.T) {
 
 // The advice names the component's namespace in each command.
 func TestCiliumRestartCommand(t *testing.T) {
+	if got, want := MultusRestartCommand(), "kubectl -n kube-system rollout restart ds/kube-multus-ds && "+
+		"kubectl -n kube-system rollout status ds/kube-multus-ds"; got != want {
+		t.Errorf("Multus: %q, want %q", got, want)
+	}
 	if got := CiliumRestartCommand("kube-system"); got != restartCilium {
 		t.Errorf("command %q, want %q", got, restartCilium)
 	}
@@ -306,5 +313,145 @@ func TestCiliumAgentChange(t *testing.T) {
 		if tc.got != tc.want {
 			t.Errorf("%s: %v, want %v", name, tc.got, tc.want)
 		}
+	}
+}
+
+// restartThenMultus is restartCilium, then Multus's restart.
+const restartThenMultus = restartCilium + " && kubectl -n kube-system rollout restart ds/kube-multus-ds && " +
+	"kubectl -n kube-system rollout status ds/kube-multus-ds"
+
+// multusNote is what the messages say when Multus must restart after the
+// agents, as docs/cni-and-main-bridge.md gives it.
+const multusNote = "Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary " +
+	"network; those that asked for one before then must be made again"
+
+// exclusiveConfig is a cilium-config with cni-exclusive at value, changed at
+// configChange, which records keys (the annotation's JSON; "" for none).
+func exclusiveConfig(value, keys string) *corev1.ConfigMap {
+	data := map[string]string{"cni-exclusive": value, "enable-hubble": "true"}
+	annotations := map[string]string{
+		ciliumConfigHashAnnotation:      configHash(data),
+		ciliumConfigChangedAtAnnotation: "2026-11-28T10:30:00Z",
+	}
+	if keys != "" {
+		annotations[ciliumConfigChangedKeysAnnotation] = keys
+	}
+	return ciliumConfigMap(data, annotations)
+}
+
+// syncReason is the reason the Cilium component waits with after a Sync; ""
+// when it does not wait.
+func syncReason(t *testing.T, h *CiliumHook, config k4allv1alpha1.ClusterConfigSpec) string {
+	t.Helper()
+	_, err := h.Sync(context.Background(), ciliumComponent, config)
+	var waiting Waiting
+	switch {
+	case err == nil:
+		return ""
+	case !errors.As(err, &waiting):
+		t.Fatalf("Sync = %v, want Waiting or nil", err)
+	}
+	return waiting.Reason
+}
+
+// features.ovsCni turned on over a running Cilium: cni-exclusive goes off in
+// cilium-config, and the agents from before still rename Multus's CNI
+// configuration, which Multus writes only when it starts. The command for the
+// agents ends with Multus's restart, and the message says what does not work
+// until then. Once the agents restarted nothing is said any more, whether
+// Multus was restarted or not: the operator does not see that.
+func TestCiliumHook_WithCNIExclusiveToReadTheCommandEndsWithMultus(t *testing.T) {
+	ctx := context.Background()
+	h, c, _ := ciliumConfigHook(exclusiveConfig("false", `{"cni-exclusive":"2026-11-28T10:30:00Z"}`),
+		ciliumAgent("cilium-a", agentsStart), ciliumAgent("cilium-b", agentsStart))
+
+	want := "2 of 2 Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new " +
+		"one at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartThenMultus + "`). " +
+		"cni-exclusive is among what has not been read: an agent that has not read it renames Multus's CNI configuration, " +
+		"and Multus writes it only when it starts. " + multusNote
+	if got := syncReason(t, h, ciliumConfig(false, true)); got != want {
+		t.Errorf("reason %q, want %q", got, want)
+	}
+
+	// One agent restarted: the other one still renames the file on its node.
+	if err := c.Delete(ctx, ciliumAgent("cilium-a", agentsStart)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, ciliumAgent("cilium-a-new", configChange.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if got := syncReason(t, h, ciliumConfig(false, true)); !strings.HasPrefix(got, "1 of 2 Cilium agents") ||
+		!strings.Contains(got, "(`"+restartThenMultus+"`)") || !strings.HasSuffix(got, multusNote) {
+		t.Errorf("with one agent left: %q", got)
+	}
+
+	if err := c.Delete(ctx, ciliumAgent("cilium-b", agentsStart)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, ciliumAgent("cilium-b-new", configChange.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if got := syncReason(t, h, ciliumConfig(false, true)); got != "" {
+		t.Errorf("after the agents' restart: %q, want nothing", got)
+	}
+}
+
+// Without cni-exclusive turned off among what the agents have not read, or
+// without a Multus of k4all's, the message and its command are as they were,
+// word for word.
+func TestCiliumHook_TheCommandIsAsBeforeWithoutCNIExclusiveToRead(t *testing.T) {
+	const atChange = `"2026-11-28T10:30:00Z"`
+	for name, tc := range map[string]struct {
+		cm     *corev1.ConfigMap
+		ovsCni bool
+	}{
+		"another key, cni-exclusive read long ago": {
+			exclusiveConfig("false", `{"cni-exclusive":"2026-11-01T00:00:00Z","enable-hubble":`+atChange+`}`), true},
+		"k4all runs no Multus":                {exclusiveConfig("false", `{"cni-exclusive":`+atChange+`}`), false},
+		"cni-exclusive turned back on":        {exclusiveConfig("true", `{"cni-exclusive":`+atChange+`}`), true},
+		"turned back on, features.ovsCni off": {exclusiveConfig("true", `{"cni-exclusive":`+atChange+`}`), false},
+		"a change that records no keys":       {exclusiveConfig("false", ""), true},
+		"a change k4all has no record of":     {exclusiveConfig("false", `{"unknown":`+atChange+`}`), true},
+		"no cni-exclusive in cilium-config": {func() *corev1.ConfigMap {
+			cm := exclusiveConfig("false", `{"cni-exclusive":`+atChange+`}`)
+			delete(cm.Data, "cni-exclusive")
+			cm.Annotations[ciliumConfigHashAnnotation] = configHash(cm.Data)
+			return cm
+		}(), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _, _ := ciliumConfigHook(tc.cm, ciliumAgent("cilium-a", agentsStart), ciliumAgent("cilium-b", agentsStart))
+			if got := syncReason(t, h, ciliumConfig(false, tc.ovsCni)); got != staleTwoOfTwo {
+				t.Errorf("reason %q, want %q", got, staleTwoOfTwo)
+			}
+		})
+	}
+}
+
+// The apply that turns cni-exclusive off records the key by its name, and
+// its Event carries the same command and the same words as the message.
+func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffNamesMultus(t *testing.T) {
+	ctx := context.Background()
+	before := map[string]string{"cni-exclusive": "true", "enable-hubble": "true"}
+	h, c, rec := ciliumConfigHook(
+		ciliumConfigMap(before, map[string]string{ciliumConfigHashAnnotation: configHash(before)}),
+		ciliumAgent("cilium-a", agentsStart), ciliumAgent("cilium-b", agentsStart))
+	h.remember(readCiliumConfig(t, c), nil)
+	setData(t, c, map[string]string{"cni-exclusive": "false", "enable-hubble": "true"})
+
+	if err := h.PostInstall(ctx, ciliumComponent, ciliumConfig(false, true)); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := map[string]string{}
+	if err := json.Unmarshal([]byte(readCiliumConfig(t, c).Annotations[ciliumConfigChangedKeysAnnotation]), &keys); err != nil {
+		t.Fatal(err)
+	}
+	if keys["cni-exclusive"] != "2026-11-28T10:30:00Z" {
+		t.Errorf("recorded keys %v, want cni-exclusive at the change", keys)
+	}
+	got := drain(rec)
+	if len(got) != 1 || !strings.Contains(got[0], "(`"+restartThenMultus+"`)") || !strings.HasSuffix(got[0], multusNote) {
+		t.Errorf("Events %q", got)
 	}
 }

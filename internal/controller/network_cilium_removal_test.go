@@ -298,3 +298,50 @@ func TestNetwork_ReconcilesWhenCiliumConfigRecordsAChange(t *testing.T) {
 		t.Fatalf("the agent was not restarted after cilium-config recorded that a bridge left: %v", err)
 	}
 }
+
+// features.ovsCni turned on over a running Cilium, and a bridge that waits
+// for the admin's restart of the agents: the command in the bridge's status
+// ends with Multus's restart, as the Cilium component's does, and only where
+// k4all runs Multus.
+func TestNetwork_ABridgeThatWaitsForCNIExclusiveNamesMultus(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	ctx := context.Background()
+	came := lab.now.Add(-time.Minute)
+	cm := lab.managedCilium("brlab", map[string]time.Time{"bridge-devices": came, "cni-exclusive": came})
+	cm.Data["cni-exclusive"] = "false"
+	raw, _ := json.Marshal(cm.Data)
+	sum := sha256.Sum256(raw)
+	cm.Annotations["k4all.magesgate.com/config-hash"] = hex.EncodeToString(sum[:])
+	if err := lab.c.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	lab.agent("net-w1", "cilium-w1", came.Add(-time.Hour))
+	lab.reports("net-w1", plainNode())
+	b := testBridge("brlab", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	lab.create(&b)
+
+	const multus = "rollout restart ds/cilium && kubectl -n kube-system rollout status ds/cilium && " +
+		"kubectl -n kube-system rollout restart ds/kube-multus-ds && kubectl -n kube-system rollout status ds/kube-multus-ds`. " +
+		"Until Multus has restarted after the agents"
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); !strings.Contains(s.Message, "(cni-exclusive)") ||
+		!strings.HasSuffix(s.Message, "rollout status ds/cilium`") {
+		t.Errorf("without features.ovsCni: %+v", s)
+	}
+
+	config := &k4allv1alpha1.ClusterConfig{}
+	if err := lab.c.Get(ctx, types.NamespacedName{Name: "a-network-cilium"}, config); err != nil {
+		t.Fatal(err)
+	}
+	config.Spec.Features.OVSCNI.Enabled = true
+	if err := lab.c.Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); !strings.Contains(s.Message, "(cni-exclusive)") || !strings.Contains(s.Message, multus) {
+		t.Errorf("with features.ovsCni: %+v", s)
+	}
+	if lab.nncp("net-w1") != nil {
+		t.Error("the address moved before the agent restarted")
+	}
+}

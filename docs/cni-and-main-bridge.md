@@ -148,6 +148,52 @@ A Service without a class that has its address from a Cilium pool gets none from
 class (the field cannot be changed on a LoadBalancer Service: create the Service again), or make a MetalLB
 IPAddressPool, with its L2Advertisement, for it.
 
+## Secondary networks turned on over a running Cilium
+
+`spec.features.ovsCni.enabled` installs Multus and OVS CNI. On Cilium it also gives Cilium the Helm value
+`cni.exclusive: false`, which is `cni-exclusive: "false"` in `cilium-config`. The operator does not restart the Cilium
+agents, and an agent reads `cilium-config` only when it starts. On a cluster installed with the feature on, the
+agents start with the value and nothing more is needed. Turned on later, this happens:
+
+- An agent from before still runs with `cni-exclusive` on. It watches `/etc/cni/net.d` and renames every CNI
+  configuration that is not its own: Multus's `00-multus.conflist` becomes `00-multus.conflist.cilium_bak` a moment
+  after Multus wrote it.
+- Multus writes that file once, when its pod starts.
+- The agents that restart later no longer rename anything, and nothing writes the file again.
+
+Every component then says `Installed`, and a pod that asks for a secondary network runs with its first interface
+only, without the annotation `k8s.v1.cni.cncf.io/network-status`. Seen with v0.7.5 and with v0.8.0-rc.1.
+
+What to do: restart cilium-operator, then the agents, then Multus. From v0.8.0 the message of the `cilium` component,
+which waits for the agents' restart, gives the whole command when `cni-exclusive` turned off is among what the agents
+have not read:
+
+```sh
+kubectl -n kube-system rollout restart deploy/cilium-operator && \
+  kubectl -n kube-system rollout status deploy/cilium-operator && \
+  kubectl -n kube-system rollout restart ds/cilium && \
+  kubectl -n kube-system rollout status ds/cilium && \
+  kubectl -n kube-system rollout restart ds/kube-multus-ds && \
+  kubectl -n kube-system rollout status ds/kube-multus-ds
+```
+
+Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary network; those
+that asked for one before then must be made again. For a VM that means a stop and a start.
+
+What the operator does not do:
+
+- **It does not restart Multus.** The command does.
+- **It does not see whether Multus restarted.** Once the agents have restarted, the message is gone and the component
+  is `Installed` as before, with or without Multus's restart. After a restart of the agents alone, run the last two
+  commands. On a node, `ls /etc/cni/net.d` tells: `00-multus.conflist.cilium_bak` without `00-multus.conflist` means
+  Multus has still to restart there.
+- **It names Multus only when it knows that `cni-exclusive` changed.** The annotation
+  `k4all.magesgate.com/config-changed-keys` of `cilium-config` says what it recorded. When it could not see what an
+  apply changed, the annotation says `unknown` and the command stops at the agents: restart Multus after them all the
+  same, if the feature was turned on since the agents started.
+
+A NetworkBridge that waits for the same restart of the agents gives the same command in its status.
+
 ## The main bridge
 
 ### The note
