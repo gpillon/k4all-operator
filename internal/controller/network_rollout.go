@@ -168,11 +168,16 @@ const (
 	rolloutAbsent = "Absent"
 )
 
-// The messages of the nodes the rollout cannot wait for.
+// The messages of the nodes the rollout cannot wait for. An upgrade waits
+// for a bridge or a network that some nodes have and such a node has not
+// (it is Pending, with a node that changed): each message says the two ways
+// out, and the object's own message repeats it with the node's name.
 const (
-	notReadyMessage   = "the node is not ready: it gets its configuration once it is back; the rollout goes on without it"
+	passedByWaysOut = ". While other nodes have the change and this one has not, an upgrade waits: bring the node back, " +
+		"or remove its Node object when it is gone for good"
+	notReadyMessage   = "the node is not ready: it gets its configuration once it is back; the rollout goes on without it" + passedByWaysOut
 	unreportedMessage = "nmstate has not reported this node's network: it gets its configuration once nmstate does; " +
-		"the rollout goes on without it"
+		"the rollout goes on without it" + passedByWaysOut
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
 	// Said also when some nodes have moved.

@@ -1156,6 +1156,18 @@ func TestNetwork_NodeNotReadyDoesNotHoldTheRollout(t *testing.T) {
 	if got.Status.Phase != k4allv1alpha1.NetworkPhasePending || !strings.Contains(got.Status.Message, "net-w1") {
 		t.Errorf("the bridge: %s, %q", got.Status.Phase, got.Status.Message)
 	}
+	// An upgrade waits for a bridge that is on some nodes and not on one that
+	// was passed by: the bridge's own message names the node and the two ways
+	// out.
+	for _, want := range []string{"2 of 3 nodes ready; node net-w1: the node is not ready", "an upgrade waits",
+		"bring the node back", "remove its Node object when it is gone for good"} {
+		if !strings.Contains(got.Status.Message, want) {
+			t.Errorf("the message of a bridge with a node passed by lacks %q: %q", want, got.Status.Message)
+		}
+	}
+	if !strings.HasSuffix(unreportedMessage, passedByWaysOut) || !strings.HasSuffix(notReadyMessage, passedByWaysOut) {
+		t.Error("a node passed by does not say the ways out")
+	}
 
 	lab.setReady("net-w1", true)
 	lab.reconcile()
