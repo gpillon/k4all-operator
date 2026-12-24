@@ -160,11 +160,6 @@ func TestBridgeUsers(t *testing.T) {
 	}
 }
 
-// workloadsFirst is how the message of a bridge with networks and pods or
-// VirtualMachines on it ends, before heldDeleteNote.
-const workloadsFirst = "delete the pods and VirtualMachines, or take them off the bridge, first, and the networks only after them: " +
-	"once a network is deleted, what is attached through it no longer holds the bridge"
-
 // The message names at most ten users, and counts the rest. It says that the
 // delete waits and cannot be taken back, and, with networks and workloads on
 // the bridge, that the networks go last.
@@ -185,18 +180,16 @@ func TestInUseMessage(t *testing.T) {
 		"networks, as it always said": {networks: []string{"storage", "backup"},
 			want: "the bridge is not removed: it has the networks backup, storage on it; delete them first" +
 				". The delete waits for that, and cannot be taken back"},
-		// The networks last: a deleted network takes its attachments with
-		// it, and the pods on them then hold nothing.
+		// In any order: a network deleted before its pods waits for them.
 		"a network and a pod on it": {networks: []string{"vms"}, use: bridgeUse{pods: []string{"default/attached"}},
-			want: "the bridge is not removed: it has the networks vms on it; the pod default/attached is attached to it; " + workloadsFirst + heldDeleteNote},
+			want: "the bridge is not removed: it has the networks vms on it; the pod default/attached is attached to it; " +
+				"delete them, or take them off the bridge, first" + heldDeleteNote},
 		"one of each": {networks: []string{"storage"},
 			use: bridgeUse{attachments: []string{"default/vlan100"}, machines: []string{"vms/vm1"}, pods: []string{"vms/virt-launcher-vm1-abcde"}},
 			want: "the bridge is not removed: it has the networks storage on it; " +
 				"the NetworkAttachmentDefinition default/vlan100, which k4all did not make, names it; " +
 				"the VirtualMachine vms/vm1 attaches to it; the pod vms/virt-launcher-vm1-abcde is attached to it; " +
-				"delete the pods and VirtualMachines, or take them off the bridge, first, and the networks only after them: " +
-				"once a network is deleted, what is attached through it no longer holds the bridge" +
-				". The delete waits for that, and cannot be taken back"},
+				"delete them, or take them off the bridge, first. The delete waits for that, and cannot be taken back"},
 		"more than ten": {use: bridgeUse{attachments: many("default/nad", 2), machines: many("vms/vm", 9), pods: many("vms/pod", 30)},
 			want: "the bridge is not removed: the NetworkAttachmentDefinitions default/nad00, default/nad01, which k4all did not make, name it; " +
 				"the VirtualMachines vms/vm00, vms/vm01, vms/vm02, vms/vm03, vms/vm04, vms/vm05, vms/vm06, vms/vm07 and 1 more attach to it; " +
@@ -392,7 +385,7 @@ func TestNetwork_BridgeInUseByANetworkAndItsPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "the bridge is not removed: it has the networks vms on it; the pod default/attached is attached to it; " +
-		workloadsFirst + heldDeleteNote
+		"delete them, or take them off the bridge, first" + heldDeleteNote
 	if got := lab.held(); got != want {
 		t.Errorf("held by a network and its pod:\n got  %q\n want %q", got, want)
 	}
