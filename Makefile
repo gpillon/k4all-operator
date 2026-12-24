@@ -137,6 +137,9 @@ E2E_SUITE ?= ./test/e2e/
 # upgrade (upgrade) and then readiness with its remediations (readiness);
 # either runs alone too.
 E2E_LABEL_FILTER ?=
+# Set, test-e2e leaves the Kind cluster in place after the specs pass (when
+# they fail it always does).
+E2E_KEEP_CLUSTER ?=
 
 .PHONY: test-all
 test-all: ## Full e2e: build image, create Kind cluster, deploy, test, cleanup
@@ -183,7 +186,7 @@ endif
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run e2e tests against an existing Kind cluster (no image build).
 	KIND_CLUSTER=$(KIND_CLUSTER) go test $(E2E_SUITE) -v -ginkgo.v -timeout $(E2E_TIMEOUT) \
 		$(if $(E2E_LABEL_FILTER),-ginkgo.label-filter='$(E2E_LABEL_FILTER)')
-	$(MAKE) cleanup-test-e2e
+	$(if $(E2E_KEEP_CLUSTER),@echo "Leaving Kind cluster '$(KIND_CLUSTER)' in place.",$(MAKE) cleanup-test-e2e)
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
