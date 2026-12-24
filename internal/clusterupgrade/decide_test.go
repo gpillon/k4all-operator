@@ -99,6 +99,10 @@ func TestDecide_WithoutTargetReportsTheClusterRelease(t *testing.T) {
 	}
 }
 
+// reasonDowngrade is the reason of the Failed condition for a target older
+// than the release the nodes run.
+const reasonDowngrade = "Downgrade"
+
 func threeNodes(release string) []Node {
 	return []Node{node("w-0", "worker", release), node("cp-1", "control", release), node("cp-0", "bootstrap", release)}
 }
@@ -611,6 +615,177 @@ func TestDecide_RefusesADowngrade(t *testing.T) {
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "targetRelease v2.4.0 is older than the cluster's release v2.5.0")
 }
 
+// A target the cluster went past another way (k4all-upgrade run on the
+// nodes) after the operator planned or finished the upgrade to it is no
+// downgrade request: the upgrade is Succeeded with a message, nothing is
+// asked of a node, and it stays so. What tells it from a downgrade request
+// is the last status: its path ends with the target, or it is Succeeded for
+// this generation of the spec.
+func TestDecide_ATargetTheClusterPassedIsNotAFailure(t *testing.T) {
+	const passed = "the cluster runs v2.6.1, past targetRelease v2.6.0: nothing to do"
+	// The upgrade to v2.6.0, as the operator ran it: planned from v2.5.0,
+	// then done.
+	planned, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now, Generation: 3})
+	if planned.Phase != k4allv1alpha1.ClusterUpgradeProgressing || len(planned.Path) != 1 {
+		t.Fatalf("phase %s, path %v: want the upgrade to v2.6.0 planned", planned.Phase, hops(planned.Path))
+	}
+	done, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 3, Previous: planned})
+	expectPhase(t, done, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	// The same target, never planned: every node ran it already.
+	already, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 3})
+	expectPhase(t, already, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if len(already.Path) != 0 {
+		t.Fatalf("path %v, want none: there was no hop", hops(already.Path))
+	}
+
+	for name, previous := range map[string]k4allv1alpha1.ClusterUpgradeStatus{
+		"after the upgrade to it was done":                done,
+		"while the upgrade to it was running":             planned,
+		"after an upgrade to it that had no hop to run":   already,
+		"again, once the status says the cluster is past": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.1"), Graph: graph(t), Now: now, Generation: 3, Previous: previous}
+			if name == "again, once the status says the cluster is past" {
+				in.Previous, _ = Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.1"), Graph: graph(t), Now: now,
+					Generation: 3, Previous: done})
+			}
+			status, actions := Decide(in)
+
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, passed)
+			if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionFalse {
+				t.Errorf("Failed = %+v, want False", c)
+			}
+			if c := condition(status, k4allv1alpha1.ConditionSucceeded); c == nil || c.Status != metav1.ConditionTrue || c.Message != passed {
+				t.Errorf("Succeeded = %+v, want True with the message", c)
+			}
+			for _, n := range status.Nodes {
+				if n.Phase != k4allv1alpha1.NodeUpgradeDone {
+					t.Errorf("%s is %s, want Done", n.Name, n.Phase)
+				}
+			}
+			for _, h := range status.Path {
+				if h.Phase != k4allv1alpha1.HopDone || h.CompletedAt == nil {
+					t.Errorf("hop %s is %s, completed %v: want Done", h.Release, h.Phase, h.CompletedAt)
+				}
+			}
+			if status.CurrentRelease != "v2.6.1" || status.CurrentHop != "" {
+				t.Errorf("currentRelease %s, currentHop %q", status.CurrentRelease, status.CurrentHop)
+			}
+		})
+	}
+
+	// It needs no graph: the answer is in the releases alone.
+	t.Run("with no graph", func(t *testing.T) {
+		status, actions := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.1"), GraphErr: errors.New("no route to host"),
+			Now: now, Generation: 3, Previous: done})
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, passed)
+	})
+}
+
+// The sign of a passed target is the end of the last path, and the path
+// stays as it ended: a change of the spec that is not the target (a new
+// generation) does not turn a passed target into a request to go back. The
+// first hop of that path is no such sign.
+func TestDecide_APassedTargetKeepsItsPathThroughASpecChange(t *testing.T) {
+	const passed = "the cluster runs v2.6.1, past targetRelease v2.6.0: nothing to do"
+	planned, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.4.0"), Graph: graph(t), Now: now, Generation: 3})
+	if !reflect.DeepEqual(hops(planned.Path), []string{"v2.5.0 minor InProgress", "v2.6.0 minor Pending"}) {
+		t.Fatalf("path %v, want the two hops to v2.6.0", hops(planned.Path))
+	}
+	in := Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.1"), Graph: graph(t), Now: now, Generation: 3, Previous: planned}
+	for generation := int64(3); generation <= 5; generation++ {
+		in.Generation = generation
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, passed)
+		if !reflect.DeepEqual(hops(status.Path), []string{"v2.5.0 minor Done", "v2.6.0 minor Done"}) {
+			t.Fatalf("generation %d: path %v, want the two hops as they ended", generation, hops(status.Path))
+		}
+		for _, h := range status.Path {
+			if h.Phase != k4allv1alpha1.HopDone || h.CompletedAt == nil {
+				t.Errorf("generation %d: hop %s is %s, completed %v: want Done", generation, h.Release, h.Phase, h.CompletedAt)
+			}
+		}
+		in.Previous = status
+	}
+
+	// The first hop of that path as the new target is a request to go back.
+	in.Spec, in.Generation = target("v2.5.0"), 6
+	status, _ := Decide(in)
+	if c := condition(status, k4allv1alpha1.ConditionFailed); status.Phase != k4allv1alpha1.ClusterUpgradeFailed || c == nil || c.Reason != reasonDowngrade {
+		t.Errorf("phase %s %q, Failed %+v: want Failed with Downgrade", status.Phase, status.Message, c)
+	}
+}
+
+// A cluster patch the nodes went past on a later image: the path keeps its
+// cluster step, so the target stays a passed one through a spec change.
+func TestDecide_APassedClusterPatchKeepsItsClusterStep(t *testing.T) {
+	const passed = "the cluster runs v2.8.3, past targetRelease v2.8.2: nothing to do"
+	done, _ := Decide(Input{Spec: target(syncedPatch), Nodes: threeNodes(imageRelease), ManifestRelease: syncedPatch, Graph: graph28(t),
+		Now: now, Generation: 3})
+	if done.Phase != k4allv1alpha1.ClusterUpgradeSucceeded || !reflect.DeepEqual(pathOf(done), []string{"v2.8.2* patch Done"}) {
+		t.Fatalf("before: %s, path %v; want Succeeded with the cluster step done", done.Phase, pathOf(done))
+	}
+	in := Input{Spec: target(syncedPatch), Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: graph28(t), Now: now,
+		Generation: 3, Previous: done}
+	for generation := int64(3); generation <= 5; generation++ {
+		in.Generation = generation
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, passed)
+		if !reflect.DeepEqual(status.Path, done.Path) {
+			t.Fatalf("generation %d: path %v, want the cluster step as it ended: %v", generation, pathOf(status), pathOf(done))
+		}
+		in.Previous = status
+	}
+
+	// A cluster patch that a later one passed on the same image: the nodes
+	// are not past it, and it is reached through the plan, with no message.
+	earlier := Input{Spec: target("v2.8.1"), Nodes: threeNodes(imageRelease), ManifestRelease: "v2.8.1", Graph: graph28(t), Now: now, Generation: 3}
+	earlier.Previous, _ = Decide(earlier)
+	earlier.ManifestRelease = syncedPatch
+	status, actions := Decide(earlier)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if status.CurrentRelease != syncedPatch || !reflect.DeepEqual(pathOf(status), []string{"v2.8.1* patch Done"}) {
+		t.Errorf("currentRelease %q, path %v; want v2.8.2 and the cluster step done", status.CurrentRelease, pathOf(status))
+	}
+}
+
+// A target older than the cluster's release that the operator never took as
+// a legal one is a downgrade request, and it is refused as before: a new
+// object, a target lowered after a success (the spec changed, and the last
+// path ends elsewhere), and a status that already says Downgrade.
+func TestDecide_ADowngradeRequestIsStillRefused(t *testing.T) {
+	const refusal = "targetRelease v2.5.0 is older than the cluster's release v2.6.0"
+	planned, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now, Generation: 3})
+	done, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 3, Previous: planned})
+	already, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 3})
+	refused, _ := Decide(Input{Spec: target("v2.5.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 4, Previous: done})
+
+	for name, previous := range map[string]k4allv1alpha1.ClusterUpgradeStatus{
+		"on a new object":                                {},
+		"lowered after an upgrade that succeeded":        done,
+		"lowered after an upgrade that had no hop":       already,
+		"again, once the status says Downgrade":          refused,
+		"lowered while the upgrade to another was going": planned,
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, actions := Decide(Input{Spec: target("v2.5.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now,
+				Generation: 4, Previous: previous})
+
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, refusal)
+			if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonDowngrade {
+				t.Errorf("Failed = %+v, want True/Downgrade", c)
+			}
+		})
+	}
+}
+
 func TestDecide_ReportsATargetTheGraphCannotReach(t *testing.T) {
 	status, _ := Decide(Input{Spec: target("v2.9.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
 
@@ -906,7 +1081,7 @@ func TestDecide_ConditionsFollowThePhase(t *testing.T) {
 	}
 
 	refused, _ := Decide(Input{Spec: target("v2.4.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
-	if c := condition(refused, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Downgrade" {
+	if c := condition(refused, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonDowngrade {
 		t.Errorf("Failed = %+v, want True/Downgrade", c)
 	}
 }

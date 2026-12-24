@@ -671,6 +671,13 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
 	case missingAnnotation(in.Nodes) != "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
+	case older(target, status.NodeRelease) && accepted(in, target):
+		// Every node went past the target another way (k4all-upgrade run on
+		// the nodes): the upgrade is done, and nothing is asked of a node.
+		// No graph is needed to say so.
+		status.Path = passedPath(in, status.NodeRelease, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded,
+			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):
@@ -732,6 +739,33 @@ func pathClusterPatch(status k4allv1alpha1.ClusterUpgradeStatus) string {
 		}
 	}
 	return ""
+}
+
+// accepted tells whether target was a legal target when the operator first
+// saw it, from the last status alone: a path to it was planned (the last
+// path ends with it), or the upgrade to it succeeded and the spec has not
+// changed since (the Succeeded condition is True for this generation). A
+// target older than the release every node runs is then a target the
+// cluster has passed, not a request to go back. Without either sign it is a downgrade
+// request, and it is refused: a status that already says so has neither.
+func accepted(in Input, target string) bool {
+	if path := in.Previous.Path; len(path) > 0 && path[len(path)-1].Release == target {
+		return true
+	}
+	c := meta.FindStatusCondition(in.Previous.Conditions, k4allv1alpha1.ConditionSucceeded)
+	return c != nil && c.Status == metav1.ConditionTrue && c.ObservedGeneration == in.Generation
+}
+
+// passedPath is the path of an upgrade whose target the nodes went past: the
+// last path when it ended at target, with its hops done (doneHops) and its
+// cluster step as it ended. The path stays, so that the next status still
+// tells a target that was passed from a request to go back (accepted).
+func passedPath(in Input, current, target string) []k4allv1alpha1.Hop {
+	path := doneHops(in, current, target)
+	if prev := in.Previous.Path; len(prev) > 0 && prev[len(prev)-1].ClusterPatch && same(prev[len(prev)-1].Release, target) {
+		path = append(path, prev[len(prev)-1])
+	}
+	return path
 }
 
 // previousHop is the hop of the previous path with that release.

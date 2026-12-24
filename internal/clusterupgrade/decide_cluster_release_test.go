@@ -531,7 +531,7 @@ func TestDecide_AClusterPatchThatDoesNotComeToTheNodes(t *testing.T) {
 	status, actions := Decide(Input{Spec: target("v2.8.2"), Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: graph28(t), Now: now})
 	expectActions(t, actions)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "targetRelease v2.8.2 is older than the cluster's release v2.8.3")
-	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != "Downgrade" {
+	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != reasonDowngrade {
 		t.Errorf("Failed condition = %+v, want reason Downgrade", c)
 	}
 
