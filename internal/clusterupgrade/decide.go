@@ -237,8 +237,9 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 
 // outcome is what the conditions need besides the status: for a Failed
 // upgrade with no failed node, the reason of the Failed condition (failed);
-// and whether the cluster step waits to start (stepWaits), which the
-// condition Blocked says.
+// and whether the cluster step waits (stepWaits), to start, or after the
+// node's answer for a release that is not settled, which the condition
+// Blocked says.
 type outcome struct {
 	failed    string
 	stepWaits bool
@@ -266,15 +267,23 @@ func advance(in Input, nodes []Node, at flight, next nextStep, status *k4allv1al
 		return actions, outcome{stepWaits: waits}
 	}
 	if release := pathClusterPatch(*status); at.hop < 0 && at.sync < 0 && next.phase == k4allv1alpha1.ClusterUpgradeSucceeded &&
-		release != "" && abandonedAfterApply(in, nodes, release) {
-		// The manifest names the cluster patch, and the node gave the sync
-		// up (clear-hold --abandon, after an apply whose components failed):
-		// the step is not done. It is open again in the path, and nothing is
-		// asked until a person retries.
+		release != "" && (abandonedAfterApply(in, nodes, release) || neverSettled(in, nodes, release)) {
+		// The manifest names the cluster patch, and the step is not done:
+		// the node gave the sync up (clear-hold --abandon, after an apply
+		// whose components failed), and nothing is asked until a person
+		// retries; or the step never was done, the release is not settled
+		// and a node still says HOLD or ABANDONED, and the node is asked. It
+		// is open again in the path.
 		reopenClusterStep(in, status, release)
 		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
 		actions, waits := startClusterStep(in, nodes, status, release, rm)
 		return actions, outcome{stepWaits: waits}
+	}
+	if at.hop < 0 && at.sync >= 0 {
+		// The request of a cluster step comes to its end, or is taken back,
+		// before anything else starts.
+		actions, waits := moveClusterStep(in, nodes[at.sync], status, at.sync, pathClusterPatch(*status))
+		return actions, outcome{failed: next.reason, stepWaits: waits}
 	}
 	actions, reason := advanceHop(in, nodes, at, next, status, rm)
 	return actions, outcome{failed: reason}
@@ -288,11 +297,6 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		// Before the cluster step a node still cordoned is let go, or
 		// finishes its hop, as when the upgrade has no hop left.
 		return moveInFlight(in, nodes[at.hop], status, at.hop, hop, rm), reason
-	}
-	if at.sync >= 0 {
-		// The request of a cluster step comes to its end, or is taken back,
-		// before anything else starts.
-		return moveClusterStep(in, nodes[at.sync], status, at.sync, pathClusterPatch(*status)), reason
 	}
 	if hop == "" {
 		return nil, reason
