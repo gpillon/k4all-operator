@@ -341,7 +341,12 @@ func TestNetwork_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 				!reflect.DeepEqual(bridgePorts(desiredIface(t, second, labBrlab, nmstateOVSBridge)), []string{labBrlab}) {
 				t.Fatalf("the second NNCP: generation %d, removes %v: %v", got["net-w1"], removedBy(second), second.desired)
 			}
-			// The wait is over: the interface is being removed.
+			// The wait is over: the interface is being removed. (The plan
+			// keeps it again until nmstate has applied this NNCP.)
+			lab.reconcile()
+			if lab.generations("net-w1")["net-w1"] != first["net-w1"]+1 {
+				t.Fatalf("while nmstate applies the second NNCP: written again: %v", lab.written().desired)
+			}
 			removed := func(step string) {
 				t.Helper()
 				if s := networkNode(lab.network("stor7"), "net-w1"); strings.Contains(s.Message, "waits for the bridge") {
@@ -1200,21 +1205,25 @@ func TestNetwork_AReportWithoutTheBridgeIsNotFollowedByTheSecond(t *testing.T) {
 					return networkNode(lab.network("stor7"), "net-w1")
 				}
 				s := says()
-				switch {
-				case enacted == "Failing":
+				switch enacted {
+				case "Failing":
 					if s.Name != "" && (s.Phase == k4allv1alpha1.NetworkPhaseReady || !strings.Contains(s.Message, "rolling back")) {
 						t.Errorf("the network on the node: %+v", s)
 					}
 				default:
 					// The node waits, for the time an apply has.
-					if s.Name != "" && (s.Phase != k4allv1alpha1.NetworkPhaseApplying || !strings.Contains(s.Message, "the rest of the change follows once")) {
-						t.Errorf("the network on the node: %+v", s)
+					if s.Name != "" && (s.Phase != k4allv1alpha1.NetworkPhaseApplying || !strings.Contains(s.Message, "the rest of the change follows once") ||
+						lab.upgradeWaits() == "") {
+						t.Errorf("the network on the node: %+v; an upgrade: %q", s, lab.upgradeWaits())
 					}
 					lab.now = lab.now.Add(networkApplyTimeout)
 					lab.reconcile()
 					if s := says(); lab.lastWrite() != at || (s.Name != "" && (s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
 						!strings.Contains(s.Message, "has not reported that port in"))) {
 						t.Errorf("after the time an apply has: written again (%v); the network on the node: %+v", lab.lastWrite() != at, s)
+					}
+					if why := lab.upgradeWaits(); why != "" {
+						t.Errorf("after the time an apply has, an upgrade still waits: %s", why)
 					}
 					// The report that lists the bridge with its own port:
 					// the second NNCP.
@@ -1251,9 +1260,12 @@ func TestNetwork_WhatTheSecondNNCPWaitsFor(t *testing.T) {
 		t.Errorf("before the node's report: waits for %q, the next NNCP is due: %v", got, stored.followsUp(first))
 	}
 	node.made = first.made
-	gone := planOf(nil, nil, node)
-	if got := stored.waitsForOwnPort(gone); got != "" || len(stored.unsettled(gone)) != 0 || !slices.Contains(removedBy(gone), bridgeKey) {
-		t.Errorf("the bridge goes: waits for %q, unsettled %v, removes %v", got, stored.unsettled(gone), removedBy(gone))
+	for what, state := range map[string]*networkState{"before the node's report": hit, "with the node's report": asReported(t, hit, first)} {
+		node.state = state
+		gone := planOf(nil, nil, node)
+		if got := stored.waitsForOwnPort(gone); got != "" || len(stored.unsettled(gone)) != 0 || !slices.Contains(removedBy(gone), bridgeKey) {
+			t.Errorf("the bridge goes, %s: waits for %q, unsettled %v, removes %v", what, got, stored.unsettled(gone), removedBy(gone))
+		}
 	}
 	// The report does not list the bridge: nothing of it is decided.
 	node.state = plainNode()
