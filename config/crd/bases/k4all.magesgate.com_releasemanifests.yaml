@@ -272,6 +272,47 @@ spec:
                     message:
                       description: Human-readable message
                       type: string
+                    rollout:
+                      description: |-
+                        The rollout the operator waits for after it applied the component. It
+                        is set from the apply until the workloads that were applied are rolled
+                        out: the component is Installing (or Upgrading, on a step of its
+                        upgradePath) until then, and Failed when that takes too long. It is
+                        removed when the component is Installed. An Installed component has
+                        none: a pod that restarts later does not change its state.
+                      properties:
+                        since:
+                          description: |-
+                            When the component was applied. The time limit of the rollout counts
+                            from here.
+                          format: date-time
+                          type: string
+                        workloads:
+                          description: |-
+                            The workloads that were applied. The component is Installed when all of
+                            them are rolled out.
+                          items:
+                            description: WorkloadReference names a Deployment, a StatefulSet
+                              or a DaemonSet.
+                            properties:
+                              kind:
+                                description: 'Kind of the workload: Deployment, StatefulSet
+                                  or DaemonSet'
+                                type: string
+                              name:
+                                description: Name of the workload
+                                type: string
+                              namespace:
+                                description: Namespace of the workload
+                                type: string
+                            required:
+                            - kind
+                            - name
+                            type: object
+                          type: array
+                      required:
+                      - since
+                      type: object
                     state:
                       description: Current state of the component
                       type: string
