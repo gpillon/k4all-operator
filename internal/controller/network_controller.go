@@ -97,7 +97,7 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list
 // The Cilium agents: their DaemonSet is read, one pod at a time is deleted
 // (pods, above), which is recorded on cilium-config.
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;patch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs;releasemanifests,verbs=get;list
 

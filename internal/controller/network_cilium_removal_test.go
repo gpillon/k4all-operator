@@ -148,6 +148,16 @@ func TestNetwork_CiliumAgentsRestartAfterTheBridgeLeft(t *testing.T) {
 	if requeue := lab.reconcile(); lab.agentGone(cp2) || requeue == ciliumAgentPoll {
 		t.Fatalf("an agent was restarted on a node whose address is on a bridge the devices do not name (looked at again in %s)", requeue)
 	}
+	// Nor while nmstate does not report the node, also once the rollout
+	// passes that node by: nobody knows where its address is.
+	lab.unreports("net-cp2")
+	if requeue := lab.reconcile(); lab.agentGone(cp2) || requeue == ciliumAgentPoll {
+		t.Fatalf("an agent was restarted on a node nmstate does not report (looked at again in %s)", requeue)
+	}
+	lab.now = lab.now.Add(networkReportTimeout + time.Minute)
+	if requeue := lab.reconcile(); lab.agentGone(cp2) || requeue == ciliumAgentPoll {
+		t.Fatalf("an agent was restarted on a node nmstate never reported, which the rollout passes by (looked at again in %s)", requeue)
+	}
 	lab.reports("net-cp2", plainNode())
 	lab.reconcile()
 	if !lab.agentGone(cp2) {
