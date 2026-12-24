@@ -231,6 +231,21 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 	return nil
 }
 
+// settlesIn is when the first NNCP stops counting as asked for the clock's
+// sake (asked): until then a node's state may be read from the middle of its
+// apply, and the status says what the NNCP asks for. Nothing else brings a
+// reconcile at that moment, so the statuses would keep what was said in
+// flight. Zero when every NNCP is older.
+func (w *networkWorld) settlesIn(now time.Time) time.Duration {
+	var next time.Duration
+	for _, nncp := range w.nncps {
+		if left := networkApplyTimeout - now.Sub(nncp.writtenAt); left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+	}
+	return next
+}
+
 // undoes tells whether the NNCP, applied again, would take from the node an
 // interface the plan keeps: it removes one that the plan counts as k4all's
 // and does not remove. Such an NNCP is wrong though its hash is the plan's
@@ -398,6 +413,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		requeue = sooner(requeue, nmstatePoll)
 	}
 	requeue = sooner(requeue, rolloutPoll(decision, plan))
+	requeue = sooner(requeue, w.settlesIn(r.now()))
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }

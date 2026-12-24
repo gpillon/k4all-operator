@@ -177,6 +177,21 @@ func TestNetwork_AnNNCPThatRemovesWhatGoesIsNotWrittenAgain(t *testing.T) {
 	}
 }
 
+// While a node's NNCP counts as asked, its statuses say what the NNCP asks
+// for: the reconcile looks again when that ends, as nothing else would bring
+// it there, and not after.
+func TestNetwork_LooksAgainWhenAnApplyNoLongerCounts(t *testing.T) {
+	lab := ownPortLab(t)
+	lab.now = lab.now.Add(time.Minute)
+	if requeue := lab.reconcile(); requeue != networkApplyTimeout-time.Minute+time.Second {
+		t.Errorf("a minute after the NNCP was written: looked at again in %s", requeue)
+	}
+	lab.now = lab.now.Add(networkApplyTimeout)
+	if requeue := lab.reconcile(); requeue != 0 {
+		t.Errorf("once the apply no longer counts: looked at again in %s", requeue)
+	}
+}
+
 // A bridge that takes the node's addresses carries them through its apply:
 // while the node shows them on neither the NIC nor the bridge, the status
 // says so, as the NNCP being applied writes the bridge's own interface.
