@@ -27,7 +27,14 @@ var smallClusterChecks = map[string]bool{"POOL_NO_REDUNDANCY": true, "TOO_FEW_OS
 // finding. A HEALTH_WARN outside the allowlist gets warnOffers (nil: none):
 // an Accept of one, for one node, lets that node go on. HEALTH_ERR, or no
 // health yet, gets none: it is never accepted.
-func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.ObjectRef) []k4allv1alpha1.RemediationOption) []Finding {
+func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.ObjectRef) []k4allv1alpha1.RemediationOption,
+	sync bool) []Finding {
+	// What waits for HEALTH_OK: every node's drain, or for a cluster patch
+	// alone (sync) the manifest sync.
+	waits := ": no node is drained until it is HEALTH_OK"
+	if sync {
+		waits = ": the cluster patch is not synced until it is HEALTH_OK"
+	}
 	allowed := map[string]bool{}
 	for _, c := range allowlist {
 		allowed[c] = true
@@ -53,10 +60,10 @@ func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.Obj
 				"Ceph is HEALTH_WARN with allowlisted checks only: "+strings.Join(checks, ", ")))
 		case health == "":
 			out = append(out, finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
-				"Ceph reports no health yet: no node is drained until it is HEALTH_OK"))
+				"Ceph reports no health yet"+waits))
 		case health == cephHealthWarn:
 			f := finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
-				"Ceph is HEALTH_WARN ("+strings.Join(held, ", ")+"): no node is drained until it is HEALTH_OK")
+				"Ceph is HEALTH_WARN ("+strings.Join(held, ", ")+")"+waits)
 			if warnOffers != nil {
 				f.Remediations = warnOffers(ref)
 			}
@@ -67,7 +74,7 @@ func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.Obj
 				msg += " (" + strings.Join(checks, ", ") + ")"
 			}
 			out = append(out, finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
-				msg+": no node is drained until it is HEALTH_OK"))
+				msg+waits))
 		}
 	}
 	return out
@@ -98,8 +105,10 @@ func createdSmall(s *Snapshot, c *unstructured.Unstructured) bool {
 // cephPools are the pools that stop their I/O while one OSD host reboots: a
 // pool of size 1 (CephNoRedundancy), or one whose min_size is more than the
 // OSD hosts left (CephBelowMinSize). osdHosts is the number of nodes with an
-// OSD; 0 when unknown, which checks only the size.
-func cephPools(s *Snapshot, osdHosts int) []Finding {
+// OSD; 0 when unknown, which checks only the size. For a cluster patch
+// alone (sync) no node reboots: the sync can restart Ceph's daemons, and the
+// same pools stop while an OSD is away.
+func cephPools(s *Snapshot, osdHosts int, sync bool) []Finding {
 	if len(s.CephClusters) == 0 {
 		return nil
 	}
@@ -118,9 +127,18 @@ func cephPools(s *Snapshot, osdHosts int) []Finding {
 			}
 		}
 		switch {
+		case size == 1 && sync:
+			out = append(out, finding(k4allv1alpha1.FindingDisrupts, KindCephNoRedundancy, ref,
+				fmt.Sprintf("pool %s keeps one copy: if the sync of the cluster patch restarts a Ceph OSD, "+
+					"the volumes with data on it stop until it is back", p.GetName())))
 		case size == 1:
 			out = append(out, finding(k4allv1alpha1.FindingDisrupts, KindCephNoRedundancy, ref,
 				fmt.Sprintf("pool %s keeps one copy: the volumes with data on a rebooting node stop until it is back", p.GetName())))
+		case osdHosts > 0 && int64(osdHosts-1) < minSize && sync:
+			out = append(out, finding(k4allv1alpha1.FindingDisrupts, KindCephBelowMinSize, ref,
+				fmt.Sprintf("pool %s needs %d copies to serve I/O (min_size), and with the OSDs of one host away %d OSD hosts are left: "+
+					"if the sync of the cluster patch restarts Ceph's OSDs, its volumes stop meanwhile",
+					p.GetName(), minSize, osdHosts-1)))
 		case osdHosts > 0 && int64(osdHosts-1) < minSize:
 			out = append(out, finding(k4allv1alpha1.FindingDisrupts, KindCephBelowMinSize, ref,
 				fmt.Sprintf("pool %s needs %d copies to serve I/O (min_size), and while a node reboots %d OSD hosts are left: its volumes stop for each reboot",
