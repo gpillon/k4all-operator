@@ -22,7 +22,9 @@ type ReadinessPlan struct {
 	// of its pods, comes before Decide.
 	Next string
 	// The report's release: targetRelease while the upgrade has a hop to
-	// run, else the newest of availableReleases; and the hops to it.
+	// run, else the newest of availableReleases; and the hops to it. The
+	// cluster step of a path to a cluster patch is no hop: no node is
+	// drained or rebooted for it.
 	Release string
 	Hops    int32
 	// The nodes done with the first of those hops: not checked.
@@ -58,13 +60,16 @@ func PlanReadiness(in Input) ReadinessPlan {
 	case in.Spec.TargetRelease != "" && status.CurrentHop != "":
 		p.Release, first = in.Spec.TargetRelease, status.CurrentHop
 		for _, h := range status.Path {
-			if h.Phase != k4allv1alpha1.HopDone {
+			if h.Phase != k4allv1alpha1.HopDone && !h.ClusterPatch {
 				p.Hops++
 			}
 		}
 	case len(status.AvailableReleases) > 0:
 		newest := status.AvailableReleases[len(status.AvailableReleases)-1]
 		p.Release, p.Hops = newest.Version, int32(len(newest.Path))
+		if newest.ClusterPatch && p.Hops > 0 {
+			p.Hops--
+		}
 		if len(newest.Path) > 0 {
 			first = newest.Path[0]
 		}

@@ -125,6 +125,10 @@ type Input struct {
 	// targets: no node starts until the rollout has put them back (the two
 	// never run together). "" when there are none.
 	RolloutBusy string
+	// ManifestRelease is spec.osImage.imageTag of the cluster's
+	// ReleaseManifest: the release whose manifest the cluster last synced.
+	// "" when there is no ReleaseManifest, or it names none.
+	ManifestRelease string
 }
 
 var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
@@ -157,7 +161,10 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, string) {
 		}
 	}
 
-	hop, phase, message, reason := plan(in, &status)
+	next := plan(in, &status)
+	// The cluster step is no hop: no node is behind it, none is cordoned for
+	// it, and the records of the hops before it are put back.
+	hop := next.hop
 	if hop != "" {
 		for i := range status.Nodes {
 			if older(status.Nodes[i].Release, hop) {
@@ -166,19 +173,35 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, string) {
 		}
 	}
 
-	status.Phase, status.Message = phase, message
+	status.Phase, status.Message = next.phase, next.message
 	rm := newRemediations(in, hop)
-	actions, reason := advance(in, nodes, inFlight, hop, &status, rm, reason)
+	actions, reason := advance(in, nodes, inFlight, next, &status, rm)
 	rm.finish(&status)
 	return status, append(rm.actions(), actions...), reason
 }
 
+// nextStep is what plan found to run next: a hop (hop), the cluster step
+// (clusterPatch), or neither, with the phase and message of the upgrade and,
+// for a Failed one with no failed node, the reason.
+type nextStep struct {
+	hop, clusterPatch string
+	phase             k4allv1alpha1.ClusterUpgradePhase
+	message, reason   string
+}
+
 // advance moves the node in flight on, or starts the next one, and returns
 // the node actions and the reason of a Failed upgrade with no failed node.
-func advance(in Input, nodes []Node, inFlight int, hop string, status *k4allv1alpha1.ClusterUpgradeStatus,
-	rm *remediations, reason string) ([]Action, string) {
+func advance(in Input, nodes []Node, inFlight int, next nextStep, status *k4allv1alpha1.ClusterUpgradeStatus,
+	rm *remediations) ([]Action, string) {
+	hop, reason := next.hop, next.reason
 	if inFlight >= 0 {
+		// Before the cluster step a node still cordoned is let go, or
+		// finishes its hop, as when the upgrade has no hop left.
 		return moveInFlight(in, nodes[inFlight], status, inFlight, hop, rm), reason
+	}
+	if next.clusterPatch != "" {
+		clusterStep(status, next.clusterPatch)
+		return nil, ""
 	}
 	if hop == "" {
 		return nil, reason
@@ -372,18 +395,26 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			StartedAt:   prev.StartedAt,
 			CompletedAt: completedAt(in, n, prev),
 		})
-		if release != "" && (status.CurrentRelease == "" || older(release, status.CurrentRelease)) {
-			status.CurrentRelease = release
+		if release != "" && (status.NodeRelease == "" || older(release, status.NodeRelease)) {
+			status.NodeRelease = release
 		}
 	}
-	if in.Graph != nil && status.CurrentRelease != "" {
+	status.CurrentRelease = clusterRelease(in, status.NodeRelease)
+	if in.Graph != nil && status.NodeRelease != "" {
 		if r, ok := in.Graph.Find(status.CurrentRelease); ok {
 			info := releaseInfo(r)
 			status.CurrentReleaseInfo = &info
 		}
-		for _, r := range in.Graph.Newer(status.CurrentRelease) {
+		synced := syncedRelease(in, status.NodeRelease)
+		for _, r := range in.Graph.Newer(status.NodeRelease) {
+			if r.ClusterPatch && (!older(synced, r.Version) || after(status.NodeRelease, r.ImageRelease)) {
+				// The cluster's manifest is at it, or past it: no sync
+				// moves the cluster's release back. Or the nodes are past
+				// its image release: it never comes to them.
+				continue
+			}
 			info := releaseInfo(r)
-			if hops, err := in.Graph.Plan(status.CurrentRelease, r.Version); err == nil {
+			if hops, err := in.Graph.Plan(status.NodeRelease, r.Version); err == nil {
 				for _, h := range hops {
 					info.Path = append(info.Path, h.Version)
 				}
@@ -392,6 +423,55 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 		}
 	}
 	return status
+}
+
+// clusterRelease is the cluster's release (status.currentRelease), with
+// nodeRelease the oldest release among the nodes: the ReleaseManifest's
+// imageTag when that is a cluster patch of nodeRelease, else nodeRelease
+// (k4all#300, section 4). A cluster patch of nodeRelease is an entry of the
+// graph's clusterPatches with that image release, blocked or not; or, when
+// the graph lists the version in neither list (the release that listed it is
+// no longer Latest), a version after nodeRelease and before the next node
+// release. So the status never names a cluster patch the cluster did not
+// sync: in the middle of a hop the ReleaseManifest is at the new node
+// release, which is no cluster patch, and the cluster's release stays
+// nodeRelease until every node runs it.
+//
+// Without a graph nothing tells a cluster patch from a node release: the
+// last status's answer stays while neither the nodes' release nor the
+// imageTag moved, else it is nodeRelease.
+func clusterRelease(in Input, nodeRelease string) string {
+	tag := in.ManifestRelease
+	if nodeRelease == "" || !after(tag, nodeRelease) {
+		return nodeRelease
+	}
+	if in.Graph == nil {
+		if same(in.Previous.NodeRelease, nodeRelease) && same(in.Previous.CurrentRelease, tag) {
+			return in.Previous.CurrentRelease
+		}
+		return nodeRelease
+	}
+	if r, ok := in.Graph.Find(tag); ok {
+		if r.ClusterPatch && same(r.ImageRelease, nodeRelease) {
+			return r.Version
+		}
+		return nodeRelease
+	}
+	if next, ok := in.Graph.NextNodeRelease(nodeRelease); ok && !older(tag, next.Version) {
+		return nodeRelease
+	}
+	return tag
+}
+
+// syncedRelease is the release the cluster's manifest is at, whatever kind
+// of release that is: the ReleaseManifest's imageTag when it is a version
+// after nodeRelease, else nodeRelease. A cluster patch at or before it has
+// nothing left to sync.
+func syncedRelease(in Input, nodeRelease string) string {
+	if after(in.ManifestRelease, nodeRelease) {
+		return in.ManifestRelease
+	}
+	return nodeRelease
 }
 
 // completedAt is the node's completedAt: the last status's, or now when the
@@ -415,42 +495,53 @@ func completedAt(in Input, node Node, prev k4allv1alpha1.NodeUpgradeStatus) *met
 func releaseInfo(r upgradegraph.Release) k4allv1alpha1.ReleaseInfo {
 	return k4allv1alpha1.ReleaseInfo{
 		Version: r.Version, Kind: r.Kind, MinFrom: r.MinFrom, Kubernetes: r.Kubernetes, Crio: r.Crio,
-		Fedora: int32(r.Fedora), Notes: r.Notes,
+		Fedora: int32(r.Fedora), Notes: r.Notes, ClusterPatch: r.ClusterPatch,
 	}
 }
 
-// plan sets the path towards spec.targetRelease and returns its first hop,
-// or "" with the phase and message of an upgrade that has no hop to run, and
-// the reason when that phase is Failed.
-func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) (string, k4allv1alpha1.ClusterUpgradePhase, string, string) {
+// plan sets the path towards spec.targetRelease and returns its first step,
+// a hop or the cluster step, or neither with the phase and message of an
+// upgrade that has nothing to run, and the reason when that phase is Failed.
+// Hops are planned from the nodes' release (status.nodeRelease). The cluster
+// step, the last one of a path to a cluster patch, is done once the
+// cluster's manifest is at the cluster patch or after it.
+func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 	target := in.Spec.TargetRelease
 	noGraph := fmt.Sprintf("cannot read the upgrade graph: %v", in.GraphErr)
 	switch {
 	case target == "" && in.Graph == nil:
-		return "", k4allv1alpha1.ClusterUpgradeIdle, noGraph, ""
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle, message: noGraph}
 	case target == "":
-		return "", k4allv1alpha1.ClusterUpgradeIdle, "", ""
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
 	case missingAnnotation(in.Nodes) != "":
-		return "", k4allv1alpha1.ClusterUpgradeFailed, missingAnnotation(in.Nodes), "NodeNotReported"
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
 	case in.Graph == nil:
-		return "", k4allv1alpha1.ClusterUpgradeProgressing, noGraph, ""
-	case older(target, status.CurrentRelease):
-		return "", k4allv1alpha1.ClusterUpgradeFailed,
-			fmt.Sprintf("targetRelease %s is older than the cluster's release %s", target, status.CurrentRelease), "Downgrade"
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
+	case older(target, status.NodeRelease):
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "Downgrade",
+			message: fmt.Sprintf("targetRelease %s is older than the cluster's release %s", target, status.CurrentRelease)}
 	}
-	hops, err := in.Graph.Plan(status.CurrentRelease, target)
+	hops, err := in.Graph.Plan(status.NodeRelease, target)
 	if err != nil {
-		return "", k4allv1alpha1.ClusterUpgradeFailed, err.Error(), "NoPath"
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: err.Error(), reason: "NoPath"}
 	}
-	status.Path = doneHops(in, status.CurrentRelease, target)
-	if len(hops) == 0 {
-		return "", k4allv1alpha1.ClusterUpgradeSucceeded, "", ""
-	}
+	synced := syncedRelease(in, status.NodeRelease)
+	status.Path = doneHops(in, status.NodeRelease, target)
+	var first *upgradegraph.Release
 	for i, r := range hops {
-		hop := k4allv1alpha1.Hop{Release: r.Version, Kind: r.Kind, Phase: k4allv1alpha1.HopPending}
-		if i == 0 {
+		hop := k4allv1alpha1.Hop{Release: r.Version, Kind: r.Kind, ClusterPatch: r.ClusterPatch, Phase: k4allv1alpha1.HopPending}
+		prev := previousHop(in, r.Version)
+		switch {
+		case r.ClusterPatch && !older(synced, r.Version):
+			hop.Phase, hop.StartedAt, hop.CompletedAt = k4allv1alpha1.HopDone, prev.StartedAt, prev.CompletedAt
+			if prev.Phase != k4allv1alpha1.HopDone || hop.CompletedAt == nil {
+				completed := metav1.NewTime(in.Now)
+				hop.CompletedAt = &completed
+			}
+		case first == nil:
+			first = &hops[i]
 			hop.Phase = k4allv1alpha1.HopInProgress
-			hop.StartedAt = previousHop(in, r.Version).StartedAt
+			hop.StartedAt = prev.StartedAt
 			if hop.StartedAt == nil {
 				started := metav1.NewTime(in.Now)
 				hop.StartedAt = &started
@@ -458,8 +549,22 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) (string, k4allv1
 		}
 		status.Path = append(status.Path, hop)
 	}
-	status.CurrentHop = hops[0].Version
-	return hops[0].Version, k4allv1alpha1.ClusterUpgradeProgressing, "", ""
+	if first == nil {
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+	}
+	status.CurrentHop = first.Version
+	if first.ClusterPatch {
+		return nextStep{clusterPatch: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+	}
+	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+}
+
+// clusterStep is the cluster step of a path: the sync of the cluster patch
+// release, which no node is cordoned, drained or rebooted for. This operator
+// plans and shows it; it does not ask the sync node for it yet.
+func clusterStep(status *k4allv1alpha1.ClusterUpgradeStatus, release string) {
+	status.Message = release + ": a cluster patch, with no hop left before it; " +
+		"this operator does not ask the sync node for a cluster patch yet"
 }
 
 // previousHop is the hop of the previous path with that release.
@@ -646,8 +751,9 @@ func hostMessage(node Node, fallback string) string {
 	return fallback
 }
 
-// doneHops keeps the hops of the previous path the cluster has finished,
-// as long as the path still leads to target.
+// doneHops keeps the hops of the previous path the nodes have finished (they
+// run current or a newer release), as long as the path still leads to
+// target. The cluster step is not one of them: plan adds it, done or not.
 func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 	path := in.Previous.Path
 	if len(path) == 0 || path[len(path)-1].Release != target {
@@ -655,7 +761,7 @@ func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 	}
 	var done []k4allv1alpha1.Hop
 	for _, h := range path {
-		if !older(current, h.Release) {
+		if !h.ClusterPatch && !older(current, h.Release) {
 			if h.Phase != k4allv1alpha1.HopDone || h.CompletedAt == nil {
 				completed := metav1.NewTime(in.Now)
 				h.CompletedAt = &completed
@@ -800,4 +906,16 @@ func sortedNodes(nodes []Node, self string) []Node {
 func older(a, b string) bool {
 	c, err := upgradegraph.Compare(a, b)
 	return err != nil || c < 0
+}
+
+// after tells whether a and b are release versions and a comes after b.
+func after(a, b string) bool {
+	c, err := upgradegraph.Compare(a, b)
+	return err == nil && c > 0
+}
+
+// same tells whether a and b are the same release version.
+func same(a, b string) bool {
+	c, err := upgradegraph.Compare(a, b)
+	return err == nil && c == 0
 }
