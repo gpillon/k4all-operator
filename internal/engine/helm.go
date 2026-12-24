@@ -76,33 +76,51 @@ func (h *HelmInstaller) RunningVersion(_ context.Context, name, namespace string
 // A release this operator did not write last is upgraded only when values
 // drop none of its values, or allowValuesDrop allows it (checkTakeover);
 // nothing is done to it otherwise, not even the recovery of a pending
-// revision.
+// revision. It returns the workloads of the release it wrote
+// (releaseWorkloads), for the rollout that follows.
 func (h *HelmInstaller) Reconcile(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, values map[string]interface{}, wait bool,
 	allowValuesDrop func(revision int) bool,
-) error {
+) ([]k4allv1alpha1.WorkloadReference, error) {
 	cfg, err := h.actionConfig(spec.Namespace)
 	if err != nil {
-		return fmt.Errorf("helm action config: %w", err)
+		return nil, fmt.Errorf("helm action config: %w", err)
 	}
 	if err := h.checkTakeover(ctx, cfg, name, spec.Namespace, values, allowValuesDrop); err != nil {
-		return err
+		return nil, err
 	}
 	if err := h.recoverPendingRelease(cfg, name, time.Now()); err != nil {
-		return err
+		return nil, err
 	}
 
 	chartPath, err := h.pullChart(spec)
 	if err != nil {
-		return fmt.Errorf("pull chart: %w", err)
+		return nil, fmt.Errorf("pull chart: %w", err)
 	}
 
 	ch, err := loader.Load(chartPath)
 	if err != nil {
-		return fmt.Errorf("load chart %s: %w", chartPath, err)
+		return nil, fmt.Errorf("load chart %s: %w", chartPath, err)
 	}
 
-	return h.installOrUpgrade(ctx, cfg, name, spec, ch, values, wait)
+	if err := h.installOrUpgrade(ctx, cfg, name, spec, ch, values, wait); err != nil {
+		return nil, err
+	}
+	return h.releaseWorkloads(cfg, name, spec.Namespace)
+}
+
+// releaseWorkloads names the workloads in the rendered manifest of the
+// release's last revision: what the install or upgrade that just ended
+// wrote. The resources of the chart's hooks are not in it: Helm waits for
+// the hooks' Jobs itself, in the install or upgrade.
+func (h *HelmInstaller) releaseWorkloads(
+	cfg *action.Configuration, name, namespace string,
+) ([]k4allv1alpha1.WorkloadReference, error) {
+	last, err := cfg.Releases.Last(name)
+	if err != nil {
+		return nil, fmt.Errorf("read helm release %s/%s after its apply: %w", namespace, name, err)
+	}
+	return helmWorkloads(last.Manifest, namespace), nil
 }
 
 // installOrUpgrade installs the release, or upgrades it when it exists, with

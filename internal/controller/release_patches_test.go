@@ -178,14 +178,21 @@ func releasePatches(t *testing.T) string {
 }
 
 // reconcileComponent runs the engine's ReconcileComponent of the operator.
+// The component is applied: Installed when it wrote no workload, else
+// Installing, with the workloads it wrote, whose rollout the release
+// reconcile then follows (envtest rolls nothing out).
 func reconcileComponent(t *testing.T, c client.Client, name string, spec k4allv1alpha1.ComponentSpec, opts ...engine.ReconcileOption) {
 	t.Helper()
 	st, err := engine.New(c, envtestConfig(t), logr.Discard(), "").ReconcileComponent(context.Background(), name, spec, nil, opts...)
 	if err != nil {
 		t.Fatalf("ReconcileComponent %s: %v", name, err)
 	}
-	if st.State != k4allv1alpha1.ComponentStateInstalled {
-		t.Fatalf("%s is %s (%s), want Installed", name, st.State, st.Message)
+	applied := st.State == k4allv1alpha1.ComponentStateInstalled && st.Rollout == nil
+	if st.State == k4allv1alpha1.ComponentStateInstalling {
+		applied = st.Rollout != nil && len(st.Rollout.Workloads) > 0
+	}
+	if !applied {
+		t.Fatalf("%s is %s (%s), rollout %+v, want Installed, or Installing with its workloads", name, st.State, st.Message, st.Rollout)
 	}
 }
 

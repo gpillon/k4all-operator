@@ -109,11 +109,40 @@ func (l *secondaryLab) restart() {
 	l.r.hookReg.Register("probe", l.probe)
 }
 
+// reconcile runs the release reconcile. When it applied Multus, the lab is
+// the DaemonSet controller, which envtest does not run: it sees the
+// DaemonSet (no node takes its pods, so its rollout is over), and the
+// release reconcile runs again and finds Multus rolled out.
 func (l *secondaryLab) reconcile() {
+	l.t.Helper()
+	l.reconcileOnce()
+	if l.daemonSetSeen() {
+		l.reconcileOnce()
+	}
+}
+
+func (l *secondaryLab) reconcileOnce() {
 	l.t.Helper()
 	if _, err := l.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "k4all"}}); err != nil {
 		l.t.Fatalf("Reconcile: %v", err)
 	}
+}
+
+// daemonSetSeen records, as the DaemonSet controller does, that it has seen
+// the last spec of Multus's DaemonSet; false when it had already, or there
+// is none.
+func (l *secondaryLab) daemonSetSeen() bool {
+	l.t.Helper()
+	ds := multusDS()
+	if err := l.c.Get(context.Background(), client.ObjectKeyFromObject(ds), ds); err != nil ||
+		ds.Status.ObservedGeneration == ds.Generation {
+		return false
+	}
+	ds.Status.ObservedGeneration = ds.Generation
+	if err := l.c.Status().Update(context.Background(), ds); err != nil {
+		l.t.Fatal(err)
+	}
+	return true
 }
 
 func (l *secondaryLab) config() *k4allv1alpha1.ClusterConfig {

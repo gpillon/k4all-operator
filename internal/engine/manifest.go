@@ -61,6 +61,15 @@ type ObjectMutator interface {
 func (m *ManifestApplier) Apply(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
 ) ([]k4allv1alpha1.ComponentPatch, error) {
+	patches, _, err := m.applyObjects(ctx, name, spec, mutator)
+	return patches, err
+}
+
+// applyObjects is Apply. It also names the workloads among the objects it
+// applied (workloadsOf), for the rollout that follows.
+func (m *ManifestApplier) applyObjects(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
+) ([]k4allv1alpha1.ComponentPatch, []k4allv1alpha1.WorkloadReference, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
 		urls = []string{spec.Source}
@@ -69,8 +78,10 @@ func (m *ManifestApplier) Apply(
 	if len(urls) == 0 && len(spec.InlineManifests) == 0 {
 		// Its hook renders its objects (k4all-metadata).
 		m.log.V(1).Info("no manifests to apply", "component", name)
-		return spec.Patches, nil
+		return spec.Patches, nil, nil
 	}
+	// The workloads among the objects applied, for the rollout that follows.
+	var applied []unstructured.Unstructured
 	patches := newPatchFolder(spec.Patches, m.client.Scheme())
 	// prepare fills in the component's namespace and folds the patches into
 	// obj, once: the inline manifests' apply is retried with the same object.
@@ -87,16 +98,19 @@ func (m *ManifestApplier) Apply(
 		m.log.Info("applying manifest", "component", name, "url", url)
 		objects, err := m.fetchAndDecode(ctx, url)
 		if err != nil {
-			return nil, fmt.Errorf("fetch %s: %w", url, err)
+			return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
 		}
 
 		for _, obj := range objects {
 			if err := prepare(&obj); err != nil {
-				return nil, fmt.Errorf("%s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+				return nil, nil, fmt.Errorf("%s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
 			}
 			if err := m.serverSideApply(ctx, &obj, spec, mutator); err != nil {
-				return nil, fmt.Errorf("apply %s %s/%s: %w",
+				return nil, nil, fmt.Errorf("apply %s %s/%s: %w",
 					obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+			}
+			if isWorkload(&obj) {
+				applied = append(applied, obj)
 			}
 		}
 	}
@@ -106,21 +120,24 @@ func (m *ManifestApplier) Apply(
 		m.log.Info("applying inline manifest", "component", name, "index", i)
 		objects, err := decodeMultiDoc([]byte(raw))
 		if err != nil {
-			return nil, fmt.Errorf("decode inline manifest %d: %w", i, err)
+			return nil, nil, fmt.Errorf("decode inline manifest %d: %w", i, err)
 		}
 
 		for _, obj := range objects {
 			if err := prepare(&obj); err != nil {
-				return nil, fmt.Errorf("inline %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+				return nil, nil, fmt.Errorf("inline %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
 			}
 			if err := m.serverSideApplyWithRetry(ctx, &obj, spec, mutator); err != nil {
-				return nil, fmt.Errorf("apply inline %s %s/%s: %w",
+				return nil, nil, fmt.Errorf("apply inline %s %s/%s: %w",
 					obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+			}
+			if isWorkload(&obj) {
+				applied = append(applied, obj)
 			}
 		}
 	}
 
-	return patches.unfolded(), nil
+	return patches.unfolded(), workloadsOf(applied, spec.Namespace), nil
 }
 
 func (m *ManifestApplier) serverSideApplyWithRetry(

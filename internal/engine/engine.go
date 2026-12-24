@@ -72,6 +72,11 @@ func MutateObjects(m ObjectMutator) ReconcileOption {
 // and applies the patches the installer has not applied: all of them after
 // a Helm install, those whose target is in no manifest after a manifest
 // apply.
+//
+// An apply without an error is not yet an installed component. When the
+// apply wrote workloads (workloadsOf), the status it returns is Installing
+// and names them in Rollout: the caller sets it Installed once RolloutStatus
+// says they are rolled out. With no workload it is Installed at once.
 func (e *Engine) ReconcileComponent(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, extraValues map[string]interface{},
 	opts ...ReconcileOption,
@@ -106,11 +111,12 @@ func (e *Engine) ReconcileComponent(
 	// whose target is in none of its manifests (the others are folded into
 	// its objects before their apply, patch_fold.go).
 	patches := spec.Patches
+	var workloads []k4allv1alpha1.WorkloadReference
 	switch spec.Type {
 	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
-		err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop)
+		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop)
 	case k4allv1alpha1.ComponentTypeManifest:
-		patches, err = e.manifest.Apply(ctx, name, spec, o.mutator)
+		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator)
 	case k4allv1alpha1.ComponentTypeBinary:
 		err = e.binary.Install(ctx, name, spec)
 	case k4allv1alpha1.ComponentTypeStaticPod:
@@ -135,14 +141,25 @@ func (e *Engine) ReconcileComponent(
 		}
 	}
 
-	st.State = k4allv1alpha1.ComponentStateInstalled
 	st.InstalledVersion = resolvedVersion
+	if len(workloads) > 0 {
+		st.Message = AppliedMessage
+		// From the end of the apply: a Helm step that waits may take minutes.
+		st.Rollout = &k4allv1alpha1.ComponentRollout{Since: metav1.Now(), Workloads: workloads}
+		return st, nil
+	}
+	st.State = k4allv1alpha1.ComponentStateInstalled
 	st.Message = InstalledMessage
 	return st, nil
 }
 
-// InstalledMessage is the message of a component applied without errors.
+// InstalledMessage is the message of a component that is installed: applied
+// without errors, and its workloads rolled out.
 const InstalledMessage = "installed successfully"
+
+// AppliedMessage is the message of a component applied without errors
+// whose workloads nobody has looked at yet.
+const AppliedMessage = "applied, its workloads are not checked yet"
 
 // UninstallComponent removes a previously installed component.
 // It resolves version templates before dispatching so that manifest URLs
