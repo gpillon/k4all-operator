@@ -118,28 +118,48 @@ func attachmentBridges(nad *unstructured.Unstructured) []string {
 }
 
 // attachmentRef is the namespace/name of the attachment a pod or a VM names:
-// "name" (in its own namespace), "namespace/name", with or without
-// "@interface".
+// "name" (in namespace), "namespace/name", with or without "@interface".
+// White space around each part does not count, as for Multus.
 func attachmentRef(ref, namespace string) string {
-	ref, _, _ = strings.Cut(strings.TrimSpace(ref), "@")
-	if ref == "" {
+	ref, _, _ = strings.Cut(ref, "@")
+	name := strings.TrimSpace(ref)
+	if in, rest, has := strings.Cut(ref, "/"); has {
+		namespace, name = strings.TrimSpace(in), strings.TrimSpace(rest)
+	}
+	if name == "" {
 		return ""
 	}
-	if strings.Contains(ref, "/") {
-		return ref
-	}
-	return namespace + "/" + ref
+	return namespace + "/" + name
 }
+
+// multusNamespace is Multus's own namespace: where it looks for the
+// attachment a pod names, without a namespace, in place of the cluster's pod
+// network. It is Multus's default, and where k4all runs it.
+const multusNamespace = metav1.NamespaceSystem
 
 // podAttachments are the attachments a pod asked Multus for, as
 // namespace/name: its annotation is a JSON list, or names with commas; and
-// the one it asked for in place of the cluster's pod network.
+// the one it asked for in place of the cluster's pod network. A name without
+// a namespace is in the pod's own. For the one in place of the pod network
+// Multus looks in its own namespace instead: both count here, which can only
+// hold more.
 func podAttachments(pod *corev1.Pod) []string {
-	var out []string
-	if ref := attachmentRef(pod.Annotations[podDefaultNetworkAnnotation], pod.Namespace); ref != "" {
-		out = append(out, ref)
+	instead := pod.Annotations[podDefaultNetworkAnnotation]
+	out := namedAttachments(instead, pod.Namespace)
+	for _, ref := range namedAttachments(instead, multusNamespace) {
+		if !slices.Contains(out, ref) {
+			out = append(out, ref)
+		}
 	}
-	raw := strings.TrimSpace(pod.Annotations[podNetworksAnnotation])
+	return append(out, namedAttachments(pod.Annotations[podNetworksAnnotation], pod.Namespace)...)
+}
+
+// namedAttachments are the attachments an annotation of a pod names, as
+// namespace/name: a JSON list, or names with commas. A name without a
+// namespace is in namespace.
+func namedAttachments(raw, namespace string) []string {
+	var out []string
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return out
 	}
@@ -152,18 +172,18 @@ func podAttachments(pod *corev1.Pod) []string {
 			return out
 		}
 		for _, item := range list {
-			namespace := item.Namespace
-			if namespace == "" {
-				namespace = pod.Namespace
+			in := item.Namespace
+			if in == "" {
+				in = namespace
 			}
-			if ref := attachmentRef(item.Name, namespace); ref != "" {
+			if ref := attachmentRef(item.Name, in); ref != "" {
 				out = append(out, ref)
 			}
 		}
 		return out
 	}
 	for _, item := range strings.Split(raw, ",") {
-		if ref := attachmentRef(item, pod.Namespace); ref != "" {
+		if ref := attachmentRef(item, namespace); ref != "" {
 			out = append(out, ref)
 		}
 	}

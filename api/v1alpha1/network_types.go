@@ -200,9 +200,11 @@ const (
 //
 // What is not seen: a pod whose attachment was deleted while it ran, unless
 // it asks for the bridge's ovs-cni resource (the pod of a VM does not):
-// nothing in the cluster says which bridge it is on. An attachment of a
-// ClusterNetwork is not deleted under a pod (the network's own condition
-// InUse); one written by hand can be.
+// nothing in the cluster says which bridge it is on. The delete of a
+// ClusterNetwork does not delete its attachments under a pod (the network's
+// own condition InUse). An edit of spec.workloadAccess on a network that is
+// not being deleted still does, and an attachment written by hand can be
+// deleted by hand.
 //
 // A pod or a VM whose bridge, or whose attachment, was removed under it does
 // not get its interface back when they return: it keeps running, with a dead
@@ -221,8 +223,14 @@ const (
 // interfaces on the nodes, and its hold on its bridge. The message lists the
 // pods. As for a bridge, the delete is not refused: it waits, and cannot be
 // taken back; removing the finalizer by hand ends the wait at once, under the
-// pods. A network that is not being deleted has no such condition, and an
-// edit that takes a namespace out of spec.workloadAccess is not held.
+// pods. While it waits, the attachments stay as they are, whatever
+// spec.workloadAccess comes to say. The wait ends at the first look that
+// finds no such pod: a VM that is restarted meanwhile lets the delete go on
+// in the gap between its two pods.
+//
+// A network that is not being deleted has no such condition, and an edit
+// that takes a namespace out of its spec.workloadAccess, or turns it off, is
+// not held: those attachments are deleted under the pods there.
 const (
 	ClusterNetworkConditionInUse = "InUse"
 	// ClusterNetworkInUseReason is the reason of the condition, and of the

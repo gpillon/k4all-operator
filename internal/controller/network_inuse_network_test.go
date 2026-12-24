@@ -41,6 +41,9 @@ func TestNetworkUsers(t *testing.T) {
 	failed.Status.Phase = corev1.PodFailed
 	defaultNetwork := attachedPod("tenant", "by-default-network", "")
 	defaultNetwork.Annotations = map[string]string{podDefaultNetworkAnnotation: "tenant/" + labVMs}
+	// One that says it is the network's, and not that k4all made it.
+	half := handNAD("half", labVMs, fmt.Sprintf(ovsConfig, labBrlab))
+	half.SetLabels(map[string]string{networkNameLabel: labVMs})
 	nads := []unstructured.Unstructured{
 		ownNAD("default", labVMs), ownNAD("tenant", labVMs),
 		ownNAD("default", "storage"),
@@ -48,13 +51,26 @@ func TestNetworkUsers(t *testing.T) {
 		// hand with the name of a network: neither is the network's.
 		ownNAD("default", "stays"),
 		handNAD("by-hand", labVMs, fmt.Sprintf(ovsConfig, labBrlab)),
+		// One in Multus's own namespace: where Multus looks for the
+		// attachment a pod names, without a namespace, in place of the pod
+		// network.
+		ownNAD(multusNamespace, labVMs),
+		half,
 	}
+	insteadFromElsewhere := attachedPod("apps", "instead-of-the-pod-network", "")
+	insteadFromElsewhere.Annotations = map[string]string{podDefaultNetworkAnnotation: labVMs}
+	insteadAsJSON := attachedPod("apps", "instead-as-json", "")
+	insteadAsJSON.Annotations = map[string]string{podDefaultNetworkAnnotation: `[{"name":"vms","namespace":"tenant"}]`}
 	pods := []corev1.Pod{
 		attachedPod("default", "attached", labVMs),
 		attachedPod("default", "twice", labVMs+", default/"+labVMs+"@net2"),
 		attachedPod("default", "virt-launcher-vm1-abcde", `[{"name":"vms","namespace":"tenant"}]`),
 		attachedPod("default", "on-both", "storage,"+labVMs),
-		defaultNetwork,
+		defaultNetwork, insteadFromElsewhere, insteadAsJSON,
+		// White space around each part, as Multus reads it.
+		attachedPod("default", "spaced", " vms @net1 , storage"),
+		attachedPod("apps", "spaced-namespace", "default / vms"),
+		attachedPod("half", "on-the-half-labelled", labVMs),
 		ended, failed,
 		attachedPod("default", "on-the-one-that-stays", "stays"),
 		attachedPod("by-hand", "on-the-hand-made", labVMs),
@@ -65,8 +81,9 @@ func TestNetworkUsers(t *testing.T) {
 
 	got := networkUsers([]string{labVMs, "storage", "empty"}, nads, pods)
 	want := map[string][]string{
-		labVMs:    {"default/attached", "default/on-both", "default/twice", "default/virt-launcher-vm1-abcde", "tenant/by-default-network"},
-		"storage": {"default/on-both"},
+		labVMs: {"apps/instead-as-json", "apps/instead-of-the-pod-network", "apps/spaced-namespace", "default/attached", "default/on-both",
+			"default/spaced", "default/twice", "default/virt-launcher-vm1-abcde", "tenant/by-default-network"},
+		"storage": {"default/on-both", "default/spaced"},
 	}
 	if len(got) != len(want) || !slices.Equal(got[labVMs], want[labVMs]) || !slices.Equal(got["storage"], want["storage"]) {
 		t.Errorf("the pods on the networks:\n got  %v\n want %v", got, want)
@@ -361,5 +378,57 @@ func TestNetwork_NetworkInUseStaysWhenAReadFails(t *testing.T) {
 	lab.r.Client, lab.r.APIReader = lab.c, lab.c
 	if got := lab.heldNetwork(before); got != networkHeldByThePod {
 		t.Errorf("once the read works: %q", got)
+	}
+}
+
+// While its delete waits, a network's attachments stay as they are, whatever
+// its spec says of them. An edit that turns workload access off would delete
+// the attachment under the pods, and with it the one thing that holds the
+// network and, after it, the bridge: the hold would be walked around in two
+// reconciles. Every pod holds, also those the message does not name.
+func TestNetwork_NetworkInUseKeepsItsAttachmentsWhateverItsSpecSays(t *testing.T) {
+	lab, _ := usedNetworkLab(t, "")
+	ctx := context.Background()
+	pods := make([]corev1.Pod, 12)
+	for i := range pods {
+		pods[i] = attachedPod("default", fmt.Sprintf("attached-%02d", i), labVMs)
+		lab.uses(&pods[i])
+	}
+	before := lab.generations("net-w1")
+	if err := lab.c.Delete(ctx, lab.network(labVMs)); err != nil {
+		t.Fatal(err)
+	}
+	if got := lab.heldNetwork(before); !strings.Contains(got, "default/attached-09 and 2 more are attached to it; ") {
+		t.Fatalf("held by twelve pods: %q", got)
+	}
+
+	n := lab.network(labVMs)
+	n.Spec.WorkloadAccess = nil
+	lab.update(n)
+	for range 3 {
+		if got := lab.heldNetwork(before); !strings.Contains(got, "and 2 more") {
+			t.Fatalf("workload access turned off while the delete waits: %q", got)
+		}
+	}
+	if err := lab.c.Delete(ctx, lab.bridge(labBrlab)); err != nil {
+		t.Fatal(err)
+	}
+	lab.heldNetwork(before)
+	if b := lab.bridge(labBrlab); !strings.Contains(inUseOf(b.Status.Conditions), "it has the networks vms on it") {
+		t.Errorf("the bridge of a network whose delete waits: %+v", b.Status.Conditions)
+	}
+
+	// All but the two the message did not name go: those two still hold.
+	for i := range pods[:10] {
+		lab.letsGo(&pods[i])
+	}
+	if got := lab.heldNetwork(before); !strings.Contains(got, "the pods default/attached-10, default/attached-11 are attached to it") {
+		t.Fatalf("held by the last two pods: %q", got)
+	}
+	lab.letsGo(&pods[10])
+	lab.letsGo(&pods[11])
+	lab.reconcile()
+	if !lab.goneFromTheNode(true) {
+		t.Error("the network and the bridge nothing uses any more are still there")
 	}
 }
