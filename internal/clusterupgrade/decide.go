@@ -139,11 +139,24 @@ type Input struct {
 	// ReleaseManifest: the release whose manifest the cluster last synced.
 	// "" when there is no ReleaseManifest, or it names none.
 	ManifestRelease string
+	// ManifestHeld is the message of the ReleaseManifest's Ready condition
+	// while it is False with the reason ManifestHeldReason: the operator
+	// leaves components as they are (a CNI half removed, two CNIs present)
+	// until a person acts, so the release is not settled. The cluster step
+	// waits with that message: it does not start, and it is not done. ""
+	// when nothing is held.
+	ManifestHeld string
 	// NetworkBusy says which NetworkBridge or ClusterNetwork is in the
 	// middle of a change (NetworkBusy): no node starts a hop and the cluster
 	// step does not start until it is over. "" when none is.
 	NetworkBusy string
 }
+
+// ManifestHeldReason is the reason of a ReleaseManifest's Ready condition,
+// False, while the release controller holds components (its
+// componentsHeldReason, which a test of the controller compares with this):
+// see Input.ManifestHeld.
+const ManifestHeldReason = "ComponentsHeld"
 
 var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
 

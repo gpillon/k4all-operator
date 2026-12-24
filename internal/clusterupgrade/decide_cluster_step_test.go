@@ -1049,3 +1049,48 @@ func TestDecide_AnUpgradeHeldByTheNetworkSaysItWaitsForIt(t *testing.T) {
 		})
 	}
 }
+
+// While the operator holds components of the release (a CNI half removed,
+// two CNIs present: the ReleaseManifest is Ready False, ComponentsHeld), the
+// cluster step waits with the operator's message. It is not started, and a
+// sync whose node answered is not done: the release is not settled.
+func TestClusterStep_WaitsWhileTheOperatorHoldsComponents(t *testing.T) {
+	const held = "cilium, calico: left as they are (see the condition CNISwitch)"
+	const note = "the operator holds components, the release is not settled: " + held
+
+	in := clusterStepInput(t)
+	in.ManifestHeld = held
+	status, actions := Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: "+note)
+	if c := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionBlocked); c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != k4allv1alpha1.ReasonClusterStepWaiting {
+		t.Errorf("Blocked = %+v, want True with reason ClusterStepWaiting", c)
+	}
+
+	// The node answered and the manifest is at the cluster patch: still not
+	// done, and the request stays on the node.
+	in = asked(t, k4allv1alpha1.NodeUpgradeDoneAnnotation, wantedPatch)
+	in.ManifestRelease, in.ManifestHeld = wantedPatch, held
+	status, actions = Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: cp-0 answered upgrade-done; "+note)
+	if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeUpgrading || n.CompletedAt != nil || n.Message != note {
+		t.Errorf("cp-0 = %s %q, completed %v; want Upgrading with the operator's message", n.Phase, n.Message, n.CompletedAt)
+	}
+	if want := []string{"v2.8.2* patch InProgress"}; !reflect.DeepEqual(pathOf(status), want) || status.CurrentHop != wantedPatch {
+		t.Errorf("path = %v, currentHop %q; want the cluster step in progress", pathOf(status), status.CurrentHop)
+	}
+
+	// Nothing is held any more: done.
+	in.Previous, in.ManifestHeld = status, ""
+	status, actions = Decide(in)
+	expectActions(t, actions, Action{Kind: ClearRequest, Node: opNode})
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: synced; taking the request off cp-0")
+
+	// A hop does not wait for it: k4all-upgrade checks the components on
+	// the node, where the hop syncs them.
+	hop := Input{Spec: target(firstHop), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now, ManifestHeld: held}
+	_, actions = Decide(hop)
+	expectActions(t, actions, Action{Kind: Cordon, Node: opNode})
+}

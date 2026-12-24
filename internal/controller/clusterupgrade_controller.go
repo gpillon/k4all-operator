@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -440,7 +441,7 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return err
 	}
-	if in.ManifestRelease, err = r.manifestRelease(ctx); err != nil {
+	if in.ManifestRelease, in.ManifestHeld, err = r.manifestRelease(ctx); err != nil {
 		return err
 	}
 	in.NetworkBusy, err = r.networkBusy(ctx)
@@ -525,13 +526,15 @@ func syncInWork(nodes []corev1.Node) string {
 // ReleaseManifest or it names none. Read past the cache, as the Nodes: the
 // status must not name a cluster patch before the manifest says it. A
 // cluster has one ReleaseManifest; of several, the first by name counts.
-func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (string, error) {
+// held is the message of its Ready condition while the release controller
+// holds components (clusterupgrade.Input.ManifestHeld), "" otherwise.
+func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, held string, err error) {
 	list := &k4allv1alpha1.ReleaseManifestList{}
 	if err := r.liveReader().List(ctx, list); err != nil {
-		return "", fmt.Errorf("list ReleaseManifests: %w", err)
+		return "", "", fmt.Errorf("list ReleaseManifests: %w", err)
 	}
 	if len(list.Items) == 0 {
-		return "", nil
+		return "", "", nil
 	}
 	first := &list.Items[0]
 	for i := range list.Items {
@@ -539,8 +542,19 @@ func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (string,
 			first = &list.Items[i]
 		}
 	}
-	return first.Spec.OSImage.ImageTag, nil
+	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil && c.Status == metav1.ConditionFalse &&
+		c.Reason == clusterupgrade.ManifestHeldReason {
+		held = c.Message
+		if held == "" {
+			held = c.Reason
+		}
+	}
+	return first.Spec.OSImage.ImageTag, held, nil
 }
+
+// manifestReady is the type of a ReleaseManifest's Ready condition
+// (engine.SetReadyCondition).
+const manifestReady = "Ready"
 
 // requeueAfter is how soon to look again. Node changes trigger a reconcile
 // anyway; the drain and the graph need polling.

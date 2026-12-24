@@ -172,6 +172,12 @@ func startClusterStep(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgra
 	return []Action{{Kind: SetTarget, Node: n.Name, Release: release}}, false
 }
 
+// manifestHeld says that the operator holds components of the release, with
+// the release controller's own message.
+func manifestHeld(in Input) string {
+	return "the operator holds components, the release is not settled: " + in.ManifestHeld
+}
+
 // fallbackNote says that name syncs in place of the bootstrap node.
 func fallbackNote(name string, fallback bool) string {
 	if !fallback {
@@ -237,6 +243,8 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		return stepWait{message: in.NetworkBusy}
 	case rm.Gate() != "":
 		return stepWait{message: rm.Gate()}
+	case in.ManifestHeld != "":
+		return stepWait{message: manifestHeld(in)}
 	case sync.node == "":
 		return stepWait{message: sync.wait}
 	}
@@ -363,6 +371,17 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 	// release is its image's and never reaches a cluster patch, so the
 	// manifest's imageTag stands in for it here. The upgrade is Succeeded
 	// once the request is off the node: at the next reconcile.
+	if answered && synced && in.ManifestHeld != "" {
+		// Components the operator holds are not applied: the manifest is
+		// at the cluster patch, and the release is not settled. The request
+		// stays until it is.
+		n.Phase, n.CompletedAt = k4allv1alpha1.NodeUpgradeUpgrading, nil
+		n.Message = cut(manifestHeld(in))
+		reopenClusterStep(in, status, target)
+		status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
+		status.Message = fmt.Sprintf("%s: %s answered upgrade-done; %s", target, n.Name, manifestHeld(in))
+		return nil
+	}
 	if answered && synced {
 		if status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded {
 			status.Phase = k4allv1alpha1.ClusterUpgradeProgressing

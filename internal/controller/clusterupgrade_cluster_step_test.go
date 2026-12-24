@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
@@ -300,5 +302,47 @@ func TestClusterUpgrade_AnUpgradeThatWaitsForTheNetworkDoesNotHoldIt(t *testing.
 	}
 	if busy := busyForNetwork(); busy == "" {
 		t.Error("the network rollout does not wait for a node in its hop")
+	}
+}
+
+// While the release controller holds components (the ReleaseManifest is
+// Ready False with the reason ComponentsHeld), the cluster step waits with
+// the operator's message, and starts once nothing is held.
+func TestClusterUpgrade_TheClusterStepWaitsWhileComponentsAreHeld(t *testing.T) {
+	b, rm := clusterStepBed(t, "ch")
+	ctx := context.Background()
+	ready := func(status metav1.ConditionStatus, reason, message string) {
+		t.Helper()
+		if err := b.c.Get(ctx, client.ObjectKeyFromObject(rm), rm); err != nil {
+			t.Fatal(err)
+		}
+		meta.SetStatusCondition(&rm.Status.Conditions, metav1.Condition{Type: manifestReady, Status: status, Reason: reason, Message: message})
+		if err := b.c.Status().Update(ctx, rm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The reason is the release controller's own.
+	if clusterupgrade.ManifestHeldReason != componentsHeldReason {
+		t.Fatalf("ManifestHeldReason is %q, and the release controller says %q", clusterupgrade.ManifestHeldReason, componentsHeldReason)
+	}
+	const held = "calico: left as it is, half removed (condition CNISwitch)"
+	ready(metav1.ConditionFalse, componentsHeldReason, held)
+	b.reconcile()
+	b.target(clusterPatch)
+
+	cu := b.reconcile()
+	if v, ok := b.node("ch-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; ok {
+		t.Fatalf("upgrade-target = %q while the operator holds components", v)
+	}
+	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(cu.Status.Message, "the operator holds components") ||
+		!strings.Contains(cu.Status.Message, held) {
+		t.Errorf("phase %s %q, want Progressing with the operator's message", cu.Status.Phase, cu.Status.Message)
+	}
+
+	// Ready False for another reason holds nothing here.
+	ready(metav1.ConditionFalse, "Reconciling", "installing")
+	b.reconcile()
+	if got := b.node("ch-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; got != clusterPatch {
+		t.Errorf("upgrade-target = %q, want %s once no component is held", got, clusterPatch)
 	}
 }
