@@ -109,6 +109,7 @@ const leavingRequeue = 10 * time.Second
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch
 
 // Reconcile moves the ClusterUpgrade one step on. Before each node's cordon
 // it checks that node's readiness, with dry-run evictions, and refreshes the
@@ -187,11 +188,10 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	in.SelfEvictTried = inFlight != "" && r.selfEvictTried == inFlight
 
-	pdbs, err := d.unhealthyPDBs(ctx)
-	if err != nil {
+	var err error
+	if in.UnhealthyPDBs, in.ManifestRelease, err = r.clusterState(ctx, d); err != nil {
 		return ctrl.Result{}, err
 	}
-	in.UnhealthyPDBs = pdbs
 
 	// The remediation records, from their targets: what an earlier leader
 	// applied is put back by this one.
@@ -427,6 +427,40 @@ func (u upgradeNotes) restoreFailed(id, why string) {
 
 func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status, id) }
 
+// clusterState is what Decide needs of the cluster besides its Nodes: the
+// PodDisruptionBudgets short of healthy pods, and the release of the
+// cluster's manifest.
+func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer) ([]clusterupgrade.PDB, string, error) {
+	pdbs, err := d.unhealthyPDBs(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	release, err := r.manifestRelease(ctx)
+	return pdbs, release, err
+}
+
+// manifestRelease is spec.osImage.imageTag of the cluster's ReleaseManifest,
+// the release whose manifest the cluster last synced: "" when there is no
+// ReleaseManifest or it names none. Read past the cache, as the Nodes: the
+// status must not name a cluster patch before the manifest says it. A
+// cluster has one ReleaseManifest; of several, the first by name counts.
+func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (string, error) {
+	list := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.liveReader().List(ctx, list); err != nil {
+		return "", fmt.Errorf("list ReleaseManifests: %w", err)
+	}
+	if len(list.Items) == 0 {
+		return "", nil
+	}
+	first := &list.Items[0]
+	for i := range list.Items {
+		if list.Items[i].Name < first.Name {
+			first = &list.Items[i]
+		}
+	}
+	return first.Spec.OSImage.ImageTag, nil
+}
+
 // requeueAfter is how soon to look again. Node changes trigger a reconcile
 // anyway; the drain and the graph need polling.
 func requeueAfter(status k4allv1alpha1.ClusterUpgradeStatus) time.Duration {
@@ -551,7 +585,7 @@ func (r *ClusterUpgradeReconciler) patchNode(ctx context.Context, name string, p
 
 // SetupWithManager sets up the controller with the Manager. Every Node
 // change reaches the ClusterUpgrade, as k4all-upgrade reports through the
-// Node annotations.
+// Node annotations, and so does every change of a ReleaseManifest's spec.
 func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toUpgrade := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}}}
@@ -565,6 +599,9 @@ func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Node{}, toUpgrade, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool { return !onlyDrainReadinessChanged(e.ObjectOld, e.ObjectNew) },
 		})).
+		// The cluster's release is the ReleaseManifest's imageTag: a sync
+		// moves it, and the status follows at once.
+		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("clusterupgrade").
 		Complete(r)
 }
