@@ -117,6 +117,9 @@ func TestChartSchemas_CiliumTakesTheHooksValues(t *testing.T) {
 		HelmArgs: []string{"--set operator.replicas=1", "--set ipam.operator.clusterPoolIPv4MaskSize=25"},
 	}}
 
+	metalLB := ciliumConfig(false, false)
+	metalLB.Ingress.Traefik = &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "192.0.2.30", IsDefault: true}
+
 	runningPool := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "cilium-config"},
 		Data: map[string]string{"ipam": "cluster-pool",
@@ -138,6 +141,7 @@ func TestChartSchemas_CiliumTakesTheHooksValues(t *testing.T) {
 		{"the OVS bridge and an additional device", bridge, []client.Object{kubeProxyDaemonSet()}},
 		{"additional devices without the bridge", devices, []client.Object{kubeProxyDaemonSet()}},
 		{"every option", everything, []client.Object{kubeProxyDaemonSet(), runningPool}},
+		{"MetalLB for the ingress's dedicated IP", metalLB, []client.Object{kubeProxyDaemonSet()}},
 		{"componentOverrides", overridden, []client.Object{kubeProxyDaemonSet()}},
 		{"no kube-proxy: kubeadm's endpoint", bridge, []client.Object{kubeadmConfig("192.0.2.10:6443")}},
 		{"no kube-proxy: the advertised address", bridge,
