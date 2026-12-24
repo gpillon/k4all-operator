@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -560,5 +562,109 @@ func TestNetwork_BridgeInUseByAMacvlanAndByAPodWhoseAttachmentIsGone(t *testing.
 	lab.reconcile()
 	if !lab.removed() {
 		t.Error("the bridge nothing uses any more is still there")
+	}
+}
+
+// failingReads is a client whose List fails where fail says so, and whose Get
+// of a CustomResourceDefinition fails with crd when that is set.
+type failingReads struct {
+	client.Client
+	fail func(list client.ObjectList) error
+	crd  error
+}
+
+func (f failingReads) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := f.fail(list); err != nil {
+		return err
+	}
+	return f.Client.List(ctx, list, opts...)
+}
+
+func (f failingReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if f.crd != nil && obj.GetObjectKind().GroupVersionKind().Kind == "CustomResourceDefinition" {
+		return f.crd
+	}
+	return f.Client.Get(ctx, key, obj, opts...)
+}
+
+// A read that fails is not "nothing uses the bridge": the reconcile ends with
+// the error, the node's policy is not written, and the bridge keeps its
+// finalizer. A held delete is a standing order, asked again at every
+// reconcile for as long as the hold lasts: one wrong "nothing" executes it.
+// So "the cluster has no such kind" is believed only when the kind's
+// CustomResourceDefinition is not there: an API server, or a discovery, that
+// is still starting gives the same answer while the kind exists.
+func TestNetwork_BridgeInUseStaysWhenAReadFails(t *testing.T) {
+	nadList := func(list client.ObjectList) bool {
+		return list.GetObjectKind().GroupVersionKind().Kind == nadGVK.Kind+"List"
+	}
+	podList := func(list client.ObjectList) bool { _, pods := list.(*corev1.PodList); return pods }
+	multus := schema.GroupResource{Group: nadGVK.Group, Resource: "network-attachment-definitions"}
+	for _, tc := range []struct {
+		name string
+		// fails is the list that fails, with err.
+		fails func(client.ObjectList) bool
+		err   error
+		// crd is the error of the read of the kind's CRD; nil: it is read.
+		crd  error
+		says string
+	}{
+		{name: "the attachments cannot be listed: forbidden", fails: nadList,
+			err: apierrors.NewForbidden(multus, "", errors.New("RBAC")), says: "list NetworkAttachmentDefinition"},
+		{name: "the attachments cannot be listed: the API server times out", fails: nadList,
+			err: apierrors.NewServerTimeout(multus, "list", 1), says: "list NetworkAttachmentDefinition"},
+		{name: "the pods cannot be listed", fails: podList,
+			err: apierrors.NewInternalError(errors.New("etcd is away")), says: "list Pods"},
+		{name: "the discovery says no such kind, and the cluster has it", fails: nadList,
+			err:  &meta.NoKindMatchError{GroupKind: nadGVK.GroupKind(), SearchedVersions: []string{nadGVK.Version}},
+			says: "though the cluster has the kind"},
+		{name: "the API server says not found, and the cluster has the kind", fails: nadList,
+			err: apierrors.NewNotFound(multus, ""), says: "though the cluster has the kind"},
+		{name: "no such kind, and whether the cluster has it cannot be read", fails: nadList,
+			err: &meta.NoKindMatchError{GroupKind: nadGVK.GroupKind(), SearchedVersions: []string{nadGVK.Version}},
+			crd: apierrors.NewServiceUnavailable("the API server is starting"), says: "cannot be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab, _ := usedBridgeLab(t)
+			nad := handNAD("default", "vlan100", fmt.Sprintf(ovsConfig, labBrlab))
+			lab.uses(&nad)
+			pod := asksFor(attachedPod("default", "attached", "vlan100"), labBrlab)
+			lab.uses(&pod)
+			if err := lab.c.Delete(context.Background(), lab.bridge(labBrlab)); err != nil {
+				t.Fatal(err)
+			}
+			before := lab.nncp("net-w1").GetGeneration()
+			reads := failingReads{Client: lab.c, crd: tc.crd, fail: func(list client.ObjectList) error {
+				if tc.fails(list) {
+					return tc.err
+				}
+				return nil
+			}}
+			lab.r.Client, lab.r.APIReader = reads, reads
+
+			for range 2 {
+				_, err := lab.r.Reconcile(context.Background(), networkRequest)
+				if err == nil || !strings.Contains(err.Error(), tc.says) {
+					t.Fatalf("the reconcile ends with %v, want an error that says %q", err, tc.says)
+				}
+			}
+
+			if after := lab.nncp("net-w1").GetGeneration(); after != before {
+				t.Errorf("the node's policy was written (generation %d, was %d): %v", after, before, absentIn(lab.nncp("net-w1")))
+			}
+			if got := lab.bridge(labBrlab); !slices.Contains(got.Finalizers, networkFinalizer) {
+				t.Errorf("the bridge lost its finalizer: %v", got.Finalizers)
+			}
+
+			// The read works again: held, by name.
+			lab.r.Client, lab.r.APIReader = lab.c, lab.c
+			lab.reconcile()
+			if got := lab.held(); !strings.Contains(got, "default/vlan100") || !strings.Contains(got, "default/attached") {
+				t.Errorf("once the read works: %q", got)
+			}
+			if after := lab.nncp("net-w1").GetGeneration(); after != before {
+				t.Errorf("the node's policy was written (generation %d, was %d)", after, before)
+			}
+		})
 	}
 }

@@ -11,8 +11,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -334,10 +336,35 @@ const heldDeleteNote = ". The delete waits for that, and cannot be taken back"
 // state holds every upgrade and CNI switch.
 const heldRevertNote = ". The bridge was not confirmed and is being undone: until it is gone, upgrades and CNI switches wait"
 
+// The CRDs of the kinds a bridge's users are read from.
+const (
+	nadCRDName = "network-attachment-definitions.k8s.cni.cncf.io"
+	vmCRDName  = "virtualmachines.kubevirt.io"
+)
+
+// kindAbsent tells whether the cluster does not have a kind at all: its
+// CustomResourceDefinition is not there. A list that answers "no such kind"
+// does not say so by itself: an API server, or the operator's own discovery,
+// that is still starting answers the same while the kind exists, and reading
+// that as "nothing uses the bridge" would remove a bridge that is held. A CRD
+// that is there, or that cannot be read, is an error: the bridge stays.
+func (r *NetworkReconciler) kindAbsent(ctx context.Context, crd string, listErr error) (bool, error) {
+	found := &metav1.PartialObjectMetadata{}
+	found.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	switch err := r.reader().Get(ctx, types.NamespacedName{Name: crd}, found); {
+	case apierrors.IsNotFound(err):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("%w; and whether the cluster has the kind cannot be read (CustomResourceDefinition %s): %v", listErr, crd, err)
+	}
+	return false, fmt.Errorf("%w, though the cluster has the kind (CustomResourceDefinition %s)", listErr, crd)
+}
+
 // readBridgeUse reads what uses the bridges that are being deleted, into the
 // world: nothing is read while no bridge is. A cluster without Multus's kind
 // has no attachment, and one without KubeVirt's no VirtualMachine: that is no
-// error.
+// error (kindAbsent). Any other read that fails is one: the reconcile ends
+// there, nothing is written, and the bridges stay.
 func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) error {
 	var deleting []string
 	for i := range w.bridges {
@@ -348,17 +375,22 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 	if len(deleting) == 0 {
 		return nil
 	}
-	list := func(gvk schema.GroupVersionKind) ([]unstructured.Unstructured, error) {
+	list := func(gvk schema.GroupVersionKind, crd string) ([]unstructured.Unstructured, error) {
 		l := &unstructured.UnstructuredList{}
 		l.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
-		if err := r.reader().List(ctx, l); isNoMatchError(err) || apierrors.IsNotFound(err) {
-			return nil, nil
-		} else if err != nil {
-			return nil, fmt.Errorf("list %s: %w", gvk.Kind, err)
+		failed := r.reader().List(ctx, l)
+		if failed == nil {
+			return l.Items, nil
 		}
-		return l.Items, nil
+		err := fmt.Errorf("list %s: %w", gvk.Kind, failed)
+		if isNoMatchError(failed) || apierrors.IsNotFound(failed) {
+			// Absent: no error, and nothing of the kind. Else the error
+			// that says why this is no cluster without the kind.
+			_, err = r.kindAbsent(ctx, crd, err)
+		}
+		return nil, err
 	}
-	nads, err := list(nadGVK)
+	nads, err := list(nadGVK, nadCRDName)
 	if err != nil {
 		return err
 	}
@@ -373,7 +405,7 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 	if slices.ContainsFunc(nads, func(nad unstructured.Unstructured) bool {
 		return slices.ContainsFunc(attachmentBridges(&nad), func(bridge string) bool { return slices.Contains(deleting, bridge) })
 	}) {
-		if vms, err = list(vmGVK); err != nil {
+		if vms, err = list(vmGVK, vmCRDName); err != nil {
 			return err
 		}
 	}
