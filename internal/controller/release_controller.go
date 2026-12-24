@@ -1360,6 +1360,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMainBridge)
 	}
+	if cond, ok := cni.secondary.condition(config.Generation); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionSecondaryNetworks)
+	}
 
 	previousNFS := config.Status.Features.NFS
 	previousBridge := config.Status.Features.OVSBridgeReady

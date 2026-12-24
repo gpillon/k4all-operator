@@ -806,7 +806,13 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	return hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	agents, err := hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	if err != nil {
+		return nil, err
+	}
+	// Multus is there with the feature on, and while its removal is refused
+	// (status.features.ovsCniReady, as the release reconcile writes it).
+	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
@@ -908,7 +914,7 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 			return fmt.Sprintf(cniSwitchBusy, n.Name)
 		}
 	}
-	if busy := upgradeBusy(cu, nodes); busy != "" {
+	if busy := upgradeBusyForNetwork(cu, nodes); busy != "" {
 		return busy
 	}
 	for _, n := range nodes {

@@ -282,6 +282,8 @@ type CiliumAgents struct {
 	rolling   string
 	// restarts are the agents k4all restarted, by node.
 	restarts map[string]agentRestart
+	// multus: k4all runs Multus on the cluster (WithMultus).
+	multus bool
 }
 
 // ReadCiliumAgents reads <namespace>/cilium-config and the agents. managed:

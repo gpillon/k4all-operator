@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -85,6 +87,9 @@ type ClusterUpgradeReconciler struct {
 	// restoredWhen is awaited from then (after a restart, from the first
 	// reconcile that sees it).
 	restoreStarted map[string]metav1.Time
+	// droppedWarned is the last upgradegraph.Graph.Dropped that was logged:
+	// the warning is written once per change, not at every reconcile.
+	droppedWarned string
 }
 
 // offers tells whether target is "" or a release of g that is not blocked:
@@ -109,6 +114,8 @@ const leavingRequeue = 10 * time.Second
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch
 
 // Reconcile moves the ClusterUpgrade one step on. Before each node's cordon
 // it checks that node's readiness, with dry-run evictions, and refreshes the
@@ -152,6 +159,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		// before the plan fails with NoPath (k4all-operator#114).
 		in.Graph, in.GraphErr = r.Graphs.Reread(ctx, in.GraphURL)
 	}
+	r.warnDropped(ctx, in.GraphURL, in.Graph)
 
 	unlock := r.Lock.lock()
 	defer unlock()
@@ -167,9 +175,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	inFlight := ""
 	for i := range nodeList.Items {
 		n := &nodeList.Items[i]
-		in.Nodes = append(in.Nodes, clusterupgrade.Node{
-			Name: n.Name, Annotations: n.Annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
-		})
+		in.Nodes = append(in.Nodes, decideNode(n))
 		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
 			inFlight = n.Name
 			pods, err := d.pods(ctx, n.Name)
@@ -187,11 +193,9 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	in.SelfEvictTried = inFlight != "" && r.selfEvictTried == inFlight
 
-	pdbs, err := d.unhealthyPDBs(ctx)
-	if err != nil {
+	if err := r.clusterState(ctx, d, &in); err != nil {
 		return ctrl.Result{}, err
 	}
-	in.UnhealthyPDBs = pdbs
 
 	// The remediation records, from their targets: what an earlier leader
 	// applied is put back by this one.
@@ -200,6 +204,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	m := r.remediator(in)
 	var rollout []remediation.Found
+	var err error
 	if in.Records, rollout, err = m.read(ctx, cu.Status.Remediations,
 		remediation.UpgradeApprovals(cu.Spec.Approvals, cu.Spec.TargetRelease), remediation.UpgradeHop); err != nil {
 		return ctrl.Result{}, err
@@ -241,7 +246,8 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	announceRemediations(ctx, r.Recorder, m.act, cu, base.Status.Remediations, cu.Status.Remediations)
 	recordUpgradeMetrics(cu.Status)
 	if report != nil {
-		if err := writeDrainReadiness(ctx, r.Client, report.res, nodeList.Items); err != nil {
+		sync, _, _ := clusterupgrade.SyncNode(in.Nodes)
+		if err := writeDrainReadiness(ctx, r.Client, report.res, nodeList.Items, sync); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -364,17 +370,21 @@ func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1a
 
 // readinessCheck runs the readiness check this reconcile needs, nil when
 // none is due: before the next node's cordon (with a dry-run eviction of each
-// of its pods), when asked with the check-readiness annotation (of every
-// node's pods), every CheckInterval while a release is available or an
-// upgrade runs, and while a remediation record's conditions are awaited
-// (facts; no dry run). A single node is not drained: its checks send no
-// dry run.
+// of its pods), before the sync node is asked for a cluster patch, when
+// asked with the check-readiness annotation (of every node's pods), every
+// CheckInterval while a release is available or an upgrade runs, and while a
+// remediation record's conditions are awaited (facts; no dry run). A single
+// node is not drained: its checks send no dry run.
 func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer, in clusterupgrade.Input,
 	plan clusterupgrade.ReadinessPlan, asked, facts bool) (*readinessCheck, error) {
 	multi := len(in.Nodes) > 1
+	// A cluster patch alone drains no node: no dry run, and the cluster
+	// findings only. While a record's conditions are awaited the check
+	// reads the nodes, for their facts.
+	clusterOnly := plan.ClusterOnly && !facts
 	var dryRun []string
 	switch {
-	case asked && multi:
+	case asked && multi && !clusterOnly:
 		for _, n := range in.Nodes {
 			if !slices.Contains(plan.Done, n.Name) {
 				dryRun = append(dryRun, n.Name)
@@ -382,11 +392,12 @@ func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer
 		}
 	case plan.Next != "" && multi:
 		dryRun = []string{plan.Next}
-	case asked, plan.Next != "", plan.Due, facts:
+	case asked, plan.Next != "", plan.Sync != "", plan.Due, facts:
 	default:
 		return nil, nil
 	}
-	return d.check(ctx, dryRun, readiness.Options{Release: plan.Release, Hops: plan.Hops, Done: plan.Done, Now: in.Now})
+	return d.check(ctx, dryRun, readiness.Options{Release: plan.Release, Hops: plan.Hops, Done: plan.Done, Now: in.Now,
+		ClusterOnly: clusterOnly})
 }
 
 // upgradeBlockers are the blockers of status, by node.
@@ -426,6 +437,198 @@ func (u upgradeNotes) restoreFailed(id, why string) {
 }
 
 func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status, id) }
+
+// clusterState fills in what Decide needs of the cluster besides its Nodes:
+// the PodDisruptionBudgets short of healthy pods, the release of the
+// cluster's manifest, and the network change in work.
+func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, in *clusterupgrade.Input) error {
+	var err error
+	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
+		return err
+	}
+	if in.ManifestRelease, in.ManifestHeld, in.ManifestUnsettled, err = r.manifestRelease(ctx); err != nil {
+		return err
+	}
+	in.NetworkBusy, err = r.networkBusy(ctx)
+	return err
+}
+
+// networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
+// change (clusterupgrade.NetworkBusy), "" when none is. Read past the cache,
+// as the Nodes: no node starts on a status the network rollout has moved on
+// from.
+func (r *ClusterUpgradeReconciler) networkBusy(ctx context.Context) (string, error) {
+	bridges := &k4allv1alpha1.NetworkBridgeList{}
+	if err := r.liveReader().List(ctx, bridges); err != nil {
+		return "", fmt.Errorf("list NetworkBridges: %w", err)
+	}
+	networks := &k4allv1alpha1.ClusterNetworkList{}
+	if err := r.liveReader().List(ctx, networks); err != nil {
+		return "", fmt.Errorf("list ClusterNetworks: %w", err)
+	}
+	return clusterupgrade.NetworkBusy(networkObjects(bridges.Items, networks.Items)), nil
+}
+
+// networkObjects are the bridges and networks as an upgrade reads them:
+// status.phase, status.confirmation.state, and name, phase and reason of
+// each entry of status.nodes.
+func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) []clusterupgrade.NetworkObject {
+	confirmation := func(c *k4allv1alpha1.NetworkConfirmation) string {
+		if c == nil {
+			return ""
+		}
+		return c.State
+	}
+	out := make([]clusterupgrade.NetworkObject, 0, len(bridges)+len(networks))
+	for i := range bridges {
+		b := &bridges[i]
+		o := clusterupgrade.NetworkObject{Kind: "NetworkBridge", Name: b.Name, Phase: b.Status.Phase,
+			Confirmation: confirmation(b.Status.Confirmation)}
+		for _, n := range b.Status.Nodes {
+			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
+		}
+		out = append(out, o)
+	}
+	for i := range networks {
+		c := &networks[i]
+		o := clusterupgrade.NetworkObject{Kind: "ClusterNetwork", Name: c.Name, Phase: c.Status.Phase,
+			Confirmation: confirmation(c.Status.Confirmation)}
+		for _, n := range c.Status.Nodes {
+			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// warnDropped logs the entries of the graph's clusterPatches that cannot be
+// used (upgradegraph.Graph.Dropped): they are offered to no cluster and are
+// no target, and nothing else says so. Once per change of that list, and
+// once more when every entry is read again. A graph that cannot be read
+// says nothing new.
+func (r *ClusterUpgradeReconciler) warnDropped(ctx context.Context, url string, g *upgradegraph.Graph) {
+	if g == nil {
+		return
+	}
+	dropped := strings.Join(g.Dropped, "\n")
+	if dropped == r.droppedWarned {
+		return
+	}
+	r.droppedWarned = dropped
+	log := logf.FromContext(ctx)
+	if dropped == "" {
+		log.Info("the upgrade graph's cluster patches are all read again", "graph", url)
+		return
+	}
+	log.Info("warning: the upgrade graph has cluster patches that cannot be used: they are dropped, offered to no cluster and no target",
+		"graph", url, "dropped", g.Dropped)
+}
+
+// upgradeBusyForNetwork is upgradeBusy as the network rollout reads it. A
+// ClusterUpgrade that itself waits for a network change (the condition
+// WaitingForNetwork) is not read as busy nodes: it waits until the network
+// is done, so the network may not wait for it, or the undoing of a change
+// that nobody confirmed would never run. What a node says of itself (in its
+// hop, asked for a sync) still counts.
+//
+// Nor does a HOLD alone hold the network (clusterupgrade.HoldPhase): the
+// request of a held sync, or the cordon of a held hop, still does, as the
+// cordon did in v0.7.5.
+func upgradeBusyForNetwork(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
+	if cu != nil && clusterupgrade.WaitsForNetwork(cu.Status) {
+		cu = nil
+	}
+	seen := make([]corev1.Node, len(nodes))
+	for i := range nodes {
+		seen[i] = nodes[i]
+		if nodes[i].Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == clusterupgrade.HoldPhase {
+			seen[i] = *nodes[i].DeepCopy()
+			delete(seen[i].Annotations, k4allv1alpha1.NodeUpgradePhaseAnnotation)
+		}
+	}
+	return upgradeBusy(cu, seen)
+}
+
+// syncInWork says what of a manifest sync is in work on nodes, "" when
+// nothing (clusterupgrade.SyncInWork): the request of a cluster step, or a
+// node in the phase SYNC or HOLD. The node-settings rollout and the network
+// rollout start nothing meanwhile (upgradeBusy).
+func syncInWork(nodes []corev1.Node) string {
+	in := make([]clusterupgrade.Node, 0, len(nodes))
+	for i := range nodes {
+		in = append(in, decideNode(&nodes[i]))
+	}
+	return clusterupgrade.SyncInWork(in)
+}
+
+// manifestRelease is spec.osImage.imageTag of the cluster's ReleaseManifest,
+// the release whose manifest the cluster last synced: "" when there is no
+// ReleaseManifest or it names none. Read past the cache, as the Nodes: the
+// status must not name a cluster patch before the manifest says it. A
+// cluster has one ReleaseManifest; of several, the first by name counts.
+// held is the message of its Ready condition while the release controller
+// holds components (clusterupgrade.Input.ManifestHeld), "" otherwise;
+// unsettled is its reason and message while a component failed or still
+// changes (clusterupgrade.Input.ManifestUnsettled).
+func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, held, unsettled string, err error) {
+	list := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.liveReader().List(ctx, list); err != nil {
+		return "", "", "", fmt.Errorf("list ReleaseManifests: %w", err)
+	}
+	if len(list.Items) == 0 {
+		return "", "", "", nil
+	}
+	first := &list.Items[0]
+	for i := range list.Items {
+		if list.Items[i].Name < first.Name {
+			first = &list.Items[i]
+		}
+	}
+	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil && c.Status == metav1.ConditionFalse &&
+		c.Reason == clusterupgrade.ManifestHeldReason {
+		held = c.Message
+		if held == "" {
+			held = c.Reason
+		}
+	} else if c != nil && c.Status == metav1.ConditionFalse && clusterupgrade.ManifestUnsettled(c.Reason) {
+		unsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ") + unsettledComponents(first)
+	}
+	return first.Spec.OSImage.ImageTag, held, unsettled, nil
+}
+
+// unsettledComponents names the components of rm that failed and those that
+// still change, for the message of a cluster step that waits for them: the
+// Ready condition says only that there are some. "" when the status names
+// none.
+func unsettledComponents(rm *k4allv1alpha1.ReleaseManifest) string {
+	var failed, changing []string
+	for name, c := range rm.Status.Components {
+		switch c.State {
+		case k4allv1alpha1.ComponentStateFailed:
+			failed = append(failed, name)
+		case k4allv1alpha1.ComponentStatePending, k4allv1alpha1.ComponentStateInstalling, k4allv1alpha1.ComponentStateUpgrading,
+			k4allv1alpha1.ComponentStateUninstalling:
+			changing = append(changing, name)
+		}
+	}
+	sort.Strings(failed)
+	sort.Strings(changing)
+	var parts []string
+	if len(failed) > 0 {
+		parts = append(parts, "failed: "+strings.Join(failed, ", "))
+	}
+	if len(changing) > 0 {
+		parts = append(parts, "still changing: "+strings.Join(changing, ", "))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, "; ") + ")"
+}
+
+// manifestReady is the type of a ReleaseManifest's Ready condition
+// (engine.SetReadyCondition).
+const manifestReady = "Ready"
 
 // requeueAfter is how soon to look again. Node changes trigger a reconcile
 // anyway; the drain and the graph need polling.
@@ -467,6 +670,15 @@ func (r *ClusterUpgradeReconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+// decideNode is a Node as Decide reads it.
+func decideNode(n *corev1.Node) clusterupgrade.Node {
+	_, controlPlane := n.Labels["node-role.kubernetes.io/control-plane"]
+	return clusterupgrade.Node{
+		Name: n.Name, Annotations: n.Annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
+		ControlPlane: controlPlane, Deleting: n.DeletionTimestamp != nil,
+	}
 }
 
 func nodeReady(n *corev1.Node) bool {
@@ -536,6 +748,15 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			patch["spec"] = map[string]interface{}{"unschedulable": false}
 		}
 		return r.patchNode(ctx, a.Node, patch)
+	case clusterupgrade.ClearRequest:
+		// The node of a cluster step was not cordoned, marked or labeled:
+		// only the request and its answer go.
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+				k4allv1alpha1.NodeUpgradeTargetAnnotation: nil,
+				k4allv1alpha1.NodeUpgradeDoneAnnotation:   nil,
+			}},
+		})
 	}
 	return fmt.Errorf("unknown action %q", a.Kind)
 }
@@ -551,7 +772,7 @@ func (r *ClusterUpgradeReconciler) patchNode(ctx context.Context, name string, p
 
 // SetupWithManager sets up the controller with the Manager. Every Node
 // change reaches the ClusterUpgrade, as k4all-upgrade reports through the
-// Node annotations.
+// Node annotations, and so does every change of a ReleaseManifest's spec.
 func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toUpgrade := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}}}
@@ -565,6 +786,9 @@ func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Node{}, toUpgrade, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool { return !onlyDrainReadinessChanged(e.ObjectOld, e.ObjectNew) },
 		})).
+		// The cluster's release is the ReleaseManifest's imageTag: a sync
+		// moves it, and the status follows at once.
+		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("clusterupgrade").
 		Complete(r)
 }
