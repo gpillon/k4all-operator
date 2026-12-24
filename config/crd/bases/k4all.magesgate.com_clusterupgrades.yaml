@@ -171,11 +171,20 @@ spec:
             properties:
               availableReleases:
                 description: |-
-                  Releases newer than currentRelease that targetRelease can name, oldest
-                  first. Blocked releases are left out.
+                  Releases that targetRelease can name, oldest first: the node releases
+                  newer than nodeRelease, and the cluster patches newer than the
+                  cluster's ReleaseManifest whose image release is nodeRelease or a
+                  newer release. Blocked releases are left out.
                 items:
                   description: ReleaseInfo describes a release of the upgrade graph.
                   properties:
+                    clusterPatch:
+                      description: |-
+                        The release is a cluster patch: it changes the cluster's components
+                        and keeps the OS image of its image release, so no node reboots for
+                        it. Its kind is patch, it has no minFrom, and kubernetes, crio and
+                        fedora are its image release's.
+                      type: boolean
                     crio:
                       type: string
                     fedora:
@@ -191,8 +200,10 @@ spec:
                       type: string
                     path:
                       description: |-
-                        Hops from currentRelease to this release, as the operator would plan
-                        them; empty when the graph has no way there. Only in availableReleases.
+                        Hops from nodeRelease to this release, as the operator would plan
+                        them; empty when the graph has no way there. For a cluster patch: the
+                        hops to its image release, then the cluster patch itself. Only in
+                        availableReleases.
                       items:
                         type: string
                       type: array
@@ -266,16 +277,30 @@ spec:
                   type: object
                 type: array
               currentHop:
-                description: Release of the hop in progress.
+                description: Release of the hop in progress, or of the cluster step.
                 type: string
               currentRelease:
-                description: 'The oldest release among the nodes: the one the whole
-                  cluster runs.'
+                description: |-
+                  The cluster's release: the release whose manifest the cluster last
+                  synced. It is the imageTag of the cluster's ReleaseManifest when that
+                  is a cluster patch of nodeRelease (an entry of the graph's
+                  clusterPatches with that image release, blocked or not; or, when the
+                  graph does not list it, a version after nodeRelease and before the
+                  next node release), else nodeRelease. So it never names a cluster
+                  patch the cluster did not sync. Before v0.8.0 it was the oldest
+                  release among the nodes, which is nodeRelease now.
                 type: string
               currentReleaseInfo:
                 description: The graph's entry for currentRelease (Kubernetes, CRI-O,
                   Fedora).
                 properties:
+                  clusterPatch:
+                    description: |-
+                      The release is a cluster patch: it changes the cluster's components
+                      and keeps the OS image of its image release, so no node reboots for
+                      it. Its kind is patch, it has no minFrom, and kubernetes, crio and
+                      fedora are its image release's.
+                    type: boolean
                   crio:
                     type: string
                   fedora:
@@ -291,8 +316,10 @@ spec:
                     type: string
                   path:
                     description: |-
-                      Hops from currentRelease to this release, as the operator would plan
-                      them; empty when the graph has no way there. Only in availableReleases.
+                      Hops from nodeRelease to this release, as the operator would plan
+                      them; empty when the graph has no way there. For a cluster patch: the
+                      hops to its image release, then the cluster patch itself. Only in
+                      availableReleases.
                     items:
                       type: string
                     type: array
@@ -306,6 +333,11 @@ spec:
                 type: string
               message:
                 description: What the upgrade waits for, or why it stopped.
+                type: string
+              nodeRelease:
+                description: |-
+                  The oldest release among the nodes: the OS image the whole cluster
+                  runs. Hops are planned from it.
                 type: string
               nodes:
                 items:
@@ -485,12 +517,21 @@ spec:
               path:
                 description: |-
                   Hops from the release the upgrade started at to targetRelease, in
-                  order. All nodes finish a hop before any node starts the next.
+                  order. All nodes finish a hop before any node starts the next. When
+                  targetRelease is a cluster patch the path ends with the cluster step.
                 items:
                   description: Hop is one release of the path.
                   properties:
+                    clusterPatch:
+                      description: |-
+                        The release is a cluster patch: this step is the cluster step, always
+                        the last of a path. The sync node applies the release's manifest; no
+                        node is cordoned, drained or rebooted for it. Its kind is patch.
+                      type: boolean
                     completedAt:
-                      description: When every node had run it.
+                      description: |-
+                        When every node had run it; for the cluster step, when the cluster's
+                        ReleaseManifest was at it.
                       format: date-time
                       type: string
                     kind:

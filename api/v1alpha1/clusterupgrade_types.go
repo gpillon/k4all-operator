@@ -237,7 +237,9 @@ const (
 	ClusterUpgradePaused ClusterUpgradePhase = "Paused"
 	// Nodes are being upgraded, or wait for their turn.
 	ClusterUpgradeProgressing ClusterUpgradePhase = "Progressing"
-	// Every node runs targetRelease.
+	// Every node runs targetRelease. For a targetRelease that is a cluster
+	// patch: every node runs its image release, and the cluster's
+	// ReleaseManifest is at the cluster patch or after it.
 	ClusterUpgradeSucceeded ClusterUpgradePhase = "Succeeded"
 	// Stopped: see message. A node in HOLD goes on by itself once
 	// k4all-upgrade resumes it; a failed drain needs the retry annotation.
@@ -313,10 +315,16 @@ type Hop struct {
 	Release string   `json:"release"`
 	Kind    string   `json:"kind,omitempty"` // minor | patch
 	Phase   HopPhase `json:"phase"`
+	// The release is a cluster patch: this step is the cluster step, always
+	// the last of a path. The sync node applies the release's manifest; no
+	// node is cordoned, drained or rebooted for it. Its kind is patch.
+	// +optional
+	ClusterPatch bool `json:"clusterPatch,omitempty"`
 	// When the hop became InProgress.
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
-	// When every node had run it.
+	// When every node had run it; for the cluster step, when the cluster's
+	// ReleaseManifest was at it.
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
@@ -330,8 +338,16 @@ type ReleaseInfo struct {
 	Crio       string `json:"crio,omitempty"`       // CRI-O minor in the image
 	Fedora     int32  `json:"fedora,omitempty"`
 	Notes      string `json:"notes,omitempty"`
-	// Hops from currentRelease to this release, as the operator would plan
-	// them; empty when the graph has no way there. Only in availableReleases.
+	// The release is a cluster patch: it changes the cluster's components
+	// and keeps the OS image of its image release, so no node reboots for
+	// it. Its kind is patch, it has no minFrom, and kubernetes, crio and
+	// fedora are its image release's.
+	// +optional
+	ClusterPatch bool `json:"clusterPatch,omitempty"`
+	// Hops from nodeRelease to this release, as the operator would plan
+	// them; empty when the graph has no way there. For a cluster patch: the
+	// hops to its image release, then the cluster patch itself. Only in
+	// availableReleases.
 	// +optional
 	Path []string `json:"path,omitempty"`
 }
@@ -545,21 +561,35 @@ type ClusterUpgradeStatus struct {
 	// What the upgrade waits for, or why it stopped.
 	// +optional
 	Message string `json:"message,omitempty"`
-	// The oldest release among the nodes: the one the whole cluster runs.
+	// The cluster's release: the release whose manifest the cluster last
+	// synced. It is the imageTag of the cluster's ReleaseManifest when that
+	// is a cluster patch of nodeRelease (an entry of the graph's
+	// clusterPatches with that image release, blocked or not; or, when the
+	// graph does not list it, a version after nodeRelease and before the
+	// next node release), else nodeRelease. So it never names a cluster
+	// patch the cluster did not sync. Before v0.8.0 it was the oldest
+	// release among the nodes, which is nodeRelease now.
 	// +optional
 	CurrentRelease string `json:"currentRelease,omitempty"`
+	// The oldest release among the nodes: the OS image the whole cluster
+	// runs. Hops are planned from it.
+	// +optional
+	NodeRelease string `json:"nodeRelease,omitempty"`
 	// The graph's entry for currentRelease (Kubernetes, CRI-O, Fedora).
 	// +optional
 	CurrentReleaseInfo *ReleaseInfo `json:"currentReleaseInfo,omitempty"`
-	// Release of the hop in progress.
+	// Release of the hop in progress, or of the cluster step.
 	// +optional
 	CurrentHop string `json:"currentHop,omitempty"`
 	// Hops from the release the upgrade started at to targetRelease, in
-	// order. All nodes finish a hop before any node starts the next.
+	// order. All nodes finish a hop before any node starts the next. When
+	// targetRelease is a cluster patch the path ends with the cluster step.
 	// +optional
 	Path []Hop `json:"path,omitempty"`
-	// Releases newer than currentRelease that targetRelease can name, oldest
-	// first. Blocked releases are left out.
+	// Releases that targetRelease can name, oldest first: the node releases
+	// newer than nodeRelease, and the cluster patches newer than the
+	// cluster's ReleaseManifest whose image release is nodeRelease or a
+	// newer release. Blocked releases are left out.
 	// +optional
 	AvailableReleases []ReleaseInfo `json:"availableReleases,omitempty"`
 	// +optional
