@@ -24,3 +24,25 @@ func TestFilterActiveComponents_MetalLBForTraefikDedicatedIP(t *testing.T) {
 		t.Error("metallb not installed on Cilium with ingress.traefik.dedicatedIP set")
 	}
 }
+
+// MetalLBWanted is the rule of the component's install, read by the Cilium
+// hook too (gpillon/k4all#176).
+func TestMetalLBWanted(t *testing.T) {
+	for _, tc := range []struct {
+		name, cni, ip string
+		want          bool
+	}{
+		{"Calico", "calico", "", true},
+		{"Calico with a dedicated IP", "calico", "198.51.100.193", true},
+		{"Cilium", "cilium", "", false},
+		{"Cilium with a dedicated IP", "cilium", "198.51.100.193", true},
+	} {
+		config := k4allv1alpha1.ClusterConfigSpec{Ingress: k4allv1alpha1.IngressConfig{
+			Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: tc.ip}}}
+		config.Networking.CNI.Type = tc.cni
+		_, installed := FilterActiveComponents(map[string]k4allv1alpha1.ComponentSpec{"metallb": {}}, config)["metallb"]
+		if got := MetalLBWanted(config); got != tc.want || installed != tc.want {
+			t.Errorf("%s: wanted %t, installed %t; want %t", tc.name, got, installed, tc.want)
+		}
+	}
+}

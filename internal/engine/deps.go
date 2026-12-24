@@ -246,6 +246,13 @@ const (
 	cniCilium = "cilium"
 )
 
+// MetalLBWanted says whether the ClusterConfig has k4all run MetalLB: always,
+// but on Cilium, which can announce addresses itself, only for the ingress's
+// dedicated IPs.
+func MetalLBWanted(config k4allv1alpha1.ClusterConfigSpec) bool {
+	return config.Networking.CNI.Type != cniCilium || len(config.Ingress.DedicatedIPs()) > 0
+}
+
 func shouldInstall(name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) bool {
 	// CNI selection: only install the chosen CNI and its CLI
 	switch name {
@@ -260,13 +267,8 @@ func shouldInstall(name string, spec k4allv1alpha1.ComponentSpec, config k4allv1
 		return config.Cluster.HA.Type == "kubevip"
 	}
 
-	// MetalLB is skipped when Cilium handles L2 announcements and no dedicated IPs
-	if name == "metallb" {
-		if config.Networking.CNI.Type == cniCilium {
-			if len(config.Ingress.DedicatedIPs()) == 0 {
-				return false
-			}
-		}
+	if name == "metallb" && !MetalLBWanted(config) {
+		return false
 	}
 
 	// Hangar's node agent and guest bridge: with their feature gate (virt),

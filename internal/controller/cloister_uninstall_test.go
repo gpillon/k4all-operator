@@ -25,7 +25,7 @@ func cloisterComponents() map[string]k4allv1alpha1.ComponentSpec {
 // then the engine, each through its built-in Remover.
 func TestReconcile_CloisterGoesBeforeItsEngineOnceNoHostedClusterIsLeft(t *testing.T) {
 	c, r := groupsOnEnvtest(t, cloisterComponents())
-	withTestCRD(t, c, "cloister-cut-down.yaml", "hostedclusters.cloister.magesgate.com")
+	withTestCRD(t, "cloister-cut-down.yaml", "hostedclusters.cloister.magesgate.com")
 	hosted := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "cloister.magesgate.com/v1alpha1",
 		"kind":       "HostedCluster",

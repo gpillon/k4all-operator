@@ -312,6 +312,9 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 	if err != nil || cm == nil {
 		return 0, err
 	}
+	if err := h.restartOperatorForLBIPAM(ctx, cm); err != nil {
+		return 0, err
+	}
 	stale, asks, err := h.staleMessage(ctx, spec, cm)
 	if err != nil || !asks {
 		return 0, err
@@ -412,6 +415,9 @@ func (c ciliumChanges) last() time.Time {
 // a change of the bridges among the devices, and the other keys, sorted.
 func (c ciliumChanges) notReadBy(read time.Time) (bridges bool, others []string) {
 	for key, at := range c {
+		if slices.Contains(ciliumOperatorOnlyKeys, key) {
+			continue
+		}
 		switch {
 		case !read.Before(at):
 		case key == ciliumBridgeKey || key == ciliumBridgeGoneKey:

@@ -299,7 +299,7 @@ func TestReconcile_HeadlampFollowsTheRookGroup(t *testing.T) {
 	components := rookGroup()
 	components["headlamp"] = gatedComponent("headlamp", "")
 	c, r := groupsOnEnvtest(t, components)
-	withCephClusterCRD(t, c)
+	withCephClusterCRD(t)
 	cluster := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "ceph.rook.io/v1",
 		"kind":       "CephCluster",

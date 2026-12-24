@@ -112,14 +112,25 @@ func setCiliumDevices(values map[string]interface{}, config k4allv1alpha1.Cluste
 
 // ClusterInputs implements ClusterInputs: Cilium's values follow the
 // NetworkBridges that carry a node's address, so a change there applies
-// Cilium again. "" with none: a cluster without such a bridge keeps the
-// hash it had.
-func (h *CiliumHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (string, error) {
+// Cilium again; so does a MetalLB that is no longer wanted, once it is gone
+// (metalLBLeft). "" with neither: such a cluster keeps the hash it had.
+func (h *CiliumHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error) {
 	bridges, err := h.bridgeDevices(ctx)
-	if err != nil || len(bridges) == 0 {
+	if err != nil {
 		return "", err
 	}
-	return "bridge-devices=" + strings.Join(bridges, ","), nil
+	left, err := h.metalLBLeft(ctx, config)
+	if err != nil {
+		return "", err
+	}
+	var inputs []string
+	if len(bridges) > 0 {
+		inputs = append(inputs, "bridge-devices="+strings.Join(bridges, ","))
+	}
+	if left {
+		inputs = append(inputs, "metallb-left")
+	}
+	return strings.Join(inputs, ";"), nil
 }
 
 // CarryingBridgesChange passes the NetworkBridge events that change which
