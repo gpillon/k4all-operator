@@ -252,18 +252,42 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // (k4all before v0.8.0 removed the own-name port of a bridge without an
 // uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
 // latest when its handler starts.
-func (n *nodeNNCP) undoes(p *nodePlan) bool {
-	if n.obj == nil || p == nil {
+func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
+	if n.obj == nil || p == nil || state == nil {
 		return false
 	}
 	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
 	for _, i := range ifaces {
 		iface, _ := i.(map[string]interface{})
-		if str(iface, "state") != nmstateAbsent {
+		if str(iface, "state") != nmstateAbsent || state.iface(str(iface, "name"), str(iface, "type")) == nil {
+			// Nothing removed, or nothing the node has: the plan may want
+			// it made, and that is no reason to write the NNCP again.
 			continue
 		}
 		if key := ifaceKey(str(iface, "type"), str(iface, "name")); slices.Contains(p.made, key) && !slices.Contains(p.removing, key) {
 			return true
+		}
+	}
+	return false
+}
+
+// keeps tells whether the NNCP keeps, as a port of a bridge, an interface
+// the plan removes: the NNCP that gave that bridge a port of its own name
+// held it back (nodePlan.held), and the node now reports that port. Such an
+// NNCP is written again though its hash is the plan's. The NNCP written
+// then removes the interface and names it in no port list: it is written
+// again once, also when nmstate fails it.
+func (n *nodeNNCP) keeps(p *nodePlan) bool {
+	if n.obj == nil || p == nil || len(p.removing) == 0 {
+		return false
+	}
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	for _, i := range ifaces {
+		iface, _ := i.(map[string]interface{})
+		for _, port := range bridgePorts(iface) {
+			if slices.Contains(p.removing, ifaceKey(nmstateOVSInterface, port)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -414,6 +438,10 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 	requeue = sooner(requeue, rolloutPoll(decision, plan))
 	requeue = sooner(requeue, w.settlesIn(r.now()))
+	if plan.holds() {
+		// A node's NNCP keeps a port until the node reports another.
+		requeue = sooner(requeue, nmstatePoll)
+	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
@@ -540,7 +568,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
-			rn.undoes = nncp.undoes(p)
+			rn.undoes = nncp.undoes(p, w.states[node.Name]) || nncp.keeps(p)
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)

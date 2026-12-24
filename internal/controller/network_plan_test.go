@@ -1193,10 +1193,12 @@ func TestPlan_ABridgeKeepsThePortOfItsOwnName(t *testing.T) {
 		if hit.iface(name, nmstateOVSInterface) != nil || !reflect.DeepEqual(bridgePorts(hit.iface(name, nmstateOVSBridge)), []string{port}) {
 			t.Fatalf("the node after that NNCP: %v", hit.current["interfaces"])
 		}
+		// Its next NNCP gives it a port of its own name again, and takes
+		// nothing; no NNCP is written for that alone (the same hash).
 		p := planOf(alone, networks, applied(hit, old))
-		kept(t, p, port)
-		if p.hash != old.hash {
-			t.Errorf("hash %s, want %s", p.hash, old.hash)
+		kept(t, p, name, port)
+		if p.hash != old.hash || desiredIface(t, p, name, nmstateOVSInterface)["state"] != nmstateUp {
+			t.Errorf("hash %s, want %s; written %v", p.hash, old.hash, p.desired["interfaces"])
 		}
 	})
 }

@@ -111,8 +111,9 @@ type rolloutNode struct {
 	// (nncpNone when it has none).
 	nncpHash  string
 	nncpState string
-	// undoes: the NNCP removes an interface the plan keeps (nodeNNCP.undoes).
-	// It is written again though its hash is the plan's.
+	// undoes: the NNCP removes an interface the plan keeps (nodeNNCP.undoes),
+	// or keeps one the plan removes (nodeNNCP.keeps). It is written again
+	// though its hash is the plan's.
 	undoes bool
 	// message is nmstate's, for an apply that failed.
 	message string

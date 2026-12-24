@@ -114,6 +114,18 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 	return entry, moving
 }
 
+// heldNote is the message of a network's interface that is being removed
+// from a node, when the node's NNCP keeps it for now (nodePlan.held): what
+// it waits for.
+func (v networkView) heldNote(node, name, phase, message string) string {
+	bridge := v.plan.nodes[node].held[ifaceKey(nmstateOVSInterface, name)]
+	if bridge == "" || phase != k4allv1alpha1.NetworkPhaseApplying {
+		return message
+	}
+	return fmt.Sprintf("being removed: waits for the bridge %s to get a port of its own on this node, which holds the bridge "+
+		"and the ports pods have on it when this interface goes", bridge)
+}
+
 // remembered tells whether a node still has an interface k4all made:
 // its plan, or without one its NNCP, remembers it.
 func (v networkView) remembered(node, key string) bool {
@@ -409,6 +421,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	case v.world.networkGoes(n):
 		entry.Phase, entry.Message = v.removalOn(node)
 		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
+		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 		return entry, false
 	case on.phase == k4allv1alpha1.NetworkPhasePending:
 		// It waits for its bridge there, or for nmstate.
@@ -426,6 +439,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		// bridge's nodeSelector, or lost its address), and has it still.
 		entry.Phase, entry.Message, moving = v.portRemoval(node, on.message)
 		entry.Reason = on.reason
+		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 	case on.phase != "":
 		entry.Phase, entry.Message, entry.Reason = on.phase, on.message, on.reason
 	case on.port:
@@ -436,6 +450,13 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		var view nodeView
 		view, moving = v.piecePhase(node, same)
 		entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
+	case v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
+		// The network has no node access any more, and the node has its
+		// interface still: the network is not there as asked until that is
+		// gone, and says so when its removal fails.
+		entry.Phase, entry.Message, moving = v.portRemoval(node, "the network has no interface on the nodes any more")
+		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
+		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 	default:
 		// Nothing of the network is on the node itself: it is there when
 		// its bridge is.

@@ -43,11 +43,12 @@ func (l *networkLab) written(node string) *nodePlan {
 	return &nodePlan{desired: desired}
 }
 
-// keepsOwnPort fails the test unless the node's NNCP names the port of the
-// bridge's own name among the bridge's ports, and removes nothing.
-func (l *networkLab) keepsOwnPort(step, node string, ports ...string) {
+// keepsOwnPort fails the test unless the NNCP of the lab's node names the
+// port of the bridge's own name among the bridge's ports, and removes
+// nothing.
+func (l *networkLab) keepsOwnPort(step string, ports ...string) {
 	l.t.Helper()
-	p := l.written(node)
+	p := l.written("net-w1")
 	if got := bridgePorts(desiredIface(l.t, p, labBrlab, nmstateOVSBridge)); !reflect.DeepEqual(got, ports) {
 		l.t.Errorf("%s: the bridge's ports: %v, want %v", step, got, ports)
 	}
@@ -72,7 +73,7 @@ func TestNetwork_ASecondBridgeLeavesTheFirstAsItIs(t *testing.T) {
 	if after := lab.generations("net-w1"); after["net-w1"] == before["net-w1"] {
 		t.Fatal("the node's NNCP was not written for the second bridge")
 	}
-	lab.keepsOwnPort("with a second bridge", "net-w1", labBrlab)
+	lab.keepsOwnPort("with a second bridge", labBrlab)
 }
 
 // olderNNCP makes the node's NNCP what k4all before v0.8.0 wrote for the
@@ -115,7 +116,7 @@ func TestNetwork_AnNNCPThatRemovesAKeptPortIsWrittenAgain(t *testing.T) {
 			if after := lab.generations("net-w1"); after["net-w1"] == before["net-w1"] {
 				t.Fatal("the NNCP that removes the bridge's own port was not written again")
 			}
-			lab.keepsOwnPort("written again", "net-w1", labBrlab)
+			lab.keepsOwnPort("written again", labBrlab)
 			lab.enacts("net-w1", "Available", "")
 			lab.reconcile()
 			for _, bridge := range []string{labBrlab, "brf1"} {
