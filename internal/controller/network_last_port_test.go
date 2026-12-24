@@ -332,6 +332,52 @@ func TestNetwork_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 	}
 }
 
+// An NNCP that nmstate fails though it asks for what is applied has no new
+// piece that would say so: every bridge and network of the node says it.
+func TestNetwork_AFailingNNCPShowsOnWhatIsApplied(t *testing.T) {
+	const failure = "error reconciling: failed runnig probes after network changes: rolling back desired state configuration"
+	lab := ownPortLab(t)
+	// A new piece that fails says so itself: what is applied stays as it
+	// was, and says Ready.
+	second := testBridge("brf1", nil)
+	lab.create(&second)
+	lab.reconcile()
+	lab.enacts("net-w1", "Failing", failure)
+	lab.reconcile()
+	if was, is := lab.bridge(labBrlab), lab.bridge("brf1"); was.Status.Phase != k4allv1alpha1.NetworkPhaseReady ||
+		is.Status.Phase == k4allv1alpha1.NetworkPhaseReady || !strings.Contains(bridgeNode(is, "net-w1").Message, "rolling back") {
+		t.Fatalf("a new bridge whose NNCP fails: %s (%s); the one that is applied: %s (%s)", is.Status.Phase, is.Status.Message,
+			was.Status.Phase, was.Status.Message)
+	}
+	if err := lab.c.Delete(context.Background(), lab.bridge("brf1")); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Fatalf("back to one bridge: %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+	// The NNCP of an older k4all, for the same spec, is written again.
+	lab.olderNNCP("net-w1")
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	lab.keepsOwnPort("written again", labBrlab)
+	lab.enacts("net-w1", "Failing", failure)
+	lab.reconcile()
+	got := lab.bridge(labBrlab)
+	if s := bridgeNode(got, "net-w1"); s.Phase == k4allv1alpha1.NetworkPhaseReady || !strings.Contains(s.Message, "rolling back") ||
+		got.Status.Phase == k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("the bridge whose node's NNCP fails: %s; %+v", got.Status.Phase, s)
+	}
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("once nmstate applied it: %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+}
+
 // When nmstate fails the NNCP that gives the bridge its own port, nothing
 // was removed and nothing is: the network says nmstate's failure, not what
 // it waited for, and the NNCP is not written again.

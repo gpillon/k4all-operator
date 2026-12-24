@@ -107,11 +107,19 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 	same := false
 	if nncp, intent := v.world.nncps[node], p.intent.bridge(bridge); nncp != nil && intent != nil {
 		// nmstate moved the address: the bridge is done when the API VIP is.
-		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge)
+		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge) && !v.failsAsApplied(node)
 	}
 	view, moving := v.piecePhase(node, same)
 	entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
 	return entry, moving
+}
+
+// failsAsApplied tells whether nmstate fails the node's NNCP though the NNCP
+// asks for what was last applied there. No piece of it is new, so none
+// would say that the node's NNCP fails: all of them say it then.
+func (v networkView) failsAsApplied(node string) bool {
+	nncp := v.world.nncps[node]
+	return nncp != nil && nncp.state == nncpFailing && nncp.applied.hash() == nncp.hash
 }
 
 // heldNote is the message of a network's interface that is being removed
@@ -445,7 +453,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	case on.port:
 		same := false
 		if nncp, intent := v.world.nncps[node], p.intent.port(name); nncp != nil && intent != nil {
-			same = nncp.applied.hasPort(*intent)
+			same = nncp.applied.hasPort(*intent) && !v.failsAsApplied(node)
 		}
 		var view nodeView
 		view, moving = v.piecePhase(node, same)
