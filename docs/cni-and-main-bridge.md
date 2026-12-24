@@ -128,12 +128,54 @@ k4all.magesgate.com/ovs-bridge-installed: "true" | "false"
   turned off under an operator that removed nothing).
 - `"false"` otherwise.
 
-The operator works with the note, not with the field:
+The operator works with the note, not with the field, until it has made the bridge a NetworkBridge (below):
 
 - Cilium's `devices` name `ovs-bridge` when the note is `"true"`.
-- The policies the nodes have stay, and are looked after, whatever the field says.
-- A node that has no policy gets one only when the note is `"true"` **and** the field is on. With the field off,
-  a node that joined later, or whose bridge was removed by hand, keeps its address on its NIC.
+- The policies the nodes have stay, whatever the field says.
+- No node gets a policy `ovs-bridge-<node>` any more: the bridge of a node is made by the NetworkBridge
+  `ovs-bridge`.
+
+### The NetworkBridge `ovs-bridge`
+
+The bridge on the main interface is a NetworkBridge like any other, named `ovs-bridge`, with
+`uplink.defaultRoute: true`. On a cluster installed with the bridge the operator creates that object once, and
+then writes down that it decided, in a second annotation of the ClusterConfig:
+
+```
+network.k4all.magesgate.com/main-bridge-seeded: "true" | "false"
+```
+
+- `"true"`: the cluster has the object (or had it: an admin who deletes it gets no new one).
+- `"false"`: the cluster was installed without the bridge, and nothing was made.
+- The object is made for every node when the note is `"true"` and the field is on. With the field off and a bridge
+  on some nodes, it is made with a `nodeSelector` that names those nodes: a node that joins gets none.
+- The annotation is written only after the object exists and its status has an entry for every node.
+
+From then on that annotation is what the operator works with, in place of the note: the refusal of an edit of the
+field compares the field with it, and Cilium's `devices` come from the NetworkBridges that carry a node's address.
+The bridge itself is changed and removed as a NetworkBridge (the Network page, or `kubectl`), with no edit of the
+field and no refusal.
+
+A cluster that comes from an older k4all has a policy `ovs-bridge-<node>` on each node. The operator takes those
+nodes over one at a time, in the order of a network rollout (workers, control planes by name, the bootstrap node
+last), and not during an upgrade hop, a node-settings step or a CNI switch:
+
+```sh
+kubectl get networkbridge ovs-bridge -o jsonpath='{range .status.nodes[*]}{.name}{" "}{.phase}{" "}{.reason}{"\n"}{end}'
+```
+
+- `Adopted` with the reason `WaitsForTakeOver`: the node waits for its turn. Nothing moves on it.
+- `Applying`, then `Ready`: the node's own policy `k4all-network-<node>` names the bridge, and the old policy
+  `ovs-bridge-<node>` is deleted. The node's address does not move. On the control plane that holds the API
+  address, that address can be away for a second or two and comes back by itself.
+- `Failed`: nothing was changed on the node and its old policy stays; the message says why.
+
+Deleting the object while nodes are not taken over yet first finishes the take-over, then removes the bridge.
+
+Removing the bridge, or adding it again, moves each node's address between the bridge and the NIC, one node at a
+time. On control planes with kube-vip the API address can be away for up to about 25 s at a control plane's turn;
+each node's own API server, etcd and the workloads go on. A pod or a VM attached to the bridge holds the removal
+(the object's condition `InUse`).
 
 ### An edit that is refused
 
@@ -158,3 +200,5 @@ kubectl annotate clusterconfig k4all-cluster-config k4all.magesgate.com/ovs-brid
 Check the nodes first (`kubectl get nncp`, and `ovs-vsctl show` on a node). With the note `"false"` Cilium's
 `devices` lose `ovs-bridge` at the next reconcile: on a node whose address is on the bridge, the agent then finds
 no device and stops.
+
+Once the annotation `main-bridge-seeded` is there the note is no longer read: correct the NetworkBridge instead.
