@@ -11,6 +11,8 @@ concurrency:
 
 env:
   KIND_VERSION: v0.33.0
+  # Of KIND_VERSION's kind-linux-amd64: kind-linux-amd64.sha256sum of its release.
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
   KIND_CLUSTER: k4all-operator-test-e2e
   E2E_IMG: localhost/k4all-operator:e2e-test
 
@@ -159,9 +161,10 @@ jobs:
       # ── Cluster and tests ─────────────────────────────────────────────
       - name: Install kind
         run: |
-          curl -sSLo ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
+          curl --fail --location --retry 3 --silent --show-error -o "$RUNNER_TEMP/kind" \
+            "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum --check
+          sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
           kind version
 
       # The NFS server of the nfs suite is the kernel's nfsd, in a pod: the
