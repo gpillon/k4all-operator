@@ -1,7 +1,8 @@
 # An upgrade graph served inside the cluster: from v2.5.0 the path to v2.6.1
 # is two hops, since v2.6.1 is a patch of the v2.6 stream (minFrom v2.6.0).
 # The readiness specs go on from v2.6.1 one patch at a time: v2.6.2 with
-# approvals, v2.6.3 with a mode auto.
+# approvals, v2.6.3 with a mode auto. A second graph has cluster patches on
+# v2.6.1.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -21,6 +22,22 @@ data:
       {"version": "v2.6.1", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45},
       {"version": "v2.6.2", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45},
       {"version": "v2.6.3", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45}
+    ]}
+  # The graph of the cluster patch specs: v2.6.1 is the newest node release,
+  # with two cluster patches, the first one blocked. A cluster patch has no OS
+  # image: its nodes keep running v2.6.1.
+  upgrade-graph-cluster-patch.json: |
+    {"schema": 1, "image": "ghcr.io/gpillon/k4all-bootc", "releases": [
+      {"version": "v2.5.0", "kind": "minor", "minFrom": "v2.4.0", "kubernetes": "1.35.10", "crio": "1.35", "fedora": 45},
+      {"version": "v2.6.0", "kind": "minor", "minFrom": "v2.5.0", "kubernetes": "1.35.10", "crio": "1.35", "fedora": 45,
+       "syncManifest": true, "notes": "Traefik replaces ingress-nginx."},
+      {"version": "v2.6.1", "kind": "patch", "minFrom": "v2.6.0", "kubernetes": "1.35.11", "crio": "1.35", "fedora": 45}
+    ], "clusterPatches": [
+      {"version": "v2.6.4", "imageRelease": "v2.6.1", "blocked": true, "notes": "withdrawn"},
+      {"version": "v2.6.5", "imageRelease": "v2.6.1",
+       "manifest": "https://github.com/gpillon/k4all/releases/download/v2.6.5/k4all-release.yaml",
+       "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "notes": "a newer operator"}
     ]}
 ---
 # A Deployment, so the drain moves it instead of deleting it.

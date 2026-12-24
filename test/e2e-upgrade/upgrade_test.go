@@ -128,6 +128,7 @@ type fakeAgent struct {
 
 	mu      sync.Mutex
 	hops    []hopRecord
+	syncs   []syncRecord       // the syncs of a cluster patch (cluster_patch_test.go)
 	running map[string]*hopRun // node -> its running hop
 	held    map[string]bool    // nodes whose next hop waits for release()
 	errs    []string
@@ -225,6 +226,9 @@ func (a *fakeAgent) step(n corev1.Node, nodes *corev1.NodeList) error {
 	switch {
 	case target == "" || ann[k4allv1alpha1.NodeUpgradeDoneAnnotation] == target:
 		return nil
+	case clusterPatches[target]:
+		// No hop: a manifest sync, on a node nobody cordoned.
+		return a.clusterSync(n, target)
 	case target == release && !running:
 		return annotate(n.Name, k4allv1alpha1.NodeUpgradeDoneAnnotation+"="+target)
 	case !running && held:
@@ -592,6 +596,12 @@ var _ = Describe("ClusterUpgrade", Ordered, func() {
 			Expect(meta.IsStatusConditionTrue(cu.Status.Conditions, k4allv1alpha1.ConditionGraphAvailable)).To(BeTrue())
 			kubectlMustSucceed("rollout", "status", "-n", testNamespace, "deployment/workload", "--timeout=3m")
 		})
+	})
+
+	// A release with no OS image: one node syncs it, none is cordoned
+	// (cluster_patch_test.go).
+	Context("a cluster patch, from v2.6.1", Label(labelUpgrade), func() {
+		clusterPatchSpecs(&agent, &order)
 	})
 
 	// What holds a drain, and the remediations (readiness_test.go).
