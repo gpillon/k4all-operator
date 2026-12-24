@@ -49,6 +49,11 @@ func TestCiliumHook_LBIPAMLeavesTheServicesWithoutAClassToMetalLB(t *testing.T) 
 	nginx := ciliumConfig(false, false)
 	nginx.Ingress.Nginx = &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.0.2.30"}
 
+	// Its last pods still go, and Cilium does not wait for them.
+	going := metalLBDeployment(engine.FieldManager)
+	now := metav1.NewTime(configChange)
+	going.DeletionTimestamp, going.Finalizers = &now, []string{"foregroundDeletion"}
+
 	for _, tc := range []struct {
 		name    string
 		config  k4allv1alpha1.ClusterConfigSpec
@@ -66,6 +71,7 @@ func TestCiliumHook_LBIPAMLeavesTheServicesWithoutAClassToMetalLB(t *testing.T) 
 		{"a dedicated IP that kube-vip announces", kubeVIP, nil, "none", ""},
 		{"no dedicated IP any more, MetalLB still there", ciliumConfig(false, false),
 			[]client.Object{metalLBDeployment(engine.FieldManager)}, "none", "metallb-left"},
+		{"no dedicated IP any more, MetalLB being deleted", ciliumConfig(false, false), []client.Object{going}, nil, ""},
 		{"a MetalLB that is not k4all's", ciliumConfig(false, false),
 			[]client.Object{metalLBDeployment("kubectl-client-side-apply")}, nil, ""},
 	} {
@@ -84,6 +90,17 @@ func TestCiliumHook_LBIPAMLeavesTheServicesWithoutAClassToMetalLB(t *testing.T) 
 				t.Errorf("ClusterInputs = %q, %v; want %q", inputs, err, tc.inputs)
 			}
 		})
+	}
+}
+
+// The operators up to v0.7.5 applied Cilium with the revisions 1 to 4 and
+// without the value. Nothing else changes for a cluster whose release and
+// ClusterConfig stay the same: with one of those revisions it would keep the
+// applied hash it has, and never get the value.
+func TestCiliumHook_ClustersFromBeforeTheLBIPAMValueApplyCiliumAgain(t *testing.T) {
+	revision := NewCiliumHook(nil, logr.Discard()).ValuesRevision()
+	if slices.Contains([]string{"", "1", "2", "3", "4"}, revision) {
+		t.Errorf("values revision %q: an operator without defaultLBServiceIPAM had it already", revision)
 	}
 }
 
@@ -146,7 +163,9 @@ func lbIPAMConfig(value, restarted string, written time.Time) *corev1.ConfigMap 
 // cilium-operator alone reads the value to allocate addresses, at its start:
 // k4all restarts the pods from before the change, once, and no agent.
 func TestCiliumHook_CiliumOperatorRestartsOnceForItsLBIPAM(t *testing.T) {
-	before, after := configChange.Add(-time.Hour), configChange.Add(time.Second)
+	// The API server's times are whole seconds: a pod of the second of the
+	// write came with it, and is new.
+	before, after := configChange.Add(-time.Hour), configChange
 	for _, tc := range []struct {
 		name string
 		cm   *corev1.ConfigMap
