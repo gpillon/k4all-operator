@@ -474,8 +474,15 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
 			entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge
 			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
-			if bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy {
+			switch {
+			case bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy:
 				entry.Reason, entry.Message = bridge.Reason, waitsForBridgeMessage(n.Spec.Bridge, bridge.Message)
+			case bridge.Phase == k4allv1alpha1.NetworkPhaseFailed || bridge.Phase == k4allv1alpha1.NetworkPhaseRolledBack:
+				// The bridge failed there: the network waits for nothing
+				// that is coming, and says the failure. A network that said
+				// Pending would hold an upgrade for as long as it fails.
+				entry.Phase, entry.Reason = bridge.Phase, bridge.Reason
+				entry.Message = fmt.Sprintf("the bridge %s on this node: %s", n.Spec.Bridge, bridge.Message)
 			}
 		}
 	}

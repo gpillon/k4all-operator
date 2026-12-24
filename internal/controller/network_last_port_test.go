@@ -9,6 +9,7 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 )
 
 // withoutOwnPort is a node as nmstate reports it after p, where the bridge
@@ -614,5 +615,67 @@ func TestPlan_AnOwnPortTheBridgesListDoesNotNameYet(t *testing.T) {
 			desiredIface(t, p, name, nmstateOVSInterface)["state"] != nmstateUp {
 			t.Errorf("%s: the bridge's ports: %v, removed %v", what, got, removedBy(p))
 		}
+	}
+}
+
+// A network with no interface on the nodes is on a node when its bridge is.
+// Where the bridge failed, the network says that failure: said as Pending,
+// "waits for the bridge", it would hold an upgrade for as long as the bridge
+// fails, though nothing is on its way.
+func TestNetwork_ANetworkOnABridgeThatFailedOnANodeSaysTheFailure(t *testing.T) {
+	const failure = "error reconciling: failed runnig probes after network changes: rolling back desired state configuration"
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	b := testBridge(labBrlab, nil)
+	bare := planOne(t, []k4allv1alpha1.NetworkBridge{b}, nil, plainNode())
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	lab.create(&b)
+	vms := testNetwork("vms", labBrlab, 20, nil)
+	lab.create(&vms)
+	for _, node := range []string{"net-w1", "net-w2"} {
+		lab.reconcile()
+		lab.enacts(node, "Available", "")
+		lab.reports(node, standaloneNode(t, plainNode(), bare, labBrlab))
+	}
+	lab.reconcile()
+	if got := lab.network("vms"); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || len(got.Status.Nodes) != 2 {
+		t.Fatalf("the network: %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+	busy := func() string {
+		t.Helper()
+		bridges, networks := &k4allv1alpha1.NetworkBridgeList{}, &k4allv1alpha1.ClusterNetworkList{}
+		if err := lab.c.List(context.Background(), bridges); err != nil {
+			t.Fatal(err)
+		}
+		if err := lab.c.List(context.Background(), networks); err != nil {
+			t.Fatal(err)
+		}
+		return clusterupgrade.NetworkBusy(networkObjects(bridges.Items, networks.Items))
+	}
+	if why := busy(); why != "" {
+		t.Fatalf("at rest an upgrade waits: %s", why)
+	}
+
+	// The NNCP of net-w1 is written again, for what is applied there, and
+	// nmstate fails it.
+	lab.olderNNCP()
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	lab.enacts("net-w1", "Failing", failure)
+	lab.reconcile()
+	on := bridgeNode(lab.bridge(labBrlab), "net-w1")
+	if on.Phase != k4allv1alpha1.NetworkPhaseRolledBack {
+		t.Fatalf("the bridge on the node: %+v", on)
+	}
+	got := lab.network("vms")
+	if s := networkNode(got, "net-w1"); s.Phase != on.Phase || s.Reason != on.Reason || s.Message != "the bridge "+labBrlab+" on this node: "+on.Message ||
+		!strings.Contains(s.Message, "rolling back") {
+		t.Errorf("the network on the node: %+v", s)
+	}
+	if s := networkNode(got, "net-w2"); s.Phase != k4allv1alpha1.NetworkPhaseReady || got.Status.Phase != k4allv1alpha1.NetworkPhaseRolledBack {
+		t.Errorf("the network: %s; on the other node: %+v", got.Status.Phase, s)
+	}
+	if why := busy(); why != "" {
+		t.Errorf("an upgrade waits for a failure: %s", why)
 	}
 }
