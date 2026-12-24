@@ -854,10 +854,15 @@ func (s *readiness) appliesTheOtherFix() {
 	Expect(hop.podsLeft).To(BeEmpty(), "pods left on %s at its hop", s.second)
 	Expect(exists("pod", bareRef.Name)).To(BeFalse(), "the drain deleted the bare pod")
 
+	// The node is the last of the upgrade: the status that ends it shows
+	// the record Restored, and the next reconcile takes the record out. A
+	// poll may see it Restored or not at all; the Event stays.
 	By("putting the budget back after the hop")
 	Eventually(func(g Gomega) {
-		g.Expect(recordStatus(s.running(g), rec.ID).Phase).To(Equal(k4allv1alpha1.RemediationRestored))
+		g.Expect(recordStatus(s.running(g), rec.ID).Phase).To(
+			BeElementOf(k4allv1alpha1.RemediationRestored, k4allv1alpha1.RemediationPhase("")))
 	}, 10*time.Minute, pollInterval).Should(Succeed())
+	s.expectEvent("RemediationRestored", cuRef, "node "+s.second+", hop "+autoRelease+": "+pdbRelax)
 	s.expectClean(webPDBRef)
 	Expect(jsonField(webPDBRef, "{.spec.minAvailable}")).To(Equal("1"))
 	s.expectPath(s.second, "Pending/Remediating", "Pending/DrainBlocked", "Pending/Remediating", "Draining/")
