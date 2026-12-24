@@ -22,12 +22,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 var (
@@ -112,7 +112,7 @@ var optionalCRDs = []string{
 
 // withOptionalAPIs installs the optional CRDs for the test, and removes them
 // when it ends, waiting until they are gone.
-func withOptionalAPIs(t *testing.T, c client.Client) {
+func withOptionalAPIs(t *testing.T) {
 	t.Helper()
 	_, cfg := envtestClient(t)
 	opts := envtest.CRDInstallOptions{Paths: optionalCRDs, ErrorIfPathMissing: true}
@@ -120,19 +120,8 @@ func withOptionalAPIs(t *testing.T, c client.Client) {
 		t.Fatalf("install the optional CRDs: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, 30*time.Second); err != nil {
 			t.Errorf("uninstall the optional CRDs: %v", err)
-		}
-		ctx := context.Background()
-		for _, name := range []string{"storageprofiles.cdi.kubevirt.io", "volumesnapshotclasses.snapshot.storage.k8s.io"} {
-			crd := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", name)
-			err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-				})
-			if err != nil {
-				t.Errorf("CRD %s still there: %v", name, err)
-			}
 		}
 	})
 }
@@ -452,7 +441,7 @@ func TestRookHook_ReadsTheClusterConfig(t *testing.T) {
 // CDI's StorageProfile, all as seeds.
 func TestRookHook_CreatesThePoolAndClassesForVMs(t *testing.T) {
 	c := rookEnvtest(t)
-	withOptionalAPIs(t, c)
+	withOptionalAPIs(t)
 	rookNodes(t, c, 3)
 	forgetRook(t, c)
 
@@ -635,7 +624,7 @@ func profileSets(t *testing.T, c client.Client) []interface{} {
 // created. Emptied again later, it stays so.
 func TestRookHook_SeedsTheStorageProfileCDIMadeEmpty(t *testing.T) {
 	c := rookEnvtest(t)
-	withOptionalAPIs(t, c)
+	withOptionalAPIs(t)
 	rookNodes(t, c, 3)
 	forgetRook(t, c)
 	cdiStorageProfile(t, c, map[string]interface{}{})
@@ -674,7 +663,7 @@ func TestRookHook_SeedsTheStorageProfileCDIMadeEmpty(t *testing.T) {
 // seeds it the same way.
 func TestRookHook_SeedsTheStorageProfileCDIMadeInBetween(t *testing.T) {
 	c := rookEnvtest(t)
-	withOptionalAPIs(t, c)
+	withOptionalAPIs(t)
 	rookNodes(t, c, 3)
 	forgetRook(t, c)
 	_, cfg := envtestClient(t)
@@ -708,7 +697,7 @@ func TestRookHook_SeedsTheStorageProfileCDIMadeInBetween(t *testing.T) {
 // theirs: the hook leaves it as it is and records the profile found.
 func TestRookHook_KeepsAStorageProfileSpecSomeoneSet(t *testing.T) {
 	c := rookEnvtest(t)
-	withOptionalAPIs(t, c)
+	withOptionalAPIs(t)
 	rookNodes(t, c, 3)
 	forgetRook(t, c)
 	theirs := []interface{}{map[string]interface{}{"accessModes": []interface{}{"ReadWriteOnce"}, "volumeMode": "Block"}}

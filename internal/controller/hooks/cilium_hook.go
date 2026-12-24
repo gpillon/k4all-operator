@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/engine"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -46,17 +47,19 @@ func NewCiliumHook(c client.Client, log logr.Logger) *CiliumHook {
 // forceDeviceDetection with the OVS bridge. 3: ipam, the pool the cluster
 // runs (the chart default 10.0.0.0/8 before), spec.cluster.podNetwork on a
 // new cluster. 4: k8sServiceHost/k8sServicePort with kubeProxyReplacement,
-// also next to kube-proxy (gpillon/k4all-operator#91).
-const ciliumValuesRevision = "4"
+// also next to kube-proxy (gpillon/k4all-operator#91). 5: with MetalLB,
+// defaultLBServiceIPAM none (gpillon/k4all#176).
+const ciliumValuesRevision = "5"
 
 // ValuesRevision implements ValuesRevisioner.
 func (h *CiliumHook) ValuesRevision() string { return ciliumValuesRevision }
 
 // PreInstall renders BuildCiliumValues, the devices of the NetworkBridges
-// that carry a node's address (ciliumDevices), the IPAM: the pool Cilium runs, or
-// spec.cluster.podNetwork on a new cluster (ReadCiliumIPAM), and, with
-// kube-proxy replacement or on a cluster without kube-proxy, the API
-// server's endpoint (ciliumAPIServerValues).
+// that carry a node's address (ciliumDevices), defaultLBServiceIPAM while a
+// MetalLB no longer wanted is still there (metalLBLeft), the IPAM: the pool
+// Cilium runs, or spec.cluster.podNetwork on a new cluster (ReadCiliumIPAM),
+// and, with kube-proxy replacement or on a cluster without kube-proxy, the
+// API server's endpoint (ciliumAPIServerValues).
 func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
 	ipam, err := ReadCiliumIPAM(ctx, h.client, spec.Namespace, config)
 	if err != nil {
@@ -68,6 +71,13 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 		return nil, err
 	}
 	setCiliumDevices(extra, config, bridges, seeded)
+	left, err := h.metalLBLeft(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	if left {
+		extra[ciliumLBIPAMValue] = ciliumLBIPAMNone
+	}
 	extra["ipam"] = ipam.helmValues()
 	if err := ciliumAPIServerValues(ctx, h.client, h.log, name, config, extra); err != nil {
 		return nil, err
@@ -164,6 +174,13 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 	// node runs the release that pins this operator, and the network
 	// rollout that of a node whose address a bridge is to take
 	// (cilium_restart.go).
+
+	// MetalLB, where k4all runs it, serves the LoadBalancer Services without
+	// a class, and Cilium only those with its own (cilium_lb_ipam.go).
+	// PreInstall sets it too while a MetalLB no longer wanted is still there.
+	if engine.MetalLBWanted(config) {
+		values[ciliumLBIPAMValue] = ciliumLBIPAMNone
+	}
 
 	if cilium.GatewayAPI {
 		values["gatewayAPI"] = map[string]interface{}{"enabled": true}

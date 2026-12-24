@@ -130,10 +130,14 @@ func setCiliumDevices(values map[string]interface{}, config k4allv1alpha1.Cluste
 
 // ClusterInputs implements ClusterInputs: Cilium's values follow the
 // NetworkBridges that carry a node's address, so a change there applies
-// Cilium again. "" with none: a cluster without such a bridge keeps the
-// hash it had.
+// Cilium again; so does a MetalLB that is no longer wanted, once it is gone
+// (metalLBLeft). "" with neither: such a cluster keeps the hash it had.
 func (h *CiliumHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error) {
 	bridges, seeded, err := h.bridgeDevices(ctx)
+	if err != nil {
+		return "", err
+	}
+	left, err := h.metalLBLeft(ctx, config)
 	if err != nil {
 		return "", err
 	}
@@ -145,6 +149,9 @@ func (h *CiliumHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Componen
 	// did, the values change with the seed's mark.
 	if seeded && config.Features.OVSBridge.Enabled {
 		inputs = append(inputs, "main-bridge-seeded")
+	}
+	if left {
+		inputs = append(inputs, "metallb-left")
 	}
 	return strings.Join(inputs, ";"), nil
 }

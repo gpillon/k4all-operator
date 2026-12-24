@@ -58,7 +58,7 @@ func TestReconcile_VeleroGoesCellarFirstOnceNoBackupRuns(t *testing.T) {
 	velero.Namespace = "velero-guard"
 	group["velero"] = velero
 	c, r := groupsOnEnvtest(t, group)
-	withTestCRD(t, c, "velero.io_backups.yaml", "backups.velero.io")
+	withTestCRD(t, "velero.io_backups.yaml", "backups.velero.io")
 	ensureNamespace(t, c, velero.Namespace)
 	backup := veleroBackup(velero.Namespace, "nightly", "InProgress")
 	createAll(t, c, backup, veleroBackup(metav1.NamespaceDefault, "stray", "InProgress"))

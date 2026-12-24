@@ -41,9 +41,9 @@ spec:
 
 // withVolumeSnapshotCRD installs external-snapshotter's VolumeSnapshot CRD
 // for the test, and removes it when the test ends.
-func withVolumeSnapshotCRD(t *testing.T, c client.Client) {
+func withVolumeSnapshotCRD(t *testing.T) {
 	t.Helper()
-	withTestCRD(t, c, "snapshot.storage.k8s.io_volumesnapshots.yaml", "volumesnapshots.snapshot.storage.k8s.io")
+	withTestCRD(t, "snapshot.storage.k8s.io_volumesnapshots.yaml", "volumesnapshots.snapshot.storage.k8s.io")
 }
 
 // D13: virt and rook both off turn the snapshots gate off. While a
@@ -58,7 +58,7 @@ func TestReconcile_SnapshotControllerStaysWhileSnapshotsExist(t *testing.T) {
 	c, r := componentOnEnvtest(t, "snapshot-controller", spec, k4allv1alpha1.ComponentStatus{
 		State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "v8.7.0", LastTransitionTime: metav1.Now(),
 	})
-	withVolumeSnapshotCRD(t, c)
+	withVolumeSnapshotCRD(t)
 	ctx := context.Background()
 	for _, obj := range []client.Object{
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "snapshot-controller"},

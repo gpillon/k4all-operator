@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // probeCluster is envtest playing csi-driver-nfs and the kubelets around the
@@ -391,7 +392,7 @@ func (pc *probeCluster) withClusterConfigCRD() {
 		pc.t.Fatal(err)
 	}
 	pc.t.Cleanup(func() {
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(pc.t, cfg, opts, time.Minute); err != nil {
 			pc.t.Errorf("uninstall the ClusterConfig CRD: %v", err)
 		}
 	})

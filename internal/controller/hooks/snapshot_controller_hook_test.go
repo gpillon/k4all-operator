@@ -13,12 +13,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // snapshotCRDs are external-snapshotter v8.7.0's CRDs of the objects that
@@ -46,18 +46,8 @@ func withSnapshotAPIs(t *testing.T) client.Client {
 		t.Fatalf("install the snapshot CRDs: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := envtest.UninstallCRDs(cfg, opts); err != nil {
+		if err := testcrd.Uninstall(t, cfg, opts, 30*time.Second); err != nil {
 			t.Errorf("uninstall the snapshot CRDs: %v", err)
-		}
-		for _, name := range snapshotCRDNames {
-			crd := newObject("apiextensions.k8s.io/v1", "CustomResourceDefinition", "", name)
-			err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 30*time.Second, true,
-				func(ctx context.Context) (bool, error) {
-					return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(crd), crd)), nil
-				})
-			if err != nil {
-				t.Errorf("CRD %s still there: %v", name, err)
-			}
 		}
 	})
 	return c
