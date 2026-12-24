@@ -201,6 +201,16 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
+	// What the cluster was installed with, noted before anything can stop
+	// the reconcile: an edit of features.ovsBridge is a change from here on.
+	bridge, err := r.noteOVSBridge(ctx, log, config)
+	if err != nil {
+		log.Error(err, "cannot tell whether the cluster has the OVS bridge")
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, "OVSBridgeUnknown", err.Error())
+		_ = r.patchStatus(ctx, rm)
+		return ctrl.Result{}, err
+	}
+
 	upgrading, err := r.nodesUpgrading(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -262,9 +272,10 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return r.handleForceResync(ctx, log, rm, resyncTarget)
 	}
 
-	// The components of the release for the CNI the cluster runs, whatever
-	// the spec asks for (cni_change.go).
-	active, cni, err := r.activeForCluster(ctx, rm, config)
+	// The components of the release for the CNI the cluster runs and the
+	// OVS bridge of its install, whatever the spec asks for (cni_change.go,
+	// ovs_bridge_change.go).
+	active, cni, err := r.activeForCluster(ctx, rm, config, bridge)
 	if err != nil {
 		log.Error(err, "component reconcile stopped")
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "CNIUnknown", err.Error())
@@ -306,7 +317,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	// Update ClusterConfig status
-	r.updateClusterConfigStatus(ctx, config, rm, cni)
+	r.updateClusterConfigStatus(ctx, config, rm, cni, bridge)
 	reportUnlistedConditions(log, statusRead.Conditions, config.Status.Conditions)
 
 	requeue := resyncInterval
@@ -1333,9 +1344,10 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 
 // updateClusterConfigStatus writes the ClusterConfig's status after a
 // reconcile. config.Spec is the spec as the cluster has it (Reconcile); cni
-// says what the spec asked for that it does not have.
+// and bridge say what the spec asked for that it does not have.
 func (r *ReleaseReconciler) updateClusterConfigStatus(
-	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest, cni cniDecision,
+	ctx context.Context, config *k4allv1alpha1.ClusterConfig, rm *k4allv1alpha1.ReleaseManifest,
+	cni cniDecision, bridge ovsBridgeDecision,
 ) {
 	config.Status.ObservedGeneration = config.Generation
 	// What runs, read from the cluster: never a copy of the spec.
@@ -1345,6 +1357,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionCNISwitch)
+	}
+	if cond, ok := bridge.condition(config.Generation); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMainBridge)
 	}
 
 	previousNFS := config.Status.Features.NFS

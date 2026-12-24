@@ -339,21 +339,23 @@ func (r *ReleaseReconciler) readCNI(
 // spec as the cluster has it, and returns the components the reconcile
 // installs and keeps up to date, with what it decided about the CNI.
 //
-// From then on config.Spec names the CNI that runs, whatever was asked for
-// since: components, hooks and status all read it. It is never written back: the ClusterConfig's status
+// From then on config.Spec names the CNI that runs and the OVS bridge of
+// the install (bridge), whatever was asked for since: components, hooks and
+// status all read it. It is never written back: the ClusterConfig's status
 // is patched on its own.
 //
 // A component the decision holds (cniDecision.held) is not among the active
 // ones: it is neither installed nor upgraded, and reconcileInactiveComponents
 // does not uninstall it.
 func (r *ReleaseReconciler) activeForCluster(
-	ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, config *k4allv1alpha1.ClusterConfig,
+	ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, config *k4allv1alpha1.ClusterConfig, bridge ovsBridgeDecision,
 ) (map[string]k4allv1alpha1.ComponentSpec, cniDecision, error) {
 	cni, err := r.readCNI(ctx, rm, config)
 	if err != nil {
 		return nil, cniDecision{}, err
 	}
 	config.Spec.Networking.CNI.Type = cni.effective
+	config.Spec.Features.OVSBridge.Enabled = bridge.installed
 
 	active := engine.FilterActiveComponents(rm.Spec.Components, config.Spec)
 	cni.holdMetalLB(rm, active)
