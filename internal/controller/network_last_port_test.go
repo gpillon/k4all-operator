@@ -589,3 +589,30 @@ func TestNetwork_AReportThatStillNamesAnOwnPortThatIsGone(t *testing.T) {
 		t.Fatalf("the second NNCP: generation %d, removes %v: %v", got["net-w1"], removedBy(second), second.desired)
 	}
 }
+
+// A report from the moment nmstate makes a bridge may have the interface of
+// the bridge's name before the bridge's list names it. The NNCP written on
+// it names the port all the same: a list that leaves it out takes it away.
+func TestPlan_AnOwnPortTheBridgesListDoesNotNameYet(t *testing.T) {
+	const name = "br-lab"
+	alone := []k4allv1alpha1.NetworkBridge{testBridge(name, nil)}
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", name, 7, staticAccess("n1", "192.168.77.10/24"))}
+	port := networkInterfaceName("stor7")
+	bare := planOne(t, alone, nil, plainNode())
+	for what, controller := range map[string]string{"with no controller": "", "with the bridge as its controller": name} {
+		internal := ovsInternal(name, "up", off)
+		if controller != "" {
+			internal["controller"] = controller
+		}
+		state := asReported(t, plainNode(), bare)
+		state.current["interfaces"] = append(state.current["interfaces"].([]interface{}), internal)
+		if len(bridgePorts(state.iface(name, nmstateOVSBridge))) != 0 || state.iface(name, nmstateOVSInterface) == nil {
+			t.Fatalf("%s: the node: %v", what, state.current["interfaces"])
+		}
+		p := planOf(alone, networks, planNode{name: "n1", kind: nodeTypeWorker, state: state, made: bare.made, applied: bare.intent})
+		if got := bridgePorts(desiredIface(t, p, name, nmstateOVSBridge)); !reflect.DeepEqual(got, []string{name, port}) || len(removedBy(p)) != 0 ||
+			desiredIface(t, p, name, nmstateOVSInterface)["state"] != nmstateUp {
+			t.Errorf("%s: the bridge's ports: %v, removed %v", what, got, removedBy(p))
+		}
+	}
+}

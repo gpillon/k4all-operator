@@ -1055,7 +1055,7 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 			// applied an NNCP that names that port (nodeNNCP.anchors).
 			brPorts = append(brPorts, r.holdPorts(doc, b.Name, s.iface(b.Name, nmstateOVSBridge), ports)...)
 		}
-	} else if existing := s.iface(b.Name, nmstateOVSBridge); b.Port == "" && s.iface(b.Name, nmstateOVSInterface) == nil &&
+	} else if existing := s.iface(b.Name, nmstateOVSBridge); b.Port == "" && !r.onAnotherBridge(b.Name) &&
 		(existing != nil || len(ports) > 0) {
 		// A bridge without an uplink whose ports are all networks' is
 		// dropped by NetworkManager when the last of them goes. It gets a
@@ -1177,6 +1177,16 @@ func (r *nodeRender) holdPorts(doc *nmstateDoc, bridge string, existing map[stri
 		doc.held[key] = bridge
 	}
 	return out
+}
+
+// onAnotherBridge tells whether the node has an interface of the bridge's
+// name that is a port of something else: it is not this bridge's to take.
+// An interface of that name that is a port of nothing is the bridge's own:
+// a report from the moment nmstate makes a bridge may have the interface
+// before the bridge's list names it.
+func (r *nodeRender) onAnotherBridge(bridge string) bool {
+	of := r.state.controllerOf(bridge)
+	return of != "" && of != bridge
 }
 
 // hasOwnPort tells whether the node's bridge has a port of its own name,
