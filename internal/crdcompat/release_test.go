@@ -137,6 +137,35 @@ func TestPreviousRelease(t *testing.T) {
 	}
 }
 
+// What Judge gets for a tag: a release candidate builds its own version, and
+// is compared with the last release, not with the candidate before it.
+func TestBuilding(t *testing.T) {
+	r := newGitRepo(t)
+	r.commit("v0.7.5")
+	for _, tc := range []struct{ tag, want string }{
+		{"", ""},
+		{"v0.8.0-rc.1", "0.8.0-rc.1"},
+		{"v0.8.0-rc.2", "0.8.0-rc.2"},
+		{"v0.8.0", "0.8.0"},
+	} {
+		r.commit()
+		if tc.tag != "" {
+			r.git("tag", tc.tag)
+		}
+		got := ""
+		building, err := Building(r.dir)
+		if building != nil {
+			got = building.String()
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("tag %q: Building = %q, %v; want %q", tc.tag, got, err, tc.want)
+		}
+		if previous, err := PreviousRelease(r.dir); err != nil || previous != "v0.7.5" {
+			t.Errorf("tag %q: PreviousRelease = %q, %v; want v0.7.5", tc.tag, previous, err)
+		}
+	}
+}
+
 func TestPreviousRelease_NoTagSaysHowToGetThem(t *testing.T) {
 	r := newGitRepo(t)
 	r.commit("v0.7.0-rc.1", "latest")

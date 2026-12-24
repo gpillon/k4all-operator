@@ -169,9 +169,19 @@ const (
 // being deleted has no such condition: nothing is looked up for it, and an
 // edit of its spec is not held (NetworkBridgeSpec.nodeSelector).
 //
+// The delete is not refused: it waits, and it cannot be taken back. The
+// bridge is removed from its nodes when the last thing that uses it is gone.
+// Removing the object's finalizer by hand ends the wait the other way: the
+// object is gone at once, and the operator then removes the bridge from the
+// nodes whatever uses it. A new bridge that nobody confirmed and that the
+// operator deletes to undo it is held in the same way: its confirmation stays
+// Reverting meanwhile, and that state holds upgrades and CNI switches.
+//
 // What is not seen: a pod whose attachment was deleted while it ran, unless
 // it asks for the bridge's ovs-cni resource (the pod of a VM does): nothing
-// in the cluster says which bridge it is on.
+// in the cluster says which bridge it is on. So a ClusterNetwork is deleted
+// only after the pods and VirtualMachines on it: once it is gone, they hold
+// the bridge no longer.
 const (
 	NetworkBridgeConditionInUse = "InUse"
 	// NetworkBridgeInUseReason is the reason of the condition, and of the
@@ -376,7 +386,9 @@ type NetworkConfirmation struct {
 
 // NetworkBridge is an OVS bridge on the nodes: its name is the bridge's. A
 // bridge that is deleted is removed from the nodes one at a time, and not
-// while something uses it (its condition InUse).
+// while something uses it (its condition InUse): the delete waits until
+// nothing does, and cannot be taken back. Removing the object's finalizer by
+// hand removes the bridge from the nodes at once, whatever uses it.
 type NetworkBridge struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
