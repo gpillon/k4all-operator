@@ -760,6 +760,15 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		status.Message = fmt.Sprintf("%s: draining %s, %s", hop, n.Name, n.Message)
 	case n.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
 		status.Message = fmt.Sprintf("%s: %s is upgrading %s", askedHop(node, hop), n.Name, n.HostPhase)
+		// What k4all-upgrade says next to a phase that is no HOLD: why the
+		// hop has not started ("waiting: ...", in PREFLIGHT, with the node
+		// cordoned and drained already), or what it asks to fix meanwhile.
+		if says := node.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]; says != "" {
+			status.Message += ": " + says
+			if n.Message == "" {
+				n.Message = cut(says)
+			}
+		}
 	}
 	return actions
 }

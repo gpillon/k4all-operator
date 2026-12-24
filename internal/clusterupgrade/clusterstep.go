@@ -99,8 +99,9 @@ func clusterRequest(n Node) bool {
 // nothing: on any Node, the request of a cluster step, or the phase SYNC or
 // HOLD (a sync k4all-upgrade runs, on the operator's request or on its own,
 // or anything of an upgrade that stopped there). The node-settings rollout
-// and the network rollout start nothing while it says something (k4all#300,
-// "One large thing at a time").
+// starts nothing while it says something (k4all#300, "One large thing at a
+// time"); the network rollout does the same, but for a HOLD with no request
+// (HoldPhase).
 func SyncInWork(nodes []Node) string {
 	sorted := byName(nodes)
 	for _, n := range sorted {
@@ -113,7 +114,7 @@ func SyncInWork(nodes []Node) string {
 		case hostSync:
 			return fmt.Sprintf("node %s syncs a release manifest (%s)", n.Name, hostSync)
 		case hostHold:
-			return fmt.Sprintf("node %s is in %s", n.Name, hostHold)
+			return fmt.Sprintf("node %s is in %s: %s", n.Name, hostHold, holdWayOut)
 		}
 	}
 	return ""
@@ -221,6 +222,12 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		// A node that is behind gets its hops first (the path); one that is
 		// ahead holds cluster patches for the whole cluster.
 		if got := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; !same(got, image) {
+			if after(got, image) {
+				// No hop goes back: the cluster patch never comes to this
+				// cluster.
+				return stepWait{message: fmt.Sprintf("node %s runs %s, and %s is a cluster patch of %s: choose a release of %s",
+					n.Name, got, release, image, got)}
+			}
 			return stepWait{message: fmt.Sprintf("node %s reports %s, every node must run %s", n.Name, got, image)}
 		}
 	}
@@ -233,8 +240,12 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		// does not hold a new request: k4all-upgrade supersedes a held sync,
 		// or says why it cannot.
 		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
-		if phase != "" && phase != hostAbandoned && phase != hostPreflight && (n.Name != sync.node || phase != hostHold) {
-			return stepWait{message: fmt.Sprintf("waiting for the upgrade %s runs on its own (%s)", n.Name, phase)}
+		switch {
+		case phase == "" || phase == hostAbandoned || phase == hostPreflight || (n.Name == sync.node && phase == hostHold):
+		case phase == hostHold:
+			return stepWait{message: fmt.Sprintf("node %s is in %s: %s", n.Name, hostHold, holdWayOut)}
+		default:
+			return stepWait{message: fmt.Sprintf("waiting for the upgrade that %s runs on its own (%s)", n.Name, phase)}
 		}
 	}
 	switch {
@@ -450,6 +461,18 @@ func moveClusterStep(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeSt
 	}
 	return nil
 }
+
+// HoldPhase is the upgrade-phase of a node whose upgrade or sync stopped and
+// waits for a person. Alone on a node, with no request and no cordon, it
+// changes nothing by itself, and it does not hold a network change: the undo
+// of a change nobody confirmed must run while it lasts, since the person who
+// would end the HOLD may reach the node only after that undo.
+const HoldPhase = hostHold
+
+// holdWayOut says what a HOLD on a node is and how it ends: it never ends by
+// itself.
+const holdWayOut = "its upgrade stopped and waits for a person (k4all-upgrade status on the node says why; " +
+	"k4all-upgrade resume or clear-hold --abandon there ends it)"
 
 // agentPeriod is the longest time between two passes of k4all-upgrade's agent
 // on a node: its timer runs every minute, with a delay of up to 20 seconds.

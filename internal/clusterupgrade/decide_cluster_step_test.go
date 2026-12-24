@@ -420,12 +420,12 @@ func TestClusterStep_Holds(t *testing.T) {
 			change: func(t *testing.T, in *Input) {
 				annotate(t, in, "w-0", k4allv1alpha1.NodeUpgradePhaseAnnotation, "STAGE")
 			},
-			message: "v2.8.2: waiting for the upgrade w-0 runs on its own (STAGE)"},
+			message: "v2.8.2: waiting for the upgrade that w-0 runs on its own (STAGE)"},
 		"another node is in HOLD": {
 			change: func(t *testing.T, in *Input) {
 				annotate(t, in, "cp-1", k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold)
 			},
-			message: "v2.8.2: waiting for the upgrade cp-1 runs on its own (HOLD)"},
+			message: "v2.8.2: node cp-1 is in HOLD: " + holdWayOut},
 		"a node-settings step runs": {
 			change: func(t *testing.T, in *Input) {
 				annotate(t, in, "w-0", nodesettings.StepAnnotation, "kubelet")
@@ -446,7 +446,7 @@ func TestClusterStep_Holds(t *testing.T) {
 			message: "v2.8.2: a CNI switch is in work (node cp-1)"},
 		"a node is ahead of the image release": {
 			change:  func(t *testing.T, in *Input) { annotate(t, in, "w-0", k4allv1alpha1.NodeReleaseAnnotation, nodePatch) },
-			message: "v2.8.2: node w-0 reports v2.8.3, every node must run v2.8.0"},
+			message: "v2.8.2: node w-0 runs v2.8.3, and v2.8.2 is a cluster patch of v2.8.0: choose a release of v2.8.3"},
 		"a restore that failed": {
 			change: func(_ *testing.T, in *Input) {
 				in.Catalog = catalog(t)
@@ -971,7 +971,7 @@ func TestSyncInWork(t *testing.T) {
 		"a sync runs on another control plane": {node: "cp-1", kv: []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync},
 			want: "node cp-1 syncs a release manifest (SYNC)"},
 		"a sync stopped": {node: opNode, kv: []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold},
-			want: "node cp-0 is in HOLD"},
+			want: "node cp-0 is in HOLD: " + holdWayOut},
 		"a hop's target, on a cordoned node, is no cluster step": {node: "w-0", kv: []string{k4allv1alpha1.NodeUpgradeTargetAnnotation, nodePatch,
 			k4allv1alpha1.NodeUpgradeCordonedAnnotation, k4allv1alpha1.NodeCordonedByOperator}},
 		"another phase of a hop is the hop's": {node: "w-0", kv: []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, "STAGE"}},
@@ -1232,4 +1232,21 @@ func TestClusterStep_CompletedAtStaysWhereItWasDone(t *testing.T) {
 		!first.Path[0].CompletedAt.Equal(second.Path[0].CompletedAt) {
 		t.Errorf("path %+v, then %+v: completedAt moved", first.Path, second.Path)
 	}
+}
+
+// A hop that waits on the node (the components the operator holds, a network
+// change: k4all-upgrade's "waiting:") says why in the status. The node is
+// cordoned and drained by then, and its phase alone says PREFLIGHT.
+func TestDecide_AHopThatWaitsOnTheNodeSaysWhy(t *testing.T) {
+	const why = "waiting: the operator holds components of the release (ComponentsHeld)"
+	in := upgrading(t, "v2.5.0", k4allv1alpha1.NodeUpgradePhaseAnnotation, hostPreflight, k4allv1alpha1.NodeUpgradeMessageAnnotation, why)
+	status, _ := Decide(in)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.6.0: cp-0 is upgrading PREFLIGHT: "+why)
+	if n := status.Nodes[0]; n.Phase != k4allv1alpha1.NodeUpgradeUpgrading || n.Message != why || n.Reason != "" {
+		t.Errorf("cp-0 = %s/%s %q, want Upgrading with the node's message", n.Phase, n.Reason, n.Message)
+	}
+
+	in = upgrading(t, "v2.5.0", k4allv1alpha1.NodeUpgradePhaseAnnotation, hostPreflight)
+	status, _ = Decide(in)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.6.0: cp-0 is upgrading PREFLIGHT")
 }
