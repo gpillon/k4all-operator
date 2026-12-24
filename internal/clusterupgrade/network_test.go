@@ -1,0 +1,80 @@
+package clusterupgrade
+
+import (
+	"strings"
+	"testing"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// Which network state holds a hop and the cluster step (k4all#300, "One
+// large thing at a time"): an object that is Applying, one whose
+// confirmation is Waiting or Reverting, and one that is Pending in the
+// middle of its rollout. Not an object that is Pending because it waits for
+// the upgrade (every pending node says NodesBusy): the two would wait for
+// each other.
+func TestNetworkBusy(t *testing.T) {
+	nn := func(name, phase, reason string) NetworkObjectNode {
+		return NetworkObjectNode{Name: name, Phase: phase, Reason: reason}
+	}
+	const (
+		pending  = k4allv1alpha1.NetworkPhasePending
+		applying = k4allv1alpha1.NetworkPhaseApplying
+		ready    = k4allv1alpha1.NetworkPhaseReady
+		busy     = k4allv1alpha1.NetworkReasonNodesBusy
+	)
+	bridge := func(phase, confirmation string, nodes ...NetworkObjectNode) NetworkObject {
+		return NetworkObject{Kind: "NetworkBridge", Name: "br-vm", Phase: phase, Confirmation: confirmation, Nodes: nodes}
+	}
+	for name, tc := range map[string]struct {
+		objects []NetworkObject
+		// "" when nothing holds; else what the answer names.
+		want string
+	}{
+		"no object": {},
+		"Ready":     {objects: []NetworkObject{bridge(ready, "Confirmed", nn("a", ready, ""), nn("b", ready, ""))}},
+		"Failed, RolledBack and Reverted hold nothing": {objects: []NetworkObject{
+			bridge(k4allv1alpha1.NetworkPhaseFailed, "", nn("a", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed)),
+			{Kind: "ClusterNetwork", Name: "storage", Phase: k4allv1alpha1.NetworkPhaseRolledBack, Confirmation: "Reverted"}}},
+		"Applying": {objects: []NetworkObject{bridge(applying, "", nn("a", applying, k4allv1alpha1.NetworkReasonApplying), nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn))},
+			want: "the NetworkBridge br-vm is being applied to the nodes (phase Applying)"},
+		"Applying, also when the nodes left say NodesBusy": {objects: []NetworkObject{bridge(applying, "", nn("a", applying, ""), nn("b", pending, busy))},
+			want: "phase Applying"},
+		"the confirmation is Waiting": {objects: []NetworkObject{bridge(ready, "Waiting", nn("a", ready, ""))},
+			want: "the NetworkBridge br-vm waits for its change to be confirmed (confirmation Waiting)"},
+		"the confirmation is Reverting": {objects: []NetworkObject{bridge(pending, "Reverting", nn("a", pending, busy))},
+			want: "is being taken back to its last confirmed configuration (confirmation Reverting)"},
+		"Pending, no node has changed: it has not started": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", pending, k4allv1alpha1.NetworkReasonWaitsForCilium), nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn))}},
+		"Pending with no node yet": {objects: []NetworkObject{bridge(pending, "")}},
+		"Pending in the middle: a node has the change, another waits its turn": {objects: []NetworkObject{
+			bridge(pending, "", nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn), nn("a", ready, ""), nn("c", k4allv1alpha1.NetworkPhaseSkipped, ""))},
+			want: "the NetworkBridge br-vm is in the middle of its rollout (phase Pending; changed on a; not yet on b)"},
+		"Pending in the middle: a node failed, another is not Ready": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed), nn("b", pending, k4allv1alpha1.NetworkReasonNotReady))},
+			want: "changed on a; not yet on b"},
+		"Pending in the middle, every pending node waits for the upgrade": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", ready, ""), nn("b", pending, busy), nn("c", pending, busy))}},
+		"Pending in the middle, one pending node waits for something else": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", ready, ""), nn("b", pending, busy), nn("c", pending, k4allv1alpha1.NetworkReasonWaitsForCilium))},
+			want: "changed on a; not yet on c"},
+		"an adopted bridge is no change": {objects: []NetworkObject{
+			bridge(pending, "", nn("a", k4allv1alpha1.NetworkPhaseAdopted, k4allv1alpha1.NetworkReasonAdopted), nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn))}},
+		"a ClusterNetwork counts as a bridge does": {objects: []NetworkObject{
+			{Kind: "ClusterNetwork", Name: "storage", Phase: applying}},
+			want: "the ClusterNetwork storage is being applied to the nodes (phase Applying)"},
+		"the bridge is named before the network that waits for it": {objects: []NetworkObject{
+			{Kind: "ClusterNetwork", Name: "a-net", Phase: applying}, bridge(applying, "")},
+			want: "the NetworkBridge br-vm"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := NetworkBusy(tc.objects)
+			if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+				t.Errorf("NetworkBusy = %q, want %q", got, tc.want)
+			}
+			if got != "" && !strings.HasSuffix(got, ": an upgrade waits until the network change is over") {
+				t.Errorf("NetworkBusy = %q: it does not say what waits", got)
+			}
+		})
+	}
+}
