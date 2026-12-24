@@ -18,7 +18,6 @@ const nodeIP = "192.168.56.100"
 
 // traefikValues returns the Helm values the operator computes for the traefik
 // component on a single-node cluster whose node has InternalIP nodeIP.
-// Expected values follow IngressNginxHook, which Traefik replaces in v2.6.0.
 func traefikValues(t *testing.T, config k4allv1alpha1.ClusterConfigSpec) map[string]interface{} {
 	t.Helper()
 	node := &corev1.Node{
@@ -37,11 +36,11 @@ func traefikValues(t *testing.T, config k4allv1alpha1.ClusterConfigSpec) map[str
 	return normalize(t, got)
 }
 
-// An existing cluster only has ingress.nginx: Traefik takes its place on the
-// node's own ports 80/443, as nginx did without a dedicated IP or kube-vip.
-func TestComponentValues_TraefikTakesOverNginxHostPorts(t *testing.T) {
+// The default class, without a dedicated IP: Traefik is on the node's own
+// ports 80/443.
+func TestComponentValues_TraefikHostPorts(t *testing.T) {
 	config := k4allv1alpha1.ClusterConfigSpec{
-		Ingress: k4allv1alpha1.IngressConfig{Nginx: &k4allv1alpha1.NginxIngressConfig{IsDefault: true}},
+		Ingress: k4allv1alpha1.IngressConfig{Traefik: &k4allv1alpha1.TraefikIngressConfig{IsDefault: true}},
 	}
 
 	got := traefikValues(t, config)
@@ -59,7 +58,7 @@ func TestComponentValues_TraefikTakesOverNginxHostPorts(t *testing.T) {
 
 func TestComponentValues_TraefikDedicatedIPUsesALoadBalancer(t *testing.T) {
 	config := k4allv1alpha1.ClusterConfigSpec{
-		Ingress: k4allv1alpha1.IngressConfig{Nginx: &k4allv1alpha1.NginxIngressConfig{
+		Ingress: k4allv1alpha1.IngressConfig{Traefik: &k4allv1alpha1.TraefikIngressConfig{
 			DedicatedIP: "192.168.56.200", IsDefault: true,
 		}},
 	}
@@ -81,10 +80,10 @@ func TestComponentValues_TraefikDedicatedIPUsesALoadBalancer(t *testing.T) {
 }
 
 // Not the default class, without a dedicated IP: the service carries the
-// node IP, as nginx's did.
+// node IP.
 func TestComponentValues_TraefikWithoutHostPorts(t *testing.T) {
 	got := traefikValues(t, k4allv1alpha1.ClusterConfigSpec{
-		Ingress: k4allv1alpha1.IngressConfig{Nginx: &k4allv1alpha1.NginxIngressConfig{IsDefault: false}},
+		Ingress: k4allv1alpha1.IngressConfig{Traefik: &k4allv1alpha1.TraefikIngressConfig{IsDefault: false}},
 	})
 
 	expectValue(t, got, "LoadBalancer", "service", "spec", "type")
@@ -138,17 +137,9 @@ func TestComponentValues_TraefikOnKubeVIPWithoutDedicatedIPUsesHostPorts(t *test
 	}
 }
 
-// Once ingress.traefik is present it wins, even when it is all defaults:
-// nginx settings are only the fallback for clusters installed before v2.6.0.
-func TestComponentValues_TraefikConfigWinsOverNginx(t *testing.T) {
-	config := k4allv1alpha1.ClusterConfigSpec{
-		Ingress: k4allv1alpha1.IngressConfig{
-			Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.168.56.200", IsDefault: true},
-			Traefik: &k4allv1alpha1.TraefikIngressConfig{},
-		},
-	}
-
-	got := traefikValues(t, config)
+// Without ingress.traefik it has no dedicated IP and is not the default class.
+func TestComponentValues_TraefikWithoutSettings(t *testing.T) {
+	got := traefikValues(t, k4allv1alpha1.ClusterConfigSpec{})
 
 	expectValue(t, got, false, "ingressClass", "isDefaultClass")
 	expectValue(t, got, nodeIP, "service", "spec", "loadBalancerIP")

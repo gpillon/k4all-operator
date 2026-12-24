@@ -5,15 +5,18 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -22,8 +25,8 @@ import (
 	"github.com/gpillon/k4all-operator/internal/migrations"
 )
 
-// The v2.6.0 ReleaseManifest moves ingress.nginx to ingress.traefik before
-// any component is applied, and not while a node is upgrading.
+// The migrations the release needs run before any component is applied, and
+// not while a node is upgrading.
 func TestReconcile_MigratesTheClusterConfigForTheRelease(t *testing.T) {
 	reconcile := func(t *testing.T, nodes ...client.Object) *k4allv1alpha1.ClusterConfig {
 		t.Helper()
@@ -33,21 +36,16 @@ func TestReconcile_MigratesTheClusterConfigForTheRelease(t *testing.T) {
 			Spec: k4allv1alpha1.ReleaseManifestSpec{Components: map[string]k4allv1alpha1.ComponentSpec{
 				// Unsupported type: reconciling fails at once, without network.
 				"traefik": {Type: "unsupported", Version: "1"},
-				"ingress-nginx": {Type: "unsupported", Version: "1",
-					Management: k4allv1alpha1.ComponentManagementRemoved},
 			}},
 		}
 		cc := &k4allv1alpha1.ClusterConfig{
 			ObjectMeta: metav1.ObjectMeta{Name: "k4all-cluster-config"},
 			Spec: k4allv1alpha1.ClusterConfigSpec{
 				Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
-				Ingress: k4allv1alpha1.IngressConfig{
-					Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
-				},
 			},
 		}
 		c := fake.NewClientBuilder().WithScheme(s).
-			WithObjects(append([]client.Object{rm, cc}, nodes...)...).
+			WithObjects(append([]client.Object{rm, cc, traefikOnDedicatedIP()}, nodes...)...).
 			WithStatusSubresource(&k4allv1alpha1.ReleaseManifest{}, &k4allv1alpha1.ClusterConfig{}).
 			Build()
 		r := &ReleaseReconciler{Client: c, Scheme: s, Log: logr.Discard()}
@@ -64,65 +62,96 @@ func TestReconcile_MigratesTheClusterConfigForTheRelease(t *testing.T) {
 	t.Run("migrated", func(t *testing.T) {
 		got := reconcile(t, node("cp1", nil))
 		want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false}
-		if got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want || got.Spec.Ingress.Nginx != nil {
-			t.Errorf("ingress = nginx %+v, traefik %+v; want only traefik %+v",
-				got.Spec.Ingress.Nginx, got.Spec.Ingress.Traefik, want)
+		if got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want {
+			t.Errorf("ingress.traefik = %+v, want %+v", got.Spec.Ingress.Traefik, want)
 		}
 	})
 
 	t.Run("not during a node upgrade", func(t *testing.T) {
 		got := reconcile(t, node("cp1", map[string]string{upgradeInProgress: "v2.5.0->v2.6.0"}))
-		if got.Spec.Ingress.Nginx == nil || got.Spec.Ingress.Traefik != nil {
-			t.Errorf("ingress = nginx %+v, traefik %+v; want it untouched",
-				got.Spec.Ingress.Nginx, got.Spec.Ingress.Traefik)
+		if got.Spec.Ingress.Traefik != nil {
+			t.Errorf("ingress.traefik = %+v, want it untouched", got.Spec.Ingress.Traefik)
 		}
 	})
 }
 
-// On a real API server the migrated ClusterConfig has no ingress.nginx key
-// left, not even an empty one that would read as isDefault true.
-func TestMigrations_RemoveTheNginxKey(t *testing.T) {
-	c := envtestClient(t)
-	ctx := context.Background()
-	cc := &k4allv1alpha1.ClusterConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: "migrate-nginx"},
-		Spec: k4allv1alpha1.ClusterConfigSpec{
-			Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
-			Ingress: k4allv1alpha1.IngressConfig{
-				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
-			},
+// traefikOnDedicatedIP is the Service of a Traefik on 198.51.100.193.
+func traefikOnDedicatedIP() *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "traefik", Namespace: "traefik", Labels: map[string]string{"k4all-ingress": "traefik"}},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeLoadBalancer, LoadBalancerIP: "198.51.100.193",
+			Ports: []corev1.ServicePort{{Name: "web", Port: 80}},
 		},
 	}
-	if err := c.Create(ctx, cc); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Delete(context.Background(), cc) })
-	rm := &k4allv1alpha1.ReleaseManifest{Spec: k4allv1alpha1.ReleaseManifestSpec{
-		Components: map[string]k4allv1alpha1.ComponentSpec{"traefik": {Type: "helm", Version: "1"}},
+}
+
+// A ClusterConfig of k4all v2.7 whose ingress.nginx was written again after
+// nginx-to-traefik ran, with no ingress.traefik: Traefik runs on that IP. The
+// CRD of v0.8.0 drops the key, and the first reconcile keeps Traefik's IP.
+func TestReconcile_AnIngressNginxTheCRDDropsKeepsTraefiksIP(t *testing.T) {
+	c, upgrade := v07ClusterConfigs(t, func(spec apiextensionsv1.JSONSchemaProps) {
+		ingress := spec.Properties["ingress"]
+		ingress.Properties["nginx"] = ingress.Properties["traefik"]
+	})
+	ctx := context.Background()
+	config := &unstructured.Unstructured{Object: map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name":        "k4all-cluster-config",
+			"annotations": map[string]interface{}{migrations.AppliedAnnotation: "2"},
+		},
+		"spec": map[string]interface{}{
+			"networking": map[string]interface{}{"cni": map[string]interface{}{"type": "calico"}},
+			"features":   map[string]interface{}{},
+			"cluster":    map[string]interface{}{},
+			"ingress": map[string]interface{}{
+				"nginx": map[string]interface{}{"dedicatedIP": "198.51.100.193", "isDefault": false},
+			},
+		},
 	}}
-
-	if _, err := migrations.Run(ctx, c, rm, cc); err != nil {
-		t.Fatal(err)
+	config.SetGroupVersionKind(k4allv1alpha1.GroupVersion.WithKind("ClusterConfig"))
+	createAll(t, c, config,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "traefik"}}, traefikOnDedicatedIP(),
+		&k4allv1alpha1.ReleaseManifest{
+			ObjectMeta: metav1.ObjectMeta{Name: "k4all"},
+			Spec: k4allv1alpha1.ReleaseManifestSpec{Components: map[string]k4allv1alpha1.ComponentSpec{
+				"traefik": {Type: k4allv1alpha1.ComponentTypeHelm, Version: "1", Management: k4allv1alpha1.ComponentManagementUnmanaged},
+			}},
+		})
+	ingress := func() map[string]interface{} {
+		t.Helper()
+		if err := c.Get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
+			t.Fatal(err)
+		}
+		got, _, _ := unstructured.NestedMap(config.Object, "spec", "ingress")
+		return got
+	}
+	if got := ingress(); got["nginx"] == nil {
+		t.Fatalf("spec.ingress = %v, want nginx in it before the upgrade", got)
+	}
+	upgrade()
+	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(context.Context) (bool, error) {
+		return ingress()["nginx"] == nil, nil
+	})
+	if err != nil {
+		t.Fatal("ingress.nginx is still served after the CRD dropped it")
 	}
 
-	got := &unstructured.Unstructured{}
-	got.SetGroupVersionKind(k4allv1alpha1.GroupVersion.WithKind("ClusterConfig"))
-	if err := c.Get(ctx, types.NamespacedName{Name: "migrate-nginx"}, got); err != nil {
-		t.Fatal(err)
+	r := &ReleaseReconciler{Client: c, Scheme: c.Scheme(), Log: logr.Discard()}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "k4all"}}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
 	}
-	ingress, _, _ := unstructured.NestedMap(got.Object, "spec", "ingress")
-	if _, ok := ingress["nginx"]; ok {
-		t.Errorf("spec.ingress = %v, want no nginx key", ingress)
-	}
-	if traefik, _ := ingress["traefik"].(map[string]interface{}); traefik["dedicatedIP"] != "198.51.100.193" || traefik["isDefault"] != false {
-		t.Errorf("spec.ingress.traefik = %v, want dedicatedIP 198.51.100.193 and isDefault false", ingress["traefik"])
+
+	got := ingress()
+	if traefik, _ := got["traefik"].(map[string]interface{}); traefik["dedicatedIP"] != "198.51.100.193" || traefik["isDefault"] != false {
+		t.Errorf("spec.ingress = %v, want traefik on 198.51.100.193, not the default class", got)
 	}
 }
 
 // At step 1/2 of the k4all v2.4.0 sync, operator v0.5.0 starts with the
 // cluster's v2.2.x ReleaseManifest (ingress-nginx, no traefik): until step
-// 2/2 brings Traefik, the nginx-to-traefik migration must neither convert
-// nor count itself. With Traefik in and ingress-nginx Removed, it does both.
+// 2/2 brings Traefik, the nginx-to-traefik migration must not count itself. With
+// Traefik in and ingress-nginx Removed, it does.
 func TestMigrations_WaitForTraefikInTheReleaseManifest(t *testing.T) {
 	c := envtestClient(t)
 	ctx := context.Background()
@@ -130,9 +159,6 @@ func TestMigrations_WaitForTraefikInTheReleaseManifest(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "migrate-at-v24-sync"},
 		Spec: k4allv1alpha1.ClusterConfigSpec{
 			Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
-			Ingress: k4allv1alpha1.IngressConfig{
-				Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false},
-			},
 		},
 	}
 	if err := c.Create(ctx, cc); err != nil {
@@ -165,9 +191,6 @@ func TestMigrations_WaitForTraefikInTheReleaseManifest(t *testing.T) {
 		t.Fatalf("v2.2.x manifest: changed %t, err %v; want no change", changed, err)
 	}
 	got := stored()
-	if got.Spec.Ingress.Nginx == nil || got.Spec.Ingress.Traefik != nil {
-		t.Errorf("v2.2.x manifest: ingress = nginx %+v, traefik %+v; want it untouched", got.Spec.Ingress.Nginx, got.Spec.Ingress.Traefik)
-	}
 	if v, ok := got.Annotations[migrations.AppliedAnnotation]; ok {
 		t.Errorf("v2.2.x manifest: %s = %q, want none", migrations.AppliedAnnotation, v)
 	}
@@ -185,11 +208,6 @@ func TestMigrations_WaitForTraefikInTheReleaseManifest(t *testing.T) {
 		t.Fatalf("v2.4.0 manifest: changed %t, err %v; want a change", changed, err)
 	}
 	got = stored()
-	want := k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: false}
-	if got.Spec.Ingress.Nginx != nil || got.Spec.Ingress.Traefik == nil || *got.Spec.Ingress.Traefik != want {
-		t.Errorf("v2.4.0 manifest: ingress = nginx %+v, traefik %+v; want only traefik %+v",
-			got.Spec.Ingress.Nginx, got.Spec.Ingress.Traefik, want)
-	}
 	if v := got.Annotations[migrations.AppliedAnnotation]; v != "1" {
 		t.Errorf("v2.4.0 manifest: %s = %q, want \"1\"", migrations.AppliedAnnotation, v)
 	}
@@ -257,8 +275,8 @@ func TestMigrations_CleanTheIngressNginxNamespaceLeftByV050(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Name: cc.Name}, stored); err != nil {
 		t.Fatal(err)
 	}
-	if v := stored.Annotations[migrations.AppliedAnnotation]; v != "2" {
-		t.Errorf("%s = %q, want \"2\"", migrations.AppliedAnnotation, v)
+	if v := stored.Annotations[migrations.AppliedAnnotation]; v != "3" {
+		t.Errorf("%s = %q, want \"3\"", migrations.AppliedAnnotation, v)
 	}
 }
 

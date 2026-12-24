@@ -28,6 +28,10 @@ type Migration struct {
 	Due func(rm *k4allv1alpha1.ReleaseManifest) bool
 	// Apply changes the spec in place. Optional.
 	Apply func(spec *k4allv1alpha1.ClusterConfigSpec)
+	// Read changes the spec in place from what runs in the cluster. On an
+	// error the migration does not count as done: it runs again at the next
+	// reconcile, and no component is touched until then. Optional.
+	Read func(ctx context.Context, env Env, spec *k4allv1alpha1.ClusterConfigSpec) error
 	// Act changes the cluster, best effort: it logs what it cannot do, and
 	// the migration counts as done anyway. Optional.
 	Act func(ctx context.Context, env Env, rm *k4allv1alpha1.ReleaseManifest)
@@ -46,6 +50,7 @@ type Env struct {
 var All = []Migration{
 	nginxToTraefik,        // 1, k4all v2.4.0
 	ingressNginxNamespace, // 2, operator v0.5.1, for clusters past the v2.4.0 sync with v0.5.0
+	traefikSettings,       // 3, operator v0.8.0
 }
 
 // Run applies to config, in order, the migrations of All it has not had yet,
@@ -93,6 +98,11 @@ func apply(ctx context.Context, env Env, list []Migration, rm *k4allv1alpha1.Rel
 	for done < len(list) && list[done].Due(rm) {
 		if m := list[done]; m.Apply != nil {
 			m.Apply(&config.Spec)
+		}
+		if m := list[done]; m.Read != nil {
+			if err := m.Read(ctx, env, &config.Spec); err != nil {
+				return false, fmt.Errorf("migration %s: %w", m.Name, err)
+			}
 		}
 		if m := list[done]; m.Act != nil {
 			m.Act(ctx, env, rm)

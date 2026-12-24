@@ -2,8 +2,7 @@
 # at 7bfaf85), limited to the components the e2e suite installs: the first
 # sync with operator v0.5.0, Traefik in place of ingress-nginx (Removed).
 # traefik, headlamp (with the k4all plugin) and ingress-nginx as released;
-# Calico's pod network fits kind. On Kubernetes 1.35 the suite applies it
-# over releasemanifest.yaml (the v2.2.x set).
+# Calico's pod network fits kind. The first set of the suite on Kubernetes 1.35.
 apiVersion: k4all.magesgate.com/v1alpha1
 kind: ReleaseManifest
 metadata:

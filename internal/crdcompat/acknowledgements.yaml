@@ -34,3 +34,11 @@ acknowledgements:
       still be written while the value stays, and the operator reports it
       (UnsupportedHA).
     decidedBy: "k4all v2.8.0 plan, decision D3"
+  - crd: clusterconfigs.k4all.magesgate.com
+    release: v0.8.0
+    change: 'v1alpha1 .spec.ingress.nginx: the field is removed'
+    reason: >-
+      Deprecated since k4all v2.4.0, a mandatory stop where the operator moved
+      it to ingress.traefik. One written after that is dropped by the API
+      server; the migration traefik-settings keeps Traefik as it runs.
+    decidedBy: "k4all v2.8.0 plan, decision D9"

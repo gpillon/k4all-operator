@@ -194,27 +194,12 @@ const (
 
 // IngressConfig defines the desired ingress controller settings.
 type IngressConfig struct {
-	// Deprecated since k4all v2.6.0: use ingress.traefik. From v2.6.0 the
-	// operator moves these settings to ingress.traefik and removes this key.
-	// +optional
-	Nginx *NginxIngressConfig `json:"nginx,omitempty"`
 	// +optional
 	Cilium CiliumIngressConfig `json:"cilium,omitempty"`
-	// Traefik replaces NGINX from k4all v2.6.0. When absent, Traefik takes the
-	// nginx settings, so clusters installed earlier keep their IP and default.
+	// Traefik is k4all's ingress controller. When absent, it has no dedicated
+	// IP and is not the default IngressClass.
 	// +optional
 	Traefik *TraefikIngressConfig `json:"traefik,omitempty"`
-}
-
-// NginxIngressConfig configures the NGINX ingress controller (k4all before v2.6.0).
-type NginxIngressConfig struct {
-	// Dedicated LoadBalancer IP; leave empty to use the node IP directly
-	// +optional
-	DedicatedIP string `json:"dedicatedIP,omitempty"`
-	// Whether NGINX should be the default IngressClass. Left out, it is.
-	// +optional
-	// +kubebuilder:default=true
-	IsDefault bool `json:"isDefault"` // no omitempty: a Go client must send false, or the default turns it true
 }
 
 // TraefikIngressConfig configures the Traefik ingress controller.

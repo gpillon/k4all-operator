@@ -45,6 +45,7 @@ func TestAll_KeepsItsNamesAndOrder(t *testing.T) {
 	want := []string{
 		"nginx-to-traefik",        // 1, k4all v2.4.0
 		"ingress-nginx-namespace", // 2, operator v0.5.1
+		"traefik-settings",        // 3, operator v0.8.0
 	}
 	got := make([]string, 0, len(All))
 	for _, m := range All {

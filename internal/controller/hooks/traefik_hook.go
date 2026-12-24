@@ -2,16 +2,19 @@ package hooks
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// TraefikHook computes Helm values (traefik/traefik chart) for the ingress
-// controller that replaces ingress-nginx in k4all v2.6.0, from the same
-// ClusterConfig settings IngressNginxHook uses.
+// TraefikHook computes Helm values (traefik/traefik chart) for k4all's
+// ingress controller, from ingress.traefik of the ClusterConfig.
 type TraefikHook struct {
 	BaseHook
 	client client.Client
@@ -66,7 +69,7 @@ func (h *TraefikHook) PreInstall(ctx context.Context, _ string, spec k4allv1alph
 	websecureReadTimeout(values, release)
 
 	service := nested(values, "service")
-	nested(service, "labels")["k4all-ingress"] = "traefik"
+	nested(service, "labels")[traefikServiceLabel] = "traefik"
 	serviceSpec := nested(service, "spec")
 	nested(values, "ingressClass")["isDefaultClass"] = cfg.IsDefault
 
@@ -126,22 +129,52 @@ func (h *TraefikHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compone
 
 // kubeVIPIngressIP is the ingress IP the host's kube-vip announces, through
 // the kube-vip LoadBalancer class: ingress.traefik.dedicatedIP when HA is
-// kube-vip. "" otherwise, and on clusters whose ClusterConfig has no
-// ingress.traefik yet: their nginx IP stays MetalLB's.
+// kube-vip. "" otherwise.
 func kubeVIPIngressIP(config k4allv1alpha1.ClusterConfigSpec) string {
-	if config.Cluster.HA.Type != haTypeKubeVIP || config.Ingress.Traefik == nil {
+	if config.Cluster.HA.Type != haTypeKubeVIP {
 		return ""
 	}
-	return config.Ingress.Traefik.DedicatedIP
+	return traefikConfig(config.Ingress).DedicatedIP
 }
 
-// traefikConfig returns ingress.traefik, or the nginx settings on clusters
-// whose ClusterConfig predates it.
+// traefikConfig returns ingress.traefik, or its zero value when it is absent.
 func traefikConfig(ingress k4allv1alpha1.IngressConfig) k4allv1alpha1.TraefikIngressConfig {
 	if ingress.Traefik != nil {
 		return *ingress.Traefik
 	}
-	return k4allv1alpha1.TraefikIngressConfig(ingress.NginxSettings())
+	return k4allv1alpha1.TraefikIngressConfig{}
+}
+
+// traefikServiceLabel is the label PreInstall gives Traefik's Service.
+const traefikServiceLabel = "k4all-ingress"
+
+// RunningTraefikSettings reads back, from the Service and the IngressClass of
+// the Traefik that runs, the ingress.traefik they were made with (PreInstall);
+// nil when k4all's Traefik does not run.
+func RunningTraefikSettings(ctx context.Context, c client.Reader) (*k4allv1alpha1.TraefikIngressConfig, error) {
+	services := &corev1.ServiceList{}
+	if err := c.List(ctx, services, client.MatchingLabels{traefikServiceLabel: "traefik"}); err != nil {
+		return nil, fmt.Errorf("list Traefik's Services: %w", err)
+	}
+	if len(services.Items) == 0 {
+		return nil, nil
+	}
+	settings := &k4allv1alpha1.TraefikIngressConfig{}
+	// Without a dedicated IP the Service has the node's as externalIPs, and
+	// in loadBalancerIP too when it is a LoadBalancer.
+	if spec := services.Items[0].Spec; spec.Type == corev1.ServiceTypeLoadBalancer && len(spec.ExternalIPs) == 0 {
+		settings.DedicatedIP = spec.LoadBalancerIP
+	}
+	name, err := traefikClass(ctx, c)
+	if err != nil || name == "" {
+		return settings, err
+	}
+	class := &networkingv1.IngressClass{}
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, class); err != nil {
+		return nil, fmt.Errorf("read the IngressClass %s: %w", name, err)
+	}
+	settings.IsDefault, _ = strconv.ParseBool(class.Annotations[networkingv1.AnnotationIsDefaultIngressClass])
+	return settings, nil
 }
 
 // nested returns the map at path inside values, creating missing levels.
