@@ -90,6 +90,7 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges/finalizers;clusternetworks/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nmstate.io,resources=nodenetworkconfigurationenactments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
@@ -242,6 +243,9 @@ type networkWorld struct {
 	// pods that follow it, by node.
 	vip     *apiVIP
 	vipPods map[string]*corev1.Pod
+	// inUse is what uses each bridge that is being deleted, besides the
+	// ClusterNetworks on it (network_inuse.go).
+	inUse map[string]bridgeUse
 }
 
 // ciliumWait is what a bridge waits for with the Cilium agent of a node,
@@ -279,6 +283,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	watching := r.watchLate(ctx)
 	w, err := r.read(ctx)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.readBridgeUse(ctx, w); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.removeOrphans(ctx, w); err != nil {
@@ -531,7 +538,8 @@ func differing[T any](a, b []T, name func(T) string) []string {
 // planWorld is the plan of the bridges and the networks that are wanted,
 // on the nodes as they are; networksOn are the networks on each bridge. A
 // network being deleted is gone from the plan at once; a bridge being
-// deleted stays while networks that are not are on it.
+// deleted stays while networks that are not are on it, or something else
+// uses it (networkWorld.inUse).
 func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNode, networksOn map[string][]string) {
 	var bridges []k4allv1alpha1.NetworkBridge
 	var networks []k4allv1alpha1.ClusterNetwork
@@ -543,7 +551,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		}
 	}
 	for _, b := range w.bridges {
-		if b.DeletionTimestamp.IsZero() || len(networksOn[b.Name]) > 0 {
+		if b.DeletionTimestamp.IsZero() || len(networksOn[b.Name]) > 0 || w.inUse[b.Name].any() {
 			bridges = append(bridges, b)
 		}
 	}

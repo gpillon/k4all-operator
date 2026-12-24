@@ -30,8 +30,12 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: 'NetworkBridge is an OVS bridge on the nodes: its name is the
-          bridge''s.'
+        description: |-
+          NetworkBridge is an OVS bridge on the nodes: its name is the bridge's. A
+          bridge that is deleted is removed from the nodes one at a time, and not
+          while something uses it (its condition InUse): the delete waits until
+          nothing does, and cannot be taken back. Removing the object's finalizer by
+          hand removes the bridge from the nodes at once, whatever uses it.
         properties:
           apiVersion:
             description: |-
@@ -69,7 +73,9 @@ spec:
                   objects. matchLabels picks nodes by label; chosen nodes are a
                   matchExpressions entry {key: kubernetes.io/hostname, operator: In,
                   values: [their hostname labels]}. Absent or empty: every node. A node
-                  that leaves the selection has the bridge removed. A selector that is
+                  that leaves the selection has the bridge removed, also under the pods
+                  and the VMs attached to it there: only a delete of the bridge waits
+                  for what uses it (the condition InUse). A selector that is
                   not valid fails the bridge (phase Failed), and the nodes keep what
                   they have of it, as any change the operator cannot plan.
                 properties:
@@ -252,6 +258,11 @@ spec:
             description: NetworkBridgeStatus is where the bridge is on the nodes.
             properties:
               conditions:
+                description: |-
+                  Ready: the bridge is on its nodes as its spec says. InUse, on a bridge
+                  that is being deleted: something uses it, so it stays on its nodes, and
+                  the message lists what (ClusterNetworks, NetworkAttachmentDefinitions
+                  k4all did not make, pods, VirtualMachines).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
