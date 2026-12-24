@@ -1302,3 +1302,23 @@ func TestNetworkPhaseOf(t *testing.T) {
 		}
 	}
 }
+
+// What another bridge changes in the same step is in the same NNCP: a
+// second bridge is made by the NNCP that gives the first its own port, and
+// the first is written in it as for any other change.
+func TestPlan_ASecondBridgeIsMadeWithTheFirstOfTheTwoNNCPs(t *testing.T) {
+	const name, second = "br-lab", "br-f1"
+	alone := []k4allv1alpha1.NetworkBridge{testBridge(name, nil)}
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", name, 7, staticAccess("n1", "192.168.77.10/24"))}
+	port := networkInterfaceName("stor7")
+	with := planOne(t, alone, networks, plainNode())
+	hit := withoutOwnPort(t, plainNode(), with, name)
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: hit, made: []string{ifaceKey(nmstateOVSBridge, name), ifaceKey(nmstateOVSInterface, port)},
+		applied: with.intent}
+	p := planOf([]k4allv1alpha1.NetworkBridge{alone[0], testBridge(second, nil)}, networks, node)
+	if got := bridgePorts(desiredIface(t, p, second, nmstateOVSBridge)); !reflect.DeepEqual(p.anchoring, []string{name}) || !reflect.DeepEqual(got, []string{second}) ||
+		!reflect.DeepEqual(desiredIface(t, p, second, nmstateOVSInterface), ownPortEntry(second)) ||
+		!reflect.DeepEqual(bridgePorts(desiredIface(t, p, name, nmstateOVSBridge)), []string{name, port}) || p.writes(port, nmstateOVSInterface) {
+		t.Errorf("anchoring %v; the second bridge's ports %v: %v", p.anchoring, got, p.desired["interfaces"])
+	}
+}
