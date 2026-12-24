@@ -349,6 +349,12 @@ func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.
 		log.Info("no default route interface found in NodeNetworkState yet, OVS bridge waits", "node", node.Name)
 		return ovsBridgeOutcome{waiting: true}, nil
 	}
+	// What kube-vip puts on the NIC of the control plane that holds it (the
+	// API VIP) is not the node's. A policy that copied it with the node's
+	// static addresses would keep it on this node's bridge for ever, since
+	// the policy is written once: also when another node holds the VIP, and
+	// at every boot before kube-vip starts.
+	state.withoutAnnounced(apiVIPOf(config.Spec.Cluster.HA))
 	nic, why := state.uplink(uplink)
 	if why != "" {
 		log.Info("no NNCP for the OVS bridge: the default route's interface cannot be its uplink",
