@@ -127,10 +127,22 @@ the LoadBalancer Services without a `loadBalancerClass`, and then rewrite their 
   no longer wanted is still there (its uninstall failed, or is held), the value stays `none`.
 - `defaultLBServiceIPAM` in `componentOverrides.cilium` wins over both. Where Cilium is `Unmanaged`, set it by hand
   and restart cilium-operator.
+- **With a dedicated address and no MetalLB**, nobody serves the Services without a class. This is a cluster whose
+  ReleaseManifest has `metallb` as `Removed`, or as `Unmanaged` with MetalLB deleted by hand: the operator reads
+  only the ClusterConfig for this, and Cilium still gets `none`. Set `defaultLBServiceIPAM: lbipam` in
+  `componentOverrides.cilium`.
 
 Only cilium-operator allocates addresses, and it reads the value when it starts. The operator restarts its pods once
 when the value changes, and records that in the annotation `k4all.magesgate.com/operator-lb-ipam` of `cilium-config`.
-The agents are not restarted, and nobody has to restart them for this.
+The operator does not restart the agents, and nobody has to restart them for this.
+
+A k4all hop does restart one agent. When the sync of the release changed `cilium-config`, `k4all-upgrade` restarts
+the Cilium agent of the node that does the sync, then Multus there. So a cluster with a dedicated address sees that
+restart on that node in the hop to v2.8.0, because this value changes.
+
+After a rollback of the operator to v0.7.5 and a return to v0.8.0, the annotation can already say `none` while
+cilium-operator still runs with `lbipam`, and the operator does not restart it. If addresses still come and go then,
+delete its pods by hand: `kubectl -n kube-system delete pods -l io.cilium/app=operator`.
 
 A Service without a class that has its address from a Cilium pool gets none from Cilium any more. Give it Cilium's
 class (the field cannot be changed on a LoadBalancer Service: create the Service again), or make a MetalLB
