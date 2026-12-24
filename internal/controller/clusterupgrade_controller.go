@@ -86,6 +86,9 @@ type ClusterUpgradeReconciler struct {
 	// restoredWhen is awaited from then (after a restart, from the first
 	// reconcile that sees it).
 	restoreStarted map[string]metav1.Time
+	// droppedWarned is the last upgradegraph.Graph.Dropped that was logged:
+	// the warning is written once per change, not at every reconcile.
+	droppedWarned string
 }
 
 // offers tells whether target is "" or a release of g that is not blocked:
@@ -155,6 +158,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		// before the plan fails with NoPath (k4all-operator#114).
 		in.Graph, in.GraphErr = r.Graphs.Reread(ctx, in.GraphURL)
 	}
+	r.warnDropped(ctx, in.GraphURL, in.Graph)
 
 	unlock := r.Lock.lock()
 	defer unlock()
@@ -494,6 +498,29 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 		out = append(out, o)
 	}
 	return out
+}
+
+// warnDropped logs the entries of the graph's clusterPatches that cannot be
+// used (upgradegraph.Graph.Dropped): they are offered to no cluster and are
+// no target, and nothing else says so. Once per change of that list, and
+// once more when every entry is read again. A graph that cannot be read
+// says nothing new.
+func (r *ClusterUpgradeReconciler) warnDropped(ctx context.Context, url string, g *upgradegraph.Graph) {
+	if g == nil {
+		return
+	}
+	dropped := strings.Join(g.Dropped, "\n")
+	if dropped == r.droppedWarned {
+		return
+	}
+	r.droppedWarned = dropped
+	log := logf.FromContext(ctx)
+	if dropped == "" {
+		log.Info("the upgrade graph's cluster patches are all read again", "graph", url)
+		return
+	}
+	log.Info("warning: the upgrade graph has cluster patches that cannot be used: they are dropped, offered to no cluster and no target",
+		"graph", url, "dropped", g.Dropped)
 }
 
 // upgradeBusyForNetwork is upgradeBusy as the network rollout reads it. A
