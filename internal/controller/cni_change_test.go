@@ -136,6 +136,26 @@ func (l *cniLab) reconcile() {
 	}
 }
 
+// reconcileResult is reconcile, with what the reconcile asks for next.
+func (l *cniLab) reconcileResult() ctrl.Result {
+	l.t.Helper()
+	res, err := l.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "k4all"}})
+	if err != nil {
+		l.t.Fatalf("Reconcile: %v", err)
+	}
+	return res
+}
+
+// reconcileHeld is reconcile on a cluster where components are held: nothing
+// watches the leftovers a person deletes, so the reconcile must come back
+// every minute.
+func (l *cniLab) reconcileHeld(when string) {
+	l.t.Helper()
+	if res := l.reconcileResult(); res.RequeueAfter != uninstallRefusedPollInterval {
+		l.t.Errorf("%s: the reconcile comes back after %s, want %s", when, res.RequeueAfter, uninstallRefusedPollInterval)
+	}
+}
+
 func (l *cniLab) installation() *unstructured.Unstructured {
 	u := &unstructured.Unstructured{}
 	u.SetGroupVersionKind(calicoInstallationGVK)
@@ -656,7 +676,7 @@ func TestCNI_WithTwoCNIsNothingIsTouched(t *testing.T) {
 	check := func(when, wanted string) {
 		t.Helper()
 		lab.ask(wanted)
-		lab.reconcile()
+		lab.reconcileHeld(when)
 		if !lab.has(lab.installation()) || !lab.has(lab.ciliumConfig()) {
 			t.Fatalf("%s: an object of one of the two CNIs is gone or being deleted", when)
 		}
@@ -723,6 +743,139 @@ func TestCNI_WithTwoCNIsNothingIsTouched(t *testing.T) {
 	}
 	if got := lab.config().Status.ActiveCNI; got != calicoCNI {
 		t.Errorf("status.activeCNI = %q, want calico", got)
+	}
+}
+
+// Cilium runs and one object of Calico is left, which is what an operator
+// before v0.8.0 left behind after its switch: everything is held and the
+// reconcile comes back every minute. Once a person deletes the leftover the
+// cluster is plain again: nothing is uninstalled, and Cilium is not applied
+// again.
+func TestCNI_ALeftoverOfTheOtherCNIHoldsUntilItIsDeleted(t *testing.T) {
+	lab := newCNILab(t, ciliumCNI)
+	lab.reconcile()
+	createAll(t, lab.c, lab.installation())
+	lab.restart()
+
+	lab.reconcileHeld("with the leftover")
+
+	lab.wantNotReadyHeld("with the leftover", "calico, cilium, cilium-cli, metallb")
+	if !lab.has(lab.ciliumConfig()) {
+		t.Fatal("with the leftover: cilium-config is gone")
+	}
+
+	if err := deleteNow(lab.c, lab.installation()); err != nil {
+		t.Fatal(err)
+	}
+	res := lab.reconcileResult()
+
+	if ready := lab.ready(); ready.Status != metav1.ConditionTrue {
+		t.Errorf("the leftover deleted: the ReleaseManifest is Ready %s/%s (%s), want True", ready.Status, ready.Reason, ready.Message)
+	}
+	if res.RequeueAfter != resyncInterval {
+		t.Errorf("the leftover deleted: the reconcile comes back after %s, want %s", res.RequeueAfter, resyncInterval)
+	}
+	if st := lab.status(ciliumCNI); st.State != k4allv1alpha1.ComponentStateInstalled || st.Message != engine.InstalledMessage {
+		t.Errorf("the leftover deleted: cilium is %s (%s), want Installed", st.State, st.Message)
+	}
+	for name, probe := range lab.probes {
+		if probe.cleanups != 0 || probe.installs != 0 {
+			t.Errorf("the leftover deleted: %s was applied %d times and cleaned up %d times, want neither", name, probe.installs, probe.cleanups)
+		}
+	}
+	if !lab.has(lab.ciliumConfig()) || lab.refusal() != "" {
+		t.Errorf("the leftover deleted: cilium-config is gone, or the condition stays: %q", lab.refusal())
+	}
+}
+
+// A half-removed Calico under a spec that still names Calico, and its way
+// out. Once the last object is gone the component still says Installed, so
+// the engine does not apply it again by itself: the condition names the
+// annotation that asks for it, and with it Calico is installed again.
+func TestCNI_AHalfRemovedCNIComesBackWithAForcedResync(t *testing.T) {
+	lab := newCNILab(t, calicoCNI)
+	lab.reconcile()
+	lab.holdInstallation(true)
+	ctx := context.Background()
+	if err := lab.c.Delete(ctx, lab.installation()); err != nil {
+		t.Fatal(err)
+	}
+	lab.restart()
+
+	lab.reconcile()
+
+	if msg := lab.refusal(); !strings.Contains(msg, ForceResyncAnnotation+"=calico") {
+		t.Fatalf("the CNISwitch condition does not name the annotation that brings Calico back: %q", msg)
+	}
+
+	// The removal ends: nothing of Calico is left, and nothing writes it.
+	lab.holdInstallation(false)
+	lab.reconcile()
+	if lab.has(lab.installation()) {
+		t.Fatal("the Installation was written again by itself: the condition and the docs ask for an annotation that is not needed")
+	}
+
+	rm := &k4allv1alpha1.ReleaseManifest{}
+	if err := lab.c.Get(ctx, types.NamespacedName{Name: "k4all"}, rm); err != nil {
+		t.Fatal(err)
+	}
+	rm.Annotations = map[string]string{ForceResyncAnnotation: calicoCNI}
+	if err := lab.c.Update(ctx, rm); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	lab.reconcile()
+
+	if !lab.has(lab.installation()) {
+		t.Error("Calico's Installation is not written again after the forced resync")
+	}
+	if got := lab.config().Status.ActiveCNI; got != calicoCNI {
+		t.Errorf("status.activeCNI = %q after the forced resync, want calico", got)
+	}
+	if msg := lab.refusal(); msg != "" {
+		t.Errorf("the condition stays after the forced resync: %s", msg)
+	}
+}
+
+// A refusal that also holds MetalLB: Cilium runs with a dedicated ingress
+// address, and one edit asks for Calico and takes the address away. MetalLB
+// would leave the release; it is left as it is, the ReleaseManifest is not
+// Ready and says why, and the reconcile comes back every minute. With the
+// type put back MetalLB goes, as the admin asked by removing the address.
+func TestCNI_ARefusalThatAlsoHoldsMetalLBIsNotReady(t *testing.T) {
+	lab := newCNILab(t, ciliumCNI)
+	ctx := context.Background()
+	cc := lab.config()
+	cc.Spec.Ingress.Cilium.DedicatedIP = "192.0.2.10"
+	if err := lab.c.Update(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if !lab.has(componentObject(metallbComponent)) {
+		t.Fatal("MetalLB is not installed with Cilium and a dedicated ingress address")
+	}
+	cc = lab.config()
+	cc.Spec.Ingress.Cilium.DedicatedIP = ""
+	cc.Spec.Networking.CNI.Type = calicoCNI
+	if err := lab.c.Update(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+
+	lab.reconcileHeld("refused")
+
+	if !lab.has(componentObject(metallbComponent)) {
+		t.Fatal("MetalLB was uninstalled while the switch is refused")
+	}
+	lab.wantNotReadyHeld("refused", metallbComponent)
+
+	lab.ask(ciliumCNI)
+	lab.reconcile()
+
+	if lab.has(componentObject(metallbComponent)) {
+		t.Error("the type is back: MetalLB is still installed, though the ingress has no dedicated address")
+	}
+	if ready := lab.ready(); ready.Status != metav1.ConditionTrue {
+		t.Errorf("the type is back: the ReleaseManifest is Ready %s/%s (%s), want True", ready.Status, ready.Reason, ready.Message)
 	}
 }
 
