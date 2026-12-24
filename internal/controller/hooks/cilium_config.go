@@ -155,7 +155,7 @@ func configHash(data map[string]string) string {
 // are recorded at every apply, changed or not: a bridge may come to be named
 // by a NetworkBridge while the devices stay the same (the bridge of
 // features.ovsBridge, once a NetworkBridge has it).
-func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
+func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error {
 	before := h.before
 	h.before = nil
 	cm, err := h.ciliumConfig(ctx, spec)
@@ -191,7 +191,7 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 		metav1.SetMetaDataAnnotation(&cm.ObjectMeta, k, v.(string))
 	}
 	note := fmt.Sprintf("%s/%s changed", cm.Namespace, cm.Name)
-	if stale, _, err := h.staleMessage(ctx, spec, cm); err == nil && stale != "" {
+	if stale, _, err := h.staleMessage(ctx, spec, cm, config.Features.OVSCNI.Enabled); err == nil && stale != "" {
 		note += ": " + stale
 	}
 	h.log.Info("cilium-config changed: the agents take it at their next restart", "configMap", cm.Namespace+"/"+cm.Name,
@@ -307,7 +307,7 @@ func onlyBridges(before, after, bridges []string) bool {
 // cilium-config, the component waits for the agents' restart, and its
 // message says how many run the configuration from before. The component
 // stays Installed (Waiting).
-func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
+func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
 	cm, err := h.ciliumConfig(ctx, spec)
 	if err != nil || cm == nil {
 		return 0, err
@@ -315,7 +315,7 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 	if err := h.restartOperatorForLBIPAM(ctx, cm); err != nil {
 		return 0, err
 	}
-	stale, asks, err := h.staleMessage(ctx, spec, cm)
+	stale, asks, err := h.staleMessage(ctx, spec, cm, config.Features.OVSCNI.Enabled)
 	if err != nil || !asks {
 		return 0, err
 	}
@@ -329,8 +329,10 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 // never restart for it: the component does not wait on that. Nor does it wait
 // for the agents that have not read that a bridge left the devices: k4all
 // restarts those itself (CiliumAgents.RemovalWait). An agent not running yet
-// takes the new one when it starts.
-func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.ComponentSpec, cm *corev1.ConfigMap) (message string, asks bool, err error) {
+// takes the new one when it starts. multus: k4all runs Multus here, and the
+// command ends with its restart when it must follow the agents'
+// (multusAfterAgents).
+func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.ComponentSpec, cm *corev1.ConfigMap, multus bool) (message string, asks bool, err error) {
 	changes := changesOf(cm)
 	if len(changes) == 0 {
 		return "", false, nil
@@ -342,6 +344,7 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 	}
 	gone, left := changes[ciliumBridgeGoneKey]
 	total, behind, onBridges, onGone := 0, 0, 0, 0
+	thenMultus := false
 	for i := range pods.Items {
 		if pods.Items[i].DeletionTimestamp != nil {
 			continue
@@ -355,6 +358,7 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 		switch {
 		case len(others) > 0:
 			behind++
+			thenMultus = thenMultus || multusAfterAgents(multus, cm, others)
 		case left && read.Before(gone):
 			onGone++
 		case bridges:
@@ -363,7 +367,7 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 	}
 	switch {
 	case behind > 0:
-		return staleAgentsMessage(behind, total, changes.last(), ciliumNamespaceOf(spec)), true, nil
+		return staleAgentsMessage(behind, total, changes.last(), ciliumNamespaceOf(spec), thenMultus), true, nil
 	case onGone > 0:
 		return fmt.Sprintf("%d of %d Cilium agents started before %s, when a bridge left Cilium's devices: no node has that bridge any more, "+
 			"and k4all restarts these agents itself, one node at a time", onGone, total, gone.UTC().Format(time.RFC3339)), false, nil
@@ -433,10 +437,17 @@ func (c ciliumChanges) notReadBy(read time.Time) (bridges bool, others []string)
 // staleAgentsMessage says that stale of total agents run the configuration
 // from before changedAt, and how to restart them: cilium-operator first,
 // which registers the CRDs the new configuration may need, then the agents.
-func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string) string {
-	return fmt.Sprintf("%d of %d Cilium agents run the configuration from before %s; they take the new one "+
+// thenMultus: Multus must restart after them (multusAfterAgents), which the
+// command then does last, and the message says why.
+func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string, thenMultus bool) string {
+	message := fmt.Sprintf("%d of %d Cilium agents run the configuration from before %s; they take the new one "+
 		"at their next restart, after cilium-operator's: it registers the CRDs the new one may need "+
-		"(`%s`)", stale, total, changedAt.UTC().Format(time.RFC3339), CiliumRestartCommand(namespace))
+		"(`%s`)", stale, total, changedAt.UTC().Format(time.RFC3339), ciliumRestartCommand(namespace, thenMultus))
+	if thenMultus {
+		message += fmt.Sprintf(". %s is among what has not been read: an agent that has not read it renames Multus's CNI "+
+			"configuration, and Multus writes it only when it starts. %s", ciliumExclusiveKey, MultusAfterAgentsNote)
+	}
+	return message
 }
 
 // CiliumRestartCommand restarts Cilium in namespace on its configuration:

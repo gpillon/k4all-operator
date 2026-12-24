@@ -159,9 +159,14 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 	bridges, others := a.changes.notReadBy(a.started[node])
 	switch {
 	case len(others) > 0:
-		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
+		thenMultus := multusAfterAgents(a.multus, a.config, others)
+		why := fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
 			"restart would activate: k4all does not do that by itself. Restart Cilium when these changes may take effect: `%s`",
-			name, keysText(others), CiliumRestartCommand(a.namespace)))
+			name, keysText(others), ciliumRestartCommand(a.namespace, thenMultus))
+		if thenMultus {
+			why += ". " + MultusAfterAgentsNote
+		}
+		return waitsForCilium(why)
 	case !bridges:
 		return CiliumWait{}
 	case a.podAddress(pod) != "":

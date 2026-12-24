@@ -5,6 +5,9 @@ Two fields of the ClusterConfig say what a cluster is installed with: `spec.netw
 it has no safe way to carry the change out: an earlier operator acted on the edit at once and left the cluster
 without a pod network, or moved every node's address at the same moment.
 
+From v0.8.0 it also refuses to turn `spec.features.ovsCni.enabled` off on a cluster that has Multus, because an
+earlier operator removed Multus and left the nodes unable to start a pod.
+
 This page says what the operator reads, what it writes when it refuses, and what to do in each state.
 
 ## The CNI
@@ -147,6 +150,115 @@ delete its pods by hand: `kubectl -n kube-system delete pods -l io.cilium/app=op
 A Service without a class that has its address from a Cilium pool gets none from Cilium any more. Give it Cilium's
 class (the field cannot be changed on a LoadBalancer Service: create the Service again), or make a MetalLB
 IPAddressPool, with its L2Advertisement, for it.
+
+## Secondary networks (`features.ovsCni`)
+
+### Turned on over a running Cilium
+
+`spec.features.ovsCni.enabled` installs Multus and OVS CNI. On Cilium it also gives Cilium the Helm value
+`cni.exclusive: false`, which is `cni-exclusive: "false"` in `cilium-config`. The operator does not restart the Cilium
+agents, and an agent reads `cilium-config` only when it starts. On a cluster installed with the feature on, the
+agents start with the value and nothing more is needed. Turned on later, this happens:
+
+- An agent from before still runs with `cni-exclusive` on. It watches `/etc/cni/net.d` and renames every CNI
+  configuration that is not its own: Multus's `00-multus.conflist` becomes `00-multus.conflist.cilium_bak` a moment
+  after Multus wrote it.
+- Multus writes that file once, when its pod starts.
+- The agents that restart later no longer rename anything, and nothing writes the file again.
+
+Every component then says `Installed`, and a pod that asks for a secondary network runs with its first interface
+only, without the annotation `k8s.v1.cni.cncf.io/network-status`. Seen with v0.7.5 and with v0.8.0-rc.1.
+
+What to do: restart cilium-operator, then the agents, then Multus. From v0.8.0 the message of the `cilium` component,
+which waits for the agents' restart, gives the whole command when `cni-exclusive` turned off is among what the agents
+have not read:
+
+```sh
+kubectl -n kube-system rollout restart deploy/cilium-operator && \
+  kubectl -n kube-system rollout status deploy/cilium-operator && \
+  kubectl -n kube-system rollout restart ds/cilium && \
+  kubectl -n kube-system rollout status ds/cilium && \
+  kubectl -n kube-system rollout restart ds/kube-multus-ds && \
+  kubectl -n kube-system rollout status ds/kube-multus-ds
+```
+
+Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary network; those
+that asked for one before then must be made again. For a VM that means a stop and a start.
+
+What the operator does not do:
+
+- **It does not restart Multus.** The command does.
+- **It does not see whether Multus restarted.** Once the agents have restarted, the message is gone and the component
+  is `Installed` as before, with or without Multus's restart. After a restart of the agents alone, run the last two
+  commands. On a node, `ls /etc/cni/net.d` tells: `00-multus.conflist.cilium_bak` without `00-multus.conflist` means
+  Multus has still to restart there.
+- **It names Multus only when it knows that `cni-exclusive` changed.** The annotation
+  `k4all.magesgate.com/config-changed-keys` of `cilium-config` says what it recorded. When it could not see what an
+  apply changed, the annotation says `unknown` and the command stops at the agents: restart Multus after them all the
+  same, if the feature was turned on since the agents started.
+
+A NetworkBridge that waits for the same restart of the agents gives the same command in its status.
+
+### Turned off: refused
+
+From v0.8.0 the operator refuses to turn `features.ovsCni` off on a cluster where Multus is installed. Multus and
+OVS CNI stay installed and managed, the ClusterConfig gets the condition `SecondaryNetworks` with reason `Refused`,
+and setting the field back to `true` clears it. An earlier operator removed Multus and left its CNI configuration on
+every node, where no new pod could start afterwards.
+
+Why the removal is not safe yet:
+
+- Multus's pod writes `/etc/cni/net.d/00-multus.conflist` on its node, first in the directory, and a token for the
+  API server beside it (`multus.d/multus.kubeconfig`). From then on every pod start on the node goes through Multus,
+  also for a pod that asks for no secondary network.
+- The uninstall deleted the DaemonSet and Multus's ServiceAccount and left both files. The API server then refuses
+  that token, and every new pod stays in `ContainerCreating` with `error waiting for pod: Unauthorized`. The pods
+  that run go on, the node is `Ready` and every component says `Skipped`, so nothing shows before the next pod start.
+- The operator cannot clean a node's directory yet.
+
+While the edit is refused:
+
+| What | State |
+|---|---|
+| ClusterConfig condition `SecondaryNetworks` | `False`, reason `Refused`, with the message below |
+| `multus-cni`, `ovs-cni` in the ReleaseManifest | `Installed`, upgraded with the release as before |
+| `status.features.ovsCniReady` | as before the edit |
+| Cilium's `cni.exclusive` | stays `false` |
+| ReleaseManifest `Ready` | `True` |
+
+The message: "features.ovsCni.enabled cannot be turned off on a running cluster yet: Multus is installed, and removing
+it would leave its CNI configuration on every node, where no new pod could start. Multus and OVS CNI stay installed
+and managed. The removal comes in a later release. Set the field back to true."
+
+What counts as "Multus is installed": the DaemonSet `kube-system/kube-multus-ds` is there, and it is k4all's (the
+ReleaseManifest says `multus-cni` is `Installed`, or k4all applied the DaemonSet). So:
+
+- Turning the feature **on** is never refused.
+- A cluster whose feature is off and that has no such DaemonSet is left as it is. The operator never installs Multus
+  there, whatever the ReleaseManifest's status says.
+- A Multus that somebody else installed, or a `multus-cni` that the release marks `Unmanaged`, is not held.
+
+Not covered: `management: Removed` set by hand on `multus-cni` in the ReleaseManifest still uninstalls it, with the
+same result on the nodes.
+
+### A cluster an earlier operator left without Multus
+
+A cluster where the feature was turned off under an operator before v0.8.0 has no Multus any more, and its nodes
+still have Multus's file. The operator cannot tell: `multus-cni` is `Skipped`, as on a cluster that never had the
+feature, and the file is on the nodes. It says nothing there and installs nothing.
+
+The signs: new pods stay in `ContainerCreating`, and their events say
+`plugin type="multus" failed (add) ... error waiting for pod: Unauthorized`. A reboot in that state takes the cluster
+down: on a lab node 29 of 39 pods did not start afterwards, CoreDNS, Traefik and the operator among them, with the
+node still `Ready`.
+
+Two repairs, both seen on a lab node (k4all v2.7.8, Calico):
+
+- **On each node, delete the file:** `sudo rm /etc/cni/net.d/00-multus.conflist`. All pods ran 26 seconds later. A
+  pod that had a secondary network comes back with its first interface only and an old `network-status` annotation.
+- **Turn the feature on again, before any reboot.** Multus comes back and writes its file and its token again; the
+  pods that were stuck ran 12 seconds later. After a reboot the operator's own pod is among those that do not start,
+  so delete the file then.
 
 ## The main bridge
 
