@@ -11,6 +11,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"k8s.io/utils/ptr"
 
@@ -1009,16 +1010,49 @@ func TestPlan_BridgeTakingTheAddressesWaitsForTheCNI(t *testing.T) {
 	})
 }
 
+// bareBridge is p as k4all before v0.8.1 wrote the first NNCP of a bridge
+// without an uplink: no port in the bridge's list, the port of its own name
+// neither written nor remembered. nmstate gives the bridge that port.
+func bareBridge(t *testing.T, p *nodePlan, bridge string) *nodePlan {
+	t.Helper()
+	out := *p
+	out.desired = runtime.DeepCopyJSON(p.desired)
+	written := out.desired["interfaces"].([]interface{})
+	ifaces := make([]interface{}, 0, len(written))
+	for _, i := range written {
+		iface := i.(map[string]interface{})
+		switch {
+		case str(iface, "name") == bridge && str(iface, "type") == nmstateOVSInterface:
+			continue
+		case str(iface, "name") == bridge && str(iface, "type") == nmstateOVSBridge:
+			br := iface["bridge"].(map[string]interface{})
+			ports, _ := br["port"].([]interface{})
+			br["port"] = slices.DeleteFunc(ports, func(port interface{}) bool { return str(port.(map[string]interface{}), "name") == bridge })
+		}
+		ifaces = append(ifaces, iface)
+	}
+	out.desired["interfaces"] = ifaces
+	out.made = slices.DeleteFunc(slices.Clone(p.made), func(key string) bool { return key == ifaceKey(nmstateOVSInterface, bridge) })
+	if len(bridgePorts(desiredIface(t, &out, bridge, nmstateOVSBridge))) != 0 {
+		t.Fatalf("the bridge %s has ports: %v", bridge, out.desired)
+	}
+	return &out
+}
+
 // standaloneNode is before once nmstate applied p, where the bridges named
 // have no port: nmstate gives such a bridge an internal interface of its own
-// name, which no NNCP names.
+// name, also when the NNCP does not name it.
 func standaloneNode(t *testing.T, before *networkState, p *nodePlan, bridges ...string) *networkState {
 	t.Helper()
 	s := asReported(t, before, p)
 	list := s.current["interfaces"].([]interface{})
 	for _, name := range bridges {
-		if s.iface(name, nmstateOVSBridge) == nil || s.iface(name, nmstateOVSInterface) != nil {
-			t.Fatalf("the node as reported has no bridge %s without an interface of its own: %v", name, list)
+		if s.iface(name, nmstateOVSBridge) == nil {
+			t.Fatalf("the node as reported has no bridge %s: %v", name, list)
+		}
+		if slices.Contains(bridgePorts(s.iface(name, nmstateOVSBridge)), name) && s.iface(name, nmstateOVSInterface) != nil {
+			// The NNCP named it.
+			continue
 		}
 		for _, i := range list {
 			if iface := i.(map[string]interface{}); str(iface, "name") == name && str(iface, "type") == nmstateOVSBridge {
@@ -1105,13 +1139,22 @@ func TestPlan_ABridgeKeepsThePortOfItsOwnName(t *testing.T) {
 	alone := []k4allv1alpha1.NetworkBridge{testBridge(name, nil)}
 	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", name, 7, staticAccess("n1", "192.168.77.10/24"))}
 	port := networkInterfaceName("stor7")
-	first := planOne(t, alone, nil, plainNode())
-	if ports := bridgePorts(desiredIface(t, first, name, nmstateOVSBridge)); len(ports) != 0 || first.hash != hashOfV075 {
-		t.Fatalf("the first NNCP of the bridge: ports %v, hash %s", ports, first.hash)
+	// The bridge as k4all before v0.8.1 made it.
+	first := bareBridge(t, planOne(t, alone, nil, plainNode()), name)
+	if first.hash != hashOfV075 {
+		t.Fatalf("the first NNCP of the bridge: hash %s", first.hash)
 	}
 	has := standaloneNode(t, plainNode(), first, name)
+	// applied: the node's NNCP does not name the bridge's own port (the
+	// bridge's first, or one of k4all before v0.8.0); anchored: nmstate
+	// applied one that names it.
 	applied := func(state *networkState, p *nodePlan) planNode {
 		return planNode{name: "n1", kind: nodeTypeWorker, state: state, made: p.made, applied: p.intent}
+	}
+	anchored := func(state *networkState, p *nodePlan) planNode {
+		n := applied(state, p)
+		n.anchored = []string{name}
+		return n
 	}
 	kept := func(t *testing.T, p *nodePlan, ports ...string) {
 		t.Helper()
@@ -1127,14 +1170,23 @@ func TestPlan_ABridgeKeepsThePortOfItsOwnName(t *testing.T) {
 	}
 
 	t.Run("nothing changes", func(t *testing.T) {
-		p := planOf(alone, nil, applied(has, first))
-		kept(t, p, name)
-		if p.hash != hashOfV075 || !reflect.DeepEqual(p.made, []string{bridgeKey, own}) {
-			t.Errorf("hash %s, made %v", p.hash, p.made)
+		for _, node := range []planNode{applied(has, first), anchored(has, first)} {
+			p := planOf(alone, nil, node)
+			kept(t, p, name)
+			if p.hash != hashOfV075 || !reflect.DeepEqual(p.made, []string{bridgeKey, own}) {
+				t.Errorf("hash %s, made %v", p.hash, p.made)
+			}
 		}
 	})
 	t.Run("a network's node port", func(t *testing.T) {
-		kept(t, planOf(alone, networks, applied(has, first)), name, port)
+		kept(t, planOf(alone, networks, anchored(has, first)), name, port)
+		// Before nmstate applied an NNCP that names the bridge's own port,
+		// the NNCP names it and nothing else: the node port follows.
+		p := planOf(alone, networks, applied(has, first))
+		kept(t, p, name)
+		if !reflect.DeepEqual(p.anchoring, []string{name}) || p.writes(port, nmstateOVSInterface) || slices.Contains(p.made, ifaceKey(nmstateOVSInterface, port)) {
+			t.Errorf("anchoring %v, made %v: %v", p.anchoring, p.made, p.desired["interfaces"])
+		}
 	})
 	t.Run("an MTU", func(t *testing.T) {
 		// The MTU of a bridge is that of its uplink and of the interface
@@ -1149,8 +1201,8 @@ func TestPlan_ABridgeKeepsThePortOfItsOwnName(t *testing.T) {
 		}
 	})
 	t.Run("a second bridge, while the first has a network", func(t *testing.T) {
-		withNetwork := planOf(alone, networks, applied(has, first))
-		node := applied(asReported(t, has, withNetwork), withNetwork)
+		withNetwork := planOf(alone, networks, anchored(has, first))
+		node := anchored(asReported(t, has, withNetwork), withNetwork)
 		before := planOf(alone, networks, node)
 		second := planOf(append(slices.Clone(alone), testBridge("br-f1", nil)), networks, node)
 		kept(t, second, name, port)
@@ -1181,14 +1233,14 @@ func TestPlan_ABridgeKeepsThePortOfItsOwnName(t *testing.T) {
 		}
 		// A later NNCP remembers it, and both are removed, as the bridge
 		// and the interface of one that has the node's addresses are.
-		later := planOf(alone, networks, applied(has, first))
+		later := planOf(alone, networks, anchored(has, first))
 		if gone := removedBy(planOf(nil, networks[:0], applied(asReported(t, has, later), later))); !reflect.DeepEqual(gone,
 			[]string{bridgeKey, own, ifaceKey(nmstateOVSInterface, port)}) {
 			t.Errorf("removed from the node, after a later NNCP: %v", gone)
 		}
 	})
 	t.Run("a bridge an older k4all took the port from", func(t *testing.T) {
-		old := removingInternal(t, planOf(alone, networks, applied(has, first)), name)
+		old := removingInternal(t, planOf(alone, networks, anchored(has, first)), name)
 		hit := asReported(t, has, old)
 		if hit.iface(name, nmstateOVSInterface) != nil || !reflect.DeepEqual(bridgePorts(hit.iface(name, nmstateOVSBridge)), []string{port}) {
 			t.Fatalf("the node after that NNCP: %v", hit.current["interfaces"])
@@ -1197,7 +1249,7 @@ func TestPlan_ABridgeKeepsThePortOfItsOwnName(t *testing.T) {
 		// nothing; no NNCP is written for that alone (the same hash).
 		p := planOf(alone, networks, applied(hit, old))
 		kept(t, p, name, port)
-		if p.hash != old.hash || desiredIface(t, p, name, nmstateOVSInterface)["state"] != nmstateUp {
+		if p.hash != old.hash || desiredIface(t, p, name, nmstateOVSInterface)["state"] != nmstateUp || p.writes(port, nmstateOVSInterface) {
 			t.Errorf("hash %s, want %s; written %v", p.hash, old.hash, p.desired["interfaces"])
 		}
 	})
@@ -1231,7 +1283,7 @@ func TestPlan_ABridgeWithTheNodesAddressesIsWrittenAsBefore(t *testing.T) {
 // them for the time of its apply, and its leaving restarted the agents.
 func TestPlan_OnlyABridgeGivenTheNodesAddressesCarriesThemInFlight(t *testing.T) {
 	alone := []k4allv1alpha1.NetworkBridge{testBridge(labBridge, nil)}
-	first := planOne(t, alone, nil, plainNode())
+	first := bareBridge(t, planOne(t, alone, nil, plainNode()), labBridge)
 	has := standaloneNode(t, plainNode(), first, labBridge)
 	inFlight := func(state *networkState, written *nodePlan) planNode {
 		return planNode{name: "n1", kind: nodeTypeWorker, state: state, made: written.made, asked: &written.intent,

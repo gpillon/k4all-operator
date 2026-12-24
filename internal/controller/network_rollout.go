@@ -112,9 +112,13 @@ type rolloutNode struct {
 	nncpHash  string
 	nncpState string
 	// undoes: the NNCP removes an interface the plan keeps (nodeNNCP.undoes),
-	// or keeps one the plan removes (nodeNNCP.keeps). It is written again
-	// though its hash is the plan's.
+	// or the NNCP that comes after it is due (nodeNNCP.followsUp). It is
+	// written again though its hash is the plan's.
 	undoes bool
+	// ownPort names the bridges the NNCP only gave a port of their own name,
+	// when nmstate applied it and the node has not reported that port
+	// (nodeNNCP.waitsForOwnPort): the node's step is not over.
+	ownPort string
 	// message is nmstate's, for an apply that failed.
 	message string
 	// revertOnly: all the node's change puts back what nobody confirmed. It
@@ -188,6 +192,13 @@ const (
 	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
+	// A bridge without an uplink gets a port of its own name before
+	// anything else changes on it (nodeRender.anchoring).
+	ownPortWaitMessage = "nmstate gave the bridge %s a port of its own name on this node; the rest of the change follows " +
+		"once the node's NodeNetworkState reports that port"
+	ownPortOverdueMessage = "nmstate applied the NNCP that gives the bridge %s a port of its own name, and the node's NodeNetworkState " +
+		"has not reported that port in %s: the rest of the change is not made, and follows when the report has it " +
+		"(look at nmstate's handler on the node)"
 )
 
 // rolloutDecision is the rollout's next step.
@@ -386,11 +397,17 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	case n.overdue && n.vipTo != "":
 		return ro.fail(n, fmt.Sprintf(vipNotMovedMessage, n.vipTo, networkApplyTimeout, n.vipSays), "whose API VIP has not followed its address",
 			k4allv1alpha1.NetworkReasonVIPNotMoved)
+	case n.overdue && n.ownPort != "":
+		return ro.fail(n, fmt.Sprintf(ownPortOverdueMessage, n.ownPort, networkApplyTimeout), "which does not report a bridge's own port",
+			k4allv1alpha1.NetworkReasonTimeout)
 	case n.overdue:
 		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished",
 			k4allv1alpha1.NetworkReasonTimeout)
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	if n.ownPort != "" {
+		return rolloutStep{step: rolloutApplying, message: fmt.Sprintf(ownPortWaitMessage, n.ownPort), reason: k4allv1alpha1.NetworkReasonApplying}
+	}
 	if n.kubeVIP != "" {
 		return rolloutStep{step: rolloutApplying, message: kubeVIPStartsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
 	}

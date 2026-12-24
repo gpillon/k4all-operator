@@ -57,6 +57,23 @@ func (l *networkLab) keepsOwnPort(step string, ports ...string) {
 	}
 }
 
+// applies plays nmstate, which applies the NNCP of the lab's node, and the
+// operator's next look.
+func (l *networkLab) applies() {
+	l.t.Helper()
+	l.enacts("net-w1", "Available", "")
+	l.reconcile()
+}
+
+// whole fails the test unless the NNCP of the lab's node is whole: it is
+// not one that only gives a bridge its own port.
+func (l *networkLab) whole(step string) {
+	l.t.Helper()
+	if mark, marked := l.nncp("net-w1").GetAnnotations()[networkAnchoringAnnotation]; marked {
+		l.t.Fatalf("%s: the NNCP only gives a bridge its own port (%s)", step, mark)
+	}
+}
+
 // A second bridge on a node does not touch the first: the node's NNCP is
 // written again for it, and still names the first bridge's own port. Until
 // then the NNCP is not written again, whatever the time.
@@ -86,6 +103,9 @@ func (l *networkLab) olderNNCP() {
 	if err := unstructured.SetNestedMap(nncp.Object, old.desired, "spec", "desiredState"); err != nil {
 		l.t.Fatal(err)
 	}
+	annotations := nncp.GetAnnotations()
+	delete(annotations, networkAnchoringAnnotation)
+	nncp.SetAnnotations(annotations)
 	if err := l.c.Update(context.Background(), nncp); err != nil {
 		l.t.Fatal(err)
 	}
@@ -117,8 +137,16 @@ func TestNetwork_AnNNCPThatRemovesAKeptPortIsWrittenAgain(t *testing.T) {
 				t.Fatal("the NNCP that removes the bridge's own port was not written again")
 			}
 			lab.keepsOwnPort("written again", labBrlab)
-			lab.enacts("net-w1", "Available", "")
-			lab.reconcile()
+			// It names the bridge's own port for the first time: the NNCP
+			// that is whole follows, once nmstate applied this one.
+			written := lab.generations("net-w1")
+			lab.applies()
+			if got := lab.generations("net-w1"); got["net-w1"] != written["net-w1"]+1 {
+				t.Fatalf("the NNCP that follows: generation %d, then %d", written["net-w1"], got["net-w1"])
+			}
+			lab.whole("the NNCP that follows")
+			lab.keepsOwnPort("the NNCP that follows", labBrlab)
+			lab.applies()
 			for _, bridge := range []string{labBrlab, "brf1"} {
 				if got := lab.bridge(bridge); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
 					t.Errorf("%s: %s (%s)", bridge, got.Status.Phase, got.Status.Message)
@@ -132,6 +160,8 @@ func TestNetwork_AnNNCPThatRemovesAKeptPortIsWrittenAgain(t *testing.T) {
 		network := testNetwork("stor7", labBrlab, 7, staticAccess("net-w1", "192.168.77.10/24"))
 		lab.create(&network)
 		lab.reconcile()
+		lab.applies()
+		lab.whole("with the network")
 		has := lab.written()
 		if ports := bridgePorts(desiredIface(t, has, labBrlab, nmstateOVSBridge)); len(ports) != 2 {
 			t.Fatalf("the NNCP with the network's node port: %v", ports)

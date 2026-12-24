@@ -50,7 +50,7 @@ type planNode struct {
 	// addresses by it.
 	internals []string
 	// anchored are the bridges whose port of their own name nmstate has
-	// applied with the node's NNCP (nodeNNCP.anchors).
+	// applied with the node's NNCP (nodeNNCP.anchored).
 	anchored []string
 	// written is what the node's NNCP says, applied or failed: a bridge that
 	// takes the addresses in it has waited for them already (addressWait).
@@ -79,17 +79,6 @@ type networkPlan struct {
 	// bridgeErrors says why a bridge is on no node: its nodeSelector is
 	// not valid.
 	bridgeErrors map[string]string
-}
-
-// holds tells whether a node's plan keeps an interface that should go, for
-// one more NNCP (nodePlan.held).
-func (p networkPlan) holds() bool {
-	for _, n := range p.nodes {
-		if len(n.held) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // waitsForCNI tells whether a bridge waits on some node for the CNI to
@@ -122,9 +111,13 @@ type nodePlan struct {
 	made []string
 	// removing are the interfaces the desiredState removes.
 	removing []string
-	// held are the node interfaces that should go and stay for one more
-	// NNCP, by ifaceKey, with the bridge they are a port of: that bridge
-	// has no port of its own name yet (renderBridge).
+	// anchoring are the bridges the desiredState only gives a port of
+	// their own name, and writes otherwise as the node has them
+	// (renderAnchoring): the rest of their change follows with the next
+	// NNCP.
+	anchoring []string
+	// held are the ports of those bridges, by ifaceKey, with their bridge:
+	// written as the node has them, whatever the plan wants of them.
 	held map[string]string
 	// stuck are the bridges that should go and cannot: they carry the
 	// node's addresses and have no single uplink to give them back to.
@@ -945,8 +938,8 @@ type nmstateDoc struct {
 	ifaces, routes []interface{}
 	dns            map[string]interface{}
 	wanted         map[string]bool
-	// held are the interfaces the document keeps though the plan no longer
-	// wants them (nodePlan.held).
+	// held are the ports of the bridges that only get a port of their own
+	// name, written as the node has them (nodePlan.held).
 	held map[string]string
 }
 
@@ -982,23 +975,40 @@ func portEntries(ports []portIntent) []interface{} {
 // render writes the plan's desiredState, what it removes and what the NNCP
 // remembers, from the intent and the node's state.
 func (r *nodeRender) render(p *nodePlan) {
-	doc := &nmstateDoc{wanted: map[string]bool{}}
+	doc := &nmstateDoc{wanted: map[string]bool{}, held: map[string]string{}}
 	ports := map[string][]portIntent{}
 	for _, port := range p.intent.Ports {
 		ports[port.Bridge] = append(ports[port.Bridge], port)
 	}
+	// The bridges that only get a port of their own name come first: a
+	// port they keep is written nowhere else meanwhile.
 	for _, b := range p.intent.Bridges {
-		r.renderBridge(doc, b, ports[b.Name], p.mtus[b.Name])
+		if r.anchoring(b) {
+			p.anchoring = append(p.anchoring, b.Name)
+			r.renderAnchoring(doc, b)
+		}
+	}
+	free := func(list []portIntent) []portIntent {
+		return slices.DeleteFunc(slices.Clone(list), func(port portIntent) bool {
+			return doc.held[ifaceKey(nmstateOVSInterface, port.Name)] != ""
+		})
+	}
+	for _, b := range p.intent.Bridges {
+		if !slices.Contains(p.anchoring, b.Name) {
+			r.renderBridge(doc, b, free(ports[b.Name]), p.mtus[b.Name])
+		}
 	}
 	// A bridge k4all did not make gets the networks' ports next to the
 	// ports it has: nmstate takes a bridge's port list whole.
 	for _, bridge := range sortedKeys(ports) {
 		if ports[bridge][0].Adopted {
-			r.renderAdopted(doc, bridge, ports[bridge])
+			r.renderAdopted(doc, bridge, free(ports[bridge]))
 		}
 	}
-	for _, port := range p.intent.Ports {
-		renderPort(doc, port, r.portMTU(p, port))
+	for _, port := range free(p.intent.Ports) {
+		if !slices.Contains(p.anchoring, port.Bridge) {
+			renderPort(doc, port, r.portMTU(p, port))
+		}
 	}
 	p.made, p.removing = r.renderRemovals(doc, p)
 	p.held = doc.held
@@ -1053,32 +1063,24 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
 		doc.ifaces = append(doc.ifaces, withMTU(r.internalWithAddresses(doc, b.Name, source), r.bridgeMTU(&b)))
-	} else if r.hasOwnPort(b.Name) {
-		// The bridge keeps the port it has: the list names it, and no
-		// interface entry is written for it (carriesInFlight).
+	} else if own := r.hasOwnPort(b.Name); own || (b.Port == "" && !r.onAnotherBridge(b.Name)) {
+		// A bridge without an uplink has a port of its own name, without
+		// addresses: it is the port of NetworkManager's that holds the
+		// bridge when the networks' ports change or go (without it
+		// NetworkManager drops the bridge, with the ports pods have on it).
+		// nmstate gives that port by itself to a bridge that is made with
+		// no port at all, but an NNCP that does not name it takes it away
+		// with the first port it adds: so the bridge is made with it,
+		// named, from its first NNCP. A bridge with an uplink that has such
+		// a port keeps it. The interface is written only when the node does
+		// not report it, so that nothing of a port that is there changes
+		// (carriesInFlight). A bridge the node has, and whose own port
+		// nmstate has not applied, is not written here (anchoring).
 		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
-		if b.Port == "" && !slices.Contains(r.anchored, b.Name) {
-			// The node's report may be older than the last apply, or from
-			// the middle of one that nmstate rolled back: the port it names
-			// may be gone. Nothing goes from the bridge before nmstate has
-			// applied an NNCP that names that port (nodeNNCP.anchors).
-			brPorts = append(brPorts, r.holdPorts(doc, b.Name, s.iface(b.Name, nmstateOVSBridge), ports)...)
+		if !own {
+			doc.ifaces = append(doc.ifaces, ownPortEntry(b.Name))
 		}
-	} else if existing := s.iface(b.Name, nmstateOVSBridge); b.Port == "" && !r.onAnotherBridge(b.Name) &&
-		(existing != nil || len(ports) > 0) {
-		// A bridge without an uplink whose ports are all networks' is
-		// dropped by NetworkManager when the last of them goes. It gets a
-		// port of its own name, without addresses, as nmstate gives one to
-		// a bridge that is made alone; and the NNCP that makes it takes no
-		// port from the bridge: what should go, goes with the next NNCP,
-		// once the node reports the new port and nmstate has applied this
-		// one (nodeNNCP.keeps, nodeNNCP.anchors).
-		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
-		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
-		doc.ifaces = append(doc.ifaces, map[string]interface{}{
-			"name": b.Name, "type": nmstateOVSInterface, "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()})
-		brPorts = append(brPorts, r.holdPorts(doc, b.Name, existing, ports)...)
 	}
 	brPorts = append(brPorts, portEntries(ports)...)
 	doc.ifaces = append(doc.ifaces, map[string]interface{}{
@@ -1162,31 +1164,74 @@ func renderPort(doc *nmstateDoc, port portIntent, mtu int32) {
 	doc.ifaces = append(doc.ifaces, withMTU(entry, mtu))
 }
 
-// holdPorts keeps, for one more NNCP, the ports of the node's bridge that
-// k4all made and the plan no longer wants: their entries of the port list,
-// as the node reports them.
-func (r *nodeRender) holdPorts(doc *nmstateDoc, bridge string, existing map[string]interface{}, ports []portIntent) []interface{} {
-	var out []interface{}
+// ownPortEntry is the port of its own name of a bridge that does not carry
+// the node's addresses.
+func ownPortEntry(bridge string) map[string]interface{} {
+	return map[string]interface{}{"name": bridge, "type": nmstateOVSInterface, "state": nmstateUp, "ipv4": ipOff(), "ipv6": ipOff()}
+}
+
+// anchoring tells whether a bridge only gets a port of its own name with this
+// NNCP: it has no uplink in its spec, the node has it, and nmstate has not
+// applied an NNCP that names its own port, or the node does not report that
+// port. The port of NetworkManager's that holds such a bridge may be a
+// network's node port, or the uplink it had: whatever makes NetworkManager
+// take that port down and up, or away, drops the bridge with the ports pods
+// have on it (a lab saw it for a removal and for an MTU). So the bridge
+// first gets its own port and nothing else, and its change follows with the
+// next NNCP, once nmstate applied this one and the node reports the port.
+// The node's report alone is not enough: nmstate writes it on its own
+// clock, also from the middle of an apply that it then rolls back.
+func (r *nodeRender) anchoring(b bridgeIntent) bool {
+	if b.Port != "" || r.sources[b.Name] != "" || r.onAnotherBridge(b.Name) || r.state.iface(b.Name, nmstateOVSBridge) == nil {
+		return false
+	}
+	return !r.hasOwnPort(b.Name) || !slices.Contains(r.anchored, b.Name)
+}
+
+// renderAnchoring writes a bridge that only gets a port of its own name
+// (anchoring): that port, and the ports the node's bridge has that are
+// NetworkManager's (its uplink, the interfaces k4all made, and any other
+// internal port the node reports as an interface: one k4all no longer
+// remembers, or an admin's), as the node reports them. No interface of
+// theirs is written, none is added and none goes. A pod's port is no
+// interface of NetworkManager's, and is left out of the list as always.
+func (r *nodeRender) renderAnchoring(doc *nmstateDoc, b bridgeIntent) {
+	s := r.state
+	existing := s.iface(b.Name, nmstateOVSBridge)
+	doc.wanted[ifaceKey(nmstateOVSBridge, b.Name)], doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true, true
+	brPorts := []interface{}{map[string]interface{}{"name": b.Name}}
+	if !r.hasOwnPort(b.Name) {
+		doc.ifaces = append(doc.ifaces, ownPortEntry(b.Name))
+	}
 	list, _, _ := unstructured.NestedSlice(existing, "bridge", "port")
 	for _, entry := range list {
 		port, _ := entry.(map[string]interface{})
 		name := str(port, "name")
 		key := ifaceKey(nmstateOVSInterface, name)
-		if name == "" || name == bridge || !r.made[key] || slices.ContainsFunc(ports, func(p portIntent) bool { return p.Name == name }) {
+		if uplink := s.uplinkIface(name); uplink != nil {
+			key = ifaceKey(str(uplink, "type"), name)
+		} else if name == "" || name == b.Name || (!r.made[key] && s.iface(name, nmstateOVSInterface) == nil) {
+			// The bridge's own port, or a port that is not
+			// NetworkManager's: a pod's.
 			continue
 		}
 		kept := map[string]interface{}{"name": name}
 		if vlan, ok := port["vlan"]; ok {
 			kept["vlan"] = vlan
 		}
-		out = append(out, kept)
-		doc.wanted[key] = true
-		if doc.held == nil {
-			doc.held = map[string]string{}
+		brPorts = append(brPorts, kept)
+		if r.made[key] {
+			doc.wanted[key] = true
 		}
-		doc.held[key] = bridge
+		doc.held[key] = b.Name
 	}
-	return out
+	doc.ifaces = append(doc.ifaces, map[string]interface{}{
+		"name": b.Name, "type": nmstateOVSBridge, "state": nmstateUp, "ovs-db": keptMarker(existing),
+		"bridge": map[string]interface{}{
+			"options": map[string]interface{}{"stp": false},
+			"port":    brPorts,
+		},
+	})
 }
 
 // onAnotherBridge tells whether the node has an interface of the bridge's
