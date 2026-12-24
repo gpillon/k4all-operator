@@ -161,8 +161,12 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 	entry.Phase, entry.Message = v.removalOn(node)
 	// Until it is gone it may carry the node's addresses still: Cilium
 	// keeps it among its devices meanwhile.
+	// A node nmstate does not report keeps what the status said of it: the
+	// bridge leaves the devices only once no node is known to have it.
 	if state := v.world.states[node]; state != nil {
 		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
+	} else {
+		entry.CarriesNodeAddress = v.carried(bridge, node)
 	}
 	if p := v.plan.nodes[node]; p != nil && slices.Contains(p.stuck, bridge) {
 		entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonStuck
@@ -171,6 +175,22 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 		return entry, false
 	}
 	return entry, entry.Phase == k4allv1alpha1.NetworkPhaseApplying && !v.decision.nodes[node].ended
+}
+
+// carried is what the status of a bridge said last of a node: whether the
+// bridge carries the node's addresses there.
+func (v networkView) carried(bridge, node string) bool {
+	for i := range v.world.bridges {
+		if v.world.bridges[i].Name != bridge {
+			continue
+		}
+		for _, n := range v.world.bridges[i].Status.Nodes {
+			if n.Name == node {
+				return n.CarriesNodeAddress
+			}
+		}
+	}
+	return false
 }
 
 // portRemoval is the status on a node of a network's interface being
@@ -380,6 +400,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 			entry.Message, entry.Reason, moving = v.pendingOn(node, on.message, on.reason)
 			if step, waits := v.decision.cilium[node]; waits && bridge.reason == k4allv1alpha1.NetworkReasonWaitsForCilium {
 				entry.Message, moving = waitsForBridgeMessage(n.Spec.Bridge, step.message), !step.ended && step.step != rolloutFailed
+				entry.Reason = busyReason(entry.Reason, step.reason)
 			}
 		}
 	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
@@ -406,6 +427,9 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
 			entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge
 			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
+			if bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy {
+				entry.Reason, entry.Message = bridge.Reason, waitsForBridgeMessage(n.Spec.Bridge, bridge.Message)
+			}
 		}
 	}
 	if state := v.world.states[node]; state != nil && on.port {
@@ -414,6 +438,18 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		}
 	}
 	return entry, moving
+}
+
+// busyReason is the reason of a network that waits for its bridge on a node:
+// NodesBusy when that is what the bridge waits for there. An upgrade does not
+// wait for an object whose Pending nodes all say NodesBusy (it waits for the
+// upgrade), and a network on such a bridge must say the same, or the two wait
+// for each other.
+func busyReason(reason, bridge string) string {
+	if bridge == k4allv1alpha1.NetworkReasonNodesBusy {
+		return bridge
+	}
+	return reason
 }
 
 // sameSpec tells whether spec is the one of a last-confirmed-spec

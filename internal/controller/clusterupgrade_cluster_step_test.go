@@ -352,6 +352,17 @@ func TestClusterUpgrade_TheClusterStepWaitsWhileComponentsAreHeld(t *testing.T) 
 	// past): the step is not done.
 	const failed = "one or more components failed to reconcile"
 	b.setImageTag(rm, nextPatch)
+	if err := b.c.Get(ctx, client.ObjectKeyFromObject(rm), rm); err != nil {
+		t.Fatal(err)
+	}
+	rm.Status.Components = map[string]k4allv1alpha1.ComponentStatus{
+		"metallb":  {State: k4allv1alpha1.ComponentStateFailed},
+		"longhorn": {State: k4allv1alpha1.ComponentStateUpgrading},
+		"calico":   {State: k4allv1alpha1.ComponentStateInstalled},
+	}
+	if err := b.c.Status().Update(ctx, rm); err != nil {
+		t.Fatal(err)
+	}
 	ready(metav1.ConditionFalse, "ComponentsFailed", failed)
 	b.report("ch-cp", k4allv1alpha1.NodeUpgradeDoneAnnotation, clusterPatch)
 	cu = b.reconcile()
@@ -359,8 +370,13 @@ func TestClusterUpgrade_TheClusterStepWaitsWhileComponentsAreHeld(t *testing.T) 
 		t.Errorf("upgrade-target = %q, want %s still: a component failed", got, clusterPatch)
 	}
 	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeProgressing ||
-		!strings.Contains(cu.Status.Message, "the release is not settled: ComponentsFailed: "+failed) {
-		t.Errorf("phase %s %q, want Progressing with the release controller's reason and message", cu.Status.Phase, cu.Status.Message)
+		!strings.Contains(cu.Status.Message, "the release is not settled: ComponentsFailed: "+failed+" (failed: metallb; still changing: longhorn)") {
+		t.Errorf("phase %s %q, want Progressing with the release controller's reason and message, and the components by name",
+			cu.Status.Phase, cu.Status.Message)
+	}
+	if c := meta.FindStatusCondition(cu.Status.Conditions, k4allv1alpha1.ConditionBlocked); c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != k4allv1alpha1.ReasonClusterStepWaiting {
+		t.Errorf("Blocked = %+v, want True %s", c, k4allv1alpha1.ReasonClusterStepWaiting)
 	}
 	ready(metav1.ConditionTrue, "AllComponentsReconciled", "")
 	b.reconcile()

@@ -16,8 +16,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// The restart of a node's Cilium agent, before a bridge takes the node's
-// address there.
+// The restart of a node's Cilium agent: before a bridge takes the node's
+// address there, and after a bridge left the devices.
 //
 // Where k4all manages Cilium it adds the bridge to cilium-config's devices,
 // and an agent reads them at its start only. The network rollout restarts the
@@ -34,9 +34,23 @@ import (
 // (k4all-operator#97), and the devices need none. The agent restarted has
 // run with every other setting already, so their CRDs are there.
 //
-// Nothing is restarted when a bridge goes: the address goes back to a NIC,
-// which the running agents find by themselves (force-device-detection), and
-// a name of a bridge that is gone does nothing.
+// When a bridge goes, the address goes back to a NIC, which the running
+// agents find by themselves (force-device-detection), and the name of a
+// bridge that is gone does nothing: no agent has to restart for its node to
+// work. For that reason k4all restarted none, and that left every agent on a
+// list cilium-config no longer had until something else restarted it, and
+// the Cilium component waiting for that restart whenever the change was not
+// recorded as k4all's own (k4all#312, trap 5: the bridge of
+// features.ovsBridge). So k4all restarts them now, and only when it is
+// safe: cilium-config loses a bridge once no node has it any more (the
+// NetworkBridge's status says which nodes carry their address on it, until
+// the last one gave it back), and an agent that starts on a node whose
+// address is still on a bridge the devices do not name finds no device and
+// stops. After that the network rollout restarts the agents that have not
+// read it, one node at a time, when nothing else changes a node, under the
+// rules above (RemovalWait). An agent of a node whose default route still
+// goes through an OVS bridge that cilium-config does not name is not
+// restarted.
 //
 // What k4all restarted is recorded on cilium-config before the pod is
 // deleted, so an operator that starts goes on with it.
@@ -157,6 +171,81 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 		return waitsForCilium("waits for Cilium: " + a.rolling)
 	}
 	return CiliumWait{Step: CiliumToRestart, Message: "k4all restarts the Cilium agent of this node when the node's turn comes, then moves the address"}
+}
+
+// RemovalRestartingMessage is said of a node whose agent k4all restarts after
+// a bridge left Cilium's devices.
+const RemovalRestartingMessage = "k4all restarts the Cilium agent of this node: a bridge left Cilium's devices"
+
+// RemovalWait says where the agent of a node is with the bridges that left
+// Cilium's devices, where k4all manages Cilium: CiliumKnows when it read
+// that, or when nothing left; CiliumToRestart when k4all restarts it at the
+// node's turn; CiliumRestarting and CiliumFailed for one it restarted;
+// CiliumWaits, with why, when something else must happen first. The rules
+// are managedWait's: k4all restarts an agent only when all it has not read is
+// its own list of bridges.
+func (a *CiliumAgents) RemovalWait(node string) CiliumWait {
+	if a == nil || !a.managed || a.config == nil {
+		return CiliumWait{}
+	}
+	gone, left := a.changes[ciliumBridgeGoneKey]
+	if !left {
+		return CiliumWait{}
+	}
+	if a.RestartGoesOn(node) {
+		return CiliumWait{Step: CiliumRestarting, Message: RemovalRestartingMessage}
+	}
+	name := a.namespace + "/" + ciliumConfigName
+	pod := a.pods[node]
+	replaced := a.replaced(node) && a.forThis(a.restarts[node])
+	read, runs := a.started[node]
+	switch {
+	case replaced && agentReady(pod):
+		// The clock of the node does not matter: this agent came after.
+		return CiliumWait{}
+	case replaced:
+		return CiliumWait{Step: CiliumFailed, Message: fmt.Sprintf("the Cilium agent of this node, which k4all restarted at %s, is not ready "+
+			"after %s. The agent: %s", a.restarts[node].At.UTC().Format(time.RFC3339), CiliumAgentTimeout, whyNotReady(a.namespace, pod))}
+	case pod == nil || (runs && !read.Before(gone)):
+		// No agent to restart, or one that read it.
+		return CiliumWait{}
+	case !a.current:
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: k4all has not recorded the last change of %s yet, and restarts no agent "+
+			"on a change that is not its own", name))
+	case !agentReady(pod):
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node (pod %s/%s) is not ready; k4all does not restart it",
+			a.namespace, pod.Name))
+	}
+	switch _, others := a.changes.notReadBy(read); {
+	case len(others) > 0:
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
+			"restart would activate: k4all does not do that by itself", name, keysText(others)))
+	case a.podAddress(pod) != "":
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the node is registered with the address %s of the pod network, and its agent would "+
+			"not start again", a.podAddress(pod)))
+	case a.rolling != "":
+		return waitsForCilium("waits for Cilium: " + a.rolling)
+	}
+	return CiliumWait{Step: CiliumToRestart, Message: RemovalRestartingMessage}
+}
+
+// RemovalOwed tells whether the agent of some node has still to read that a
+// bridge left Cilium's devices.
+func (a *CiliumAgents) RemovalOwed() bool {
+	if a == nil {
+		return false
+	}
+	for node := range a.pods {
+		if a.RemovalWait(node).Step != CiliumKnows {
+			return true
+		}
+	}
+	return false
+}
+
+// Names tells whether cilium-config names an interface among its devices.
+func (a *CiliumAgents) Names(device string) bool {
+	return a != nil && namesDevice(a.devices, device)
 }
 
 // whyNotReady says which container keeps an agent's pod from being ready, and

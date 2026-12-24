@@ -50,6 +50,15 @@ func TestUpgradeBusy_ASyncInWork(t *testing.T) {
 			if got := upgradeBusyForNetwork(nil, tc.nodes); got != want {
 				t.Errorf("upgradeBusyForNetwork = %q, want %q", got, want)
 			}
+			// What the network rollout calls: the same, after the CNI switch.
+			if got := networkBusy(nil, tc.nodes); got != want {
+				t.Errorf("networkBusy = %q, want %q", got, want)
+			}
+			tc.nodes[1].Annotations[k4allv1alpha1.NodeCNISwitchAnnotation] = "x"
+			if got, first := networkBusy(nil, tc.nodes), "a CNI switch is in work (node w-0)"; got != first {
+				t.Errorf("networkBusy with a CNI switch = %q, want %q", got, first)
+			}
+			delete(tc.nodes[1].Annotations, k4allv1alpha1.NodeCNISwitchAnnotation)
 			// The caller's nodes are read, not changed.
 			if got := upgradeBusy(nil, tc.nodes); got != tc.want {
 				t.Errorf("upgradeBusy after the network read them = %q, want %q", got, tc.want)
