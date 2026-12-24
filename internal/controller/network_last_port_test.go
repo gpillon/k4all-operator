@@ -166,7 +166,7 @@ func TestPlan_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 	})
 	t.Run("the second NNCP", func(t *testing.T) {
 		after := node(asReported(t, has, first), first)
-		after.made = first.made
+		after.made, after.anchored = first.made, []string{name}
 		second := planOf(alone, nil, after)
 		if second.hash != first.hash || !reflect.DeepEqual(removedBy(second), []string{portKey}) || len(second.held) != 0 {
 			t.Errorf("hash %s, want %s; removed %v, held %v", second.hash, first.hash, removedBy(second), second.held)
@@ -229,7 +229,7 @@ func lastPortLab(t *testing.T) (*networkLab, *networkState) {
 	lab.create(&vms)
 	lab.reconcile()
 	lab.enacts("net-w1", "Available", "")
-	has := withoutOwnPort(t, plainNode(), lab.written("net-w1"), labBrlab)
+	has := withoutOwnPort(t, plainNode(), lab.written(), labBrlab)
 	lab.reports("net-w1", has)
 	lab.reconcile()
 	for _, n := range []string{"stor7", "vms"} {
@@ -280,8 +280,8 @@ func TestNetwork_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 				t.Fatalf("the first NNCP: generation %d, then %d; looked at again in %s", before["net-w1"], first["net-w1"], requeue)
 			}
 			lab.keepsOwnPort("the first NNCP", labBrlab, port)
-			if lab.written("net-w1").desired == nil || desiredIface(t, lab.written("net-w1"), labBrlab, nmstateOVSInterface)["state"] != nmstateUp {
-				t.Fatalf("the first NNCP does not make the bridge's own port: %v", lab.written("net-w1").desired)
+			if lab.written().desired == nil || desiredIface(t, lab.written(), labBrlab, nmstateOVSInterface)["state"] != nmstateUp {
+				t.Fatalf("the first NNCP does not make the bridge's own port: %v", lab.written().desired)
 			}
 			waits := func(step string) {
 				t.Helper()
@@ -306,10 +306,10 @@ func TestNetwork_TheLastPortOfABridgeGoesInTwoNNCPs(t *testing.T) {
 			}
 			waits("before the node's report")
 
-			lab.reports("net-w1", asReported(t, has, lab.written("net-w1")))
+			lab.reports("net-w1", asReported(t, has, lab.written()))
 			lab.now = lab.now.Add(time.Minute)
 			lab.reconcile()
-			second := lab.written("net-w1")
+			second := lab.written()
 			if got := lab.generations("net-w1"); got["net-w1"] != first["net-w1"]+1 || !reflect.DeepEqual(removedBy(second), []string{ifaceKey(nmstateOVSInterface, port)}) ||
 				!reflect.DeepEqual(bridgePorts(desiredIface(t, second, labBrlab, nmstateOVSBridge)), []string{labBrlab}) {
 				t.Fatalf("the second NNCP: generation %d, removes %v: %v", got["net-w1"], removedBy(second), second.desired)
@@ -360,7 +360,7 @@ func TestNetwork_AFailingNNCPShowsOnWhatIsApplied(t *testing.T) {
 		t.Fatalf("back to one bridge: %s (%s)", got.Status.Phase, got.Status.Message)
 	}
 	// The NNCP of an older k4all, for the same spec, is written again.
-	lab.olderNNCP("net-w1")
+	lab.olderNNCP()
 	lab.enacts("net-w1", "Available", "")
 	lab.reconcile()
 	lab.keepsOwnPort("written again", labBrlab)
@@ -394,8 +394,8 @@ func TestNetwork_TheFirstOfTheTwoNNCPsFails(t *testing.T) {
 		lab.now = lab.now.Add(time.Minute)
 		lab.reconcile()
 	}
-	if lab.lastWrite() != at || len(removedBy(lab.written("net-w1"))) != 0 {
-		t.Fatalf("written again, or something is removed: %v", lab.written("net-w1").desired)
+	if lab.lastWrite() != at || len(removedBy(lab.written())) != 0 {
+		t.Fatalf("written again, or something is removed: %v", lab.written().desired)
 	}
 	if s := networkNode(lab.network("stor7"), "net-w1"); s.Phase == k4allv1alpha1.NetworkPhaseApplying || !strings.Contains(s.Message, "rolling back") ||
 		strings.Contains(s.Message, "waits for the bridge") {
@@ -434,5 +434,158 @@ func TestPlan_TheHashIsAsV075WroteIt(t *testing.T) {
 				t.Errorf("%s, %s: hash %s, want %s", name, state, got, tc.hash)
 			}
 		}
+	}
+}
+
+// The node's report alone does not let a port go from a bridge without an
+// uplink: nmstate writes the report on its own clock, so it may name an own
+// port that is gone (a lab read one from before an apply that removed two).
+// The port goes when nmstate has also applied an NNCP that names the
+// bridge's own port (planNode.anchored); until then it is kept, in an NNCP
+// that names both. The hash is the same either way.
+func TestPlan_APortGoesOnlyAfterNmstateAppliedTheBridgesOwnPort(t *testing.T) {
+	const name, aloneV075 = "br-lab", "da1a3a1fd6a1eecd"
+	alone := []k4allv1alpha1.NetworkBridge{testBridge(name, nil)}
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", name, 7, staticAccess("n1", "192.168.77.10/24"))}
+	port := networkInterfaceName("stor7")
+	portKey := ifaceKey(nmstateOVSInterface, port)
+	with := planOne(t, alone, networks, plainNode())
+	reports, hit := asReported(t, plainNode(), with), withoutOwnPort(t, plainNode(), with, name)
+	node := func(state *networkState, anchored ...string) planNode {
+		return planNode{name: "n1", kind: nodeTypeWorker, state: state, made: with.made, applied: with.intent, anchored: anchored}
+	}
+	for what, tc := range map[string]struct {
+		node planNode
+		goes bool
+	}{
+		"the report names the own port, nmstate applied no NNCP that names it": {node(reports), false},
+		"nmstate applied one that names another bridge's":                      {node(reports, "br-f1"), false},
+		"nmstate applied one, the report names no own port":                    {node(hit, name), false},
+		"the report names it and nmstate applied it":                           {node(reports, name), true},
+	} {
+		p := planOf(alone, nil, tc.node)
+		ports := bridgePorts(desiredIface(t, p, name, nmstateOVSBridge))
+		if p.hash != aloneV075 {
+			t.Errorf("%s: hash %s", what, p.hash)
+		}
+		if tc.goes {
+			if !reflect.DeepEqual(removedBy(p), []string{portKey}) || len(p.held) != 0 || !reflect.DeepEqual(ports, []string{name}) {
+				t.Errorf("%s: removed %v, held %v, the bridge's ports %v", what, removedBy(p), p.held, ports)
+			}
+			continue
+		}
+		if len(removedBy(p)) != 0 || len(p.removing) != 0 || !reflect.DeepEqual(p.held, map[string]string{portKey: name}) ||
+			!reflect.DeepEqual(ports, []string{name, port}) || !slices.Contains(p.made, portKey) {
+			t.Errorf("%s: removed %v, held %v, the bridge's ports %v, made %v", what, removedBy(p), p.held, ports, p.made)
+		}
+		// The port that stays is written as the node has it, with its VLAN.
+		list, _ := desiredIface(t, p, name, nmstateOVSBridge)["bridge"].(map[string]interface{})["port"].([]interface{})
+		if kept, _ := list[1].(map[string]interface{}); kept["vlan"] == nil {
+			t.Errorf("%s: the port that stays: %v", what, kept)
+		}
+	}
+
+	// A bridge with an uplink is held by its uplink: a port goes from it in
+	// one NNCP, whatever nmstate applied.
+	const onNIC = "brlab"
+	uplinked := []k4allv1alpha1.NetworkBridge{testBridge(onNIC, nics("ens19"))}
+	state := plainNode(ovsBridgeIface(onNIC, "up", "ens19", onNIC, port), ovsInternal(onNIC, "up", off), ovsInternal(port, "up", static4("192.168.77.10")))
+	made := []string{ifaceKey(nmstateOVSBridge, onNIC), ifaceKey(nmstateOVSInterface, onNIC), portKey}
+	p := planOf(uplinked, nil, planNode{name: "n1", kind: nodeTypeWorker, state: state, made: made})
+	if got := bridgePorts(desiredIface(t, p, onNIC, nmstateOVSBridge)); !reflect.DeepEqual(removedBy(p), []string{portKey}) || len(p.held) != 0 ||
+		!reflect.DeepEqual(got, []string{"ens19", onNIC}) {
+		t.Errorf("a bridge with an uplink: removed %v, held %v, ports %v", removedBy(p), p.held, got)
+	}
+}
+
+// nmstate reports a node on its own clock, also in the middle of an apply.
+// The first of the two NNCPs is rolled back after the node's report showed
+// the bridge's own port: the report is wrong for a while, and the second
+// NNCP would take the bridge's last port. It is not written: the NNCP that
+// names the own port is not applied. When nmstate applies it after all, the
+// second follows.
+func TestNetwork_ARolledBackFirstNNCPIsNotFollowedByTheSecond(t *testing.T) {
+	const rolledBack = "error reconciling: failed runnig probes after network changes: rolling back desired state configuration"
+	port := networkInterfaceName("stor7")
+	lab, has := lastPortLab(t)
+	if err := lab.c.Delete(context.Background(), lab.network("stor7")); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	lab.reconcile()
+	lab.keepsOwnPort("the first NNCP", labBrlab, port)
+	first := lab.generations("net-w1")
+
+	// The report from the middle of the apply, then the rollback.
+	lab.reports("net-w1", asReported(t, has, lab.written()))
+	lab.reconcile()
+	lab.enacts("net-w1", "Failing", rolledBack)
+	for i := 0; i < 3; i++ {
+		lab.now = lab.now.Add(time.Minute)
+		lab.reconcile()
+	}
+	if got := lab.generations("net-w1"); got["net-w1"] != first["net-w1"] {
+		t.Fatalf("an NNCP was written over the one nmstate rolled back: generation %d, then %d: %v", first["net-w1"], got["net-w1"],
+			lab.written().desired)
+	}
+	lab.keepsOwnPort("after the rollback", labBrlab, port)
+	if s := networkNode(lab.network("stor7"), "net-w1"); s.Phase == k4allv1alpha1.NetworkPhaseReady || !strings.Contains(s.Message, "rolling back") {
+		t.Errorf("the network on the node: %+v", s)
+	}
+
+	// nmstate applies it after all (its handler started again).
+	lab.enacts("net-w1", "Available", "")
+	lab.now = lab.now.Add(time.Minute)
+	lab.reconcile()
+	second := lab.written()
+	if got := lab.generations("net-w1"); got["net-w1"] != first["net-w1"]+1 || !reflect.DeepEqual(removedBy(second), []string{ifaceKey(nmstateOVSInterface, port)}) ||
+		!reflect.DeepEqual(bridgePorts(desiredIface(t, second, labBrlab, nmstateOVSBridge)), []string{labBrlab}) {
+		t.Fatalf("the second NNCP: generation %d, removes %v: %v", got["net-w1"], removedBy(second), second.desired)
+	}
+}
+
+// An older k4all took the bridge's own port away a moment ago, and the
+// node's report still names it. The network whose node port is now the
+// bridge's last port is deleted: the NNCP written for that names the own
+// port and keeps the node port, because the NNCP before it did not name the
+// own port. The node port goes with the next, once nmstate applied this one.
+func TestNetwork_AReportThatStillNamesAnOwnPortThatIsGone(t *testing.T) {
+	port := networkInterfaceName("stor7")
+	lab := ownPortLab(t)
+	network := testNetwork("stor7", labBrlab, 7, staticAccess("net-w1", "192.168.77.10/24"))
+	lab.create(&network)
+	lab.reconcile()
+	bare := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nil)}, nil, plainNode())
+	stale := asReported(t, standaloneNode(t, plainNode(), bare, labBrlab), lab.written())
+	lab.olderNNCP()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", stale)
+	if !slices.Contains(bridgePorts(stale.iface(labBrlab, nmstateOVSBridge)), labBrlab) || slices.Contains(bridgePorts(desiredIface(t, lab.written(), labBrlab, nmstateOVSBridge)), labBrlab) {
+		t.Fatalf("the lab: the report %v, the older NNCP %v", stale.current, lab.written().desired)
+	}
+
+	before := lab.generations("net-w1")
+	if err := lab.c.Delete(context.Background(), lab.network("stor7")); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	lab.reconcile()
+	if got := lab.generations("net-w1"); got["net-w1"] == before["net-w1"] {
+		t.Fatal("no NNCP was written for the network that goes")
+	}
+	lab.keepsOwnPort("the NNCP written on the stale report", labBrlab, port)
+	if s := networkNode(lab.network("stor7"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		!strings.Contains(s.Message, "waits for the bridge "+labBrlab+" to get a port of its own on this node, applied by nmstate") {
+		t.Errorf("the network on the node: %+v", s)
+	}
+
+	first := lab.generations("net-w1")
+	lab.enacts("net-w1", "Available", "")
+	lab.now = lab.now.Add(time.Minute)
+	lab.reconcile()
+	second := lab.written()
+	if got := lab.generations("net-w1"); got["net-w1"] != first["net-w1"]+1 || !reflect.DeepEqual(removedBy(second), []string{ifaceKey(nmstateOVSInterface, port)}) ||
+		!reflect.DeepEqual(bridgePorts(desiredIface(t, second, labBrlab, nmstateOVSBridge)), []string{labBrlab}) {
+		t.Fatalf("the second NNCP: generation %d, removes %v: %v", got["net-w1"], removedBy(second), second.desired)
 	}
 }

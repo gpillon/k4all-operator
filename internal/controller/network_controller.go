@@ -264,16 +264,26 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 			// it made, and that is no reason to write the NNCP again.
 			continue
 		}
-		if key := ifaceKey(str(iface, "type"), str(iface, "name")); slices.Contains(p.made, key) && !slices.Contains(p.removing, key) {
-			return true
+		key := ifaceKey(str(iface, "type"), str(iface, "name"))
+		if !slices.Contains(p.made, key) || slices.Contains(p.removing, key) {
+			continue
 		}
+		if bridge := p.held[key]; bridge != "" && slices.Contains(n.ownPorts(), bridge) {
+			// The plan keeps it only until nmstate has applied the own
+			// port of its bridge (nodePlan.held), and this NNCP names that
+			// port: it is the removal the plan comes to, which nmstate
+			// failed. Written again it would fail again, for ever.
+			continue
+		}
+		return true
 	}
 	return false
 }
 
 // keeps tells whether the NNCP keeps, as a port of a bridge, an interface
 // the plan removes: the NNCP that gave that bridge a port of its own name
-// held it back (nodePlan.held), and the node now reports that port. Such an
+// held it back (nodePlan.held), nmstate has applied it, and the node now
+// reports that port. Such an
 // NNCP is written again though its hash is the plan's. The NNCP written
 // then removes the interface and names it in no port list: it is written
 // again once, also when nmstate fails it.
@@ -291,6 +301,37 @@ func (n *nodeNNCP) keeps(p *nodePlan) bool {
 		}
 	}
 	return false
+}
+
+// anchors are the bridges whose port of their own name nmstate has applied
+// with the NNCP: the NNCP names the port in the bridge's list, and it is
+// Available. nmstate checks a port list at the end of its apply, and says
+// Available after it has kept the change: no rollback takes that port away
+// later. The node's report alone does not say as much: nmstate writes it on
+// its own clock, so it may be older than the last apply, or from the middle
+// of an apply that was then rolled back.
+func (n *nodeNNCP) anchors() []string {
+	if n.state != nncpAvailable {
+		return nil
+	}
+	return n.ownPorts()
+}
+
+// ownPorts are the bridges whose port of their own name the NNCP names in
+// the bridge's list.
+func (n *nodeNNCP) ownPorts() []string {
+	if n.obj == nil {
+		return nil
+	}
+	var out []string
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	for _, i := range ifaces {
+		iface, _ := i.(map[string]interface{})
+		if name := str(iface, "name"); str(iface, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(iface), name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // internals are the OVS internal interfaces the NNCP writes (ovsInternals).
@@ -689,7 +730,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
-			pn.internals = nncp.internals()
+			pn.internals, pn.anchored = nncp.internals(), nncp.anchors()
 			if nncp.state != nncpParked {
 				pn.written = nncp.written
 			}

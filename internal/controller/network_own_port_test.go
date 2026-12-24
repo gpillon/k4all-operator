@@ -32,12 +32,12 @@ func ownPortLab(t *testing.T) *networkLab {
 	return lab
 }
 
-// written is the desiredState of a node's NNCP, as a plan.
-func (l *networkLab) written(node string) *nodePlan {
+// written is the desiredState of the NNCP of the lab's node, as a plan.
+func (l *networkLab) written() *nodePlan {
 	l.t.Helper()
-	nncp := l.nncp(node)
+	nncp := l.nncp("net-w1")
 	if nncp == nil {
-		l.t.Fatalf("node %s has no NNCP", node)
+		l.t.Fatal("the node has no NNCP")
 	}
 	desired, _, _ := unstructured.NestedMap(nncp.Object, "spec", "desiredState")
 	return &nodePlan{desired: desired}
@@ -48,7 +48,7 @@ func (l *networkLab) written(node string) *nodePlan {
 // nothing.
 func (l *networkLab) keepsOwnPort(step string, ports ...string) {
 	l.t.Helper()
-	p := l.written("net-w1")
+	p := l.written()
 	if got := bridgePorts(desiredIface(l.t, p, labBrlab, nmstateOVSBridge)); !reflect.DeepEqual(got, ports) {
 		l.t.Errorf("%s: the bridge's ports: %v, want %v", step, got, ports)
 	}
@@ -76,13 +76,13 @@ func TestNetwork_ASecondBridgeLeavesTheFirstAsItIs(t *testing.T) {
 	lab.keepsOwnPort("with a second bridge", labBrlab)
 }
 
-// olderNNCP makes the node's NNCP what k4all before v0.8.0 wrote for the
-// same spec: the bridge without the port of its own name, that interface
+// olderNNCP makes the NNCP of the lab's node what k4all before v0.8.0 wrote
+// for the same spec: the bridge without the port of its own name, that interface
 // removed. Its hash is the same.
-func (l *networkLab) olderNNCP(node string) {
+func (l *networkLab) olderNNCP() {
 	l.t.Helper()
-	nncp := l.nncp(node)
-	old := removingInternal(l.t, l.written(node), labBrlab)
+	nncp := l.nncp("net-w1")
+	old := removingInternal(l.t, l.written(), labBrlab)
 	if err := unstructured.SetNestedMap(nncp.Object, old.desired, "spec", "desiredState"); err != nil {
 		l.t.Fatal(err)
 	}
@@ -104,10 +104,10 @@ func TestNetwork_AnNNCPThatRemovesAKeptPortIsWrittenAgain(t *testing.T) {
 			second := testBridge("brf1", nil)
 			lab.create(&second)
 			lab.reconcile()
-			lab.olderNNCP("net-w1")
+			lab.olderNNCP()
 			lab.enacts("net-w1", enactment, failure)
 			before := lab.generations("net-w1")
-			if gone := removedBy(lab.written("net-w1")); len(gone) != 1 {
+			if gone := removedBy(lab.written()); len(gone) != 1 {
 				t.Fatalf("the older NNCP removes %v", gone)
 			}
 
@@ -132,14 +132,14 @@ func TestNetwork_AnNNCPThatRemovesAKeptPortIsWrittenAgain(t *testing.T) {
 		network := testNetwork("stor7", labBrlab, 7, staticAccess("net-w1", "192.168.77.10/24"))
 		lab.create(&network)
 		lab.reconcile()
-		has := lab.written("net-w1")
+		has := lab.written()
 		if ports := bridgePorts(desiredIface(t, has, labBrlab, nmstateOVSBridge)); len(ports) != 2 {
 			t.Fatalf("the NNCP with the network's node port: %v", ports)
 		}
-		lab.olderNNCP("net-w1")
+		lab.olderNNCP()
 		lab.enacts("net-w1", "Available", "")
 		first := planOne(t, []k4allv1alpha1.NetworkBridge{testBridge(labBrlab, nil)}, nil, plainNode())
-		lab.reports("net-w1", asReported(t, standaloneNode(t, plainNode(), first, labBrlab), lab.written("net-w1")))
+		lab.reports("net-w1", asReported(t, standaloneNode(t, plainNode(), first, labBrlab), lab.written()))
 		before := lab.generations("net-w1")
 		for _, later := range []time.Duration{0, time.Minute, time.Hour} {
 			lab.now = lab.now.Add(later)
@@ -163,7 +163,7 @@ func TestNetwork_AnNNCPThatRemovesWhatGoesIsNotWrittenAgain(t *testing.T) {
 	}
 	lab.reconcile()
 	lab.reconcile()
-	if gone := removedBy(lab.written("net-w1")); !slices.Contains(gone, ifaceKey(nmstateOVSBridge, labBrlab)) {
+	if gone := removedBy(lab.written()); !slices.Contains(gone, ifaceKey(nmstateOVSBridge, labBrlab)) {
 		t.Fatalf("the NNCP of the delete removes %v", gone)
 	}
 	lab.enacts("net-w1", "Available", "")
@@ -209,8 +209,8 @@ func TestNetwork_ABridgeThatTakesTheAddressesCarriesThemThroughItsApply(t *testi
 		}
 	}
 	carries("the move is planned")
-	if !slices.Contains(ovsInternals(lab.written("net-w1").desired), labBridge) {
-		t.Fatalf("the NNCP does not write the bridge's own interface: %v", lab.written("net-w1").desired)
+	if !slices.Contains(ovsInternals(lab.written().desired), labBridge) {
+		t.Fatalf("the NNCP does not write the bridge's own interface: %v", lab.written().desired)
 	}
 	// The NIC gave the addresses, the bridge has none yet.
 	nowhere := carryingNode()

@@ -130,8 +130,8 @@ func (v networkView) heldNote(node, name, phase, message string) string {
 	if bridge == "" || phase != k4allv1alpha1.NetworkPhaseApplying {
 		return message
 	}
-	return fmt.Sprintf("being removed: waits for the bridge %s to get a port of its own on this node, which holds the bridge "+
-		"and the ports pods have on it when this interface goes", bridge)
+	return fmt.Sprintf("being removed: waits for the bridge %s to get a port of its own on this node, applied by nmstate, "+
+		"which holds the bridge and the ports pods have on it when this interface goes", bridge)
 }
 
 // remembered tells whether a node still has an interface k4all made:

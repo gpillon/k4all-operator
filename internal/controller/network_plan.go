@@ -49,6 +49,9 @@ type planNode struct {
 	// (ovsInternals): a bridge named among them is given the node's
 	// addresses by it.
 	internals []string
+	// anchored are the bridges whose port of their own name nmstate has
+	// applied with the node's NNCP (nodeNNCP.anchors).
+	anchored []string
 	// written is what the node's NNCP says, applied or failed: a bridge that
 	// takes the addresses in it has waited for them already (addressWait).
 	written *nodeIntent
@@ -288,7 +291,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		return p
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
-		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals}
+		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored}
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
@@ -391,6 +394,9 @@ type nodeRender struct {
 	// internals are the OVS internal interfaces the NNCP asked writes
 	// (planNode.internals).
 	internals []string
+	// anchored are the bridges whose port of their own name nmstate has
+	// applied with the node's NNCP (planNode.anchored).
+	anchored []string
 	// marked are those of made that only their marker on the node says are
 	// k4all's (claimMarked).
 	marked map[string]markOwner
@@ -1042,6 +1048,13 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 		// interface entry is written for it (carriesInFlight).
 		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
+		if b.Port == "" && !slices.Contains(r.anchored, b.Name) {
+			// The node's report may be older than the last apply, or from
+			// the middle of one that nmstate rolled back: the port it names
+			// may be gone. Nothing goes from the bridge before nmstate has
+			// applied an NNCP that names that port (nodeNNCP.anchors).
+			brPorts = append(brPorts, r.holdPorts(doc, b.Name, s.iface(b.Name, nmstateOVSBridge), ports)...)
+		}
 	} else if existing := s.iface(b.Name, nmstateOVSBridge); b.Port == "" && s.iface(b.Name, nmstateOVSInterface) == nil &&
 		(existing != nil || len(ports) > 0) {
 		// A bridge without an uplink whose ports are all networks' is
@@ -1049,7 +1062,8 @@ func (r *nodeRender) renderBridge(doc *nmstateDoc, b bridgeIntent, ports []portI
 		// port of its own name, without addresses, as nmstate gives one to
 		// a bridge that is made alone; and the NNCP that makes it takes no
 		// port from the bridge: what should go, goes with the next NNCP,
-		// once the node reports the new port (nodeNNCP.keeps).
+		// once the node reports the new port and nmstate has applied this
+		// one (nodeNNCP.keeps, nodeNNCP.anchors).
 		doc.wanted[ifaceKey(nmstateOVSInterface, b.Name)] = true
 		brPorts = append(brPorts, map[string]interface{}{"name": b.Name})
 		doc.ifaces = append(doc.ifaces, map[string]interface{}{
