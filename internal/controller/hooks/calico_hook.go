@@ -72,7 +72,7 @@ func (h *CalicoHook) MutatesManifest(obj *unstructured.Unstructured) bool {
 // the cluster's pool in the place of its own, which has k4all's default pod
 // network. Applied as it is, it asked Calico for that network on a cluster
 // with another one, until PostInstall wrote the cluster's: some milliseconds,
-// but until the next apply where this one failed in between, or where the
+// but until an apply succeeded where this one failed in between, or where the
 // tigera operator wrote back the pools it had just read (k4all-operator#213).
 //
 // The hash of the component does not cover this: an operator that brings it

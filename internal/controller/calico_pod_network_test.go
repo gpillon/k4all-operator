@@ -191,6 +191,7 @@ spec:
 			want := []interface{}{map[string]interface{}{
 				"blockSize": int64(22), "cidr": tc.want, "encapsulation": "VXLANCrossSubnet",
 				"natOutgoing": "Enabled", "nodeSelector": "all()",
+				"disableBGPExport": false, // the CRD's default
 			}}
 			if !reflect.DeepEqual(pools, want) {
 				t.Errorf("ipPools = %v, want %v", pools, want)

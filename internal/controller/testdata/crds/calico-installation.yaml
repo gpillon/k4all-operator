@@ -1,7 +1,7 @@
 # The tigera operator's Installation, cut down to what the CNI tests need:
-# the kind, cluster-scoped, with any spec. nodeAddressAutodetectionV4 is as
-# operator v1.44.1 (Calico v3.33.1) has it, with the rule that allows one
-# method only.
+# the kind, cluster-scoped, with any spec. As operator v1.44.1 (Calico
+# v3.33.1) has them: nodeAddressAutodetectionV4, with the rule that allows
+# one method only, and the default that the API server adds to every pool.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -31,6 +31,15 @@ spec:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                   properties:
+                    ipPools:
+                      type: array
+                      items:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                        properties:
+                          disableBGPExport:
+                            default: false
+                            type: boolean
                     nodeAddressAutodetectionV4:
                       type: object
                       properties:
