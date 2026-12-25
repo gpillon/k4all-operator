@@ -118,6 +118,39 @@ kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
 
 To leave Calico for good, delete the namespace too.
 
+### Calico's address of a node
+
+Calico keeps one address for each node, and the pods' traffic between nodes goes there. From v0.8.2 the operator
+sets `nodeAddressAutodetectionV4` of the Installation to `kubernetes: NodeInternalIP`: the address is the one
+Kubernetes has for the node, whatever interfaces a network adds later. Before, Calico took the address of the newest
+interface.
+
+The operator does that once, and only where no method was set or Calico's default (`firstFound: true`) was. A method of
+your own stays, also one you set later. If you remove the method, Calico writes `firstFound: true` back, and the
+operator leaves it. A Calico that is `Unmanaged` in the ReleaseManifest never gets the change: set it by hand.
+
+The change restarts `calico-node`, one node after the other. k4all does not show when that is done (#195). To see it:
+
+```sh
+kubectl -n calico-system rollout status ds/calico-node
+```
+
+If your nodes use another network for the pods' traffic today, and it works, the pods of different nodes can lose each
+other while some nodes have the new address and some the old one: until `calico-node` has restarted on every node.
+
+On an older operator, or an `Unmanaged` Calico, set it by hand. Calico allows one method only, so `firstFound` goes in
+the same command:
+
+```sh
+kubectl patch installation default --type=merge \
+  -p '{"spec":{"calicoNetwork":{"nodeAddressAutodetectionV4":{"firstFound":null,"kubernetes":"NodeInternalIP"}}}}'
+```
+
+**A worker whose address comes from DHCP** needs a reboot when it gets another address. k4all gives the kubelet the
+node's address at boot only, so Kubernetes, and Calico with it, keep the old one: the node stays `Ready`, but its pods
+do not reach the pods of the other nodes, until you reboot it. A fixed lease in your DHCP server avoids that. It does
+not concern a cluster of one node; a control plane must keep its address in any case.
+
 ## MetalLB next to Cilium
 
 On Cilium, k4all runs MetalLB only for the ingress's dedicated address (`spec.ingress.traefik.dedicatedIP`).
