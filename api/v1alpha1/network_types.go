@@ -85,8 +85,8 @@ const (
 const (
 	// The node is not concerned (Skipped): outside the bridge's
 	// nodeSelector (for a network, its bridge is not on the node); or, in
-	// phase Applying or Failed, it left the selection and what k4all made
-	// there is being removed.
+	// phase Applying, Pending or Failed, it left the selection and what
+	// k4all made there is being removed.
 	NetworkReasonOutsideSelector = "OutsideSelector"
 	// A network with nodeAccess has no address for the node (Skipped); or
 	// it lost it, and its interface is being removed.

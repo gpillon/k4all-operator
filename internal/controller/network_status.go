@@ -66,10 +66,18 @@ const owedNote = "nothing of it changes on this node, whose network configuratio
 // to make it Failed: it says the failure, with the node the rollout stopped
 // at, as a network does for a bridge that failed. A failure that stays
 // holds no upgrade.
+//
+// Behind Cilium it is Pending as long, and that may take an admin. Nothing
+// failed there: the piece is on the node as its spec says, so it is Ready,
+// and the message says what the node waits for. It is Applying before the
+// node is written (announce).
 func owedView(step rolloutStep) (nodeView, bool) {
 	view, moving := stepView(step)
-	if step.step == rolloutPending && step.reason == k4allv1alpha1.NetworkReasonStoppedByFailure {
+	switch {
+	case step.step == rolloutPending && step.reason == k4allv1alpha1.NetworkReasonStoppedByFailure:
 		view.phase = k4allv1alpha1.NetworkPhaseFailed
+	case step.waitsForCilium():
+		view.phase, view.reason = k4allv1alpha1.NetworkPhaseReady, ""
 	}
 	if view.message == "" {
 		view.message = owedNote
@@ -257,24 +265,46 @@ func (v networkView) writes(of func(p *nodePlan) bool) bool {
 	return false
 }
 
-// removalOn is the status on a node of something being removed there.
-func (v networkView) removalOn(node string) (phase, message string) {
+// removalOn is the status on a node of something being removed there: its
+// phase, its message, and its reason, which is the caller's but while the
+// nodes are busy. moving: the removal goes on.
+//
+// It is Applying while it goes on, also while the node waits for its turn: an
+// upgrade waits for it. Not when it has stopped, or waits for the upgrade:
+//
+//   - behind another node's failure it says the failure (owedView);
+//   - while something else changes a node it is Pending, for that reason. An
+//     upgrade's hop waits for a bridge that is Applying, and the removal
+//     waits for the hop: neither would end;
+//   - behind Cilium it is Pending: that may take an admin.
+func (v networkView) removalOn(node, why string) (phase, message, reason string, moving bool) {
 	step := v.decision.nodes[node]
-	if step.step == rolloutFailed {
-		return failedPhase(step.message), step.message
+	switch {
+	case step.step == rolloutFailed:
+		return failedPhase(step.message), step.message, why, false
+	case step.step == rolloutPending && step.reason == k4allv1alpha1.NetworkReasonStoppedByFailure:
+		return k4allv1alpha1.NetworkPhaseFailed, step.message, why, false
+	}
+	phase, message, reason = k4allv1alpha1.NetworkPhaseApplying, "being removed", why
+	switch {
+	case step.step != rolloutPending:
+	case step.reason == k4allv1alpha1.NetworkReasonNodesBusy:
+		phase, reason = k4allv1alpha1.NetworkPhasePending, step.reason
+	case step.waitsForCilium():
+		phase = k4allv1alpha1.NetworkPhasePending
 	}
 	if step.message != "" {
-		return k4allv1alpha1.NetworkPhaseApplying, "being removed: " + step.message
+		message += ": " + step.message
 	}
-	return k4allv1alpha1.NetworkPhaseApplying, "being removed"
+	return phase, message, reason, !step.ended
 }
 
 // bridgeRemoval is the status on a node of a bridge being removed there:
 // it is deleted (reason Removing), or the node left its nodeSelector
 // (OutsideSelector). moving: the removal goes on.
 func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
-	entry = k4allv1alpha1.BridgeNodeStatus{Name: node, Reason: reason}
-	entry.Phase, entry.Message = v.removalOn(node)
+	entry = k4allv1alpha1.BridgeNodeStatus{Name: node}
+	entry.Phase, entry.Message, entry.Reason, moving = v.removalOn(node, reason)
 	// Until it is gone it may carry the node's addresses still: Cilium
 	// keeps it among its devices meanwhile.
 	// A node nmstate does not report keeps what the status said of it: the
@@ -290,7 +320,7 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 			"it stays on the node until the addresses are moved by hand"
 		return entry, false
 	}
-	return entry, entry.Phase == k4allv1alpha1.NetworkPhaseApplying && !v.decision.nodes[node].ended
+	return entry, moving
 }
 
 // carried is what the status of a bridge said last of a node: whether the
@@ -311,13 +341,13 @@ func (v networkView) carried(bridge, node string) bool {
 
 // portRemoval is the status on a node of a network's interface being
 // removed there while the network stays: why says why the node no longer
-// gets it. moving: the removal goes on.
-func (v networkView) portRemoval(node, why string) (phase, message string, moving bool) {
-	phase, message = v.removalOn(node)
-	if phase != k4allv1alpha1.NetworkPhaseApplying {
-		return phase, why + "; the removal of its interface failed: " + message, false
+// gets it. The rest is removalOn's.
+func (v networkView) portRemoval(node, why, reason string) (phase, message, is string, moving bool) {
+	phase, message, is, moving = v.removalOn(node, reason)
+	if phase != k4allv1alpha1.NetworkPhaseApplying && phase != k4allv1alpha1.NetworkPhasePending {
+		return phase, why + "; the removal of its interface failed: " + message, is, false
 	}
-	return phase, why + "; its interface is " + message, !v.decision.nodes[node].ended
+	return phase, why + "; its interface is " + message, is, moving
 }
 
 // summary is the message of a bridge or of a network from its nodes': the
@@ -531,8 +561,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	on := p.networks[n.Name]
 	switch {
 	case v.world.networkGoes(n):
-		entry.Phase, entry.Message = v.removalOn(node)
-		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
+		entry.Phase, entry.Message, entry.Reason, _ = v.removalOn(node, k4allv1alpha1.NetworkReasonRemoving)
 		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 		return entry, false
 	case on.phase == k4allv1alpha1.NetworkPhasePending:
@@ -549,8 +578,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
 		// The node no longer gets the network's interface (it left the
 		// bridge's nodeSelector, or lost its address), and has it still.
-		entry.Phase, entry.Message, moving = v.portRemoval(node, on.message)
-		entry.Reason = on.reason
+		entry.Phase, entry.Message, entry.Reason, moving = v.portRemoval(node, on.message, on.reason)
 		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 	case on.phase != "":
 		entry.Phase, entry.Message, entry.Reason = on.phase, on.message, on.reason
@@ -566,8 +594,8 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		// The network has no node access any more, and the node has its
 		// interface still: the network is not there as asked until that is
 		// gone, and says so when its removal fails.
-		entry.Phase, entry.Message, moving = v.portRemoval(node, "the network has no interface on the nodes any more")
-		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
+		entry.Phase, entry.Message, entry.Reason, moving = v.portRemoval(node, "the network has no interface on the nodes any more",
+			k4allv1alpha1.NetworkReasonRemoving)
 		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 	default:
 		// Nothing of the network is on the node itself: it is there when

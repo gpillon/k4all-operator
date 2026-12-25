@@ -290,6 +290,13 @@ type rolloutStep struct {
 	ended bool
 }
 
+// waitsForCilium tells whether the node waits for Cilium in its turn, or
+// behind a node that does: it may wait for as long as an admin takes.
+func (s rolloutStep) waitsForCilium() bool {
+	return s.step == rolloutPending &&
+		(s.reason == k4allv1alpha1.NetworkReasonWaitsForCilium || (s.ended && s.reason != k4allv1alpha1.NetworkReasonStoppedByFailure))
+}
+
 // rolloutRank orders the node kinds: the node that is needed least first.
 func rolloutRank(kind string) int {
 	switch kind {
