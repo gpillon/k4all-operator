@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -100,6 +101,25 @@ func (h *TopolvmHook) labelNamespace(ctx context.Context, name string) error {
 	ns.Labels["topolvm.io/webhook"] = "ignore"
 	return h.client.Update(ctx, ns)
 }
+
+// SkipsRollout implements RolloutSkipper for the DaemonSets of TopoLVM's
+// node plugin: lvmd (one DaemonSet for each device class, topolvm-lvmd-0
+// and up) and topolvm-node. The chart puts them on every node. lvmd exits
+// on a node without the volume group, and topolvm-node waits there for
+// lvmd's socket: their pods are never ready on such a node, and k4all
+// supports it (storage.vg_data off, or no free partition). So their rollout
+// cannot be waited for. topolvm-controller is waited for as any Deployment.
+func (h *TopolvmHook) SkipsRollout(_ k4allv1alpha1.ComponentSpec, workload k4allv1alpha1.WorkloadReference) bool {
+	return workload.Kind == engine.DaemonSetKind &&
+		(workload.Name == topolvmNodeDaemonSet || strings.HasPrefix(workload.Name, topolvmLvmdDaemonSets))
+}
+
+// The DaemonSets of TopoLVM's node plugin, as the chart names them for the
+// release "topolvm".
+const (
+	topolvmNodeDaemonSet  = "topolvm-node"
+	topolvmLvmdDaemonSets = "topolvm-lvmd-"
+)
 
 // topolvmStorageClass is the StorageClass the k4all values name.
 const topolvmStorageClass = "topolvm-provisioner"
