@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -37,6 +39,14 @@ const (
 
 func newOwedLab(t *testing.T, standalone bool) *owedLab {
 	t.Helper()
+	return newOwedLabOf(t, true, standalone)
+}
+
+// newOwedLabOf is the lab with the bridge on a NIC and its two networks
+// (uplinked), with the bridge without an uplink and its network
+// (standalone), or with both.
+func newOwedLabOf(t *testing.T, uplinked, standalone bool) *owedLab {
+	t.Helper()
 	last := labNode(owedLast, true)
 	last.Labels["node-role.kubernetes.io/worker"] = ""
 	lab := &owedLab{networkLab: newNetworkLab(t, true, labNode(owedFirst, true), labNode(owedSecond, true), last),
@@ -45,18 +55,20 @@ func newOwedLab(t *testing.T, standalone bool) *owedLab {
 		lab.has[node] = plainNode()
 		lab.reports(node, lab.has[node])
 	}
-	b := testBridge(owedBridge, nics("ens19"))
-	lab.create(&b)
 	if standalone {
 		alone := testBridge(labBrlab, nil)
 		lab.create(&alone)
 		na := testNetwork("na", labBrlab, 7, staticAccess(owedFirst, "192.168.78.11/24", owedSecond, "192.168.78.12/24", owedLast, "192.168.78.13/24"))
 		lab.create(&na)
 	}
-	nu := testNetwork("nu", owedBridge, 7, staticAccess(owedFirst, "192.168.77.11/24", owedSecond, "192.168.77.12/24", owedLast, "192.168.77.13/24"))
-	lab.create(&nu)
-	wu := testNetwork("wu", owedBridge, 8, nil)
-	lab.create(&wu)
+	if uplinked {
+		b := testBridge(owedBridge, nics("ens19"))
+		lab.create(&b)
+		nu := testNetwork("nu", owedBridge, 7, staticAccess(owedFirst, "192.168.77.11/24", owedSecond, "192.168.77.12/24", owedLast, "192.168.77.13/24"))
+		lab.create(&nu)
+		wu := testNetwork("wu", owedBridge, 8, nil)
+		lab.create(&wu)
+	}
 	for _, node := range lab.nodes {
 		lab.reconcile()
 		lab.applied(node)
@@ -146,13 +158,19 @@ func (l *owedLab) allReady(step string) {
 // owes fails the test unless every bridge and network says phase and reason
 // of the last node, no object is Ready, and an upgrade waits or not, as
 // holds says. The network that has no interface on the nodes waits for its
-// bridge there, and says what holds the nodes when that is why.
+// bridge there, and says what holds the nodes, or the bridge's failure,
+// when that is why. Every bridge says that nothing of it changes there.
 func (l *owedLab) owes(step, phase, reason string, holds bool) {
 	l.t.Helper()
-	const node = owedLast
+	l.owesOn(step, owedLast, phase, reason, holds)
+}
+
+// owesOn is owes of any node.
+func (l *owedLab) owesOn(step, node, phase, reason string, holds bool) {
+	l.t.Helper()
 	for name, got := range l.on(node) {
 		want := phase + "/" + reason
-		if name == "wu" && reason != k4allv1alpha1.NetworkReasonNodesBusy {
+		if name == "wu" && phase != k4allv1alpha1.NetworkPhaseFailed && reason != k4allv1alpha1.NetworkReasonNodesBusy {
 			want = k4allv1alpha1.NetworkPhasePending + "/" + k4allv1alpha1.NetworkReasonWaitsForBridge
 		}
 		if got != want {
@@ -164,6 +182,11 @@ func (l *owedLab) owes(step, phase, reason string, holds bool) {
 		if b.Status.Phase == k4allv1alpha1.NetworkPhaseReady {
 			l.t.Errorf("%s: the bridge %s says Ready (%s)", step, name, b.Status.Message)
 		}
+		// (An NNCP that fails as nmstate last applied it says nmstate's
+		// words alone: failsAsApplied.)
+		if got := bridgeNode(b, node).Message; !strings.HasPrefix(got, owedNote) && reason != k4allv1alpha1.NetworkReasonApplyFailed {
+			l.t.Errorf("%s: the bridge %s says of %s: %q", step, name, node, got)
+		}
 	}
 	for name, n := range networks {
 		if n.Status.Phase == k4allv1alpha1.NetworkPhaseReady {
@@ -173,6 +196,14 @@ func (l *owedLab) owes(step, phase, reason string, holds bool) {
 	if why := l.upgradeWaits(); holds != (why != "") {
 		l.t.Errorf("%s: an upgrade waits: %q, want it to wait: %v", step, why, holds)
 	}
+}
+
+// madeBy is what a node's NNCP remembers k4all made there.
+func (l *owedLab) madeBy(node string) []string {
+	l.t.Helper()
+	var made []string
+	_ = json.Unmarshal([]byte(l.nncp(node).GetAnnotations()[networkMadeAnnotation]), &made)
+	return made
 }
 
 // mark is the annotation of a node's NNCP that says which bridges it only
@@ -378,27 +409,78 @@ func TestNetwork_AnNNCPThatNmstateRunsAgainByItselfChangesNoStatus(t *testing.T)
 	lab.allReady("once nmstate is done")
 }
 
+// The same after a removal that is over. The NNCP that took an interface
+// away still remembers it, and nmstate runs that NNCP again by itself after
+// a reboot: k4all wrote nothing, nothing is being removed, and the network
+// that lost its interface on the nodes stays Ready.
+func TestNetwork_AnNNCPThatNmstateRunsAgainAfterARemovalChangesNoStatus(t *testing.T) {
+	lab := newOwedLab(t, false)
+	n := lab.network("nu")
+	n.Spec.NodeAccess = nil
+	lab.update(n)
+	lab.removes()
+	lab.allReady("once the interface is gone")
+	if !slices.Contains(lab.madeBy(owedSecond), ifaceKey(nmstateOVSInterface, networkInterfaceName("nu"))) {
+		t.Fatalf("the NNCP that removed the interface no longer remembers it (%v): the test proves nothing", lab.madeBy(owedSecond))
+	}
+	before := lab.generations(lab.nodes...)
+	lab.enacts(owedSecond, "Progressing", "")
+	lab.now = lab.now.Add(time.Minute)
+	lab.reconcile()
+	for name, got := range lab.on(owedSecond) {
+		if got != k4allv1alpha1.NetworkPhaseReady+"/" {
+			t.Errorf("while nmstate runs the NNCP again: %s says %s of the node", name, got)
+		}
+	}
+	if why := lab.upgradeWaits(); why != "" {
+		t.Errorf("while nmstate runs the NNCP again: an upgrade waits: %s", why)
+	}
+	if got := lab.generations(lab.nodes...); !reflect.DeepEqual(got, before) {
+		t.Errorf("an NNCP was written while nmstate runs one again: generations %v, then %v", before, got)
+	}
+}
+
 // A piece that is new says the node's step, and what does not change on the
 // node stays Ready there: a bridge and its networks do not say Applying
-// because another bridge's change is rolled out. An upgrade waits through
-// the object that changes.
+// because another bridge's change, or a network's, is rolled out. An
+// upgrade waits through the object that changes.
 func TestNetwork_WhatDoesNotChangeOnANodeStaysReadyWhileAnotherPieceIsNew(t *testing.T) {
-	lab := newOwedLab(t, true)
-	b := lab.bridge(owedBridge)
-	b.Spec.MTU = ptr.To(int32(9000))
-	lab.update(b)
-	lab.reconcile()
-	got := lab.on(owedFirst)
-	if got[owedBridge] != k4allv1alpha1.NetworkPhaseApplying+"/"+k4allv1alpha1.NetworkReasonApplying ||
-		got[labBrlab] != k4allv1alpha1.NetworkPhaseReady+"/" || lab.upgradeWaits() == "" {
-		t.Errorf("the first node: %v; an upgrade waits: %q", got, lab.upgradeWaits())
-	}
-	if _, inFlight := lab.mark(owedFirst); !inFlight {
-		t.Error("the NNCP k4all wrote does not say it is in flight")
-	}
-	if got := lab.on(owedLast); got[labBrlab] != k4allv1alpha1.NetworkPhaseReady+"/" ||
-		got[owedBridge] != k4allv1alpha1.NetworkPhasePending+"/"+k4allv1alpha1.NetworkReasonWaitsForTurn {
-		t.Errorf("the last node: %v", got)
+	ready := k4allv1alpha1.NetworkPhaseReady + "/"
+	for name, c := range map[string]struct {
+		change func(lab *owedLab)
+		// changed is the object whose piece is new on the nodes; same, one
+		// on the same bridge that does not change.
+		changed, same string
+	}{
+		"a bridge's MTU": {changed: owedBridge, same: labBrlab, change: func(lab *owedLab) {
+			b := lab.bridge(owedBridge)
+			b.Spec.MTU = ptr.To(int32(9000))
+			lab.update(b)
+		}},
+		// Only a network interface is new: its bridge stays Ready too.
+		"a network's VLAN": {changed: "nu", same: owedBridge, change: func(lab *owedLab) {
+			n := lab.network("nu")
+			n.Spec.VLAN = ptr.To(int32(9))
+			lab.update(n)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newOwedLab(t, true)
+			c.change(lab)
+			lab.reconcile()
+			got := lab.on(owedFirst)
+			if got[c.changed] != k4allv1alpha1.NetworkPhaseApplying+"/"+k4allv1alpha1.NetworkReasonApplying ||
+				got[labBrlab] != ready || got["na"] != ready || got[c.same] != ready || lab.upgradeWaits() == "" {
+				t.Errorf("the first node: %v; an upgrade waits: %q", got, lab.upgradeWaits())
+			}
+			if _, inFlight := lab.mark(owedFirst); !inFlight {
+				t.Error("the NNCP k4all wrote does not say it is in flight")
+			}
+			if got := lab.on(owedLast); got[labBrlab] != ready || got[c.same] != ready ||
+				got[c.changed] != k4allv1alpha1.NetworkPhasePending+"/"+k4allv1alpha1.NetworkReasonWaitsForTurn {
+				t.Errorf("the last node: %v", got)
+			}
+		})
 	}
 }
 
@@ -646,5 +728,308 @@ func TestNetwork_ANICThatV080LeftInABridgeGoesWithTheNextChange(t *testing.T) {
 	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady ||
 		!reflect.DeepEqual(bridgePorts(has.iface(labBrlab, nmstateOVSBridge)), []string{labBrlab}) {
 		t.Errorf("at the end: %s (%s); the node's bridge has %v", got.Status.Phase, got.Status.Message, bridgePorts(has.iface(labBrlab, nmstateOVSBridge)))
+	}
+}
+
+// A node that is owed its NNCP, and whose NNCP then fails: nmstate does not
+// answer for it, or fails it. Every bridge and network says the failure of
+// the node, with its reason, and not Ready; and a failure that stays holds
+// no upgrade, an hour later as at once. When nmstate applies it at last,
+// all of it is Ready.
+func TestNetwork_AnOwedNodeWhoseNNCPFailsSaysTheFailure(t *testing.T) {
+	const failure = `error reconciling NodeNetworkConfigurationPolicy on node net-c3 at desired state apply: "", failed to execute nmstatectl set`
+	lab := newOwedLab(t, false)
+	lab.failsOnTheLast(false)
+	lab.applied(owedFirst)
+	lab.reconcile()
+	lab.applied(owedSecond)
+	lab.reconcile()
+	lab.enacts(owedLast, "Progressing", "")
+	lab.now = lab.now.Add(networkApplyTimeout - time.Minute)
+	lab.reconcile()
+	lab.owes("while nmstate works on the node", k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkReasonApplying, true)
+
+	before := lab.generations(lab.nodes...)
+	lab.now = lab.now.Add(2 * time.Minute)
+	lab.reconcile()
+	lab.owes("nmstate has not answered in time", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonTimeout, false)
+	lab.enacts(owedLast, "Failing", failure)
+	for _, step := range []string{"nmstate failed the NNCP", "an hour later"} {
+		lab.reconcile()
+		lab.owes(step, k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed, false)
+		if b := lab.bridge(owedBridge); !strings.Contains(bridgeNode(b, owedLast).Message, "nmstatectl set") {
+			t.Errorf("%s: the bridge says of the node: %q", step, bridgeNode(b, owedLast).Message)
+		}
+		lab.now = lab.now.Add(time.Hour)
+	}
+	lab.untouched("while the failure stands", before)
+	if _, inFlight := lab.mark(owedLast); !inFlight {
+		t.Error("the NNCP that failed no longer says it is in flight")
+	}
+
+	lab.applied(owedLast)
+	lab.reconcile()
+	lab.allReady("once nmstate applied it")
+}
+
+// Two faults. A change is applied on the first node and fails on the
+// second; it is taken back, and the write that takes it back fails on the
+// first node, for good. The second node is owed its NNCP (the failed one,
+// of the spec that was taken back) and waits behind the first for as long
+// as that failure stands. A bridge and a network that nobody changed have
+// no failed node of their own: they say the failure of the second node,
+// with the node the rollout stopped at, and are Failed, not Pending. A
+// failure that stays holds no upgrade. Once the first node is repaired the
+// second is written, and all of it is Ready.
+func TestNetwork_AnOwedNodeBehindAnotherNodesFailureHoldsNoUpgrade(t *testing.T) {
+	const failure = `error reconciling NodeNetworkConfigurationPolicy at desired state apply: "", failed to execute nmstatectl set`
+	failed, stopped := k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonStoppedByFailure
+	lab := newOwedLab(t, true)
+	b := lab.bridge(owedBridge)
+	b.Spec.MTU = ptr.To(int32(9000))
+	lab.update(b)
+	lab.reconcile()
+	lab.applied(owedFirst)
+	lab.reconcile()
+	lab.enacts(owedSecond, "Failing", failure)
+	lab.reconcile()
+	b = lab.bridge(owedBridge)
+	b.Spec.MTU = nil
+	lab.update(b)
+	lab.now = lab.now.Add(time.Second)
+	lab.reconcile()
+
+	// The first node is written again; the second waits for its turn.
+	lab.owesOn("while the first node is written", owedSecond, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForTurn, true)
+	before := lab.generations(lab.nodes...)
+	lab.enacts(owedFirst, "Failing", failure)
+	for _, step := range []string{"the first node failed", "an hour later", "a day later"} {
+		lab.reconcile()
+		got := lab.on(owedSecond)
+		for _, name := range []string{labBrlab, "na", owedBridge, "nu", "wu"} {
+			if got[name] != failed+"/"+stopped {
+				t.Errorf("%s: %s says %s of the second node", step, name, got[name])
+			}
+		}
+		for name, say := range lab.on(owedLast) {
+			if say != k4allv1alpha1.NetworkPhaseReady+"/" {
+				t.Errorf("%s: %s says %s of the last node", step, name, say)
+			}
+		}
+		alone := lab.bridge(labBrlab)
+		if note := bridgeNode(alone, owedSecond).Message; alone.Status.Phase != failed || lab.network("na").Status.Phase != failed ||
+			!strings.HasPrefix(note, owedNote) || !strings.Contains(note, "the rollout stopped at node "+owedFirst) {
+			t.Errorf("%s: the bridge nobody changed: %s, and of the second node: %q", step, alone.Status.Phase, note)
+		}
+		if got := lab.on(owedFirst)[owedBridge]; got != failed+"/"+k4allv1alpha1.NetworkReasonApplyFailed {
+			t.Errorf("%s: the changed bridge says %s of the first node", step, got)
+		}
+		if why := lab.upgradeWaits(); why != "" {
+			t.Errorf("%s: an upgrade waits: %s", step, why)
+		}
+		lab.now = lab.now.Add(23 * time.Hour)
+	}
+	lab.untouched("while the failure stands", before)
+
+	lab.applied(owedFirst)
+	lab.reconcile()
+	lab.owesOn("the first node repaired, the second written", owedSecond, k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkReasonApplying, true)
+	lab.applied(owedSecond)
+	lab.reconcile()
+	lab.applied(owedSecond)
+	lab.reconcile()
+	lab.allReady("once the second node is applied")
+}
+
+// removes plays nmstate through a removal, node after node, until k4all
+// writes nothing more, with the node's report ahead of nmstate each time:
+// the node is reported as its NNCP asks while nmstate still works on the
+// NNCP (the report has a clock of its own). At each NNCP, as it is written
+// and while the report is ahead, an upgrade waits and no bridge or network
+// says Ready of that node. It returns how many NNCPs were written.
+func (l *owedLab) removes() int {
+	l.t.Helper()
+	written := 0
+	check := func(step, node string) {
+		l.t.Helper()
+		if why := l.upgradeWaits(); why == "" {
+			l.t.Errorf("%s of %s: its NNCP is in flight, nmstate has not applied it, and no upgrade waits", step, node)
+		}
+		for name, got := range l.on(node) {
+			if strings.HasPrefix(got, k4allv1alpha1.NetworkPhaseReady+"/") {
+				l.t.Errorf("%s of %s: %s says Ready of the node", step, node, name)
+			}
+		}
+	}
+	for range 4 * len(l.nodes) {
+		l.reconcile()
+		node := ""
+		for _, n := range l.nodes {
+			if nncp := l.nncp(n); nncp != nil && nncp.GetAnnotations()[networkInFlightAnnotation] != "" {
+				node = n
+			}
+		}
+		if node == "" {
+			return written
+		}
+		written++
+		check("as the NNCP is written", node)
+		l.enacts(node, "Progressing", "")
+		l.has[node] = asReported(l.t, l.has[node], l.writtenOn(node))
+		l.reports(node, l.has[node])
+		l.reconcile()
+		check("with the report ahead of nmstate", node)
+		if l.nncp(node) == nil {
+			l.t.Fatalf("the NNCP of %s is gone while nmstate works on it", node)
+		}
+		l.enacts(node, "Available", "")
+	}
+	l.t.Fatal("the removal does not end")
+	return written
+}
+
+// A removal is over when nmstate has applied the last node's NNCP, not when
+// the node is reported without what goes. The NNCP of a removal takes
+// things away and adds nothing, so no piece of the node is new: the bridges
+// and the networks that stay say the node's step, and the object that goes
+// stays, saying that it is being removed, until nmstate is done, also when
+// the node's report is ahead of nmstate. An upgrade waits all that time.
+// Before, the object was let go and everything said Ready as soon as the
+// report came, with the NNCP still being applied; and for an object whose
+// finalizer was taken off by hand nothing ever said that three nodes were
+// written.
+func TestNetwork_ARemovalIsNotOverUntilNmstateAppliedTheLastNode(t *testing.T) {
+	gone := func(lab *owedLab, obj client.Object) {
+		lab.t.Helper()
+		if err := lab.c.Delete(context.Background(), obj); err != nil {
+			lab.t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		uplinked, standalone bool
+		change               func(lab *owedLab)
+		// nncps is how many NNCPs the removal takes; left, the objects
+		// that stay; goes, what leaves the nodes.
+		nncps      int
+		left, goes []string
+	}{
+		"a network with an interface on the nodes is deleted": {uplinked: true, nncps: 3, left: []string{owedBridge, "wu"},
+			goes:   []string{ifaceKey(nmstateOVSInterface, networkInterfaceName("nu"))},
+			change: func(lab *owedLab) { gone(lab, lab.network("nu")) }},
+		"a bridge without an uplink is deleted with its network": {uplinked: true, standalone: true, nncps: 3, left: []string{owedBridge, "nu", "wu"},
+			goes: []string{ifaceKey(nmstateOVSBridge, labBrlab), ifaceKey(nmstateOVSInterface, networkInterfaceName("na"))},
+			change: func(lab *owedLab) {
+				gone(lab, lab.network("na"))
+				gone(lab, lab.bridge(labBrlab))
+			}},
+		"the node access of a network is taken away": {uplinked: true, nncps: 3, left: []string{owedBridge, "nu", "wu"},
+			goes: []string{ifaceKey(nmstateOVSInterface, networkInterfaceName("nu"))},
+			change: func(lab *owedLab) {
+				n := lab.network("nu")
+				n.Spec.NodeAccess = nil
+				lab.update(n)
+			}},
+		// No object stays to say it: the ones that go do, until nmstate
+		// applied the last node.
+		"the last bridge and its network are deleted": {standalone: true, nncps: 3,
+			goes: []string{ifaceKey(nmstateOVSBridge, labBrlab), ifaceKey(nmstateOVSInterface, networkInterfaceName("na"))},
+			change: func(lab *owedLab) {
+				gone(lab, lab.network("na"))
+				gone(lab, lab.bridge(labBrlab))
+			}},
+		// Nothing says that it goes: what stays says that the nodes are
+		// written.
+		"a network whose finalizer was taken off by hand": {uplinked: true, nncps: 3, left: []string{owedBridge, "wu"},
+			goes: []string{ifaceKey(nmstateOVSInterface, networkInterfaceName("nu"))},
+			change: func(lab *owedLab) {
+				n := lab.network("nu")
+				n.Finalizers = nil
+				lab.update(n)
+				gone(lab, n)
+			}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newOwedLabOf(t, c.uplinked, c.standalone)
+			c.change(lab)
+			if got := lab.removes(); got != c.nncps {
+				t.Errorf("the removal took %d NNCPs, want %d", got, c.nncps)
+			}
+			lab.allReady("once nmstate applied the last node's NNCP")
+			bridges, networks := lab.objects()
+			var left []string
+			for name := range bridges {
+				left = append(left, name)
+			}
+			for name := range networks {
+				left = append(left, name)
+			}
+			slices.Sort(left)
+			if !slices.Equal(left, c.left) {
+				t.Errorf("the objects that stay: %v, want %v", left, c.left)
+			}
+			for _, node := range lab.nodes {
+				for _, key := range c.goes {
+					if kind, name := splitIfaceKey(key); lab.has[node].iface(name, kind) != nil {
+						t.Errorf("node %s still has %s", node, key)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The object that goes stays only while nmstate works on the NNCP that
+// takes it away. When that apply ends badly on the last node with the
+// node's report ahead (nmstate fails the NNCP, or does not answer in time,
+// or the node is lost), the object is let go, as it was before: nothing is
+// left in deletion for a failure that may stand for ever. What stays says
+// the failure of the node, and a failure that stays holds no upgrade.
+func TestNetwork_ARemovalThatEndsBadlyWithTheReportAheadLetsTheObjectGo(t *testing.T) {
+	const failure = `error reconciling NodeNetworkConfigurationPolicy on node net-c3 at desired state apply: "", failed to execute nmstatectl set`
+	for name, ends := range map[string]func(lab *owedLab){
+		"nmstate fails the NNCP":          func(lab *owedLab) { lab.enacts(owedLast, "Failing", failure) },
+		"nmstate does not answer in time": func(lab *owedLab) { lab.now = lab.now.Add(networkApplyTimeout + time.Minute) },
+		"the node is lost":                func(lab *owedLab) { lab.setReady(owedLast, false) },
+	} {
+		for kind, uplinked := range map[string]bool{"something stays": true, "nothing stays": false} {
+			t.Run(name+", "+kind, func(t *testing.T) {
+				lab := newOwedLabOf(t, uplinked, true)
+				for _, obj := range []client.Object{lab.network("na"), lab.bridge(labBrlab)} {
+					if err := lab.c.Delete(context.Background(), obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, node := range []string{owedFirst, owedSecond} {
+					lab.reconcile()
+					lab.applied(node)
+				}
+				lab.reconcile()
+				lab.enacts(owedLast, "Progressing", "")
+				lab.has[owedLast] = asReported(t, lab.has[owedLast], lab.writtenOn(owedLast))
+				lab.reports(owedLast, lab.has[owedLast])
+				lab.reconcile()
+				bridges, networks := lab.objects()
+				if bridges[labBrlab] == nil || networks["na"] == nil || lab.upgradeWaits() == "" {
+					t.Fatalf("while nmstate works on the last node: the bridge %v, the network %v; an upgrade waits: %q",
+						bridges[labBrlab] != nil, networks["na"] != nil, lab.upgradeWaits())
+				}
+
+				ends(lab)
+				lab.reconcile()
+				lab.reconcile()
+				bridges, networks = lab.objects()
+				if bridges[labBrlab] != nil || networks["na"] != nil {
+					t.Errorf("the objects that go are still there: the bridge %v, the network %v", bridges[labBrlab] != nil, networks["na"] != nil)
+				}
+				if why := lab.upgradeWaits(); why != "" {
+					t.Errorf("an upgrade waits: %s", why)
+				}
+				if uplinked {
+					if got := lab.on(owedLast)[owedBridge]; !strings.HasPrefix(got, k4allv1alpha1.NetworkPhaseFailed+"/") {
+						t.Errorf("the bridge that stays says %s of the last node", got)
+					}
+				}
+			})
+		}
 	}
 }

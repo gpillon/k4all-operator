@@ -1443,6 +1443,22 @@ func (i nodeIntent) hasBridge(b bridgeIntent) bool {
 	return false
 }
 
+// hasAll tells whether the intent has every bridge and every network
+// interface of other exactly as other has it; it may have more.
+func (i nodeIntent) hasAll(other nodeIntent) bool {
+	for _, b := range other.Bridges {
+		if !i.hasBridge(b) {
+			return false
+		}
+	}
+	for _, port := range other.Ports {
+		if !i.hasPort(port) {
+			return false
+		}
+	}
+	return true
+}
+
 // hasPort tells whether the intent has a network's interface exactly as
 // port.
 func (i nodeIntent) hasPort(port portIntent) bool {
