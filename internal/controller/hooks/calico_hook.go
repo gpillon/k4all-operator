@@ -14,6 +14,8 @@ import (
 )
 
 // CalicoHook handles post-install logic for Calico:
+//   - Puts the pod network of ClusterConfig into the release's Installation
+//     CR before it is applied (MutateManifest)
 //   - Waits for the Tigera Operator CRDs to become available
 //   - Creates the Installation CR with the pod CIDR from ClusterConfig
 //   - Creates the APIServer CR
@@ -31,10 +33,7 @@ func NewCalicoHook(c client.Client, log logr.Logger) *CalicoHook {
 }
 
 func (h *CalicoHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error {
-	podCIDR := config.Cluster.PodNetwork
-	if podCIDR == "" {
-		podCIDR = "10.100.0.1/18"
-	}
+	podCIDR := podNetwork(config)
 
 	if err := h.ensureInstallation(ctx, podCIDR); err != nil {
 		return fmt.Errorf("ensure Calico Installation: %w", err)
@@ -48,6 +47,47 @@ func (h *CalicoHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 	return nil
 }
 
+// calicoIPPools is the ipPools of k4all's Installation: one pool, the
+// cluster's pod network. The release's Installation gets it before its apply
+// (MutateManifest), and PostInstall writes the same again.
+func calicoIPPools(podCIDR string) []interface{} {
+	return []interface{}{
+		map[string]interface{}{
+			"blockSize":     float64(22),
+			"cidr":          podCIDR,
+			"encapsulation": "VXLANCrossSubnet",
+			"natOutgoing":   "Enabled",
+			"nodeSelector":  "all()",
+		},
+	}
+}
+
+// MutatesManifest implements ManifestMutator: the Installation.
+func (h *CalicoHook) MutatesManifest(obj *unstructured.Unstructured) bool {
+	gvk := obj.GroupVersionKind()
+	return gvk.Group == "operator.tigera.io" && gvk.Kind == "Installation" && obj.GetName() == "default"
+}
+
+// MutateManifest implements ManifestMutator: the release's Installation gets
+// the cluster's pool in the place of its own, which has k4all's default pod
+// network. Applied as it is, it asked Calico for that network on a cluster
+// with another one, until PostInstall wrote the cluster's: some milliseconds,
+// but until the next apply where this one failed in between, or where the
+// tigera operator wrote back the pools it had just read (k4all-operator#213).
+//
+// The hash of the component does not cover this: an operator that brings it
+// applies nothing again.
+func (h *CalicoHook) MutateManifest(_ context.Context, _ k4allv1alpha1.ComponentSpec,
+	config k4allv1alpha1.ClusterConfigSpec, desired, _ *unstructured.Unstructured) error {
+	if err := unstructured.SetNestedSlice(desired.Object, calicoIPPools(podNetwork(config)), "spec", "calicoNetwork", "ipPools"); err != nil {
+		return fmt.Errorf("set the pod network of Calico's Installation: %w", err)
+	}
+	return nil
+}
+
+// ensureInstallation writes the Installation after the apply. Every release
+// has one in its manifests, with the same content by then (MutateManifest):
+// this is for a ReleaseManifest that has none.
 func (h *CalicoHook) ensureInstallation(ctx context.Context, podCIDR string) error {
 	installation := &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -59,15 +99,7 @@ func (h *CalicoHook) ensureInstallation(ctx context.Context, podCIDR string) err
 			"spec": map[string]interface{}{
 				"flexVolumePath": "/opt/libexec/kubernetes/kubelet-plugins/volume/exec/",
 				"calicoNetwork": map[string]interface{}{
-					"ipPools": []interface{}{
-						map[string]interface{}{
-							"blockSize":     float64(22),
-							"cidr":          podCIDR,
-							"encapsulation": "VXLANCrossSubnet",
-							"natOutgoing":   "Enabled",
-							"nodeSelector":  "all()",
-						},
-					},
+					"ipPools": calicoIPPools(podCIDR),
 				},
 			},
 		},
