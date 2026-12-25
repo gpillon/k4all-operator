@@ -1085,6 +1085,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 		} else if hasPrev && prevStatus.State == k4allv1alpha1.ComponentStateRemoved {
 			r.sweepRemoved(ctx, rm, name)
 		}
+		// Already Removed: it keeps the time it has (keepUnchangedSince).
 		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStateRemoved,
 			Message:            "removed by management policy",
@@ -1549,11 +1550,15 @@ func isComponentInstalled(rm *k4allv1alpha1.ReleaseManifest, name string) bool {
 // resourceVersion conflicts that happen when the spec/metadata was modified
 // while the reconcile loop was running. The patch is computed against the
 // stored status, so fields rm.Status no longer sets are cleared, not kept.
+// A component whose status is the stored one keeps the lastTransitionTime it
+// has there (keepUnchangedSince): a reconcile that changes nothing writes
+// nothing, and so does not start the next one.
 func (r *ReleaseReconciler) patchStatus(ctx context.Context, rm *k4allv1alpha1.ReleaseManifest) error {
 	stored := &k4allv1alpha1.ReleaseManifest{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(rm), stored); err != nil {
 		return fmt.Errorf("read status to patch: %w", err)
 	}
+	keepUnchangedSince(stored.Status.Components, rm)
 	base := rm.DeepCopy()
 	base.Status = stored.Status
 	return r.Status().Patch(ctx, rm, client.MergeFrom(base))
@@ -1751,9 +1756,11 @@ var nfsProbeAsked = predicate.Funcs{
 // spec, and its nfs-probe annotation. Not its status: every reconcile writes
 // it (lastReconcileTime), and a reconcile that ran into the next second
 // would start the next one at once, trying a failed component again with no
-// backoff. It also starts, with the manager, the poll of Velero's storage
-// locations (pollVeleroLocations), which asks for a reconcile through a
-// channel.
+// backoff. A ReleaseManifest's own status does start a reconcile, as every
+// change of the object does: a reconcile that changes nothing must write
+// nothing (patchStatus). It also starts, with the manager, the poll of
+// Velero's storage locations (pollVeleroLocations), which asks for a
+// reconcile through a channel.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.veleroPoll = make(chan event.GenericEvent, 1)
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
