@@ -64,6 +64,11 @@ spec:
         args:
           - --leader-elect
           - --health-probe-bind-address=:8081
+          # The images that the operator starts by itself, named here so that
+          # a mirror of the release finds them. The same as the defaults in Go
+          # (TestManagerManifest_NamesTheHelperImages).
+          - --node-runner-image=docker.io/library/busybox:1.37-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
+          - --tools-image=ghcr.io/gpillon/k4all-tools:latest
         image: controller:latest
         imagePullPolicy: IfNotPresent
         name: manager
