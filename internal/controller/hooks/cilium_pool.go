@@ -40,6 +40,14 @@ const nodeMaskSize = 24
 // kubeadm and the Calico hook take it.
 const defaultPodNetwork = "10.100.0.1/18"
 
+// podNetwork is the cluster's pod network, for either CNI.
+func podNetwork(config k4allv1alpha1.ClusterConfigSpec) string {
+	if config.Cluster.PodNetwork == "" {
+		return defaultPodNetwork
+	}
+	return config.Cluster.PodNetwork
+}
+
 // Cilium's configuration, rendered by its chart (1.19 and 1.20 alike) from
 // ipam.operator.clusterPoolIPv4PodCIDRList (joined by spaces) and
 // ipam.operator.clusterPoolIPv4MaskSize.
@@ -110,18 +118,15 @@ func runningPool(cidrs, maskSize string) (CiliumIPAM, error) {
 // normalized to its network (k4all's default 10.100.0.1/18 is a host
 // address), a /24 per node.
 func newClusterPool(config k4allv1alpha1.ClusterConfigSpec) (CiliumIPAM, error) {
-	podNetwork := config.Cluster.PodNetwork
-	if podNetwork == "" {
-		podNetwork = defaultPodNetwork
-	}
-	prefix, err := netip.ParsePrefix(podNetwork)
+	podCIDR := podNetwork(config)
+	prefix, err := netip.ParsePrefix(podCIDR)
 	switch {
 	case err != nil:
-		return CiliumIPAM{}, fmt.Errorf("spec.cluster.podNetwork %q: %w", podNetwork, err)
+		return CiliumIPAM{}, fmt.Errorf("spec.cluster.podNetwork %q: %w", podCIDR, err)
 	case !prefix.Addr().Is4():
-		return CiliumIPAM{}, fmt.Errorf("spec.cluster.podNetwork %q: Cilium's pool needs an IPv4 network", podNetwork)
+		return CiliumIPAM{}, fmt.Errorf("spec.cluster.podNetwork %q: Cilium's pool needs an IPv4 network", podCIDR)
 	case prefix.Bits() > nodeMaskSize:
-		return CiliumIPAM{}, fmt.Errorf("spec.cluster.podNetwork %q: narrower than one node's /%d", podNetwork, nodeMaskSize)
+		return CiliumIPAM{}, fmt.Errorf("spec.cluster.podNetwork %q: narrower than one node's /%d", podCIDR, nodeMaskSize)
 	}
 	return CiliumIPAM{Mode: clusterPoolMode, CIDRs: []netip.Prefix{prefix.Masked()}, MaskSize: nodeMaskSize}, nil
 }
