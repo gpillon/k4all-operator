@@ -13,6 +13,10 @@ Dockerfile.cross
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
 
+# The installer: `make build-installer` renders it, and each GitHub release
+# carries its own.
+/dist/
+
 # Go workspace file
 go.work
 
