@@ -315,6 +315,79 @@ func TestClusterUpgrade_TheNetworkIsReadAgainBeforeACordon(t *testing.T) {
 	}
 }
 
+// The same for a cluster patch, which cordons no node: the network is read once
+// more before the sync node is asked for it. Asked for while a change waits to
+// be confirmed, the two would wait for each other: k4all-upgrade does not sync
+// before the change is confirmed, and the change is not written for the other
+// nodes while a node is asked. A cluster that is in that state comes out of it
+// when the target is taken back.
+func TestClusterUpgrade_TheNetworkIsReadAgainBeforeAClusterPatch(t *testing.T) {
+	b, _ := clusterStepBed(t, "rp")
+	ctx := context.Background()
+	bridge := testBridge("rpbr", nics("eth1"))
+	if err := b.c.Create(ctx, &bridge); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), &bridge) })
+	is := func(phase, confirmation string) {
+		t.Helper()
+		bridge.Status.Phase, bridge.Status.ObservedGeneration = phase, bridge.Generation
+		bridge.Status.Confirmation = &k4allv1alpha1.NetworkConfirmation{Generation: bridge.Generation, State: confirmation}
+		if err := b.c.Status().Update(ctx, &bridge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := func() string { return b.node("rp-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] }
+	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
+	networkWaits := func() string {
+		t.Helper()
+		busy, err := network.nodesBusy(ctx, []corev1.Node{*b.node("rp-cp"), *b.node("rp-cp2"), *b.node("rp-w")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return busy
+	}
+	is(k4allv1alpha1.NetworkPhaseReady, confirmationConfirmed)
+	b.reconcile()
+	b.target(clusterPatch)
+	reads := 0
+	b.r.APIReader = hookedReader{Reader: b.c, do: func() {
+		if reads++; reads == 1 {
+			is(k4allv1alpha1.NetworkPhaseApplying, confirmationWaiting)
+		}
+	}}
+	cu := b.reconcile()
+	if got := asked(); got != "" {
+		t.Fatalf("the sync node is asked for %s though the bridge is being applied (read %d times)", got, reads)
+	}
+	if !strings.Contains(cu.Status.Message, "the NetworkBridge rpbr is being applied") || !clusterupgrade.WaitsForNetwork(cu.Status) || networkWaits() != "" {
+		t.Errorf("%s %q, waits for the network: %v; the network waits: %q", cu.Status.Phase, cu.Status.Message, clusterupgrade.WaitsForNetwork(cu.Status), networkWaits())
+	}
+	is(k4allv1alpha1.NetworkPhaseReady, confirmationConfirmed)
+	b.reconcile()
+	if got := asked(); got != clusterPatch {
+		t.Fatalf("once the network is done the sync node is asked for %q", got)
+	}
+
+	// Both in it already.
+	is(k4allv1alpha1.NetworkPhasePending, confirmationWaiting)
+	b.reconcile()
+	if asked() == "" || networkWaits() == "" {
+		t.Fatalf("asked for %q, the network waits: %q", asked(), networkWaits())
+	}
+	b.target("")
+	b.reconcile()
+	if asked() != "" || networkWaits() != "" {
+		t.Errorf("the target is taken back: asked for %q, the network waits: %q", asked(), networkWaits())
+	}
+	is(k4allv1alpha1.NetworkPhaseReady, confirmationConfirmed)
+	b.target(clusterPatch)
+	b.reconcile()
+	if got := asked(); got != clusterPatch {
+		t.Errorf("asked for again once the network is done: %q", got)
+	}
+}
+
 // bothLab is a cluster that changes its network and upgrades its nodes: the
 // two reconcilers on one API server, with nmstate and k4all-upgrade played.
 type bothLab struct {

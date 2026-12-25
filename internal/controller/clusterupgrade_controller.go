@@ -267,14 +267,19 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 // runActions runs Decide's actions on the Nodes and notes in status the
 // evictions refused. It returns the checks it ran to read the refusals.
 //
-// Before a cordon it reads the network once more: the readiness check took its
+// Before a cordon, and before it asks a node for a release (a cluster patch
+// cordons none), it reads the network once more: the readiness check took its
 // time since the last look, and a change may have begun
-// (NetworkReconciler.announce). Decide then answers again, with that.
+// (NetworkReconciler.announce). Decide then answers again, with that. A change
+// that waits to be confirmed holds the sync on the node, and the request holds
+// the change on the other nodes: asked for then, neither would end.
 func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
 	log := logf.FromContext(ctx)
-	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool { return a.Kind == clusterupgrade.Cordon }) {
+	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool {
+		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget
+	}) {
 		var err error
 		if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
 			return nil, err
