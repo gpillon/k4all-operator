@@ -869,7 +869,14 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 	}
 	nodes = make([]planNode, 0, len(w.nodes))
 	for _, n := range w.nodes {
-		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
+		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name], uplinks: map[string][]string{}}
+		for i := range bridges {
+			for _, on := range bridges[i].Status.Nodes {
+				if on.Name == n.Name {
+					pn.uplinks[bridges[i].Name] = on.Uplink
+				}
+			}
+		}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()

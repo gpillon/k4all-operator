@@ -60,6 +60,9 @@ type planNode struct {
 	// node have nothing to add.
 	mtus        nicMTUs
 	mtusApplied bool
+	// uplinks are the NICs of each bridge on the node as its status last said
+	// them.
+	uplinks map[string][]string
 	// addressWait says why a bridge cannot take the node's addresses from a
 	// NIC yet ("" when it can); nil when nothing makes it wait. The one CNI
 	// that needs it is Cilium: the bridge must be among the devices of the
@@ -290,7 +293,8 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		return p
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
-		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored}
+		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored,
+		uplinks: node.uplinks}
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
@@ -418,10 +422,12 @@ type nodeRender struct {
 	// given: for each bridge that goes and carries the node's addresses, the
 	// uplink that gets them back.
 	given map[string]string
-	// applied, asked, written, addressWait and vip are the node's (planNode).
+	// applied, asked, written, uplinks, addressWait and vip are the node's
+	// (planNode).
 	applied     nodeIntent
 	asked       nodeIntent
 	written     nodeIntent
+	uplinks     map[string][]string
 	addressWait func(bridge string) string
 	vip         *apiVIP
 	// ownMTUs are the MTUs the NICs had before k4all changed them.

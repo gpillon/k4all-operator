@@ -36,6 +36,12 @@ import (
 // interface that nmstate applied on it. Without any, it is not on the node:
 // somebody deleted it, or the node never had it, and it is planned as one the
 // node does not have.
+//
+// A list that names ports and not the uplink is as bad for a bridge k4all did
+// not make. It was never seen. It is told by what the bridge's status said of
+// the node, for the bridge of the node's default route alone (losesUplink): a
+// main bridge that never had a NIC, as one on a veth or on a patch port, has
+// none in its status, and goes on.
 
 // portlessBridges are the bridges of that kind in the node's report, of the
 // ones the node is to have, and of the ones k4all made that go.
@@ -74,7 +80,7 @@ func (r *nodeRender) carriesAddresses(bridge string) bool {
 func (r *nodeRender) isPortless(bridge string, wanted bool) bool {
 	existing := r.state.iface(bridge, nmstateOVSBridge)
 	if len(bridgePorts(existing)) > 0 {
-		return false
+		return wanted && !r.made[ifaceKey(nmstateOVSBridge, bridge)] && r.losesUplink(bridge, existing)
 	}
 	was, onIt := r.applied.bridge(bridge), slices.ContainsFunc(r.applied.Ports, func(p portIntent) bool { return p.Bridge == bridge && p.Adopted })
 	uplinked := was != nil && was.Port != ""
@@ -85,6 +91,27 @@ func (r *nodeRender) isPortless(bridge string, wanted bool) bool {
 		return true
 	}
 	return wanted && (uplinked || onIt) && len(r.portsByTrace(bridge)) > 0
+}
+
+// losesUplink tells whether the report names ports of the bridge of the node's
+// default route and no NIC, though the bridge's status names one that can still
+// be its own (lastUplink). NICs that Open vSwitch bonds are in the list, in
+// the port of the bond.
+func (r *nodeRender) losesUplink(bridge string, existing map[string]interface{}) bool {
+	if r.state.defaultRouteInterface() != bridge || len(r.state.uplinkPorts(existing)) > 0 {
+		return false
+	}
+	list, _, _ := unstructured.NestedSlice(existing, "bridge", "port")
+	return len(r.lastUplink(bridge)) > 0 && !slices.ContainsFunc(list, func(p interface{}) bool {
+		port, _ := p.(map[string]interface{})
+		return port["link-aggregation"] != nil
+	})
+}
+
+// lastUplink are the NICs that the status of a bridge named last on the node,
+// and that the node's report lets be the bridge's still.
+func (r *nodeRender) lastUplink(bridge string) []string {
+	return slices.DeleteFunc(slices.Clone(r.uplinks[bridge]), func(nic string) bool { return !r.stillOf(bridge, nic) })
 }
 
 // portsByTrace are the ports of a bridge that the node's report has a trace
@@ -118,6 +145,8 @@ func (r *nodeRender) withPorts(portless []string) *networkState {
 		ports := r.portsByTrace(bridge)
 		if was := r.applied.bridge(bridge); was != nil && was.Port != "" {
 			ports = append(ports, was.Port)
+		} else {
+			ports = append(ports, r.lastUplink(bridge)...)
 		}
 		if slices.Contains(r.internals, bridge) {
 			ports = append(ports, bridge)

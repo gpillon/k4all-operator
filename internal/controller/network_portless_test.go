@@ -452,6 +452,75 @@ func TestNetwork_ANetworkDeletedOnAReportWithoutThePorts(t *testing.T) {
 	}
 }
 
+// A list that names ports of the main bridge and not its NIC, which the
+// bridge's status names: as a list without ports. (v0.8.1 gave the bridge the
+// ports of the list, and nmstate would take the NIC off it.) Not for a main
+// bridge that has no NIC, or that lost it to another use.
+func TestPlan_AReportWithoutTheUplinkOfTheMainBridge(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge(portlessBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+	one, two := testNetwork("one", portlessBridge, 7, staticAccess("n1", "10.7.0.1/24")), testNetwork("two", portlessBridge, 8, staticAccess("n1", "10.8.0.1/24"))
+	first := planOne(t, bridges, []k4allv1alpha1.ClusterNetwork{one}, adoptedNode("192.0.2.10"))
+	truth := asReported(t, adoptedNode("192.0.2.10"), first)
+	lists := func(ports ...interface{}) *networkState {
+		return withIfaceChanged(t, truth, portlessBridge, nmstateOVSBridge, func(iface map[string]interface{}) {
+			iface["bridge"] = map[string]interface{}{"port": ports}
+		})
+	}
+	port := func(name string) map[string]interface{} { return map[string]interface{}{"name": name} }
+	nic := func(change func(iface map[string]interface{})) *networkState {
+		return withIfaceChanged(t, lists(port(portlessBridge), port("one")), "ens18", nmstateEthernet, change)
+	}
+	elsewhere := lists(port(portlessBridge), port("one"))
+	elsewhere.current["routes"].(map[string]interface{})["running"] = []interface{}{defaultRoute("ens20", "192.0.2.1")}
+	had := map[string][]string{portlessBridge: {"ens18"}}
+	for name, c := range map[string]struct {
+		state   *networkState
+		uplinks map[string][]string
+		waits   bool
+	}{
+		"a true report":            {truth, had, false},
+		"the NIC is left out":      {lists(port(portlessBridge), port("one")), had, true},
+		"and is a port of nothing": {nic(func(i map[string]interface{}) { delete(i, "controller") }), had, true},
+		"the bridge had no NIC":    {lists(port("veth0"), port(portlessBridge), port("one")), nil, false},
+		"Open vSwitch bonds the NICs": {lists(map[string]interface{}{"name": "bond0", "link-aggregation": map[string]interface{}{
+			"mode": "balance-slb", "port": []interface{}{port("ens18"), port("ens20")}}}, port(portlessBridge), port("one")), had, false},
+		"the NIC is on another bridge":     {nic(func(i map[string]interface{}) { i["controller"] = labBrlab }), had, false},
+		"the default route goes elsewhere": {elsewhere, had, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := planOf(bridges, []k4allv1alpha1.ClusterNetwork{one, two}, planNode{name: "n1", kind: nodeTypeWorker, state: c.state,
+				made: first.made, applied: first.intent, uplinks: c.uplinks})
+			if (p.portless != "") != c.waits || p.desired == nil {
+				t.Errorf("%q: %v", p.portless, p.desired)
+			}
+			// The status keeps the NIC: the next look finds it there.
+			if on := p.bridges[portlessBridge]; c.waits && (!reflect.DeepEqual(on.uplink, []string{"ens18"}) || !on.carries) {
+				t.Errorf("the bridge: %+v", on)
+			}
+		})
+	}
+}
+
+// The same through the reconciler, look after look.
+func TestNetwork_NothingIsWrittenOnAReportWithoutTheUplinkOfTheMainBridge(t *testing.T) {
+	serveCRDs(t, "nmstate.yaml")
+	l := newPortlessLab(t)
+	before := l.generations(portlessFirst, portlessLast)
+	l.reports(portlessFirst, withIfaceChanged(t, l.has[portlessFirst], portlessBridge, nmstateOVSBridge, func(iface map[string]interface{}) {
+		iface["bridge"] = map[string]interface{}{"port": []interface{}{map[string]interface{}{"name": portlessBridge}, map[string]interface{}{"name": "one"}}}
+	}))
+	l.reconcile()
+	l.second()
+	l.says("a second network", "two", portlessFirst, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge, false)
+	l.now = l.now.Add(networkReportTimeout + time.Minute)
+	l.reconcile()
+	l.says("eleven minutes later", "two", portlessFirst, k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonTimeout, false)
+	l.untouched("on such a report", before)
+	l.reports(portlessFirst, l.has[portlessFirst])
+	l.reconcile()
+	l.nodeApplies(portlessFirst, "one", "two")
+}
+
 // A bridge that k4all made really lost its ports on a node: a change of it
 // fails, and says the way out. The bridge is deleted on the node, and the
 // change makes it again, whole.
