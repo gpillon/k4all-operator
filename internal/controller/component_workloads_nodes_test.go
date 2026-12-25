@@ -164,7 +164,7 @@ func TestReconcile_ADaemonSetIsInstalledWithANodeThatIsDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	longAgo(t, c) // past the time limit: the node that is down fails nothing
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	st = componentOf(t, c, "probe")
 	if st.State != k4allv1alpha1.ComponentStateInstalled || st.Rollout != nil {
 		t.Fatalf("the nodes that are up run the new pod: %s (%s), rollout %+v, want Installed", st.State, st.Message, st.Rollout)

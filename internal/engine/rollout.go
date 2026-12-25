@@ -25,6 +25,9 @@ const (
 	daemonSetKind   = "DaemonSet"
 )
 
+// DaemonSetKind is the kind of a DaemonSet in a WorkloadReference.
+const DaemonSetKind = daemonSetKind
+
 // workloadsOf names the Deployments, StatefulSets and DaemonSets among
 // objects, each once, in the order they come. One without a namespace is in
 // defaultNamespace.
@@ -88,15 +91,22 @@ func helmWorkloads(manifest, namespace string) []k4allv1alpha1.WorkloadReference
 // c must read the API server, not a cache: right after an apply a cache
 // still has the workload as it was, rolled out.
 //
+// gone tells that one of them is no longer in the cluster: waiting will
+// not bring it back, only an apply.
+//
 // It reads the cluster as it is now. It says nothing about a rollout that
 // ended earlier, so the caller asks only after an apply, and stops asking
-// once the answer was yes.
-func RolloutStatus(ctx context.Context, c client.Reader, workloads []k4allv1alpha1.WorkloadReference) (done bool, waiting string) {
+// once the answer was yes. It sees one instant: a container that starts and
+// crashes is available for a moment (ContainerRestarts).
+func RolloutStatus(
+	ctx context.Context, c client.Reader, workloads []k4allv1alpha1.WorkloadReference,
+) (done bool, waiting string, gone bool) {
 	var first string
 	late := 0
 	nodes := &nodesUp{}
 	for _, ref := range workloads {
-		what := workloadWaits(ctx, c, ref, nodes)
+		what, missing := workloadWaits(ctx, c, ref, nodes)
+		gone = gone || missing
 		if what == "" {
 			continue
 		}
@@ -107,17 +117,19 @@ func RolloutStatus(ctx context.Context, c client.Reader, workloads []k4allv1alph
 	}
 	switch late {
 	case 0:
-		return true, ""
+		return true, "", false
 	case 1:
-		return false, first
+		return false, first, gone
 	}
-	return false, fmt.Sprintf("%s (and %d more not rolled out)", first, late-1)
+	return false, fmt.Sprintf("%s (and %d more not rolled out)", first, late-1), gone
 }
 
 // workloadWaits says what the rollout of one workload waits for, "" when it
-// is rolled out. A workload that is not there, or cannot be read, waits.
-// nodes is read for a DaemonSet whose counts are short.
-func workloadWaits(ctx context.Context, c client.Reader, ref k4allv1alpha1.WorkloadReference, nodes *nodesUp) string {
+// is rolled out. A workload that is not there (gone), or cannot be read,
+// waits. nodes is read for a DaemonSet whose counts are short.
+func workloadWaits(
+	ctx context.Context, c client.Reader, ref k4allv1alpha1.WorkloadReference, nodes *nodesUp,
+) (waits string, gone bool) {
 	key := client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}
 	var (
 		what     string
@@ -144,20 +156,87 @@ func workloadWaits(ctx context.Context, c client.Reader, ref k4allv1alpha1.Workl
 			}
 		}
 	default:
-		return "" // a kind this operator does not know: not waited for
+		return "", false // a kind this operator does not know: not waited for
 	}
 	switch {
 	case errors.IsNotFound(err):
-		return "it is not in the cluster"
+		return "it is not in the cluster", true
 	case err != nil:
-		return fmt.Sprintf("it cannot be read: %v", err)
+		return fmt.Sprintf("it cannot be read: %v", err), false
 	case what == "":
-		return ""
+		return "", false
 	}
 	if why := podProblem(ctx, c, ref.Namespace, selector); why != "" {
-		return what + "; " + why
+		return what + "; " + why, false
 	}
-	return what
+	return what, false
+}
+
+// ContainerRestarts counts the restarts of the containers, init containers
+// too, in the pods of the workloads. A pod that is being deleted is left
+// out: it is on its way out, not restarting.
+//
+// RolloutStatus sees one instant. A container that starts, runs a few
+// seconds and crashes is available in that instant, and again after each
+// restart. The caller asks twice, some seconds apart: the same count on a
+// rollout that is complete both times says that nothing restarted between
+// the two looks.
+func ContainerRestarts(ctx context.Context, c client.Reader, workloads []k4allv1alpha1.WorkloadReference) (int64, error) {
+	var restarts int64
+	for _, ref := range workloads {
+		of, err := workloadSelector(ctx, c, ref)
+		if err != nil {
+			return 0, fmt.Errorf("%s %s/%s: %w", strings.ToLower(ref.Kind), ref.Namespace, ref.Name, err)
+		}
+		selector, err := metav1.LabelSelectorAsSelector(of)
+		if err != nil || of == nil || selector.Empty() {
+			continue // no selector to tell its pods by: never all the pods
+		}
+		pods := &corev1.PodList{}
+		if err := c.List(ctx, pods, client.InNamespace(ref.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+			return 0, fmt.Errorf("the pods of %s %s/%s: %w", strings.ToLower(ref.Kind), ref.Namespace, ref.Name, err)
+		}
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.DeletionTimestamp != nil {
+				continue
+			}
+			for _, cs := range pod.Status.InitContainerStatuses {
+				restarts += int64(cs.RestartCount)
+			}
+			for _, cs := range pod.Status.ContainerStatuses {
+				restarts += int64(cs.RestartCount)
+			}
+		}
+	}
+	return restarts, nil
+}
+
+// workloadSelector reads the selector of a workload's pods, nil for a kind
+// this operator does not know.
+func workloadSelector(ctx context.Context, c client.Reader, ref k4allv1alpha1.WorkloadReference) (*metav1.LabelSelector, error) {
+	key := client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}
+	switch ref.Kind {
+	case deploymentKind:
+		d := &appsv1.Deployment{}
+		if err := c.Get(ctx, key, d); err != nil {
+			return nil, err
+		}
+		return d.Spec.Selector, nil
+	case statefulSetKind:
+		s := &appsv1.StatefulSet{}
+		if err := c.Get(ctx, key, s); err != nil {
+			return nil, err
+		}
+		return s.Spec.Selector, nil
+	case daemonSetKind:
+		d := &appsv1.DaemonSet{}
+		if err := c.Get(ctx, key, d); err != nil {
+			return nil, err
+		}
+		return d.Spec.Selector, nil
+	}
+	return nil, nil
 }
 
 // notSeenYet is what a workload waits for right after an apply changed it:

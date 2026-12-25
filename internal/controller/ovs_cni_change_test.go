@@ -111,14 +111,32 @@ func (l *secondaryLab) restart() {
 
 // reconcile runs the release reconcile. When it applied Multus, the lab is
 // the DaemonSet controller, which envtest does not run: it sees the
-// DaemonSet (no node takes its pods, so its rollout is over), and the
-// release reconcile runs again and finds Multus rolled out.
+// DaemonSet (no node takes its pods, so its rollout is over). The release
+// reconcile then runs again until Multus is Installed: one look finds it
+// rolled out, and the next, ten seconds later, finds it so again.
 func (l *secondaryLab) reconcile() {
 	l.t.Helper()
 	l.reconcileOnce()
-	if l.daemonSetSeen() {
+	l.daemonSetSeen()
+	for range 2 {
+		if !l.rolloutAwaited() {
+			return
+		}
+		aLookAgo(l.t, l.c, workloadsSettle)
 		l.reconcileOnce()
 	}
+}
+
+// rolloutAwaited tells whether a component of the release waits for its
+// rollout.
+func (l *secondaryLab) rolloutAwaited() bool {
+	l.t.Helper()
+	for _, st := range releaseOf(l.t, l.c).Status.Components {
+		if st.Rollout != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *secondaryLab) reconcileOnce() {
@@ -129,20 +147,18 @@ func (l *secondaryLab) reconcileOnce() {
 }
 
 // daemonSetSeen records, as the DaemonSet controller does, that it has seen
-// the last spec of Multus's DaemonSet; false when it had already, or there
-// is none.
-func (l *secondaryLab) daemonSetSeen() bool {
+// the last spec of Multus's DaemonSet, when there is one.
+func (l *secondaryLab) daemonSetSeen() {
 	l.t.Helper()
 	ds := multusDS()
 	if err := l.c.Get(context.Background(), client.ObjectKeyFromObject(ds), ds); err != nil ||
 		ds.Status.ObservedGeneration == ds.Generation {
-		return false
+		return
 	}
 	ds.Status.ObservedGeneration = ds.Generation
 	if err := l.c.Status().Update(context.Background(), ds); err != nil {
 		l.t.Fatal(err)
 	}
-	return true
 }
 
 func (l *secondaryLab) config() *k4allv1alpha1.ClusterConfig {

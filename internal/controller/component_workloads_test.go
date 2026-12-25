@@ -236,6 +236,32 @@ func appliedAgain(t *testing.T, c client.Client, byHandReplicas int32) bool {
 	return ptr.Deref(webDeployment(t, c).Spec.Replicas, 1) != byHandReplicas
 }
 
+// seenTwice is the two looks that end a rollout: the reconcile now, which
+// sees the workloads rolled out for the first time, and the next one, ten
+// seconds later. The test does not wait: it moves the first look back.
+func seenTwice(t *testing.T, c client.Client, r *ReleaseReconciler) {
+	t.Helper()
+	reconcileRelease(t, r)
+	aLookAgo(t, c, workloadsSettle)
+	reconcileRelease(t, r)
+}
+
+// aLookAgo moves the look that first saw a rollout complete back by ago.
+func aLookAgo(t *testing.T, c client.Client, ago time.Duration) {
+	t.Helper()
+	rm := releaseOf(t, c)
+	for name, st := range rm.Status.Components {
+		if st.Rollout == nil || st.Rollout.RolledOutSince == nil {
+			continue
+		}
+		st.Rollout.RolledOutSince = ptr.To(metav1.NewTime(st.Rollout.RolledOutSince.Add(-ago)))
+		rm.Status.Components[name] = st
+	}
+	if err := c.Status().Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // longAgo moves the apply of "probe" back past the time limit of its
 // rollout.
 func longAgo(t *testing.T, c client.Client) {
@@ -306,7 +332,7 @@ func TestReconcile_AComponentIsInstalledOnlyWhenItsWorkloadsAreRolledOut(t *test
 	}
 
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	st = componentOf(t, c, "probe")
 	if st.State != k4allv1alpha1.ComponentStateInstalled || st.Message != engine.InstalledMessage || st.Rollout != nil {
 		t.Fatalf("rolled out: %s (%s), rollout %+v, want Installed and no rollout", st.State, st.Message, st.Rollout)
@@ -323,22 +349,31 @@ func TestReconcile_AComponentIsInstalledOnlyWhenItsWorkloadsAreRolledOut(t *test
 	}
 }
 
-// An apply that changes no workload has no rollout to wait for: the
-// component is Installed in the reconcile that applied it.
-func TestReconcile_AnApplyThatChangesNoWorkloadIsInstalledAtOnce(t *testing.T) {
+// An apply that changes no workload has no rollout to wait for, only the
+// second look: the component is Installed ten seconds after the reconcile
+// that applied it.
+func TestReconcile_AnApplyThatChangesNoWorkloadIsInstalledAtTheSecondLook(t *testing.T) {
 	spec := webSpec("registry.example/web:v1")
 	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": spec})
 	reconcileRelease(t, r)
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 
 	// The same Deployment under a spec that hashes differently.
 	spec.Custom = map[string]string{"note": "changed"}
 	setProbe(t, c, spec)
 	reconcileRelease(t, r)
+	st := componentOf(t, c, "probe")
+	if st.State != k4allv1alpha1.ComponentStateInstalling || st.Message != workloadsWaitingPrefix+workloadsSettling ||
+		st.Rollout == nil || st.Rollout.RolledOutSince == nil {
+		t.Fatalf("applied, the Deployment did not change: %s (%s), rollout %+v, want Installing until the second look",
+			st.State, st.Message, st.Rollout)
+	}
 
+	aLookAgo(t, c, workloadsSettle)
+	reconcileRelease(t, r)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.Rollout != nil {
-		t.Fatalf("%s (%s), rollout %+v, want Installed at once: the Deployment did not change", st.State, st.Message, st.Rollout)
+		t.Fatalf("the second look: %s (%s), rollout %+v, want Installed", st.State, st.Message, st.Rollout)
 	}
 }
 
@@ -405,7 +440,7 @@ func TestReconcile_AnImageThatDoesNotExistIsNotInstalledAndHealsByItself(t *test
 
 	// The image is pushed, the pod runs.
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	st = componentOf(t, c, "probe")
 	if st.State != k4allv1alpha1.ComponentStateInstalled || st.Message != engine.InstalledMessage || st.Rollout != nil {
 		t.Fatalf("the pod runs: %s (%s), rollout %+v, want Installed", st.State, st.Message, st.Rollout)
@@ -442,7 +477,7 @@ func TestWorkloadsWaiting_FailsOnlyPastTheTimeLimit(t *testing.T) {
 		late  bool
 	}{{0, false}, {workloadsWait, false}, {workloadsWait + time.Second, true}, {24 * time.Hour, true}} {
 		st := status()
-		late := workloadsWaiting(st, "deployment a/b: 0 of 1 replicas are updated", applied.Add(c.after))
+		late := workloadsWaiting(st, workloadsLook{waits: "deployment a/b: 0 of 1 replicas are updated"}, applied.Add(c.after))
 		wantState := k4allv1alpha1.ComponentStateInstalling
 		wantMessage := "applied, rollout not complete: deployment a/b: 0 of 1 replicas are updated"
 		wantSince := applied
@@ -457,6 +492,22 @@ func TestWorkloadsWaiting_FailsOnlyPastTheTimeLimit(t *testing.T) {
 		}
 	}
 
+	// Rolled out past the time limit, the second look still to come: that
+	// is not late. A rollout that was late stays late until that look.
+	st := status()
+	if workloadsWaiting(st, workloadsLook{settling: true, waits: workloadsSettling}, applied.Add(time.Hour)) ||
+		st.State != k4allv1alpha1.ComponentStateInstalling || st.Message != workloadsWaitingPrefix+workloadsSettling {
+		t.Errorf("rolled out an hour after the apply, looking again: %s: %q, want Installing", st.State, st.Message)
+	}
+	st = status()
+	st.State = k4allv1alpha1.ComponentStateFailed
+	if !workloadsWaiting(st, workloadsLook{settling: true, waits: workloadsSettling}, applied.Add(time.Hour)) ||
+		st.State != k4allv1alpha1.ComponentStateFailed || !st.LastTransitionTime.Time.Equal(applied) ||
+		st.Message != workloadsLatePrefix+"10 minutes: "+workloadsSettling {
+		t.Errorf("late, then rolled out, looking again: %s since %s: %q, want Failed since %s",
+			st.State, st.LastTransitionTime.Time, st.Message, applied)
+	}
+
 	// A step of an upgradePath, and a hook that waits, keep their words in
 	// front; and what is in front is found again at the next look.
 	for _, front := range []string{
@@ -465,7 +516,7 @@ func TestWorkloadsWaiting_FailsOnlyPastTheTimeLimit(t *testing.T) {
 		for _, after := range []time.Duration{time.Minute, time.Hour} {
 			st := status()
 			st.Message = front
-			workloadsWaiting(st, "deployment a/b: 0 of 1 replicas are updated", applied.Add(after))
+			workloadsWaiting(st, workloadsLook{waits: "deployment a/b: 0 of 1 replicas are updated"}, applied.Add(after))
 			if !strings.HasPrefix(st.Message, front+"; ") || workloadsBase(st.Message) != front {
 				t.Errorf("%q, %s after the apply: message %q, base %q", front, after, st.Message, workloadsBase(st.Message))
 			}
@@ -491,7 +542,7 @@ func TestReconcile_AnInstalledComponentDoesNotLeaveInstalledWhenItsPodRestarts(t
 	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": webSpec("registry.example/web:v1")})
 	reconcileRelease(t, r)
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	installed := componentOf(t, c, "probe")
 	if installed.State != k4allv1alpha1.ComponentStateInstalled {
 		t.Fatalf("%s (%s), want Installed", installed.State, installed.Message)
@@ -508,21 +559,6 @@ func TestReconcile_AnInstalledComponentDoesNotLeaveInstalledWhenItsPodRestarts(t
 		if ready := readyOf(t, c); ready.Status != metav1.ConditionTrue {
 			t.Fatalf("Ready = %s (%s), want True", ready.Status, ready.Message)
 		}
-	}
-
-	// What an operator that does not know the field, or a refused uninstall,
-	// can leave: Installed with a rollout.
-	rm := releaseOf(t, c)
-	st := rm.Status.Components["probe"]
-	st.Rollout = &k4allv1alpha1.ComponentRollout{Since: metav1.Now(), Workloads: []k4allv1alpha1.WorkloadReference{
-		{Kind: "Deployment", Namespace: webNamespace, Name: webName}}}
-	rm.Status.Components["probe"] = st
-	if err := c.Status().Update(context.Background(), rm); err != nil {
-		t.Fatal(err)
-	}
-	reconcileRelease(t, r)
-	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.Rollout != nil {
-		t.Fatalf("Installed with a rollout left in its status: %s, rollout %+v, want Installed and none", st.State, st.Rollout)
 	}
 }
 
@@ -546,7 +582,7 @@ func TestReconcile_AnOperatorThatRestartsGoesOnWaitingForTheRollout(t *testing.T
 	}
 
 	rollOut(t, c, webKey)
-	reconcileRelease(t, restarted)
+	seenTwice(t, c, restarted)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled {
 		t.Fatalf("rolled out after the restart: %s (%s), want Installed", st.State, st.Message)
 	}
@@ -614,7 +650,7 @@ func TestReconcile_OtherComponentsGoOnWhileOneWaitsForItsRollout(t *testing.T) {
 	}
 
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	if ready := readyOf(t, c); ready.Status != metav1.ConditionTrue || ready.Message != "2/2 components installed" {
 		t.Errorf("Ready = %s %q, want True, 2/2 components installed", ready.Status, ready.Message)
 	}
@@ -662,7 +698,7 @@ func TestReconcile_EveryStepOfAnUpgradePathWaitsForItsRollout(t *testing.T) {
 	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": spec})
 	reconcileRelease(t, r)
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != webFrom {
 		t.Fatalf("%s at %q (%s), want Installed at the first version", st.State, st.InstalledVersion, st.Message)
 	}
@@ -688,7 +724,7 @@ func TestReconcile_EveryStepOfAnUpgradePathWaitsForItsRollout(t *testing.T) {
 
 	// The step is rolled out: the last step is applied, and waits too.
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	st := componentOf(t, c, "probe")
 	if got := webImage(t, c); got != webImageAt(webTo) {
 		t.Fatalf("image %s, want the last step applied once the step is rolled out", got)
@@ -701,7 +737,7 @@ func TestReconcile_EveryStepOfAnUpgradePathWaitsForItsRollout(t *testing.T) {
 	}
 
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != webTo {
 		t.Fatalf("%s at %q (%s), want Installed at the release's version", st.State, st.InstalledVersion, st.Message)
 	}
@@ -736,7 +772,7 @@ func TestReconcile_ALateUpgradeStepGoesOnWhenItRollsOut(t *testing.T) {
 	}
 
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	st = componentOf(t, c, "probe")
 	if got := webImage(t, c); got != webImageAt(webTo) || st.InstalledVersion != webTo {
 		t.Fatalf("the step rolled out: image %s, %s at %q (%s), want the last step applied", got, st.State, st.InstalledVersion, st.Message)
@@ -766,6 +802,8 @@ func TestReconcile_ARolledOutStepStillWaitsForTheVersionItsComponentReports(t *t
 
 	reconcileRelease(t, r) // applies the step
 	rollOut(t, c, webKey)
+	reconcileRelease(t, r) // the first look at the step rolled out
+	aLookAgo(t, c, workloadsSettle)
 	for range 2 {
 		reconcileRelease(t, r)
 		st := componentOf(t, c, "probe")
@@ -871,7 +909,7 @@ func TestReconcile_AHelmComponentIsInstalledOnlyWhenItsWorkloadsAreRolledOut(t *
 		}
 
 		rollOut(t, c, key)
-		reconcileRelease(t, r)
+		seenTwice(t, c, r)
 		if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != version {
 			t.Fatalf("chart %s rolled out: %s at %q (%s), want Installed", version, st.State, st.InstalledVersion, st.Message)
 		}
@@ -1034,9 +1072,10 @@ func TestReconcile_HooksRunWhileTheRolloutIsAwaited(t *testing.T) {
 		t.Fatal(err)
 	}
 	rollOut(t, c, webKey)
-	reconcileRelease(t, r)
+	seenTwice(t, c, r)
 	st = componentOf(t, c, "probe")
-	if st.State != k4allv1alpha1.ComponentStateInstalled || st.Message != hookWaitingPrefix+"the CRD is not served yet" || hook.calls != 4 {
+	// Two looks end the rollout, and the hook ran at each.
+	if st.State != k4allv1alpha1.ComponentStateInstalled || st.Message != hookWaitingPrefix+"the CRD is not served yet" || hook.calls != 5 {
 		t.Fatalf("rolled out, its hook waits: %s: %q, PostInstall ran %d times", st.State, st.Message, hook.calls)
 	}
 }

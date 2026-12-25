@@ -73,6 +73,16 @@ type ClusterInputs interface {
 	ClusterInputs(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error)
 }
 
+// RolloutSkipper is implemented by a hook whose component has workloads
+// that do not roll out on every cluster k4all supports (TopoLVM: the
+// DaemonSets of its node plugin get ready only on a node that has the volume
+// group). The reconciler does not wait for a workload the hook skips: the
+// component is Installed when its other workloads are rolled out, and
+// nothing says whether the skipped ones run.
+type RolloutSkipper interface {
+	SkipsRollout(spec k4allv1alpha1.ComponentSpec, workload k4allv1alpha1.WorkloadReference) bool
+}
+
 // UpgradeGuard is implemented by a hook whose component must not go to a
 // version while something in the cluster is not ready for it (KubeVirt: a
 // feature gate that must be off before 1.10). The reconciler asks before every

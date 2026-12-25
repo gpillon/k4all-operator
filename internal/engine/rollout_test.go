@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // gpillon/k4all-operator#176: a component said Installed when its apply
@@ -278,7 +280,7 @@ func TestRolloutStatus_NamesTheWorkloadAndItsPodsReason(t *testing.T) {
 				Name: "x", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}}},
 	)
 
-	done, waiting := RolloutStatus(context.Background(), c, []k4allv1alpha1.WorkloadReference{webDeployment})
+	done, waiting, _ := RolloutStatus(context.Background(), c, []k4allv1alpha1.WorkloadReference{webDeployment})
 	want := "deployment probe/web: 0 of 1 updated replicas are available; " +
 		"pod web-new: container web: ImagePullBackOff (image registry.example/web:v9)"
 	if done || waiting != want {
@@ -297,25 +299,25 @@ func TestRolloutStatus(t *testing.T) {
 	}
 	agentRef := k4allv1alpha1.WorkloadReference{Kind: "DaemonSet", Namespace: "probe", Name: "agent"}
 
-	if done, waiting := RolloutStatus(ctx, rolloutClient(rolledOutDeployment(2)), []k4allv1alpha1.WorkloadReference{webDeployment}); !done || waiting != "" {
+	if done, waiting, _ := RolloutStatus(ctx, rolloutClient(rolledOutDeployment(2)), []k4allv1alpha1.WorkloadReference{webDeployment}); !done || waiting != "" {
 		t.Errorf("a rolled out Deployment: done %t, waiting %q", done, waiting)
 	}
-	if done, waiting := RolloutStatus(ctx, rolloutClient(), nil); !done || waiting != "" {
+	if done, waiting, _ := RolloutStatus(ctx, rolloutClient(), nil); !done || waiting != "" {
 		t.Errorf("no workload: done %t, waiting %q", done, waiting)
 	}
 	// A workload that was applied and is not there cannot be rolled out.
-	if done, waiting := RolloutStatus(ctx, rolloutClient(), []k4allv1alpha1.WorkloadReference{webDeployment}); done ||
+	if done, waiting, _ := RolloutStatus(ctx, rolloutClient(), []k4allv1alpha1.WorkloadReference{webDeployment}); done ||
 		waiting != "deployment probe/web: it is not in the cluster" {
 		t.Errorf("a Deployment that is gone: done %t, waiting %q", done, waiting)
 	}
 	// One that is rolled out does not hide one that is not, and the message
 	// names the first that waits and counts the others.
-	done, waiting := RolloutStatus(ctx, rolloutClient(rolledOutDeployment(2), agent),
+	done, waiting, _ := RolloutStatus(ctx, rolloutClient(rolledOutDeployment(2), agent),
 		[]k4allv1alpha1.WorkloadReference{webDeployment, agentRef})
 	if done || waiting != "daemonset probe/agent: 1 of 2 pods are available" {
 		t.Errorf("a DaemonSet behind a rolled out Deployment: done %t, waiting %q", done, waiting)
 	}
-	done, waiting = RolloutStatus(ctx, rolloutClient(late, agent), []k4allv1alpha1.WorkloadReference{webDeployment, agentRef})
+	done, waiting, _ = RolloutStatus(ctx, rolloutClient(late, agent), []k4allv1alpha1.WorkloadReference{webDeployment, agentRef})
 	if done || waiting != "deployment probe/web: 0 of 2 replicas are updated (and 1 more not rolled out)" {
 		t.Errorf("two workloads that wait: done %t, waiting %q", done, waiting)
 	}
@@ -641,14 +643,14 @@ func TestRolloutStatus_ADaemonSetDoesNotWaitForANodeThatIsDown(t *testing.T) {
 			}, ""},
 	} {
 		objects := append(append([]client.Object{c.ds}, revisions...), c.objects...)
-		done, waiting := RolloutStatus(context.Background(), rolloutClient(objects...), agent)
+		done, waiting, _ := RolloutStatus(context.Background(), rolloutClient(objects...), agent)
 		if waiting != c.want || done != (c.want == "") {
 			t.Errorf("%s: done %t, %q, want %q", name, done, waiting, c.want)
 		}
 	}
 
 	// Without the last revision nobody can tell an old pod from a new one.
-	done, waiting := RolloutStatus(context.Background(), rolloutClient(agentDaemonSet(2, 2),
+	done, waiting, _ := RolloutStatus(context.Background(), rolloutClient(agentDaemonSet(2, 2),
 		clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
 		agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false)), agent)
 	if done || waiting != strict {
@@ -668,5 +670,124 @@ func TestPodAvailable(t *testing.T) {
 	}
 	if podAvailable(agentPod("a", agentNew, false), 0, now) || podAvailable(&corev1.Pod{}, 0, now) {
 		t.Error("a pod that is not ready is not available")
+	}
+}
+
+// A workload that cannot be read (the API server answers with an error that
+// is not "not found": a timeout, a role that lacks the read) is not rolled
+// out, and is not gone either: the component must not be Installed, nor
+// applied again, on an answer nobody got.
+func TestRolloutStatus_AWorkloadThatCannotBeReadIsNotRolledOut(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(rolledOutDeployment(1)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("the server was unable to return a response in the time allotted")
+			},
+		}).Build()
+	done, waiting, gone := RolloutStatus(context.Background(), c, []k4allv1alpha1.WorkloadReference{webDeployment})
+	if done || gone || !strings.HasPrefix(waiting, "deployment probe/web: it cannot be read: ") {
+		t.Fatalf("done %t, gone %t, waiting %q, want not done, not gone: it cannot be read", done, gone, waiting)
+	}
+}
+
+// Only a workload that is not in the cluster is gone: one that waits for
+// its pods is not, and one that is gone among others that are rolled out
+// still is.
+func TestRolloutStatus_TellsAWorkloadThatIsGone(t *testing.T) {
+	ctx := context.Background()
+	other := k4allv1alpha1.WorkloadReference{Kind: "Deployment", Namespace: "probe", Name: "other"}
+	waiting := rolledOutDeployment(1)
+	waiting.Status.AvailableReplicas = 0
+	for name, c := range map[string]struct {
+		objects []client.Object
+		gone    bool
+	}{
+		"rolled out":             {[]client.Object{rolledOutDeployment(1)}, false},
+		"waits for its pod":      {[]client.Object{waiting}, false},
+		"not in the cluster":     {nil, true},
+		"one of two is not here": {[]client.Object{rolledOutDeployment(1)}, true},
+	} {
+		refs := []k4allv1alpha1.WorkloadReference{webDeployment}
+		if name == "one of two is not here" {
+			refs = append(refs, other)
+		}
+		if _, _, gone := RolloutStatus(ctx, rolloutClient(c.objects...), refs); gone != c.gone {
+			t.Errorf("%s: gone %t, want %t", name, gone, c.gone)
+		}
+	}
+}
+
+// A node that has not said anything yet (it just registered: no Ready
+// condition at all) is not a node that is down. Its pod is expected to
+// start, and the DaemonSet waits for it, as it waits for a node that says
+// itself that it is not ready.
+func TestRolloutStatus_ANodeWithoutAReadyConditionIsWaitedFor(t *testing.T) {
+	agent := []k4allv1alpha1.WorkloadReference{{Kind: "DaemonSet", Namespace: "probe", Name: "agent"}}
+	fresh := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "c"}}
+	c := rolloutClient(agentDaemonSet(2, 2),
+		agentRevision(agentOld, 1), agentRevision(agentNew, 2),
+		clusterNode("a", corev1.ConditionTrue), clusterNode("b", corev1.ConditionTrue), fresh,
+		agentPod("a", agentNew, true), agentPod("b", agentNew, true), agentPod("c", agentOld, false),
+	)
+	done, waiting, _ := RolloutStatus(context.Background(), c, agent)
+	if want := "daemonset probe/agent: 2 of 3 pods are updated"; done || waiting != want {
+		t.Fatalf("done %t, waiting %q, want not done: %s", done, waiting, want)
+	}
+}
+
+// restartedPod is a pod of the probe's workloads whose init container and
+// container have restarted that many times.
+func restartedPod(name string, init, main int32) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "probe", Name: name, Labels: map[string]string{"app": "probe"}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", RestartCount: init}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "main", RestartCount: main}, {Name: "sidecar"}},
+		},
+	}
+}
+
+// The restarts the second look compares: every container of every pod of
+// the workloads, init containers too; not a pod on its way out, not a pod of
+// something else.
+func TestContainerRestarts(t *testing.T) {
+	ctx := context.Background()
+	refs := []k4allv1alpha1.WorkloadReference{webDeployment, {Kind: "DaemonSet", Namespace: "probe", Name: "agent"}}
+	leaving := restartedPod("leaving", 0, 40)
+	leaving.DeletionTimestamp, leaving.Finalizers = ptr.To(metav1.Now()), []string{"probe/keep"}
+	stranger := restartedPod("stranger", 0, 50)
+	stranger.Labels = map[string]string{"app": "another"}
+	elsewhere := restartedPod("elsewhere", 0, 60)
+	elsewhere.Namespace = "another"
+	// The Deployment and the DaemonSet select the same pods here: each is
+	// asked, so a pod counts once for each.
+	c := rolloutClient(rolledOutDeployment(1), agentDaemonSet(3, 3),
+		restartedPod("a", 2, 3), restartedPod("b", 0, 1), leaving, stranger, elsewhere)
+	if got, err := ContainerRestarts(ctx, c, refs); err != nil || got != 12 {
+		t.Errorf("restarts %d, %v; want 12: the init containers and the containers of the two pods, for each workload", got, err)
+	}
+	if got, err := ContainerRestarts(ctx, c, nil); err != nil || got != 0 {
+		t.Errorf("no workload: restarts %d, %v; want 0", got, err)
+	}
+
+	// A workload without a selector never means every pod.
+	open := rolledOutDeployment(1)
+	open.Spec.Selector = &metav1.LabelSelector{}
+	if got, err := ContainerRestarts(ctx, rolloutClient(open, restartedPod("a", 2, 3)), refs[:1]); err != nil || got != 0 {
+		t.Errorf("a Deployment with an empty selector: restarts %d, %v; want 0", got, err)
+	}
+
+	// What cannot be read is an error, not "no restart".
+	if _, err := ContainerRestarts(ctx, rolloutClient(), refs[:1]); err == nil {
+		t.Error("a workload that is gone: no error")
+	}
+	unreadable := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(rolledOutDeployment(1)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return errors.New("pods is forbidden")
+			},
+		}).Build()
+	if _, err := ContainerRestarts(ctx, unreadable, refs[:1]); err == nil || !strings.Contains(err.Error(), "the pods of deployment probe/web") {
+		t.Errorf("pods that cannot be listed: %v, want an error that names the workload", err)
 	}
 }

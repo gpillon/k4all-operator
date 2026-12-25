@@ -199,7 +199,7 @@ func TestReconcile_CiliumOperatorRollsOutOnOneNode(t *testing.T) {
 	}
 	expectInstalled := func(when, version string) {
 		t.Helper()
-		reconcileRelease(t, r)
+		seenTwice(t, c, r)
 		if st := componentOf(t, c, "cilium"); st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != version {
 			t.Fatalf("%s: %s at %q (%s), want Installed at %s", when, st.State, st.InstalledVersion, st.Message, version)
 		}

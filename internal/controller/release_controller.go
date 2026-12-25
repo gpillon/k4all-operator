@@ -125,6 +125,10 @@ const upgradeStepInterval = 10 * time.Second
 // upgradePollInterval is how often a paused reconcile checks whether the hop is over.
 const upgradePollInterval = 30 * time.Second
 
+// pausedReason is the reason of the ReleaseManifest's Ready condition while
+// a node upgrade pauses the reconcile.
+const pausedReason = "UpgradeInProgress"
+
 // uninstallPollInterval is how soon a reconcile comes back while an
 // operator uninstalls what it created (an Uninstalling component).
 const uninstallPollInterval = 15 * time.Second
@@ -220,13 +224,15 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if upgrading != "" {
 		log.Info("component reconcile paused", "upgrading", upgrading)
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "UpgradeInProgress",
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, pausedReason,
 			"node upgrade in progress: "+upgrading)
 		if err := r.patchStatus(ctx, rm); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: upgradePollInterval}, nil
 	}
+	// The time limit of a rollout does not run while nobody looks.
+	restartRolloutsAfterPause(rm, time.Now())
 
 	if r.engine == nil {
 		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
@@ -309,6 +315,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
+	dropUnreadRollouts(rm, active)
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
@@ -592,27 +599,22 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// Applied from these inputs, its workloads not seen rolled out since:
 		// nothing is applied again, only the workloads are looked at
 		// (component_workloads.go). Other inputs are applied below, whatever
-		// the rollout of the ones before does.
-		if workloadsPending(currentStatus) && currentStatus.AppliedHash == hash {
-			waits, after := r.lookAtWorkloads(ctx, log, rm, name, spec, config, &currentStatus, time.Now())
-			if waits {
-				hookRequeue = sooner(hookRequeue, after)
-				if currentStatus.State == k4allv1alpha1.ComponentStateFailed {
-					allOK = false
-				} else {
-					stepsLeft = true
-				}
-				rm.Status.Components[name] = currentStatus
-				continue
-			}
+		// the rollout of the ones before does, and so is a component one of
+		// whose workloads is gone (again).
+		flags := reconcileFlags{allOK: allOK, stepsLeft: stepsLeft, hookRequeue: hookRequeue}
+		waits, again := r.awaitWorkloads(ctx, log, rm, name, spec, config, hash, &currentStatus, &flags)
+		allOK, stepsLeft, hookRequeue = flags.allOK, flags.stepsLeft, flags.hookRequeue
+		if waits {
+			rm.Status.Components[name] = currentStatus
+			continue
 		}
 		if r.engine.IsInstalled(ctx, name, spec, &currentStatus) &&
 			(currentStatus.AppliedHash == hash || currentStatus.AppliedHash == "") {
 			// No hash: installed by an operator that did not record hashes.
 			// Adopt it instead of reinstalling every component on operator upgrade.
 			currentStatus.AppliedHash = hash
-			// An installed component waits for no rollout, whatever an
-			// uninstall that was refused, or another operator, left there.
+			// An installed component waits for no rollout, whatever its
+			// status carries (keptWhileAwaited took the one that does).
 			currentStatus.Rollout = nil
 			// Back in the release after a refused or queued uninstall, or
 			// after it was left as it is for the CNI: nothing is being
@@ -719,7 +721,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		st.AppliedHash = hash
 		// Its workloads are looked at now, and its hooks run as they always
 		// did (component_workloads.go).
-		after, rolledOut := r.afterApply(ctx, log, name, spec, config, st, toApply.Version, intermediate, time.Now())
+		after, rolledOut := r.afterApply(ctx, log, rm, name, spec, config, st, toApply.Version, intermediate, again)
 		hookRequeue = sooner(hookRequeue, after)
 		stepsLeft = stepsLeft || intermediate || !rolledOut
 		rm.Status.Components[name] = *st
