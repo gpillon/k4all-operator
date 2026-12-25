@@ -10,6 +10,8 @@
 # part by itself, and tests that stand next to each other, often the slow ones
 # of one file, land in different parts. `make test` runs them all in one go.
 #
+# -count=1: CI restores the build cache, and an old result is not a run.
+#
 # Environment: KUBEBUILDER_ASSETS (make test-part sets it), TEST_TIMEOUT.
 set -euo pipefail
 
@@ -21,7 +23,7 @@ package=./internal/controller
 if [ "$part" = rest ]; then
     packages=$(go list ./... | grep -v /test/ | grep -v '/internal/controller$')
     # shellcheck disable=SC2086  # one word per package
-    exec go test $packages -timeout "$timeout"
+    exec go test $packages -count=1 -timeout "$timeout"
 fi
 
 if ! [[ $part =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
@@ -30,6 +32,13 @@ if ! [[ $part =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
     exit 2
 fi
 n=${BASH_REMATCH[1]} of=${BASH_REMATCH[2]}
+# Without it the envtest tests skip themselves, and the part would be green
+# with half of its tests not run.
+: "${KUBEBUILDER_ASSETS:?the folder of the envtest binaries (make test-part sets it)}"
+[ -x "$KUBEBUILDER_ASSETS/kube-apiserver" ] || {
+    echo "no kube-apiserver in KUBEBUILDER_ASSETS: $KUBEBUILDER_ASSETS" >&2
+    exit 1
+}
 
 listed=$(go test -list . "$package")
 all=$(grep -E '^(Test|Example|Fuzz)' <<<"$listed")
@@ -39,4 +48,4 @@ if [ -z "$mine" ]; then
     exit 1
 fi
 echo "part $part: $(wc -l <<<"$mine") of the $(wc -l <<<"$all") tests of $package"
-exec go test "$package" -timeout "$timeout" -run "^($(paste -sd'|' <<<"$mine"))\$" "${@:2}"
+exec go test "$package" -count=1 -timeout "$timeout" -run "^($(paste -sd'|' <<<"$mine"))\$" "${@:2}"
