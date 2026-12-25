@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/engine"
@@ -77,6 +79,13 @@ func TestCiliumHook_OneOperatorReplicaWhileOneNodeCanRunIt(t *testing.T) {
 			operatorNode("b", tainted("dedicated", corev1.TaintEffectNoSchedule))}, true},
 		{"the second node is not Linux", []client.Object{controlPlaneNode("a"),
 			operatorNode("b", func(n *corev1.Node) { n.Labels[corev1.LabelOSStable] = "windows" })}, true},
+		{"the second node evicts pods", []client.Object{controlPlaneNode("a"),
+			operatorNode("b", tainted("dedicated", corev1.TaintEffectNoExecute))}, true},
+		// The other taints the chart's Deployment tolerates.
+		{"the second node is a control plane of an old cluster", []client.Object{controlPlaneNode("a"),
+			operatorNode("b", tainted("node-role.kubernetes.io/master", corev1.TaintEffectNoSchedule))}, false},
+		{"the second node waits for its cloud provider", []client.Object{controlPlaneNode("a"),
+			operatorNode("b", tainted("node.cloudprovider.kubernetes.io/uninitialized", corev1.TaintEffectNoSchedule))}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := ciliumOn(tc.nodes...)
@@ -135,6 +144,27 @@ func TestCiliumHook_WithoutAClusterItCountsNoNodes(t *testing.T) {
 	inputs, err := NewCiliumHook(nil, logr.Discard()).ClusterInputs(context.Background(), ciliumComponent, ciliumConfig(false, false))
 	if err != nil || inputs != "" {
 		t.Errorf("ClusterInputs = %q, %v; want none", inputs, err)
+	}
+}
+
+// When the nodes cannot be listed nobody knows how many replicas fit: the
+// hook says so, and Cilium is not applied on a guess.
+func TestCiliumHook_SaysWhenTheNodesCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	c := fake.NewClientBuilder().WithObjects(kubeProxyDaemonSet()).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, nodes := list.(*corev1.NodeList); nodes {
+				return errors.New("nodes is forbidden")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	h := NewCiliumHook(c, logr.Discard())
+	if inputs, err := h.ClusterInputs(ctx, ciliumComponent, ciliumConfig(false, false)); err == nil || inputs != "" {
+		t.Errorf("ClusterInputs = %q, %v; want the error of the node list", inputs, err)
+	}
+	if _, err := h.PreInstall(ctx, "cilium", ciliumComponent, ciliumConfig(false, false), map[string]interface{}{}); err == nil {
+		t.Error("PreInstall: no error, want the error of the node list")
 	}
 }
 
