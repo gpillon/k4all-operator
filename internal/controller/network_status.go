@@ -38,13 +38,45 @@ type nodeView struct{ phase, message, reason string }
 
 // piecePhase is the phase on a node of a bridge or of a network interface
 // that is in the node's NNCP. same: nmstate applied that very piece
-// already, so the node has it whatever the rollout does now. moving: the
-// rollout has not ended for it.
+// already, so the node has it whatever the rollout does now, unless the
+// node is owed its NNCP (owed). moving: the rollout has not ended for it.
 func (v networkView) piecePhase(node string, same bool) (nodeView, bool) {
-	if same {
+	step := v.decision.nodes[node]
+	switch {
+	case same && v.owed(node):
+		return owedView(step)
+	case same:
 		return nodeView{phase: k4allv1alpha1.NetworkPhaseReady}, false
 	}
-	return stepView(v.decision.nodes[node])
+	return stepView(step)
+}
+
+// owedNote begins the message of a piece that does not change on a node
+// that is owed its NNCP: a reader of that bridge or network, which nobody
+// changed, finds no change of it to explain what it says.
+const owedNote = "nothing of it changes on this node, whose network configuration is still to be applied"
+
+// owedView is what a piece that does not change says of a node that is
+// owed its NNCP: the node's step, and that it is the node that is not there
+// yet, not a change of the piece.
+//
+// Behind another node's failure the step is Pending for as long as that
+// failure stands. A piece that said Pending would hold an upgrade for that
+// long, through an object that has no change and no failed node of its own
+// to make it Failed: it says the failure, with the node the rollout stopped
+// at, as a network does for a bridge that failed. A failure that stays
+// holds no upgrade.
+func owedView(step rolloutStep) (nodeView, bool) {
+	view, moving := stepView(step)
+	if step.step == rolloutPending && step.reason == k4allv1alpha1.NetworkReasonStoppedByFailure {
+		view.phase = k4allv1alpha1.NetworkPhaseFailed
+	}
+	if view.message == "" {
+		view.message = owedNote
+	} else {
+		view.message = owedNote + ": " + view.message
+	}
+	return view, moving
 }
 
 // stepView is a step of the rollout as a status says it; moving as
@@ -107,11 +139,72 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 	same := false
 	if nncp, intent := v.world.nncps[node], p.intent.bridge(bridge); nncp != nil && intent != nil {
 		// nmstate moved the address: the bridge is done when the API VIP is.
-		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge)
+		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge) && !v.failsAsApplied(node)
 	}
 	view, moving := v.piecePhase(node, same)
 	entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
 	return entry, moving
+}
+
+// failsAsApplied tells whether nmstate fails the node's NNCP though the NNCP
+// asks for what was last applied there. No piece of it is new, so none
+// would say that the node's NNCP fails: all of them say it then.
+func (v networkView) failsAsApplied(node string) bool {
+	nncp := v.world.nncps[node]
+	return nncp != nil && nncp.state == nncpFailing && nncp.applied.hash() == nncp.hash
+}
+
+// owed tells whether k4all owes a node its NNCP though nmstate applied
+// every bridge and network interface of the plan there as the plan has it,
+// so that no piece of it is new: the node's NNCP is of another spec, or
+// parked, and is still to be written; or k4all wrote it and nmstate has not
+// applied it since; or it is the first of the node's two; or it is to be
+// written again as it is. No piece would say it by itself (each is as
+// nmstate applied it), every object would say Ready, and an upgrade would
+// begin while the node's network is being written: all the pieces say the
+// node's step then (owedView). Two ways into it:
+//
+//   - a spec taken back to what the node has, after its change failed
+//     there: the node's NNCP is the failed one;
+//   - a removal: the node's NNCP takes something away and adds nothing. The
+//     object that goes says so while the node has what goes, and may be
+//     gone itself (its finalizer taken off by hand, or the node reported
+//     without it before nmstate ended): the pieces that stay say it.
+//
+// When a piece is new it says the step, and the others on the node are as
+// their spec says, whatever the rollout does.
+//
+// Not owed: what nmstate does by itself. It runs a node's NNCP again when
+// its handler starts, as after a reboot, and that NNCP asks for what the
+// node has: k4all wrote nothing (networkInFlightAnnotation). Nor a move of
+// the API VIP that nmstate's part is over for: the bridge that took the
+// address says it.
+func (v networkView) owed(node string) bool {
+	nncp, p := v.world.nncps[node], v.plan.nodes[node]
+	if nncp == nil || p == nil || p.waiting != "" || !nncp.applied.hasAll(p.intent) || v.decision.nodes[node].step == rolloutDone {
+		return false
+	}
+	return nncp.hash != p.hash || nncp.state == nncpParked || nncp.inFlight || len(nncp.anchoring) > 0 ||
+		nncp.undoes(p, v.world.states[node])
+}
+
+// heldNote is the message of a network's interface that is being removed
+// from a node, when the node's NNCP keeps it for now (nodePlan.held): what
+// it waits for. Not when the NNCP that removes it is written already: the
+// plan keeps the interface then only because nmstate has not applied, or
+// has failed, that very NNCP.
+func (v networkView) heldNote(node, name, phase, message string) string {
+	p := v.plan.nodes[node]
+	bridge := p.held[ifaceKey(nmstateOVSInterface, name)]
+	if bridge == "" || phase != k4allv1alpha1.NetworkPhaseApplying {
+		return message
+	}
+	if nncp := v.world.nncps[node]; nncp != nil && nncp.hash == p.hash && !slices.Contains(nncp.anchoring, bridge) &&
+		slices.Contains(nncp.ownPorts(), bridge) {
+		return message
+	}
+	return fmt.Sprintf("being removed: waits for the bridge %s to get a port of its own on this node, applied by nmstate, "+
+		"which holds the bridge and the ports pods have on it when this interface goes", bridge)
 }
 
 // remembered tells whether a node still has an interface k4all made:
@@ -122,10 +215,18 @@ func (v networkView) remembered(node, key string) bool {
 		// its removal is not over.
 		return true
 	}
-	if p := v.plan.nodes[node]; p != nil && p.waiting == "" {
-		return slices.Contains(p.made, key)
-	}
 	nncp := v.world.nncps[node]
+	if p := v.plan.nodes[node]; p != nil && p.waiting == "" {
+		// The node may be reported without what goes before nmstate has
+		// ended (its report has a clock of its own): the plan has forgotten
+		// the interface then, and the NNCP k4all wrote, which remembers it,
+		// is still being applied. The removal is over when nmstate says so;
+		// an object that is being deleted stays until then. Only while the
+		// node's step is Applying: an apply that fails, or that nmstate
+		// never answers, lets it go as before.
+		return slices.Contains(p.made, key) || (nncp != nil && nncp.inFlight && v.decision.nodes[node].step == rolloutApplying &&
+			slices.Contains(nncp.made, key))
+	}
 	// Without nmstate nothing can remove it: the object is let go.
 	return nncp != nil && v.world.nmstate && slices.Contains(nncp.made, key)
 }
@@ -409,6 +510,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	case v.world.networkGoes(n):
 		entry.Phase, entry.Message = v.removalOn(node)
 		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
+		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 		return entry, false
 	case on.phase == k4allv1alpha1.NetworkPhasePending:
 		// It waits for its bridge there, or for nmstate.
@@ -426,16 +528,24 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		// bridge's nodeSelector, or lost its address), and has it still.
 		entry.Phase, entry.Message, moving = v.portRemoval(node, on.message)
 		entry.Reason = on.reason
+		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 	case on.phase != "":
 		entry.Phase, entry.Message, entry.Reason = on.phase, on.message, on.reason
 	case on.port:
 		same := false
 		if nncp, intent := v.world.nncps[node], p.intent.port(name); nncp != nil && intent != nil {
-			same = nncp.applied.hasPort(*intent)
+			same = nncp.applied.hasPort(*intent) && !v.failsAsApplied(node)
 		}
 		var view nodeView
 		view, moving = v.piecePhase(node, same)
 		entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
+	case v.remembered(node, ifaceKey(nmstateOVSInterface, name)):
+		// The network has no node access any more, and the node has its
+		// interface still: the network is not there as asked until that is
+		// gone, and says so when its removal fails.
+		entry.Phase, entry.Message, moving = v.portRemoval(node, "the network has no interface on the nodes any more")
+		entry.Reason = k4allv1alpha1.NetworkReasonRemoving
+		entry.Message = v.heldNote(node, name, entry.Phase, entry.Message)
 	default:
 		// Nothing of the network is on the node itself: it is there when
 		// its bridge is.
@@ -445,8 +555,15 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 		if bridge.Phase != k4allv1alpha1.NetworkPhaseReady && bridge.Phase != k4allv1alpha1.NetworkPhaseAdopted {
 			entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge
 			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
-			if bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy {
+			switch {
+			case bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy:
 				entry.Reason, entry.Message = bridge.Reason, waitsForBridgeMessage(n.Spec.Bridge, bridge.Message)
+			case bridge.Phase == k4allv1alpha1.NetworkPhaseFailed || bridge.Phase == k4allv1alpha1.NetworkPhaseRolledBack:
+				// The bridge failed there: the network waits for nothing
+				// that is coming, and says the failure. A network that said
+				// Pending would hold an upgrade for as long as it fails.
+				entry.Phase, entry.Reason = bridge.Phase, bridge.Reason
+				entry.Message = fmt.Sprintf("the bridge %s on this node: %s", n.Spec.Bridge, bridge.Message)
 			}
 		}
 	}

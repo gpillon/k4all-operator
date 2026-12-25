@@ -118,9 +118,9 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 # How long one package's tests may run. Go's default is 10m, and the tests
-# of internal/controller (envtest) take 8 of them on a quiet machine and
-# more on a loaded one.
-TEST_TIMEOUT ?= 20m
+# of internal/controller (envtest) take about 17 on a CI runner and more on
+# a loaded machine.
+TEST_TIMEOUT ?= 35m
 
 .PHONY: test
 test: manifests generate fmt vet setup-envtest ## Run tests.

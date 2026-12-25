@@ -111,9 +111,14 @@ type rolloutNode struct {
 	// (nncpNone when it has none).
 	nncpHash  string
 	nncpState string
-	// undoes: the NNCP removes an interface the plan keeps (nodeNNCP.undoes).
-	// It is written again though its hash is the plan's.
+	// undoes: the NNCP removes an interface the plan keeps (nodeNNCP.undoes),
+	// or the NNCP that comes after it is due (nodeNNCP.followsUp). It is
+	// written again though its hash is the plan's.
 	undoes bool
+	// ownPort names the bridges the NNCP only gave a port of their own name,
+	// when nmstate applied it and the node has not reported that port
+	// (nodeNNCP.waitsForOwnPort): the node's step is not over.
+	ownPort string
 	// message is nmstate's, for an apply that failed.
 	message string
 	// revertOnly: all the node's change puts back what nobody confirmed. It
@@ -188,6 +193,37 @@ const (
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
 )
+
+// A bridge without an uplink gets a port of its own name before anything
+// else changes on it (nodeRender.anchoring): the node's change goes in two
+// NNCPs. The words are on every bridge and network that changes on the
+// node, so they say which bridges the node waits for.
+
+// ownPortWords are the bridges a node's NNCP only gave a port of their own
+// name (their names, with ", " between several), and their ports, in
+// words.
+func ownPortWords(names string) (bridges, ports string) {
+	if strings.Contains(names, ", ") {
+		return "the bridges " + names + " a port of their own name each", "those ports"
+	}
+	return "the bridge " + names + " a port of its own name", "that port"
+}
+
+// ownPortWaitMessage is what a node says between its two NNCPs.
+func ownPortWaitMessage(names string) string {
+	bridges, ports := ownPortWords(names)
+	return fmt.Sprintf("this node's change goes in two NNCPs: nmstate gave %s; the rest follows once the node's NodeNetworkState reports %s",
+		bridges, ports)
+}
+
+// ownPortOverdueMessage is what it says when that report has not come in
+// the time an apply has.
+func ownPortOverdueMessage(names string) string {
+	bridges, ports := ownPortWords(names)
+	return fmt.Sprintf("this node's change goes in two NNCPs: nmstate applied the one that gives %s, and the node's NodeNetworkState "+
+		"has not reported %s in %s: the rest of the change is not made, and follows when the report has it "+
+		"(look at nmstate's handler on the node)", bridges, ports, networkApplyTimeout)
+}
 
 // rolloutDecision is the rollout's next step.
 type rolloutDecision struct {
@@ -385,11 +421,17 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	case n.overdue && n.vipTo != "":
 		return ro.fail(n, fmt.Sprintf(vipNotMovedMessage, n.vipTo, networkApplyTimeout, n.vipSays), "whose API VIP has not followed its address",
 			k4allv1alpha1.NetworkReasonVIPNotMoved)
+	case n.overdue && n.ownPort != "":
+		return ro.fail(n, ownPortOverdueMessage(n.ownPort), "which does not report a bridge's own port",
+			k4allv1alpha1.NetworkReasonTimeout)
 	case n.overdue:
 		return ro.fail(n, fmt.Sprintf(overdueMessage, networkApplyTimeout), "where nmstate has not finished",
 			k4allv1alpha1.NetworkReasonTimeout)
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	if n.ownPort != "" {
+		return rolloutStep{step: rolloutApplying, message: ownPortWaitMessage(n.ownPort), reason: k4allv1alpha1.NetworkReasonApplying}
+	}
 	if n.kubeVIP != "" {
 		return rolloutStep{step: rolloutApplying, message: kubeVIPStartsMessage, reason: k4allv1alpha1.NetworkReasonMovesVIP}
 	}
@@ -549,6 +591,9 @@ func failedPhase(message string) string {
 }
 
 // networkPhaseOf is the phase of a bridge or of a network from its nodes':
+// Applying while a node is being applied, whatever the others say (what
+// failed on another node is said once no node is in flight: an upgrade
+// reads Applying as "a node's network is changing now", and waits); then
 // the worst wins. Skipped and Adopted nodes are as good as Ready.
 func networkPhaseOf(phases []string) string {
 	has := func(phase string) bool {
@@ -559,8 +604,8 @@ func networkPhaseOf(phases []string) string {
 		}
 		return false
 	}
-	for _, phase := range []string{k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhaseRolledBack,
-		k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkPhasePending} {
+	for _, phase := range []string{k4allv1alpha1.NetworkPhaseApplying, k4allv1alpha1.NetworkPhaseFailed,
+		k4allv1alpha1.NetworkPhaseRolledBack, k4allv1alpha1.NetworkPhasePending} {
 		if has(phase) {
 			return phase
 		}
