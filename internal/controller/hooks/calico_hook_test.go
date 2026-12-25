@@ -2,10 +2,16 @@ package hooks
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -43,5 +49,32 @@ func TestCalicoMutateManifest_ABrokenInstallationIsAnError(t *testing.T) {
 	h := NewCalicoHook(nil, logr.Discard())
 	if err := h.MutateManifest(context.Background(), k4allv1alpha1.ComponentSpec{}, k4allv1alpha1.ClusterConfigSpec{}, broken, nil); err == nil {
 		t.Error("no error for a calicoNetwork that is no object")
+	}
+}
+
+// PostInstall reads Calico's objects first. While the API server does not
+// answer it does not know what is there: it creates nothing, and says so when
+// its time is over.
+func TestCalicoPostInstall_AReadThatFailsCreatesNothing(t *testing.T) {
+	created := 0
+	c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("etcdserver: leader changed")
+		},
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			created++
+			return nil
+		},
+	}).Build()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	err := NewCalicoHook(c, logr.Discard()).PostInstall(ctx, k4allv1alpha1.ComponentSpec{}, k4allv1alpha1.ClusterConfigSpec{})
+
+	if err == nil || !strings.Contains(err.Error(), "leader changed") {
+		t.Errorf("PostInstall: %v, want the read's error", err)
+	}
+	if created != 0 {
+		t.Errorf("%d objects were created", created)
 	}
 }

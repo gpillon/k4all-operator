@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -17,8 +18,8 @@ import (
 //   - Puts the pod network of ClusterConfig into the release's Installation
 //     CR before it is applied (MutateManifest)
 //   - Waits for the Tigera Operator CRDs to become available
-//   - Creates the Installation CR with the pod CIDR from ClusterConfig
-//   - Creates the APIServer CR
+//   - Creates the Installation CR with the pod CIDR from ClusterConfig, and
+//     the APIServer CR, where the release has none (PostInstall)
 //   - Makes a node's InternalIP Calico's address of the node, once (Sync)
 //
 // Mirrors the logic from setup-cni-calico.sh (applying calico-resources.yaml).
@@ -32,6 +33,16 @@ func NewCalicoHook(c client.Client, log logr.Logger) *CalicoHook {
 	return &CalicoHook{client: c, log: log}
 }
 
+// PostInstall makes sure that there is an Installation with a pool, and an
+// APIServer. Every release of k4all has both in its manifests, and the
+// Installation has the cluster's pool by the time it is applied
+// (MutateManifest): there is nothing to write then.
+//
+// What is there stays, whatever it holds. PostInstall does not only follow an
+// apply: it runs again after a Sync that failed, so one short fault of the
+// API server is enough. The whole list of pools written then took the pool
+// of an admin out of it, and the tigera operator deletes such a pool with the
+// pods in it (k4all-operator#214).
 func (h *CalicoHook) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error {
 	podCIDR := podNetwork(config)
 
@@ -49,7 +60,7 @@ func (h *CalicoHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 
 // calicoIPPools is the ipPools of k4all's Installation: one pool, the
 // cluster's pod network. The release's Installation gets it before its apply
-// (MutateManifest), and PostInstall writes the same again.
+// (MutateManifest), an Installation without pools in PostInstall.
 func calicoIPPools(podCIDR string) []interface{} {
 	return []interface{}{
 		map[string]interface{}{
@@ -85,9 +96,6 @@ func (h *CalicoHook) MutateManifest(_ context.Context, _ k4allv1alpha1.Component
 	return nil
 }
 
-// ensureInstallation writes the Installation after the apply. Every release
-// has one in its manifests, with the same content by then (MutateManifest):
-// this is for a ReleaseManifest that has none.
 func (h *CalicoHook) ensureInstallation(ctx context.Context, podCIDR string) error {
 	installation := &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -105,7 +113,7 @@ func (h *CalicoHook) ensureInstallation(ctx context.Context, podCIDR string) err
 		},
 	}
 
-	return h.applyWithRetry(ctx, installation, "Installation")
+	return h.createOrFillIn(ctx, installation)
 }
 
 func (h *CalicoHook) ensureAPIServer(ctx context.Context) error {
@@ -120,7 +128,7 @@ func (h *CalicoHook) ensureAPIServer(ctx context.Context) error {
 		},
 	}
 
-	return h.applyWithRetry(ctx, apiServer, "APIServer")
+	return h.createOrFillIn(ctx, apiServer)
 }
 
 // calicoNodeAddressAnnotation, on the Installation, says that k4all set how
@@ -215,39 +223,79 @@ func (h *CalicoHook) Cleanup(ctx context.Context, name string, config k4allv1alp
 	return nil
 }
 
-func (h *CalicoHook) applyWithRetry(ctx context.Context, obj *unstructured.Unstructured, kind string) error {
+// createOrFillIn creates obj, or gives the object that is there the fields of
+// obj it does not have (missingFields). It tries again for a while: the CRD
+// may not be registered yet.
+func (h *CalicoHook) createOrFillIn(ctx context.Context, obj *unstructured.Unstructured) error {
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 
+	kind, name := obj.GetKind(), obj.GetName()
 	for {
-		patchData, err := json.Marshal(obj.Object)
-		if err != nil {
-			return err
-		}
-
-		existing := obj.DeepCopy()
-		key := types.NamespacedName{Name: obj.GetName(), Namespace: obj.GetNamespace()}
-		getErr := h.client.Get(waitCtx, key, existing)
-
-		if getErr != nil {
-			// CRD might not be registered yet; try creating and retry on failure
-			if createErr := h.client.Create(waitCtx, obj.DeepCopy()); createErr != nil {
-				h.log.V(1).Info("retrying create (CRD may not be ready)", "kind", kind, "error", createErr)
-				select {
-				case <-waitCtx.Done():
-					return fmt.Errorf("timed out creating %s: last error: %w", kind, createErr)
-				case <-ticker.C:
-					continue
-				}
+		live, found, err := getOperatorCR(waitCtx, h.client, obj.GetAPIVersion(), kind, client.ObjectKeyFromObject(obj))
+		switch {
+		case err != nil:
+			// Not known whether it is there: read again.
+		case found:
+			err := h.fillIn(waitCtx, obj, live)
+			if apierrors.IsConflict(err) {
+				continue // written since the read: look again at what it has
 			}
-			h.log.Info("created resource", "kind", kind, "name", obj.GetName())
-			return nil
+			return err
+		default:
+			if err = h.client.Create(waitCtx, obj.DeepCopy()); err == nil {
+				h.log.Info("created resource", "kind", kind, "name", name)
+				return nil
+			}
 		}
-
-		// Resource exists, patch it
-		return h.client.Patch(waitCtx, existing, client.RawPatch(types.MergePatchType, patchData))
+		h.log.V(1).Info("retrying (CRD may not be ready)", "kind", kind, "error", err)
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("timed out creating %s: last error: %w", kind, err)
+		case <-ticker.C:
+		}
 	}
+}
+
+// fillIn writes the fields of obj that live does not have; nothing when it
+// has them all, or is being deleted. The write is refused with a conflict
+// when live is not the last version any more: the tigera operator writes its
+// defaults, pools included, into an Installation without them.
+func (h *CalicoHook) fillIn(ctx context.Context, obj, live *unstructured.Unstructured) error {
+	fields := missingFields(obj.Object, live.Object)
+	if len(fields) == 0 || live.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	fields["metadata"] = map[string]interface{}{"resourceVersion": live.GetResourceVersion()}
+	patch, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	return h.client.Patch(ctx, live, client.RawPatch(types.MergePatchType, patch))
+}
+
+// missingFields are the fields of want that live does not have, as a merge
+// patch. A field that is there is not in it, whatever its value: an empty
+// list too.
+func missingFields(want, live map[string]interface{}) map[string]interface{} {
+	missing := map[string]interface{}{}
+	for name, value := range want {
+		have := live[name]
+		if have == nil {
+			missing[name] = value
+			continue
+		}
+		wantFields, isObject := value.(map[string]interface{})
+		haveFields, both := have.(map[string]interface{})
+		if !isObject || !both {
+			continue
+		}
+		if fields := missingFields(wantFields, haveFields); len(fields) > 0 {
+			missing[name] = fields
+		}
+	}
+	return missing
 }
