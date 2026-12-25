@@ -1219,9 +1219,10 @@ func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why 
 
 // refusedByAPI tells whether the API server took a write and refused it (a
 // webhook, a quota, a schema): the same write is refused again, until somebody
-// changes something, and the reason belongs in a status.
+// changes something, and the reason belongs in a status. So does an internal
+// error: it is the answer for a webhook that cannot be called.
 func refusedByAPI(err error) bool {
-	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsInternalError(err)
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing

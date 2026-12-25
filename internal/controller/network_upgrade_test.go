@@ -228,15 +228,23 @@ func TestNetwork_AnAttachmentThatCannotBeWrittenHoldsNoUpgrade(t *testing.T) {
 	t.Cleanup(func() { _ = lab.c.Delete(ctx, namespace()); ends() })
 
 	served := lab.r.Client
-	lab.r.Client = hookedClient{Client: served, do: func(obj client.Object) error {
-		if obj == nil || obj.GetObjectKind().GroupVersionKind() != nadGVK || obj.GetNamespace() != team {
-			return nil
-		}
-		return apierrors.NewForbidden(schema.GroupResource{Resource: "network-attachment-definitions"}, labVMs, errors.New("exceeded quota"))
-	}}
+	refuses := func(refusal error) {
+		lab.r.Client = hookedClient{Client: served, do: func(obj client.Object) error {
+			if obj == nil || obj.GetObjectKind().GroupVersionKind() != nadGVK || obj.GetNamespace() != team {
+				return nil
+			}
+			return refusal
+		}}
+	}
+	refuses(apierrors.NewForbidden(schema.GroupResource{Resource: "network-attachment-definitions"}, labVMs, errors.New("exceeded quota")))
 	changes(9000, "exceeded quota")
 	lab.r.Client = served
 	ready("the quota is raised")
+	// The service of a webhook is gone.
+	refuses(apierrors.NewInternalError(errors.New("failed calling webhook")))
+	changes(1400, "failed calling webhook")
+	lab.r.Client = served
+	ready("the webhook is back")
 }
 
 // Something begins to change a node while the rollout decides on its step:
