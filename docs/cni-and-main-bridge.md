@@ -56,40 +56,39 @@ type was changed: an Installation that waits on its finalizers, with the tigera 
 - The ReleaseManifest is not Ready, with the reason `ComponentsHeld`. While components are held this is the reason
   also when another component failed: the components' own states still say which.
 
-An object that is being deleted cannot be kept, so the only way on is to finish the removal by hand:
+An object that is being deleted cannot be kept, so the only way on is to finish the removal by hand. The steps for
+Calico are in k4all's page on networking:
+[A CNI change that stopped half way](https://github.com/gpillon/k4all/blob/main/docs/networking.md#a-cni-change-that-stopped-half-way-on-v27x).
 
-1. Decide which CNI the cluster will run, and set `spec.networking.cni.type` to it.
-2. Remove what is left of the old CNI. For Calico:
+- **They were tested on a cluster of one node only.** On a cluster of several nodes do not follow them: open an
+  [issue](https://github.com/gpillon/k4all/issues) first.
+- **Follow all of them, in their order.** To delete Calico's objects is not enough. A finalizer of Calico keeps the
+  namespace `calico-system`. And with no CNI on the node the operator's own pod has no network, so it cannot install
+  the next CNI: the steps lend it a bridge first, and clear a taint that Calico leaves.
+- They are for a Calico that is half removed. For a half removed Cilium there are no tested steps: open an issue.
 
-   ```sh
-   kubectl get installation default -o jsonpath='{.metadata.finalizers}'
-   kubectl patch installation default --type=merge -p '{"metadata":{"finalizers":null}}'
-   kubectl delete namespace calico-system tigera-operator
-   ```
+What the operator does once the steps are done:
 
-   Both namespaces must go: `tigera-operator` alone still counts as Calico. For Cilium: `helm uninstall cilium -n
-   kube-system`, then check that the DaemonSet `cilium` and the ConfigMap `cilium-config` are gone.
-3. On every node, remove what the old CNI left (its file in `/etc/cni/net.d`, its interfaces and rules) and reboot
-   the node. A node that keeps the old CNI's file gives its new pods no network, whatever the operator installs.
-4. When no object of the old CNI is left, the operator installs the CNI the spec names, as on a new cluster. It
-   looks again within a minute.
-5. One case needs one more command: the spec names the CNI that was removed, and its component still says
-   `Installed` in the ReleaseManifest (a person deleted its objects, or the type was put back). The operator
-   applied that component already and does not apply it again: `status.activeCNI` says `none` and the
-   ReleaseManifest says Ready. Ask for the component again (`calico`, or `cilium`):
+- When no object of the old CNI is left (the table above), it installs the CNI that `spec.networking.cni.type` names,
+  as on a new cluster. It looks again within a minute.
+- **It does not apply again a component that it has as `Installed`.** This happens when the spec names the CNI that
+  was removed: a person deleted its objects, or the type was put back. `status.activeCNI` then says `none`, and the
+  ReleaseManifest says Ready. Ask for the component again (`calico`, or `cilium`):
 
-   ```sh
-   kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
-   ```
+  ```sh
+  kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
+  ```
 
-When the new CNI is Cilium and the ingress has no dedicated address, MetalLB leaves the release with Calico. From
-v0.8.2 it stays while you have pools or other objects of its own, and says what to do: see
-[When the dedicated address goes](#when-the-dedicated-address-goes). Cilium is installed all the same. `calico` says
-`uninstall queued:` until MetalLB is settled, so settle it before an upgrade. An older operator uninstalls MetalLB
-with every pool and advertisement of the cluster. Save your own before step 2:
+- **MetalLB leaves the release with Calico** when the new CNI is Cilium and the ingress has no dedicated address. From
+  v0.8.2 it stays while you have pools or other objects of its own, and says what to do: see
+  [When the dedicated address goes](#when-the-dedicated-address-goes). Cilium is installed all the same. `calico` says
+  `uninstall queued:` until MetalLB is settled, so settle it before an upgrade.
+
+An operator before v0.8.2 uninstalls MetalLB there with every pool and advertisement of the cluster. If MetalLB is
+still installed, save your own objects before the first step:
 
 ```sh
-kubectl get ipaddresspools,l2advertisements,bgppeers,bgpadvertisements -A -o yaml > metallb-objects.yaml
+kubectl get ipaddresspools,l2advertisements,bgppeers,bgpadvertisements,bfdprofiles,communities -A -o yaml > metallb-objects.yaml
 ```
 
 ### Two CNIs (`mixed`)
@@ -102,9 +101,10 @@ behind.
 - The ReleaseManifest is not Ready, with the reason `ComponentsHeld`. An upgrade that moves the version of a held
   component waits for it and then stops: clean up before an upgrade.
 
-What to do: keep `spec.networking.cni.type` on the CNI the pods run on, and delete every object of the other one
-(the table above; an Installation that does not go needs its finalizers removed, as in step 2). The operator goes
-on within a minute of the last object going.
+What to do: keep `spec.networking.cni.type` on the CNI the pods run on, and delete every object of the other one (the
+table above). An Installation, or the namespace `calico-system`, that does not go is held by finalizers: k4all's page
+has the commands, in the step that finishes the removal of Calico. The operator goes on within a minute of the last
+object going. If the pods have no network any more, the change stopped half way: see the section before this one.
 
 ### Only a namespace is left
 
