@@ -715,6 +715,20 @@ func TestRolloutStatus_TellsAWorkloadThatIsGone(t *testing.T) {
 			t.Errorf("%s: gone %t, want %t", name, gone, c.gone)
 		}
 	}
+
+	// It is told wherever it stands among the workloads, and whatever the
+	// others wait for: here it is the first of two.
+	agent := k4allv1alpha1.WorkloadReference{Kind: "DaemonSet", Namespace: "probe", Name: "agent"}
+	for name, second := range map[string]client.Object{
+		"the first is gone, the second is rolled out":   agentDaemonSet(3, 3),
+		"the first is gone, the second waits for a pod": agentDaemonSet(3, 2),
+	} {
+		refs := []k4allv1alpha1.WorkloadReference{webDeployment, agent}
+		done, waits, gone := RolloutStatus(ctx, rolloutClient(second), refs)
+		if done || !gone {
+			t.Errorf("%s: done %t, gone %t (%s), want not done, and gone", name, done, gone, waits)
+		}
+	}
 }
 
 // A node that has not said anything yet (it just registered: no Ready
@@ -768,6 +782,16 @@ func TestContainerRestarts(t *testing.T) {
 	}
 	if got, err := ContainerRestarts(ctx, c, nil); err != nil || got != 0 {
 		t.Errorf("no workload: restarts %d, %v; want 0", got, err)
+	}
+
+	// The pods of a StatefulSet are counted as those of the other kinds.
+	db := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "probe", Name: "db"},
+		Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Selector: probeSelector},
+	}
+	dbRef := []k4allv1alpha1.WorkloadReference{{Kind: "StatefulSet", Namespace: "probe", Name: "db"}}
+	if got, err := ContainerRestarts(ctx, rolloutClient(db, restartedPod("db-0", 1, 4)), dbRef); err != nil || got != 5 {
+		t.Errorf("a StatefulSet: restarts %d, %v; want 5: the init container and the container of its pod", got, err)
 	}
 
 	// A workload without a selector never means every pod.
