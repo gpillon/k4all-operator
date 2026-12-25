@@ -62,6 +62,20 @@ func (c *countingClient) settled(t *testing.T) int64 {
 // client.
 func releaseOnManager(t *testing.T) (client.Client, *countingClient, *ReleaseReconciler) {
 	t.Helper()
+	return releaseOnManagerWith(t, map[string]k4allv1alpha1.ComponentSpec{"probe": {
+		Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1", InlineManifests: []string{probeConfigMap},
+	}}, nil, nil)
+}
+
+// releaseOnManagerWith is releaseOnManager for a release of components that
+// has status when the manager starts. prepare, when it is not nil, is given
+// a client and the reconciler before that, with the ClusterConfig and the
+// ReleaseManifest on the cluster.
+func releaseOnManagerWith(
+	t *testing.T, components map[string]k4allv1alpha1.ComponentSpec, status map[string]k4allv1alpha1.ComponentStatus,
+	prepare func(client.Client, *ReleaseReconciler),
+) (client.Client, *countingClient, *ReleaseReconciler) {
+	t.Helper()
 	cfg := envtestConfig(t)
 	s := gateScheme(t)
 	c, err := client.New(cfg, client.Options{Scheme: s})
@@ -78,15 +92,19 @@ func releaseOnManager(t *testing.T) (client.Client, *countingClient, *ReleaseRec
 	}
 	rm := &k4allv1alpha1.ReleaseManifest{
 		ObjectMeta: metav1.ObjectMeta{Name: "k4all"},
-		Spec: k4allv1alpha1.ReleaseManifestSpec{Components: map[string]k4allv1alpha1.ComponentSpec{"probe": {
-			Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1", InlineManifests: []string{probeConfigMap},
-		}}},
+		Spec:       k4allv1alpha1.ReleaseManifestSpec{Components: components},
 	}
 	for _, obj := range []client.Object{cc, rm} {
 		if err := c.Create(ctx, obj); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = c.Delete(context.Background(), obj) })
+	}
+	if status != nil {
+		rm.Status.Components = status
+		if err := c.Status().Update(ctx, rm); err != nil {
+			t.Fatal(err)
+		}
 	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:     s,
@@ -98,6 +116,9 @@ func releaseOnManager(t *testing.T) (client.Client, *countingClient, *ReleaseRec
 	}
 	counting := &countingClient{Client: mgr.GetClient()}
 	r := &ReleaseReconciler{Client: counting, Scheme: s, RestConfig: cfg, Log: logr.Discard()}
+	if prepare != nil {
+		prepare(c, r)
+	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		t.Fatal(err)
 	}
