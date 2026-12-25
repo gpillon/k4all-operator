@@ -118,13 +118,17 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 # How long one package's tests may run. Go's default is 10m, and the tests
-# of internal/controller (envtest) take about 17 on a CI runner and more on
-# a loaded machine.
-TEST_TIMEOUT ?= 35m
+# of internal/controller (envtest) take about 30 on a CI runner in one go:
+# CI runs them in parts (test-part).
+TEST_TIMEOUT ?= 60m
 
 .PHONY: test
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /test/) -timeout $(TEST_TIMEOUT) -coverprofile cover.out
+
+.PHONY: test-part
+test-part: manifests generate fmt vet setup-envtest ## Run one part of the tests, as CI does: TEST_PART=N/OF (internal/controller) or rest.
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" TEST_TIMEOUT=$(TEST_TIMEOUT) hack/test-part.sh $(TEST_PART)
 
 # The default setup assumes Kind is pre-installed. Use 'make test-all' to also build
 # and load the Manager image into Kind before running the e2e suite.

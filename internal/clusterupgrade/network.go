@@ -17,11 +17,13 @@ const (
 
 // NetworkObject is the status of a NetworkBridge or a ClusterNetwork, as far
 // as an upgrade reads it: status.phase, status.confirmation.state, and of
-// each entry of status.nodes its name, phase and reason.
+// each entry of status.nodes its name, phase and reason. Behind: the status is
+// of an older spec (status.observedGeneration), or there is none yet.
 type NetworkObject struct {
 	Kind, Name   string
 	Phase        string
 	Confirmation string
+	Behind       bool
 	Nodes        []NetworkObjectNode
 }
 
@@ -39,7 +41,10 @@ type NetworkObjectNode struct {
 //   - its confirmation is Waiting or Reverting; or
 //   - its phase is Pending and one of its nodes has already changed: that
 //     node's phase is Ready. k4all-upgrade reads the same fields on the
-//     nodes, with the same rule.
+//     nodes, with the same rule, up to here; or
+//   - its status is behind its spec: k4all has not looked at the change yet,
+//     and may write a node's network as soon as it does. It always looks,
+//     also while an upgrade holds the network, so that ends by itself.
 //
 // It does not hold them when it is Pending and every node that is Pending
 // has the reason NodesBusy: that object waits for the upgrade, and the two
@@ -82,6 +87,8 @@ func networkHolds(o NetworkObject) (why string, away []string) {
 		return "waits for its change to be confirmed (confirmation Waiting)", nil
 	case o.Confirmation == confirmationReverting:
 		return "is being taken back to its last confirmed configuration (confirmation Reverting)", nil
+	case o.Behind:
+		return "has a change that k4all has not looked at yet", nil
 	case o.Phase != k4allv1alpha1.NetworkPhasePending:
 		return "", nil
 	}

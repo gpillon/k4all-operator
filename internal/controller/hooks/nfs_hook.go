@@ -48,8 +48,10 @@ type NFSHook struct {
 	toolsImage string
 }
 
-// defaultToolsImage is the operator's --tools-image default.
-const defaultToolsImage = "ghcr.io/gpillon/k4all-tools:latest"
+// DefaultToolsImage is the operator's --tools-image default. The Deployment
+// (config/manager/manager.yaml) names it too, so that whoever mirrors the
+// images of a release finds it there.
+const DefaultToolsImage = "ghcr.io/gpillon/k4all-tools:latest"
 
 func NewNFSHook(c client.Client, log logr.Logger) *NFSHook {
 	return &NFSHook{
@@ -57,7 +59,7 @@ func NewNFSHook(c client.Client, log logr.Logger) *NFSHook {
 		log:        log,
 		now:        time.Now,
 		dial:       (&net.Dialer{Timeout: nfsDialTimeout}).DialContext,
-		toolsImage: defaultToolsImage,
+		toolsImage: DefaultToolsImage,
 	}
 }
 

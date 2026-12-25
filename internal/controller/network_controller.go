@@ -3,9 +3,12 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,6 +137,12 @@ type NetworkReconciler struct {
 
 	// late watches the kinds of nmstate and of Multus.
 	late lateWatch
+	// portlessSince is since when each node's reports leave out the ports of
+	// a bridge (nodePlan.portless), as far as this operator saw.
+	portlessSince map[string]time.Time
+	// refusals are the writes the API server refused, by what was written
+	// (refusalWords).
+	refusals map[string]refusal
 }
 
 func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
@@ -215,8 +224,12 @@ type nodeNNCP struct {
 	// state is one of the nncp* states;
 	// message is nmstate's when it failed.
 	state, message string
-	hash           string
-	made           []string
+	// retries: a try of nmstate's failed, and nmstate goes on trying. state
+	// is nncpProgressing meanwhile, and message is nmstate's between two
+	// tries, "" during one.
+	retries bool
+	hash    string
+	made    []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
 	// mtus are the MTUs the NICs had, as the NNCP remembers them; nil when it
@@ -546,7 +559,25 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	view := networkView{world: w, plan: plan, decision: decision, networksOn: networksOn}
+	if decision.apply != "" || decision.restart != "" {
+		busy, err := r.announce(ctx, view)
+		if apierrors.IsConflict(err) || (err == nil && busy != "") {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if err := r.act(ctx, w, plan, decision); err != nil {
+		if step := decision.nodes[decision.apply]; refusedByAPI(err) && step.step == rolloutApplying {
+			// It says Applying, and does until the node is written: also why
+			// it is not.
+			// (The error is returned, and so logged at each try.)
+			step.message, _ = r.refusalWords("NNCP "+decision.apply+" "+plan.nodes[decision.apply].hash, err)
+			decision.nodes[decision.apply] = step
+			err = errors.Join(err, r.sayApplying(ctx, view, true))
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -554,7 +585,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	view := networkView{world: w, plan: plan, decision: decision, attachments: attachments, networksOn: networksOn}
+	view.attachments = attachments
 	requeue, err := r.writeStatuses(ctx, view)
 	if err != nil {
 		if apierrors.IsConflict(err) {
@@ -571,6 +602,12 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if w.betweenTwo() {
 		// A node's NNCP keeps a port until the node reports another.
 		requeue = sooner(requeue, nmstatePoll)
+	}
+	for _, of := range attachments {
+		if of.waiting != "" {
+			// Nothing tells when a namespace is made, or its quota raised.
+			requeue = sooner(requeue, nmstatePoll)
+		}
 	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
@@ -653,10 +690,11 @@ func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
 		case step.reason == k4allv1alpha1.NetworkReasonVIPRefused || step.reason == k4allv1alpha1.NetworkReasonVIPNotMoved:
 			// The node is checked again, or the VIP may follow still.
 			next = sooner(next, nmstatePoll)
-		case step.step == rolloutApplying || step.step == rolloutWaiting || step.reason == k4allv1alpha1.NetworkReasonWaitsForCilium:
-			// A node at work, or one nmstate has not reported: their timeouts
-			// are watched by the clock. So is cilium-config, for a bridge that
-			// waits for Cilium.
+		case step.step == rolloutApplying || step.step == rolloutWaiting || step.reason == k4allv1alpha1.NetworkReasonWaitsForCilium ||
+			step.reason == k4allv1alpha1.NetworkReasonWaitsForBridge:
+			// A node at work, or one nmstate has not reported, or not with
+			// the ports of its bridges: their timeouts are watched by the
+			// clock. So is cilium-config, for a bridge that waits for Cilium.
 			next = sooner(next, networkApplyingPoll)
 		}
 	}
@@ -686,6 +724,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 	}
 	removalAway := w.cilium.Away(ready, false)
+	since := map[string]time.Time{}
 	for i := range w.nodes {
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
@@ -696,10 +735,18 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
+		if rn.portless, rn.missedUplink = p.portless, p.missedUplink; rn.portless != "" {
+			first, seen := r.portlessSince[node.Name]
+			if !seen {
+				first = now
+			}
+			since[node.Name], rn.portlessLong = first, now.Sub(first) > networkReportTimeout
+		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
-			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.nncpState, rn.nncpHash, rn.message, rn.retries = nncp.state, nncp.hash, nncp.message, nncp.retries
+			rn.betweenTries = nncp.retries && nncp.message != "" && nncp.vip == nil && !p.takes && !p.gives
 			rn.undoes = nncp.undoes(p, w.states[node.Name]) || nncp.followsUp(p)
-			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
+			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > applyTimeout(nncp.retries))
 			if rn.ownPort = nncp.waitsForOwnPort(p); rn.ownPort != "" {
 				// nmstate is done, the node's report is not: the step ends
 				// with it, and has the time an apply has.
@@ -726,6 +773,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 		out = append(out, rn)
 	}
+	r.portlessSince = since
 	return out
 }
 
@@ -822,7 +870,14 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 	}
 	nodes = make([]planNode, 0, len(w.nodes))
 	for _, n := range w.nodes {
-		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
+		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name], uplinks: map[string][]string{}}
+		for i := range bridges {
+			for _, on := range bridges[i].Status.Nodes {
+				if on.Name == n.Name {
+					pn.uplinks[bridges[i].Name] = on.Uplink
+				}
+			}
+		}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
@@ -938,9 +993,9 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 					nncp.written = &written
 				}
 			}
-			nncp.state, nncp.message = enactmentState(policy, enactments, node.Name)
+			nncp.state, nncp.message, nncp.retries = enactmentState(policy, enactments, node.Name)
 			if _, parked, _ := unstructured.NestedString(policy.Object, "spec", "nodeSelector", networkParkedKey); parked {
-				nncp.state, nncp.message = nncpParked, ""
+				nncp.state, nncp.message, nncp.retries = nncpParked, "", false
 			}
 			w.nncps[node.Name] = nncp
 		}
@@ -1007,29 +1062,45 @@ func (r *NetworkReconciler) removeOrphans(ctx context.Context, w *networkWorld) 
 
 // enactmentState is how nmstate's apply of a node's NNCP went: its
 // enactment on the node, once that is of the NNCP as it is now.
-func enactmentState(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) (state, message string) {
+//
+// nmstate tries an NNCP that fails again by itself (five times, with pauses
+// of up to 30 seconds): between two tries its enactment is Failing and
+// Progressing, both True, and after the last one Failing alone. So the
+// conditions tell a try that failed from the end, not the words of the
+// message. During a try the enactment is Progressing as at the first one,
+// and its retryCount says how many failed (kubernetes-nmstate v0.87.3,
+// pkg/enactmentstatus).
+func enactmentState(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) (state, message string, retries bool) {
 	for i := range enactments {
 		e := &enactments[i]
 		if e.GetName() != node+"."+policy.GetName() {
 			continue
 		}
 		if generation, _, _ := unstructured.NestedInt64(e.Object, "status", "policyGeneration"); generation != policy.GetGeneration() {
-			return nncpProgressing, ""
+			return nncpProgressing, "", false
 		}
 		conditions, _, _ := unstructured.NestedSlice(e.Object, "status", "conditions")
-		for _, kind := range []string{"Failing", "Aborted", "Available"} {
+		tries := slices.ContainsFunc(conditions, func(c interface{}) bool {
+			cond, _ := c.(map[string]interface{})
+			return str(cond, "type") == nncpProgressing && str(cond, "status") == string(metav1.ConditionTrue)
+		})
+		for _, kind := range []string{nncpFailing, "Aborted", nncpAvailable} {
 			for _, c := range conditions {
 				cond, _ := c.(map[string]interface{})
 				if str(cond, "type") != kind || str(cond, "status") != string(metav1.ConditionTrue) {
 					continue
 				}
-				if kind == nncpAvailable {
-					return nncpAvailable, ""
+				switch {
+				case kind == nncpAvailable:
+					return nncpAvailable, "", false
+				case kind == nncpFailing && tries:
+					return nncpProgressing, nmstateFailure(str(cond, "message")), true
 				}
-				return nncpFailing, nmstateFailure(str(cond, "message"))
+				return nncpFailing, nmstateFailure(str(cond, "message")), false
 			}
 		}
-		return nncpProgressing, ""
+		failed, _, _ := unstructured.NestedInt64(e.Object, "status", "retryCount", strconv.FormatInt(policy.GetGeneration(), 10))
+		return nncpProgressing, "", tries && failed > 0
 	}
 	// No enactment: nmstate found no node for the policy, or has not seen
 	// it yet.
@@ -1037,10 +1108,10 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 	for _, c := range conditions {
 		cond, _ := c.(map[string]interface{})
 		if str(cond, "status") == string(metav1.ConditionTrue) && strings.Contains(str(cond, "reason"), "NoMatchingNode") {
-			return nncpFailing, "nmstate found no node for the policy: the node's kubernetes.io/hostname label is not its name"
+			return nncpFailing, "nmstate found no node for the policy: the node's kubernetes.io/hostname label is not its name", false
 		}
 	}
-	return nncpProgressing, ""
+	return nncpProgressing, "", false
 }
 
 // addFinalizers gives every bridge and network that is not being deleted
@@ -1064,9 +1135,10 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 }
 
 // nodesBusy says what else changes a node now, "" when nothing (networkBusy).
+// Read past the cache, as the Nodes.
 func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
-	if err := r.Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
 		cu = nil
 	} else if err != nil {
 		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
@@ -1098,6 +1170,120 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 		}
 	}
 	return ""
+}
+
+// announce makes every bridge and network that the rollout's step changes say
+// Applying before the step is taken. An upgrade reads the phase alone, and
+// would start in the time between the write of a node's NNCP and that of the
+// statuses (writeStatuses), which comes after it. The upgrade reads the
+// phase once more before it cordons a node, and marks the node then. So the
+// nodes are read once more here, after the phase is written: busy says what
+// has begun to change one, and the step is not taken then.
+//
+// The world keeps the statuses from before the step, but for the objects'
+// versions: writeStatuses says what changed since, and writes the rest.
+func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, err error) {
+	if err := r.sayApplying(ctx, v, false); err != nil {
+		return "", err
+	}
+	nodes := &corev1.NodeList{}
+	if err := r.reader().List(ctx, nodes); err != nil {
+		return "", fmt.Errorf("list Nodes: %w", err)
+	}
+	return r.nodesBusy(ctx, nodes.Items)
+}
+
+// sayApplying writes the status of the bridges and networks that say Applying
+// now and did not, or, with why, that say it with another message.
+func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why bool) error {
+	news := func(is, message, was, said string) bool {
+		return is == k4allv1alpha1.NetworkPhaseApplying && (was != is || (why && message != said))
+	}
+	for i := range v.world.bridges {
+		b := &v.world.bridges[i]
+		status, _, _ := v.bridgeStatus(b)
+		if !news(status.Phase, status.Message, b.Status.Phase, b.Status.Message) {
+			continue
+		}
+		said := b.DeepCopy()
+		said.Status = status
+		if err := r.Status().Update(ctx, said); err != nil {
+			return err
+		}
+		b.ResourceVersion = said.ResourceVersion
+	}
+	for i := range v.world.networks {
+		n := &v.world.networks[i]
+		status, _, _ := v.networkStatus(n)
+		if !news(status.Phase, status.Message, n.Status.Phase, n.Status.Message) {
+			continue
+		}
+		said := n.DeepCopy()
+		said.Status = status
+		said.Status.Attachments = n.Status.Attachments // not looked at yet
+		if err := r.Status().Update(ctx, said); err != nil {
+			return err
+		}
+		n.ResourceVersion = said.ResourceVersion
+	}
+	return nil
+}
+
+// refusedByAPI tells whether the API server took a write and refused it (a
+// webhook, a quota, a schema): the same write is refused again, until somebody
+// changes something, and the reason belongs in a status. So does an internal
+// error: it is the answer for a webhook that cannot be called.
+func refusedByAPI(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsInternalError(err)
+}
+
+// refusal is a write the API server refused, for the first time at: the words
+// that a status has of it, and when each of its reasons was logged last.
+type refusal struct {
+	words  string
+	at     time.Time
+	logged map[metav1.StatusReason]time.Time
+}
+
+const (
+	// refusalWordsTimeout is how long a status keeps the words of a refusal.
+	refusalWordsTimeout = 10 * time.Minute
+	// refusalLogPause is the time between two lines of the log on one write
+	// that is refused for one reason.
+	refusalLogPause = time.Minute
+)
+
+// refusalWords are the words of a refused write for a status: those of its
+// first refusal, for refusalWordsTimeout, whatever the next ones say, or of the
+// first one for another reason. what names the write, with what is written: one
+// that the spec changed is another. The words may differ each time (a port, the
+// id of a request), or two reasons may take turns (one webhook refuses, another
+// cannot be called), and each write of a status starts the next reconcile: said
+// as they come, they would be written many times a second, without end. So a
+// reason is said once, and one that comes back changes nothing.
+//
+// toLog tells whether this refusal is due in the log, which is where to read
+// what the status does not say: the first one for a reason, and then one in
+// refusalLogPause.
+func (r *NetworkReconciler) refusalWords(what string, err error) (words string, toLog bool) {
+	now, reason := r.now(), apierrors.ReasonForError(err)
+	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.at) >= refusalWordsTimeout })
+	was, refused := r.refusals[what]
+	if !refused {
+		was = refusal{at: now, logged: map[metav1.StatusReason]time.Time{}}
+	}
+	logged, said := was.logged[reason]
+	if !said {
+		was.words = err.Error()
+	}
+	if toLog = !said || now.Sub(logged) >= refusalLogPause; toLog {
+		was.logged[reason] = now
+	}
+	if r.refusals == nil {
+		r.refusals = map[string]refusal{}
+	}
+	r.refusals[what] = was
+	return was.words, toLog
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing
@@ -1392,7 +1578,8 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	}
 	annotations[nadResourceAnnotation] = "ovs-cni.network.kubevirt.io/" + n.Spec.Bridge
 	nad.SetAnnotations(annotations)
-	if err := unstructured.SetNestedField(nad.Object, attachmentConfig(n, mtu), "spec", "config"); err != nil {
+	config := attachmentConfig(n, mtu)
+	if err := unstructured.SetNestedField(nad.Object, config, "spec", "config"); err != nil {
 		return "", err
 	}
 	switch {
@@ -1404,7 +1591,16 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	case !equality.Semantic.DeepEqual(before.Object, nad.Object):
 		err = r.Update(ctx, nad)
 	}
-	if err != nil {
+	switch {
+	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
+		return fmt.Sprintf("the namespace %s is being deleted", namespace), nil
+	case refusedByAPI(err):
+		words, toLog := r.refusalWords(fmt.Sprintf("NetworkAttachmentDefinition %s %s", key, config), err)
+		if toLog {
+			logf.FromContext(ctx).Info("warning: the API server refuses a NetworkAttachmentDefinition", "attachment", key.String(), "refusal", err.Error())
+		}
+		return fmt.Sprintf("the NetworkAttachmentDefinition %s cannot be written: %s", key, words), nil
+	case err != nil:
 		return "", fmt.Errorf("write the NetworkAttachmentDefinition %s: %w", key, err)
 	}
 	return "", nil

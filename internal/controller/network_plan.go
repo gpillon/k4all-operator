@@ -60,6 +60,9 @@ type planNode struct {
 	// node have nothing to add.
 	mtus        nicMTUs
 	mtusApplied bool
+	// uplinks are the NICs of each bridge on the node as its status last said
+	// them.
+	uplinks map[string][]string
 	// addressWait says why a bridge cannot take the node's addresses from a
 	// NIC yet ("" when it can); nil when nothing makes it wait. The one CNI
 	// that needs it is Cilium: the bridge must be among the devices of the
@@ -99,6 +102,13 @@ type nodePlan struct {
 	// waiting says why the node has no plan yet: nmstate has not reported
 	// its network.
 	waiting string
+	// portless names the bridges whose ports the node's report leaves out,
+	// though they have some (network_portless.go), with ", " between several:
+	// nothing is written for the node on this plan. "" when there is none.
+	portless string
+	// missedUplink are the NICs that the report leaves out of the main bridge,
+	// while it names other ports of it (nodeRender.missedUplink).
+	missedUplink string
 	// intent is what the node gets, and hash names it: the NNCP is written
 	// again when the hash changes, and only then.
 	intent nodeIntent
@@ -286,7 +296,8 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 		return p
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
-		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored}
+		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored,
+		uplinks: node.uplinks}
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
@@ -298,6 +309,10 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	r.claimMarked(bridges, networks)
 	r.readMTUs(node)
+	if portless := r.portlessBridges(bridges, selectors, node); len(portless) > 0 {
+		p.portless, p.missedUplink = strings.Join(portless, ", "), r.missedUplink(portless)
+		r.state = r.withPorts(portless)
+	}
 	// The NICs of the node's bridges, as nmstate applied them, stay theirs
 	// while they are wanted, even before nmstate reports them as their
 	// ports: a bridge whose plan fails keeps them (keep).
@@ -358,6 +373,10 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	r.releaseUnplanned(p)
 	p.mtus = r.recordMTUs(p)
 	r.render(p)
+	if p.portless != "" {
+		// No address moves on it either.
+		return p
+	}
 	p.vip = r.vipMoveOf(p)
 	p.vipLater = r.vipLater
 	for bridge, source := range r.sources {
@@ -406,10 +425,12 @@ type nodeRender struct {
 	// given: for each bridge that goes and carries the node's addresses, the
 	// uplink that gets them back.
 	given map[string]string
-	// applied, asked, written, addressWait and vip are the node's (planNode).
+	// applied, asked, written, uplinks, addressWait and vip are the node's
+	// (planNode).
 	applied     nodeIntent
 	asked       nodeIntent
 	written     nodeIntent
+	uplinks     map[string][]string
 	addressWait func(bridge string) string
 	vip         *apiVIP
 	// ownMTUs are the MTUs the NICs had before k4all changed them.
@@ -1414,12 +1435,14 @@ func (r *nodeRender) giveBack(doc *nmstateDoc, p *nodePlan) map[string]bool {
 // list in a desiredState: those nmstate manages (a NIC, a bond, an internal
 // interface), with their VLAN. What a CNI plugs into the bridge (the veth
 // of a pod, the tap of a VM) is not NetworkManager's, and nmstate leaves it.
+// A bond that Open vSwitch makes is a port with its NICs in it, and no
+// interface of its own: it stays whole, as the node reports it.
 func adoptedPorts(s *networkState, br map[string]interface{}) []map[string]interface{} {
 	list, _, _ := unstructured.NestedSlice(br, "bridge", "port")
 	var out []map[string]interface{}
 	for _, p := range list {
 		port, _ := p.(map[string]interface{})
-		managed := false
+		managed := isOVSBond(port)
 		for _, i := range s.named(str(port, "name")) {
 			kind := str(i, "type")
 			if (kind == nmstateOVSInterface || slices.Contains(uplinkTypes, kind)) && str(i, "state") == nmstateUp {
@@ -1432,6 +1455,10 @@ func adoptedPorts(s *networkState, br map[string]interface{}) []map[string]inter
 	}
 	return out
 }
+
+// isOVSBond tells whether a port of an OVS bridge is a bond that Open vSwitch
+// makes of NICs.
+func isOVSBond(port map[string]interface{}) bool { return port["link-aggregation"] != nil }
 
 // hasBridge tells whether the intent has a bridge exactly as b.
 func (i nodeIntent) hasBridge(b bridgeIntent) bool {

@@ -85,8 +85,8 @@ const (
 const (
 	// The node is not concerned (Skipped): outside the bridge's
 	// nodeSelector (for a network, its bridge is not on the node); or, in
-	// phase Applying or Failed, it left the selection and what k4all made
-	// there is being removed.
+	// phase Applying, Pending or Failed, it left the selection and what
+	// k4all made there is being removed.
 	NetworkReasonOutsideSelector = "OutsideSelector"
 	// A network with nodeAccess has no address for the node (Skipped); or
 	// it lost it, and its interface is being removed.
@@ -113,7 +113,9 @@ const (
 	// The Cilium agent k4all restarted was not ready in time: the rollout
 	// stopped, and the node's address has not moved (Failed).
 	NetworkReasonCiliumNotReady = "CiliumNotReady"
-	// The network waits for its bridge on the node (Pending).
+	// The network waits for its bridge on the node; or the node's change
+	// waits for a report of nmstate that names the ports of a bridge
+	// (Pending).
 	NetworkReasonWaitsForBridge = "WaitsForBridge"
 	// Another node goes first: one node at a time (Pending).
 	NetworkReasonWaitsForTurn = "WaitsForTurn"
@@ -127,14 +129,16 @@ const (
 	// The rollout stopped at a node where the change failed (Pending): it
 	// goes on once the bridges or the networks change.
 	NetworkReasonStoppedByFailure = "StoppedByFailure"
-	// nmstate applies the node's change now (Applying).
+	// nmstate applies the node's change now, or tries it again after a try
+	// that failed: the message is nmstate's between two tries (Applying).
 	NetworkReasonApplying = "Applying"
 	// nmstate failed the node's change, or rolled the node back (Failed or
 	// RolledBack); the message is nmstate's.
 	NetworkReasonApplyFailed = "ApplyFailed"
 	// The node stopped answering while nmstate applied its change (Failed).
 	NetworkReasonLost = "Lost"
-	// nmstate did not finish the node's change in time (Failed).
+	// nmstate did not finish the node's change in time, or did not report the
+	// ports of a bridge of the node's (Failed).
 	NetworkReasonTimeout = "Timeout"
 	// The spec cannot be made on the node, which never had it (Failed).
 	NetworkReasonUnplannable = "Unplannable"

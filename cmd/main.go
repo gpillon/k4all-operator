@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/gpillon/k4all-operator/internal/controller"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/operatorscheme"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	// +kubebuilder:scaffold:imports
@@ -82,7 +83,7 @@ func main() {
 	flag.StringVar(&nodeRunnerImage, "node-runner-image", controller.DefaultNodeRunnerImage,
 		"Image of the pods that run a script on a node (network tests, node firewall, API VIP): "+
 			"it needs only a shell and nsenter, the tools are the node's own.")
-	flag.StringVar(&toolsImage, "tools-image", "ghcr.io/gpillon/k4all-tools:latest",
+	flag.StringVar(&toolsImage, "tools-image", hooks.DefaultToolsImage,
 		"Container image used for node-level operations (binary install, static pods).")
 
 	opts := zap.Options{Development: true}

@@ -86,6 +86,18 @@ func TestNetworkBusy(t *testing.T) {
 		"the bridge is named before the network that waits for it": {objects: []NetworkObject{
 			{Kind: "ClusterNetwork", Name: "a-net", Phase: applying}, bridge(applying, "")},
 			want: "the NetworkBridge br-vm"},
+		// The status is of the spec from before the change, or there is none:
+		// what it says is not of the change.
+		"Ready, of the spec before a change": {objects: []NetworkObject{{Kind: "NetworkBridge", Name: "br-vm", Phase: ready, Behind: true,
+			Nodes: []NetworkObjectNode{nn("a", ready, "")}}},
+			want: "the NetworkBridge br-vm has a change that k4all has not looked at yet"},
+		"Failed, and then corrected": {objects: []NetworkObject{{Kind: "ClusterNetwork", Name: "storage",
+			Phase: k4allv1alpha1.NetworkPhaseFailed, Behind: true}},
+			want: "the ClusterNetwork storage has a change that k4all has not looked at yet"},
+		"no status yet": {objects: []NetworkObject{{Kind: "NetworkBridge", Name: "br-vm", Behind: true}},
+			want: "the NetworkBridge br-vm has a change that k4all has not looked at yet"},
+		"Applying, of the spec before a change": {objects: []NetworkObject{{Kind: "NetworkBridge", Name: "br-vm", Phase: applying, Behind: true}},
+			want: "phase Applying"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := NetworkBusy(tc.objects)
