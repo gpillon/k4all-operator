@@ -33,6 +33,11 @@ import (
 //   - a rollout that waits for Cilium with no node done has no deadline:
 //     nothing has changed.
 //
+// A change made while something else changes a node, as an upgrade's hop, waits
+// for that, and so does its confirmation: it begins with the rollout. A hop
+// waits for a confirmation, also on a node that was drained for it already,
+// and the two would wait for each other.
+//
 // It can be confirmed, or undone by hand, at any time.
 
 // The states of a NetworkConfirmation. A revert is Reverting from the
@@ -82,6 +87,9 @@ type confirmInput struct {
 	// it than when last looked.
 	reach   changeReach
 	further bool
+	// waits: the change is not on the nodes, none is at work for it, and none
+	// is written while something else changes a node.
+	waits bool
 	// onNodes: every node the object concerns has it as its spec says;
 	// nodes says which do not, when some do not (the status' message).
 	onNodes bool
@@ -159,6 +167,10 @@ func decideChange(in confirmInput) confirmDecision {
 		// The revert was decided, and its write did not happen: again.
 		d = d.undo(in, timeout)
 		d.reason, d.note = "", ""
+		return d
+	case in.waits && (in.status == nil || in.status.State == confirmationConfirmed || in.status.State == confirmationReverted):
+		// No node gets the change before the rollout goes on, and the
+		// confirmation begins then. One that goes on already stays.
 		return d
 	case !current || in.status.State != confirmationWaiting:
 		d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationWaiting,

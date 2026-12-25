@@ -824,6 +824,8 @@ type networkObject[S any] struct {
 	message, wasMessage  string
 	nodes, wasNodes      map[string]nodePhase
 	settled, gone, holds bool
+	// busy: something else changes a node now, and no NNCP is written.
+	busy bool
 	// inUse says what keeps a bridge or a network that is being deleted, ""
 	// when nothing does; wasInUse is what its status said before, and
 	// inUseReason the reason of the Event.
@@ -839,7 +841,7 @@ func (v networkView) bridgeObject(b *k4allv1alpha1.NetworkBridge) networkObject[
 	return networkObject[k4allv1alpha1.NetworkBridgeSpec]{obj: b, kind: "NetworkBridge", spec: &b.Spec,
 		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, bridgeNodePhase), wasNodes: nodePhases(before.Nodes, bridgeNodePhase),
-		settled: settled, gone: gone, inUse: inUseOf(status.Conditions),
+		settled: settled, gone: gone, busy: v.decision.busy != "", inUse: inUseOf(status.Conditions),
 		wasInUse: inUseOf(before.Conditions), inUseReason: bridgeInUseReason,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
@@ -864,7 +866,7 @@ func (v networkView) networkObject(n *k4allv1alpha1.ClusterNetwork) networkObjec
 		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, networkNodePhase), wasNodes: nodePhases(before.Nodes, networkNodePhase),
 		settled: settled, gone: gone, holds: !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0,
-		inUse:    inUseOf(status.Conditions),
+		busy: v.decision.busy != "", inUse: inUseOf(status.Conditions),
 		wasInUse: inUseOf(before.Conditions), inUseReason: networkInUseReason,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
@@ -911,7 +913,8 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 		reach := reachOf(o.nodes, o.phase)
 		d = decideConfirmation(confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(),
 			everConfirmed: last != "", sameAsConfirmed: sameSpec(last, o.spec), status: o.confirmation,
-			settled: o.settled, reach: reach, further: reach.has > reachOf(o.wasNodes, "").has, onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now()})
+			settled: o.settled, reach: reach, further: reach.has > reachOf(o.wasNodes, "").has, onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now(),
+			waits: o.busy && o.phase != k4allv1alpha1.NetworkPhaseApplying && (!o.settled || !reach.there)})
 		if confirmAnnotations(o.obj, d, *o.spec) {
 			if err := r.Update(ctx, o.obj); err != nil {
 				return 0, err

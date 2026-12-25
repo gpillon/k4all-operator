@@ -552,3 +552,121 @@ func TestNetwork_AnUpgradeAndANetworkChangeTakeTurns(t *testing.T) {
 		ends(t, l, ready)
 	})
 }
+
+// A bridge is changed with a confirm timeout when the upgrade drained a node,
+// and k4all-upgrade there has not looked at the network yet. The hop waits for
+// a confirmation, and the change for the hop: the confirmation begins with the
+// change, after the upgrade, and its time is given in full once every node has
+// it. Also when another node goes down before the hop starts.
+func TestNetwork_AChangeToConfirmWaitsForTheUpgrade(t *testing.T) {
+	serveCRDs(t, "nmstate.yaml")
+	for name, down := range map[string]bool{"every node is there": false, "another node goes down": true} {
+		t.Run(name, func(t *testing.T) {
+			l := newBothLab(t)
+			hop := ""
+			l.b.targetNextRelease()
+			l.runs("a node is asked for its hop", func() bool {
+				for _, node := range l.nodes {
+					if l.b.node(node).Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] != "" {
+						hop = node
+					}
+				}
+				return hop != ""
+			})
+			// written says whether the change is written for a node: its NNCP
+			// has another hash. (That of a node in its hop is parked.)
+			hash := func(node string) string { return l.nncp(node).GetAnnotations()[networkHashAnnotation] }
+			before := map[string]string{}
+			for _, node := range l.nodes {
+				before[node] = hash(node)
+			}
+			written := func() bool {
+				return slices.ContainsFunc(l.nodes, func(node string) bool { return hash(node) != before[node] })
+			}
+			b := l.bridge(owedBridge)
+			b.Spec.MTU = ptr.To(int32(9000))
+			b.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+			l.update(b)
+			away := owedLast
+			if hop == away {
+				away = owedFirst
+			}
+			if down {
+				l.setReady(away, false)
+			}
+			l.runs("the hop starts", func() bool { return l.rebooting[hop] })
+			l.setReady(away, true)
+			l.runs("the upgrade is done", func() bool {
+				if l.upgraded() {
+					return true
+				}
+				if got := l.bridge(owedBridge).Status; got.Confirmation != nil || got.Phase != k4allv1alpha1.NetworkPhasePending || written() {
+					t.Fatalf("while the upgrade runs: %s, confirmation %+v, a node is written: %v", got.Phase, got.Confirmation, written())
+				}
+				return false
+			})
+			l.runs("every node has the change", func() bool {
+				c := l.bridge(owedBridge).Status.Confirmation
+				if written() && (c == nil || c.State != confirmationWaiting) {
+					t.Fatalf("a node is written, and nothing undoes the change: %+v", c)
+				}
+				return c != nil && c.Deadline != nil
+			})
+			for _, node := range l.nodes {
+				if got := l.on(node)[owedBridge]; got != k4allv1alpha1.NetworkPhaseReady+"/" {
+					t.Errorf("the time to confirm runs, and %s is %s", node, got)
+				}
+			}
+			if c := l.bridge(owedBridge).Status.Confirmation; !c.Deadline.Time.Equal(l.now.Add(2 * time.Minute)) {
+				t.Errorf("the time to confirm ends at %s; it is %s", c.Deadline, l.now)
+			}
+			l.now = l.now.Add(2*time.Minute - time.Second)
+			l.reconcile()
+			if l.bridge(owedBridge).Spec.MTU == nil {
+				t.Error("the change is undone before its time is over")
+			}
+			l.now = l.now.Add(time.Second)
+			l.runs("the change nobody confirmed is undone", func() bool {
+				b := l.bridge(owedBridge)
+				return b.Spec.MTU == nil && b.Status.Confirmation.State == confirmationReverted
+			})
+		})
+	}
+}
+
+// The same for a change that k4all cannot make at all, and one of a node that
+// is down: neither is on a node, and neither holds the hop that is under way.
+// The time to repair it starts when nothing else changes a node.
+func TestNetwork_AChangeOnNoNodeIsNotToConfirmWhileANodeIsBusy(t *testing.T) {
+	lab := newOwedLab(t, false)
+	n := lab.network("nu")
+	n.Spec.CIDR = "192.168.77.0/33"
+	n.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+	lab.update(n)
+	b := lab.bridge(owedBridge)
+	b.Spec.MTU = ptr.To(int32(9000))
+	b.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+	lab.update(b)
+	lab.switches(owedFirst, `{"id":"0a1b2c3d"}`)
+	for _, node := range lab.nodes {
+		lab.setReady(node, false)
+	}
+	lab.reconcile()
+	if n, b := lab.network("nu").Status, lab.bridge(owedBridge).Status; n.Phase != k4allv1alpha1.NetworkPhaseFailed || n.Confirmation != nil ||
+		b.Phase != k4allv1alpha1.NetworkPhasePending || b.Confirmation != nil || lab.upgradeWaits() != "" {
+		t.Errorf("while a node is busy: the network %s, %+v; the bridge %s, %+v; an upgrade waits: %q", n.Phase, n.Confirmation, b.Phase, b.Confirmation, lab.upgradeWaits())
+	}
+	for _, node := range lab.nodes {
+		lab.setReady(node, true)
+	}
+	lab.switches(owedFirst, "")
+	lab.now = lab.now.Add(time.Hour)
+	lab.reconcile()
+	n, b = lab.network("nu"), lab.bridge(owedBridge)
+	if c := n.Status.Confirmation; c == nil || c.State != confirmationWaiting || c.Deadline == nil || !c.Deadline.Time.Equal(lab.now.Add(networkRepairTimeout)) {
+		t.Errorf("the network: %s, %+v", n.Status.Phase, c)
+	}
+	if c := b.Status.Confirmation; b.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || c == nil || c.State != confirmationWaiting || c.Deadline != nil {
+		t.Errorf("the bridge: %s, %+v", b.Status.Phase, c)
+	}
+}

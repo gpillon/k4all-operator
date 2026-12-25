@@ -277,6 +277,8 @@ type rolloutDecision struct {
 	cilium map[string]rolloutStep
 	// held says what holds the whole rollout, when something does.
 	held string
+	// busy says what else changes a node now, also when nothing waits for it.
+	busy string
 }
 
 // rolloutStep is a node's step in the rollout.
@@ -346,7 +348,7 @@ type rollout struct {
 // what else changes a node now (an upgrade, a node-settings step): no NNCP
 // is written meanwhile.
 func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
-	ro := &rollout{d: rolloutDecision{nodes: map[string]rolloutStep{}, cilium: map[string]rolloutStep{}}, busy: busy}
+	ro := &rollout{d: rolloutDecision{nodes: map[string]rolloutStep{}, cilium: map[string]rolloutStep{}, busy: busy}, busy: busy}
 	ordered := rolloutOrder(nodes)
 	for _, n := range ordered {
 		if n.agentAway || (n.nncpState == nncpProgressing && n.ready && !n.overdue) {
