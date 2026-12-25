@@ -56,10 +56,10 @@ import (
 // What this does not cover: once a person has removed every object of the
 // old CNI by hand, the cluster is a first install of the spec's CNI, and
 // MetalLB goes with Calico when the spec's is Cilium and the ingress has no
-// dedicated address. Its uninstall needs a guard of its own (objects k4all
-// did not write), which comes with the procedure of the switch: MetalLB
-// depends on both CNIs in the release, so a refused uninstall of it also
-// queues the old CNI's uninstall behind it.
+// dedicated address. Its hook refuses that while an object is left that
+// k4all did not write (MetalLBHook.UninstallBlocked). MetalLB depends on both
+// CNIs in the release, so the uninstall of the old CNI, of which nothing is
+// left, is then queued behind it; the new CNI is installed all the same.
 
 // The components of each CNI in a release.
 var cniComponents = map[string][]string{

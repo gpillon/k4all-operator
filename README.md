@@ -68,26 +68,24 @@ make undeploy
 
 ## Project Distribution
 
-Following are the steps to build the installer and distribute this project to users.
+On a k4all cluster there is nothing to install by hand: k4all installs the operator, and its upgrades bring a new one.
 
-1. Build the installer for the image built and published in the registry:
+Every [GitHub release](https://github.com/gpillon/k4all-operator/releases) has an `install.yaml`: the CRDs, the RBAC
+and the Deployment of that version, with its image. To install the last release on another cluster:
+
+```sh
+kubectl apply -f https://github.com/gpillon/k4all-operator/releases/latest/download/install.yaml
+```
+
+For one version, use `releases/download/<version>/install.yaml`.
+
+The file is not in this repository. The release workflow renders it. To render one for an image of your own:
 
 ```sh
 make build-installer IMG=<some-registry>/k4all-operator:tag
 ```
 
-NOTE: The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without
-its dependencies.
-
-2. Using the installer
-
-Users can just run kubectl apply -f <URL for YAML BUNDLE> to install the project, i.e.:
-
-```sh
-kubectl apply -f https://raw.githubusercontent.com/<org>/k4all-operator/<tag or branch>/dist/install.yaml
-```
+It writes `dist/install.yaml`, which git ignores.
 
 ## Contributing
 // TODO(user): Add detailed information on how you would like others to contribute to this project
