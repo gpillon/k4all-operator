@@ -281,10 +281,30 @@ spec:
                         removed when the component is Installed. An Installed component has
                         none: a pod that restarts later does not change its state.
                       properties:
+                        appliedAgain:
+                          description: |-
+                            When the component was last applied again because one of the workloads
+                            was no longer in the cluster.
+                          format: date-time
+                          type: string
+                        restarts:
+                          description: |-
+                            How many times the containers of the workloads' pods had restarted at
+                            that look.
+                          format: int64
+                          type: integer
+                        rolledOutSince:
+                          description: |-
+                            When the operator first saw every workload rolled out, on the looks in
+                            a row since then. The component is Installed when a later look still
+                            sees them rolled out, with no container restart in between.
+                          format: date-time
+                          type: string
                         since:
                           description: |-
                             When the component was applied. The time limit of the rollout counts
-                            from here.
+                            from here. It starts again when the operator goes on after a node
+                            upgrade paused it.
                           format: date-time
                           type: string
                         workloads:
