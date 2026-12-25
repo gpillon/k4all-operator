@@ -170,3 +170,26 @@ func TestTopolvmHook_KeepsAStorageClassWithTheSameBindingMode(t *testing.T) {
 		})
 	}
 }
+
+// gpillon/k4all-operator#176: lvmd and topolvm-node never get ready on a
+// node without the volume group, which k4all supports. Their rollout is not
+// waited for; the controller's is.
+func TestTopolvmHook_SkipsTheRolloutOfItsNodeDaemonSets(t *testing.T) {
+	skipper, ok := NewRegistry(nil, logr.Discard()).Get("topolvm").(RolloutSkipper)
+	if !ok {
+		t.Fatal("the hook the registry has for topolvm names no workload to leave out")
+	}
+	for ref, want := range map[k4allv1alpha1.WorkloadReference]bool{
+		{Kind: "DaemonSet", Namespace: topolvmNamespace, Name: "topolvm-lvmd-0"}:      true,
+		{Kind: "DaemonSet", Namespace: topolvmNamespace, Name: "topolvm-lvmd-1"}:      true, // a second device class
+		{Kind: "DaemonSet", Namespace: topolvmNamespace, Name: "topolvm-node"}:        true,
+		{Kind: "Deployment", Namespace: topolvmNamespace, Name: "topolvm-controller"}: false,
+		{Kind: "Deployment", Namespace: topolvmNamespace, Name: "topolvm-node"}:       false,
+		{Kind: "DaemonSet", Namespace: topolvmNamespace, Name: "topolvm-scheduler"}:   false,
+		{Kind: "DaemonSet", Namespace: topolvmNamespace, Name: "topolvm-node-extra"}:  false,
+	} {
+		if got := skipper.SkipsRollout(k4allv1alpha1.ComponentSpec{}, ref); got != want {
+			t.Errorf("%s %s: skipped %t, want %t", ref.Kind, ref.Name, got, want)
+		}
+	}
+}

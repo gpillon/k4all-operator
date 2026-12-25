@@ -62,6 +62,7 @@ func (h *CiliumHook) ValuesRevision() string { return ciliumValuesRevision }
 // that carry a node's address (ciliumDevices), defaultLBServiceIPAM while a
 // MetalLB no longer wanted is still there (metalLBLeft), the IPAM: the pool
 // Cilium runs, or spec.cluster.podNetwork on a new cluster (ReadCiliumIPAM),
+// one cilium-operator replica on a cluster of one node (cilium_operator.go),
 // and, with kube-proxy replacement or on a cluster without kube-proxy, the
 // API server's endpoint (ciliumAPIServerValues).
 func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
@@ -83,6 +84,13 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 		extra[ciliumLBIPAMValue] = ciliumLBIPAMNone
 	}
 	extra["ipam"] = ipam.helmValues()
+	one, err := h.oneOperatorNode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if one {
+		extra[ciliumOperatorValues] = map[string]interface{}{"replicas": 1}
+	}
 	if err := ciliumAPIServerValues(ctx, h.client, h.log, name, config, extra); err != nil {
 		return nil, err
 	}
@@ -108,7 +116,7 @@ func (h *CiliumHook) Cleanup(ctx context.Context, name string, config k4allv1alp
 		var filtered []corev1.Taint
 		changed := false
 		for _, t := range node.Spec.Taints {
-			if t.Key == "node.cilium.io/agent-not-ready" {
+			if t.Key == ciliumAgentNotReadyTaint {
 				changed = true
 				continue
 			}
@@ -130,6 +138,9 @@ func (h *CiliumHook) Cleanup(ctx context.Context, name string, config k4allv1alp
 
 	return nil
 }
+
+// ciliumAgentNotReadyTaint keeps pods off a node until its Cilium agent runs.
+const ciliumAgentNotReadyTaint = "node.cilium.io/agent-not-ready"
 
 // ovsBridgeDevice is the bridge created on every node when features.ovsBridge is enabled.
 const ovsBridgeDevice = "ovs-bridge"

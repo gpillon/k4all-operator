@@ -41,16 +41,41 @@ func UpgradeStep(spec k4allv1alpha1.ComponentSpec, installedVersion string) (k4a
 	}
 	sort.Slice(between, func(i, j int) bool { return between[i].version.LessThan(between[j].version) })
 
-	next := between[0].step
-	stepSpec := spec
-	stepSpec.Version = next.Version
-	if next.HelmArgs != nil {
-		stepSpec.HelmArgs = next.HelmArgs
+	return stepSpec(spec, between[0].step), true
+}
+
+// StepAt returns the spec of the intermediate step of spec.UpgradePath that
+// is at version, and whether there is one: a path version equal to it and
+// lower than spec.Version. It is what UpgradeStep returned when the
+// component was moved to version.
+func StepAt(spec k4allv1alpha1.ComponentSpec, version string) (k4allv1alpha1.ComponentSpec, bool) {
+	at, err := semver.NewVersion(version)
+	if err != nil {
+		return spec, false
 	}
-	if next.Values != nil {
-		stepSpec.Values = next.Values
+	target, err := semver.NewVersion(spec.Version)
+	if err != nil || !at.LessThan(target) {
+		return spec, false
 	}
-	return stepSpec, true
+	for _, step := range spec.UpgradePath {
+		if v, err := semver.NewVersion(step.Version); err == nil && v.Equal(at) {
+			return stepSpec(spec, step), true
+		}
+	}
+	return spec, false
+}
+
+// stepSpec is spec as it is applied at step of its upgrade path.
+func stepSpec(spec k4allv1alpha1.ComponentSpec, step k4allv1alpha1.UpgradeStep) k4allv1alpha1.ComponentSpec {
+	out := spec
+	out.Version = step.Version
+	if step.HelmArgs != nil {
+		out.HelmArgs = step.HelmArgs
+	}
+	if step.Values != nil {
+		out.Values = step.Values
+	}
+	return out
 }
 
 // CompareVersions compares two semver versions ("v1.7.0" and "1.7.0" are the

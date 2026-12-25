@@ -283,8 +283,8 @@ func routeRequest(ip, scheme, host string, curlArgs ...string) (string, error) {
 // through controller ("nginx" or "traefik").
 func expectRoutesServedBy(controller string) {
 	By("deploying the k4all route shapes")
-	// The operator reports a Helm component Installed without waiting for
-	// its pods: ingress-nginx's admission webhook may refuse for a while.
+	// A component is Installed once its workloads are rolled out; the
+	// endpoints of ingress-nginx's admission webhook may still take a moment.
 	Eventually(func() error {
 		out, err := kubectl("apply", "-f", routesFile)
 		if err != nil {
@@ -558,6 +558,54 @@ func setGatedCRComponents(kubeVirt, cdi k4allv1alpha1.ComponentSpec) {
 		sort.Strings(pending)
 		return pending
 	}, 5*time.Minute, pollInterval).Should(BeEmpty())
+}
+
+// A component whose one object is a Deployment that only needs its image
+// (gpillon/k4all-operator#176).
+const (
+	imageProbeComponent  = "image-probe"
+	imageProbeDeployment = "k4all-e2e-image-probe"
+)
+
+func imageProbeSpec(image string) k4allv1alpha1.ComponentSpec {
+	return k4allv1alpha1.ComponentSpec{
+		Type:    k4allv1alpha1.ComponentTypeManifest,
+		Version: "v1",
+		InlineManifests: []string{`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ` + imageProbeDeployment + `
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ` + imageProbeDeployment + `
+  template:
+    metadata:
+      labels:
+        app: ` + imageProbeDeployment + `
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: probe
+          image: ` + image + `
+`},
+	}
+}
+
+// setComponent puts one component in the ReleaseManifest, as given.
+func setComponent(name string, spec k4allv1alpha1.ComponentSpec) {
+	patch, err := json.Marshal(map[string]any{"spec": map[string]any{"components": map[string]any{name: spec}}})
+	Expect(err).NotTo(HaveOccurred())
+	kubectlMustSucceed("patch", "releasemanifest", releaseManifestName, "--type=merge", "-p", string(patch))
+}
+
+// releaseReady is the status of the ReleaseManifest's Ready condition.
+func releaseReady() string {
+	out, _ := kubectl("get", "releasemanifest", releaseManifestName,
+		"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
+	return out
 }
 
 // jsonPathOf reads a field of an object ("<kind> <name> [-n <namespace>]").
@@ -910,6 +958,48 @@ var _ = Describe("K4All Operator", Ordered, func() {
 			}
 		})
 	}
+
+	// ── An image that does not exist ────────────────────────────────────
+
+	// A component was Installed, and the release Ready, when its apply
+	// returned (gpillon/k4all-operator#176). With an image that cannot be
+	// pulled both wait, the component says which workload it waits for, and
+	// both follow by themselves once the pod runs.
+	Context("A component whose image does not exist", func() {
+		It("should not be Installed, nor the release Ready, until its pod runs", func() {
+			By("adding a component whose image does not exist")
+			setComponent(imageProbeComponent, imageProbeSpec("registry.k8s.io/pause:k4all-e2e-no-such-tag"))
+			Eventually(func(g Gomega) {
+				g.Expect(componentState(imageProbeComponent)).To(Equal("Installing"))
+				message := componentMessage(imageProbeComponent)
+				g.Expect(message).To(ContainSubstring("deployment default/" + imageProbeDeployment))
+				// ErrImagePull, then ImagePullBackOff.
+				g.Expect(message).To(ContainSubstring("ImagePull"))
+				g.Expect(releaseReady()).To(Equal("False"))
+			}, 5*time.Minute, pollInterval).Should(Succeed())
+
+			By("giving it an image that exists")
+			setComponent(imageProbeComponent, imageProbeSpec("registry.k8s.io/pause:3.10"))
+			Eventually(func() string {
+				return componentState(imageProbeComponent)
+			}, 5*time.Minute, pollInterval).Should(Equal("Installed"), func() string {
+				return componentMessage(imageProbeComponent)
+			})
+			Expect(deploymentAvailable(imageProbeDeployment, "default")).To(BeTrue(),
+				"the component is Installed before its Deployment is available")
+			Eventually(releaseReady, testTimeout, pollInterval).Should(Equal("True"))
+		})
+
+		It("should be removed again", func() {
+			spec := imageProbeSpec("registry.k8s.io/pause:3.10")
+			spec.Management = k4allv1alpha1.ComponentManagementRemoved
+			setComponent(imageProbeComponent, spec)
+			Eventually(func() string {
+				return componentState(imageProbeComponent)
+			}, 3*time.Minute, pollInterval).Should(Equal("Removed"))
+			Eventually(releaseReady, testTimeout, pollInterval).Should(Equal("True"))
+		})
+	})
 
 	// ── Feature gates set by hand ───────────────────────────────────────
 

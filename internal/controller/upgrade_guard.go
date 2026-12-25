@@ -17,11 +17,19 @@ import (
 // (intermediate), or spec itself. Not ok: nothing yet. The path cannot start,
 // or the component's hook refuses the step; rm says why, and the component
 // stays as it runs.
+//
+// A component at a step whose workloads were not seen rolled out gets that
+// step again (awaitedStep), not the next one. Nothing asks which version
+// runs for it: the step is what the cluster was given already.
 func (r *ReleaseReconciler) nextStep(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
 	spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	current k4allv1alpha1.ComponentStatus, allOK, stepsLeft *bool,
 ) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool) {
+	if step, atStep := awaitedStep(spec, current); atStep {
+		refused := r.upgradeRefused(ctx, log, rm, name, step, current.InstalledVersion, config, current, allOK, stepsLeft)
+		return step, true, !refused
+	}
 	start, err := r.upgradePathStart(ctx, name, spec, current)
 	var wait waitForStep
 	switch {

@@ -95,6 +95,7 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=configmaps;secrets;serviceaccounts;services;pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments;daemonsets;statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings;roles;rolebindings,verbs=get;list;watch;create;update;patch;delete;bind;escalate
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch;create;update;patch;delete
@@ -123,6 +124,10 @@ const upgradeStepInterval = 10 * time.Second
 
 // upgradePollInterval is how often a paused reconcile checks whether the hop is over.
 const upgradePollInterval = 30 * time.Second
+
+// pausedReason is the reason of the ReleaseManifest's Ready condition while
+// a node upgrade pauses the reconcile.
+const pausedReason = "UpgradeInProgress"
 
 // uninstallPollInterval is how soon a reconcile comes back while an
 // operator uninstalls what it created (an Uninstalling component).
@@ -219,13 +224,15 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if upgrading != "" {
 		log.Info("component reconcile paused", "upgrading", upgrading)
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "UpgradeInProgress",
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, pausedReason,
 			"node upgrade in progress: "+upgrading)
 		if err := r.patchStatus(ctx, rm); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: upgradePollInterval}, nil
 	}
+	// The time limit of a rollout does not run while nobody looks.
+	restartRolloutsAfterPause(rm, time.Now())
 
 	if r.engine == nil {
 		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
@@ -308,6 +315,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
+	dropUnreadRollouts(rm, active)
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
@@ -342,8 +350,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }
 
-// handleForceResync resets the matching Installed components to Pending so the
-// next reconcile reinstalls them, then removes the force-resync annotation.
+// handleForceResync resets the matching components that are Installed, or
+// applied and waiting for their rollout, to Pending so the next reconcile
+// reinstalls them, then removes the force-resync annotation.
 func (r *ReleaseReconciler) handleForceResync(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, resyncTarget string,
 ) (ctrl.Result, error) {
@@ -355,7 +364,9 @@ func (r *ReleaseReconciler) handleForceResync(
 
 	resetCount := 0
 	for name, st := range rm.Status.Components {
-		if st.State != k4allv1alpha1.ComponentStateInstalled {
+		// A component whose rollout does not end is applied again too: only
+		// its workloads are looked at otherwise.
+		if st.State != k4allv1alpha1.ComponentStateInstalled && !workloadsPending(st) {
 			continue
 		}
 		if resyncTarget != "all" && name != resyncTarget {
@@ -366,12 +377,17 @@ func (r *ReleaseReconciler) handleForceResync(
 				spec.Management == k4allv1alpha1.ComponentManagementUnmanaged) {
 			continue
 		}
-		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
+		pending := k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStatePending,
 			Message:            "force resync requested",
 			InstalledVersion:   st.InstalledVersion,
 			LastTransitionTime: metav1.Now(),
 		}
+		// At a step that was not seen rolled out: that step again.
+		if _, atStep := awaitedStep(rm.Spec.Components[name], st); atStep {
+			pending.Rollout = st.Rollout
+		}
+		rm.Status.Components[name] = pending
 		resetCount++
 	}
 
@@ -449,9 +465,11 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 	for name, spec := range inactive {
 		prevStatus := rm.Status.Components[name]
 		// A refused downgrade is Failed but still runs its installedVersion.
+		// A component whose rollout is not over was applied: its objects are
+		// in the cluster.
 		installed[name] = prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
 			uninstallUnfinished(prevStatus) || strings.HasPrefix(prevStatus.Message, downgradeRefusedPrefix) ||
-			r.engine.IsInstalled(ctx, name, spec, &prevStatus)
+			workloadsPending(prevStatus) || r.engine.IsInstalled(ctx, name, spec, &prevStatus)
 	}
 	plan := planRemoval(inactive)
 	refused := r.uninstallRefusals(ctx, log, rm, plan, installed)
@@ -537,13 +555,16 @@ func heldFeatures(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1al
 
 // reconcileActiveComponents installs or upgrades the active components in
 // dependency order, running the PreInstall/PostInstall hooks around each one.
-// A component with an upgradePath moves by one step per call. held are the
-// features off whose components are still installed (heldFeatures).
-// applying is called before a component's values are prepared and it is
-// applied, with its name and its state until then: the status is written
-// at the end of the reconcile only. It returns false if any component failed,
-// stepsLeft when some component is mid-path, and hookRequeue when a hook's
-// Sync asked to run again that soon (0: none asked).
+// A component with an upgradePath moves by one step per call. A component
+// whose apply wrote workloads is Installed only once they are rolled out: it
+// is not waited for here, the next calls look at them
+// (component_workloads.go). held are the features off whose components are
+// still installed (heldFeatures). applying is called before a component's
+// values are prepared and it is applied, with its name and its state until
+// then: the status is written at the end of the reconcile only. It returns
+// false if any component failed, stepsLeft when some component is mid-path
+// or waits for its rollout, and hookRequeue when a hook's Sync asked to run
+// again that soon, or a late rollout is to be looked at (0: none asked).
 func (r *ReleaseReconciler) reconcileActiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, order []string,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
@@ -579,6 +600,18 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 				continue
 			}
 			currentStatus = k4allv1alpha1.ComponentStatus{}
+		}
+		// Applied from these inputs, its workloads not seen rolled out since:
+		// nothing is applied again, only the workloads are looked at
+		// (component_workloads.go). Other inputs are applied below, whatever
+		// the rollout of the ones before does, and so is a component one of
+		// whose workloads is gone (again).
+		flags := reconcileFlags{allOK: allOK, stepsLeft: stepsLeft, hookRequeue: hookRequeue}
+		waits, again := r.awaitWorkloads(ctx, log, rm, name, spec, config, hash, &currentStatus, &flags)
+		allOK, stepsLeft, hookRequeue = flags.allOK, flags.stepsLeft, flags.hookRequeue
+		if waits {
+			rm.Status.Components[name] = currentStatus
+			continue
 		}
 		if r.engine.IsInstalled(ctx, name, spec, &currentStatus) &&
 			(currentStatus.AppliedHash == hash || currentStatus.AppliedHash == "") {
@@ -681,6 +714,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			allOK = false
 			// Keep the version still running: the next attempt resumes the path from it.
 			st.InstalledVersion = currentStatus.InstalledVersion
+			// A step that was not seen rolled out is tried again, not left.
+			if _, atStep := awaitedStep(spec, currentStatus); atStep {
+				st.Rollout = currentStatus.Rollout
+			}
 			if intermediate {
 				st.Message = fmt.Sprintf("upgrade step %s (towards %s): %s", toApply.Version, spec.Version, st.Message)
 			}
@@ -688,13 +725,11 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 		st.AppliedHash = hash
-		if intermediate {
-			stepsLeft = true
-			st.State = k4allv1alpha1.ComponentStateUpgrading
-			st.Message = fmt.Sprintf("upgrade step %s installed, upgrading towards %s", toApply.Version, spec.Version)
-		}
-
-		hookRequeue = sooner(hookRequeue, r.runHooks(ctx, log, name, spec, config, st, true))
+		// Its workloads are looked at now, and its hooks run as they always
+		// did (component_workloads.go).
+		after, rolledOut := r.afterApply(ctx, log, rm, name, spec, config, st, toApply.Version, intermediate, again)
+		hookRequeue = sooner(hookRequeue, after)
+		stepsLeft = stepsLeft || intermediate || !rolledOut
 		rm.Status.Components[name] = *st
 	}
 	return allOK, stepsLeft, hookRequeue
@@ -1013,7 +1048,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 		}
 		if hasPrev && (prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
 			prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
-			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling) {
+			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling || workloadsPending(prevStatus)) {
 			if !uninstallStarted(prevStatus) {
 				if reason := r.uninstallRefusal(ctx, name, spec); reason != "" {
 					log.Info("removal refused by the component's hook", "name", name, "reason", reason)
@@ -1287,10 +1322,17 @@ func (r *ReleaseReconciler) uninstallWithCleanup(
 
 // setReadySummary sets the Ready condition from the outcome of a full reconcile.
 // Components still on their upgrade path (Upgrading, or Pending on a step),
-// being uninstalled (Uninstalling: their operator removes what it created;
-// or queued behind another) or kept installed by a refused uninstall keep it
+// applied and waiting for their workloads to roll out (Installing), being
+// uninstalled (Uninstalling: their operator removes what it created; or
+// queued behind another) or kept installed by a refused uninstall keep it
 // False. A hook that waits (hooks.Waiting) does not: its component is
 // installed as asked.
+//
+// The components that wait for their rollout have the reason of those on
+// their upgrade path, ComponentsUpgrading: k4all-upgrade and the
+// ClusterUpgrade know that reason as "the reconcile ended, components still
+// change" (clusterupgrade.ManifestUnsettled), and take one they do not know
+// as no answer.
 func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount int) {
 	if held := heldForCNI(rm); len(held) > 0 {
 		// Before anything else: a held component is not at the release's
@@ -1301,7 +1343,7 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 		return
 	}
 	installed, failed := 0, false
-	var waiting, uninstalling, refused []string
+	var waiting, rollingOut, uninstalling, refused []string
 	for name, st := range rm.Status.Components {
 		if st.State == k4allv1alpha1.ComponentStateInstalled {
 			installed++
@@ -1313,6 +1355,8 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 			failed = true
 		case st.State == k4allv1alpha1.ComponentStateUninstalling, strings.HasPrefix(st.Message, uninstallQueuedPrefix):
 			uninstalling = append(uninstalling, name)
+		case st.State == k4allv1alpha1.ComponentStateInstalling:
+			rollingOut = append(rollingOut, name)
 		case st.State == k4allv1alpha1.ComponentStateUpgrading, st.State == k4allv1alpha1.ComponentStatePending:
 			waiting = append(waiting, name)
 		}
@@ -1320,6 +1364,15 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 	sort.Strings(refused)
 	sort.Strings(uninstalling)
 	sort.Strings(waiting)
+	sort.Strings(rollingOut)
+	var changing []string
+	if len(waiting) > 0 {
+		changing = append(changing, "components on their upgrade path (see their status): "+strings.Join(waiting, ", "))
+	}
+	if len(rollingOut) > 0 {
+		changing = append(changing, "components applied, their workloads not rolled out yet (see their status): "+
+			strings.Join(rollingOut, ", "))
+	}
 	switch {
 	case !allOK && (failed || len(refused) == 0):
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsFailed",
@@ -1330,9 +1383,8 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 	case len(uninstalling) > 0:
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsUninstalling",
 			"components being uninstalled (see their status): "+strings.Join(uninstalling, ", "))
-	case len(waiting) > 0:
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsUpgrading",
-			"components on their upgrade path (see their status): "+strings.Join(waiting, ", "))
+	case len(changing) > 0:
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsUpgrading", strings.Join(changing, "; "))
 	default:
 		engine.SetReadyCondition(rm, metav1.ConditionTrue, "AllComponentsReconciled",
 			fmt.Sprintf("%d/%d components installed", installed, activeCount))

@@ -48,7 +48,9 @@ const (
 type ComponentState string
 
 const (
-	ComponentStatePending      ComponentState = "Pending"
+	ComponentStatePending ComponentState = "Pending"
+	// Installing: the component is applied and the operator waits for its
+	// workloads to be rolled out (ComponentStatus.Rollout).
 	ComponentStateInstalling   ComponentState = "Installing"
 	ComponentStateInstalled    ComponentState = "Installed"
 	ComponentStateUpgrading    ComponentState = "Upgrading"
@@ -228,6 +230,50 @@ type ComponentStatus struct {
 	Message string `json:"message,omitempty"`
 	// Last time the state transitioned
 	LastTransitionTime metav1.Time `json:"lastTransitionTime,omitempty"`
+	// The rollout the operator waits for after it applied the component. It
+	// is set from the apply until the workloads that were applied are rolled
+	// out: the component is Installing (or Upgrading, on a step of its
+	// upgradePath) until then, and Failed when that takes too long. It is
+	// removed when the component is Installed. An Installed component has
+	// none: a pod that restarts later does not change its state.
+	// +optional
+	Rollout *ComponentRollout `json:"rollout,omitempty"`
+}
+
+// ComponentRollout is the rollout the operator waits for after an apply.
+type ComponentRollout struct {
+	// When the component was applied. The time limit of the rollout counts
+	// from here. It starts again when the operator goes on after a node
+	// upgrade paused it.
+	Since metav1.Time `json:"since"`
+	// The workloads that were applied. The component is Installed when all of
+	// them are rolled out.
+	// +optional
+	Workloads []WorkloadReference `json:"workloads,omitempty"`
+	// When the operator first saw every workload rolled out, on the looks in
+	// a row since then. The component is Installed when a later look still
+	// sees them rolled out, with no container restart in between.
+	// +optional
+	RolledOutSince *metav1.Time `json:"rolledOutSince,omitempty"`
+	// How many times the containers of the workloads' pods had restarted at
+	// that look.
+	// +optional
+	Restarts int64 `json:"restarts,omitempty"`
+	// When the component was last applied again because one of the workloads
+	// was no longer in the cluster.
+	// +optional
+	AppliedAgain *metav1.Time `json:"appliedAgain,omitempty"`
+}
+
+// WorkloadReference names a Deployment, a StatefulSet or a DaemonSet.
+type WorkloadReference struct {
+	// Kind of the workload: Deployment, StatefulSet or DaemonSet
+	Kind string `json:"kind"`
+	// Namespace of the workload
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Name of the workload
+	Name string `json:"name"`
 }
 
 // +kubebuilder:object:root=true
