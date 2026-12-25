@@ -206,7 +206,7 @@ spec:
 // apply of Calico, whatever asks for it, writes the release's pod network.
 func TestCalicoPodNetwork_AnApplyDoesNotWriteTheReleases(t *testing.T) {
 	lab := newPodNetworkLab(t, calicoCNI, ownPodNetwork, releaseInstallation, releaseAPIServer)
-	lab.operator(hookV081{hook: lab.calicoHook()})
+	lab.operator(lab.calicoHookV081())
 	lab.reconcile()
 	lab.tigeraDefaults()
 	lab.reconcile()

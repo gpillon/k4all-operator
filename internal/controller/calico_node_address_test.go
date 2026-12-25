@@ -56,15 +56,32 @@ func (l *cniLab) operator(hook hooks.Hook) {
 	l.r.hookReg.Register(calicoCNI, hook)
 }
 
-// hookV081 is Calico's hook as operator v0.8.1 had it: PostInstall only.
+// hookV081 is Calico's hook as operator v0.8.1 had it: PostInstall only,
+// which wrote k4all's one pool over the list that was there.
 type hookV081 struct {
 	hooks.BaseHook
+	c    client.Client
 	hook *hooks.CalicoHook
 }
 
 func (h hookV081) PostInstall(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error {
-	return h.hook.PostInstall(ctx, spec, config)
+	if err := h.hook.PostInstall(ctx, spec, config); err != nil {
+		return err
+	}
+	network := config.Cluster.PodNetwork
+	if network == "" {
+		network = releasePodNetwork
+	}
+	installation := &unstructured.Unstructured{}
+	installation.SetGroupVersionKind(calicoInstallationGVK)
+	installation.SetName("default")
+	return h.c.Patch(ctx, installation, client.RawPatch(types.MergePatchType, []byte(`{"spec":{
+		"flexVolumePath":"/opt/libexec/kubernetes/kubelet-plugins/volume/exec/",
+		"calicoNetwork":{"ipPools":[{"blockSize":22,"cidr":"`+network+`","encapsulation":"VXLANCrossSubnet",
+			"natOutgoing":"Enabled","nodeSelector":"all()"}]}}}`)))
 }
+
+func (l *cniLab) calicoHookV081() hooks.Hook { return hookV081{c: l.c, hook: l.calicoHook()} }
 
 func (l *cniLab) calicoHook() *hooks.CalicoHook { return hooks.NewCalicoHook(l.c, logr.Discard()) }
 
@@ -161,7 +178,7 @@ func (l *cniLab) wantNoWrite(when string) {
 func calicoRunningSince081(t *testing.T, m method) *cniLab {
 	t.Helper()
 	lab := newCalicoLab(t)
-	lab.operator(hookV081{hook: lab.calicoHook()})
+	lab.operator(lab.calicoHookV081())
 	lab.reconcile()
 	lab.tigeraDefaults()
 	if m != nil {
@@ -282,7 +299,7 @@ func TestCalicoNodeAddress_AnApplyKeepsIt(t *testing.T) {
 	lab.reconcile()
 	lab.wantMethod("after an apply", byInternalIP)
 
-	lab.operator(hookV081{hook: lab.calicoHook()})
+	lab.operator(lab.calicoHookV081())
 	lab.release("v3", calicoCNI)
 	lab.reconcile()
 	lab.wantMethod("after an apply of operator v0.8.1", byInternalIP)
