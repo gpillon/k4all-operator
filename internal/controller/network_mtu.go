@@ -217,7 +217,8 @@ func (r *nodeRender) freeNICs(doc *nmstateDoc, p *nodePlan) {
 		doc.ifaces = append(doc.ifaces, entry)
 	}
 	for _, bridge := range sortedKeys(r.ownMTUs) {
-		if p.intent.bridge(bridge) == nil && !slices.Contains(p.removing, ifaceKey(nmstateOVSBridge, bridge)) {
+		if slices.Contains(p.anchoring, bridge) ||
+			(p.intent.bridge(bridge) == nil && !slices.Contains(p.removing, ifaceKey(nmstateOVSBridge, bridge))) {
 			// It stays as it is, and so does its record.
 			p.mtus[bridge] = r.ownMTUs[bridge]
 			continue

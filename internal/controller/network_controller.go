@@ -50,9 +50,21 @@ const (
 	// networkIntentAnnotation on a node's NNCP is the nodeIntent it was
 	// written for (JSON): once nmstate applied it, it is the applied one.
 	networkIntentAnnotation = "network.k4all.magesgate.com/intent"
+	// networkAnchoringAnnotation on a node's NNCP lists the bridges the
+	// NNCP only gives a port of their own name (nodePlan.anchoring): the
+	// rest of their change follows with the next NNCP. An NNCP without it
+	// is whole.
+	networkAnchoringAnnotation = "network.k4all.magesgate.com/anchoring"
 	// networkWrittenAtAnnotation on a node's NNCP is when the operator last
 	// wrote it (RFC 3339): how long nmstate has been at it.
 	networkWrittenAtAnnotation = "network.k4all.magesgate.com/written-at"
+	// networkInFlightAnnotation is on a node's NNCP from the moment k4all
+	// writes it until k4all sees that nmstate applied it (recordApplied):
+	// the node's network is being changed by k4all's own write. Without it
+	// an NNCP that nmstate works on is one nmstate runs again by itself
+	// (when its handler starts), which asks for what the node has. An NNCP
+	// of an operator before this annotation never has it.
+	networkInFlightAnnotation = "network.k4all.magesgate.com/in-flight"
 	// networkParkedKey in the nodeSelector of a node's NNCP matches no node:
 	// the NNCP is parked (nncpParked).
 	networkParkedKey = "network.k4all.magesgate.com/parked"
@@ -219,6 +231,12 @@ type nodeNNCP struct {
 	// writtenAt is when the operator last wrote it; its creation when it
 	// does not say.
 	writtenAt time.Time
+	// anchoring are the bridges it only gives a port of their own name
+	// (networkAnchoringAnnotation).
+	anchoring []string
+	// inFlight: k4all wrote it, and has not seen nmstate apply it since
+	// (networkInFlightAnnotation).
+	inFlight bool
 }
 
 // asked is what nmstate was asked for, while the node's state may be from the
@@ -229,6 +247,17 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 		return n.written
 	}
 	return nil
+}
+
+// betweenTwo tells whether a node's NNCP only gave a bridge a port of its
+// own name: the NNCP that follows waits for the node's report.
+func (w *networkWorld) betweenTwo() bool {
+	for _, nncp := range w.nncps {
+		if len(nncp.anchoring) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // settlesIn is when the first NNCP stops counting as asked for the clock's
@@ -252,21 +281,146 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // (k4all before v0.8.0 removed the own-name port of a bridge without an
 // uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
 // latest when its handler starts.
-func (n *nodeNNCP) undoes(p *nodePlan) bool {
-	if n.obj == nil || p == nil {
+func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
+	if n.obj == nil || p == nil || state == nil {
 		return false
 	}
 	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
 	for _, i := range ifaces {
 		iface, _ := i.(map[string]interface{})
-		if str(iface, "state") != nmstateAbsent {
+		if str(iface, "state") != nmstateAbsent || state.iface(str(iface, "name"), str(iface, "type")) == nil {
+			// Nothing removed, or nothing the node has: the plan may want
+			// it made, and that is no reason to write the NNCP again.
 			continue
 		}
-		if key := ifaceKey(str(iface, "type"), str(iface, "name")); slices.Contains(p.made, key) && !slices.Contains(p.removing, key) {
+		key := ifaceKey(str(iface, "type"), str(iface, "name"))
+		if !slices.Contains(p.made, key) || slices.Contains(p.removing, key) {
+			continue
+		}
+		if bridge := p.held[key]; bridge != "" && slices.Contains(n.ownPorts(), bridge) {
+			// The plan keeps it only until nmstate has applied the own
+			// port of its bridge (nodePlan.held), and this NNCP names that
+			// port: it is the removal the plan comes to, which nmstate
+			// failed. Written again it would fail again, for ever.
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// followsUp tells whether the NNCP that comes after this one is due though
+// its hash is the plan's: this one only gave a bridge a port of its own
+// name (anchoring), nmstate applied it, and the plan now writes that bridge
+// whole because the node reports the bridge with that port. It is so once:
+// the NNCP written then has no such bridge. It is also due when this one
+// only names that port and the node turns out not to have it (the report it
+// was written on was old): the plan, which still writes the bridge so,
+// then writes the port itself, once.
+//
+// It is not due while the plan writes one of those bridges whole for
+// another reason (unsettled): on such a report the whole plan would make
+// the bridge's own port and take its last port in one NNCP.
+func (n *nodeNNCP) followsUp(p *nodePlan) bool {
+	if n.obj == nil || p == nil || len(n.unsettled(p)) > 0 {
+		return false
+	}
+	for _, bridge := range n.anchoring {
+		if !slices.Contains(p.anchoring, bridge) {
+			return true
+		}
+		if !n.writes(bridge, nmstateOVSInterface) && p.writes(bridge, nmstateOVSInterface) {
 			return true
 		}
 	}
 	return false
+}
+
+// unsettled are the bridges the NNCP only gave a port of their own name
+// that the plan writes whole though nothing says that port is there:
+// nmstate has not applied this NNCP, or the node's report has no such port
+// (the plan writes its interface). The node's report does not list the
+// bridge, then: it is from a moment when the bridge was away, or older than
+// the bridge, and nothing of the bridge is decided on it.
+func (n *nodeNNCP) unsettled(p *nodePlan) []string {
+	var out []string
+	for _, bridge := range n.anchoring {
+		if p.intent.bridge(bridge) == nil || slices.Contains(p.anchoring, bridge) {
+			// The bridge goes, or is still written so.
+			continue
+		}
+		if n.state != nncpAvailable || p.writes(bridge, nmstateOVSInterface) {
+			out = append(out, bridge)
+		}
+	}
+	return out
+}
+
+// waitsForOwnPort are the bridges the NNCP only gave a port of their own
+// name, when nmstate applied it and the node has not reported the bridge
+// with that port: the plan still writes them so, or the report does not
+// list them (unsettled). "" when none.
+func (n *nodeNNCP) waitsForOwnPort(p *nodePlan) string {
+	if n.obj == nil || p == nil || n.state != nncpAvailable {
+		return ""
+	}
+	unsettled := n.unsettled(p)
+	var waits []string
+	for _, bridge := range n.anchoring {
+		if slices.Contains(p.anchoring, bridge) || slices.Contains(unsettled, bridge) {
+			waits = append(waits, bridge)
+		}
+	}
+	return strings.Join(waits, ", ")
+}
+
+// writes tells whether the NNCP has an entry for an interface.
+func (n *nodeNNCP) writes(name, kind string) bool {
+	desired, _, _ := unstructured.NestedMap(n.obj.Object, "spec", "desiredState")
+	return writesIface(desired, name, kind)
+}
+
+// writes tells whether the plan's desiredState has an entry for an
+// interface.
+func (p *nodePlan) writes(name, kind string) bool { return writesIface(p.desired, name, kind) }
+
+func writesIface(desired map[string]interface{}, name, kind string) bool {
+	ifaces, _, _ := unstructured.NestedSlice(desired, "interfaces")
+	return slices.ContainsFunc(ifaces, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "name") == name && str(iface, "type") == kind
+	})
+}
+
+// anchored are the bridges whose port of their own name nmstate has applied
+// with the NNCP: the NNCP names the port in the bridge's list, and it is
+// Available. nmstate checks a port list at the end of its apply, and says
+// Available after it has kept the change: no rollback takes that port away
+// later. The node's report alone does not say as much: nmstate writes it on
+// its own clock, so it may be older than the last apply, or from the middle
+// of an apply that was then rolled back.
+func (n *nodeNNCP) anchored() []string {
+	if n.state != nncpAvailable {
+		return nil
+	}
+	return n.ownPorts()
+}
+
+// ownPorts are the bridges whose port of their own name the NNCP names in
+// the bridge's list.
+func (n *nodeNNCP) ownPorts() []string {
+	if n.obj == nil {
+		return nil
+	}
+	var out []string
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	for _, i := range ifaces {
+		iface, _ := i.(map[string]interface{})
+		if name := str(iface, "name"); str(iface, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(iface), name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // internals are the OVS internal interfaces the NNCP writes (ovsInternals).
@@ -414,6 +568,10 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 	requeue = sooner(requeue, rolloutPoll(decision, plan))
 	requeue = sooner(requeue, w.settlesIn(r.now()))
+	if w.betweenTwo() {
+		// A node's NNCP keeps a port until the node reports another.
+		requeue = sooner(requeue, nmstatePoll)
+	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
@@ -540,8 +698,14 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
-			rn.undoes = nncp.undoes(p)
+			rn.undoes = nncp.undoes(p, w.states[node.Name]) || nncp.followsUp(p)
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
+			if rn.ownPort = nncp.waitsForOwnPort(p); rn.ownPort != "" {
+				// nmstate is done, the node's report is not: the step ends
+				// with it, and has the time an apply has.
+				rn.nncpState = nncpProgressing
+				rn.overdue = rn.overdue || now.Sub(nncp.writtenAt) > networkApplyTimeout
+			}
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
 			}
@@ -661,7 +825,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name]}
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
-			pn.internals = nncp.internals()
+			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
 			if nncp.state != nncpParked {
 				pn.written = nncp.written
 			}
@@ -759,13 +923,15 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				continue
 			}
 			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation],
-				writtenAt: policy.GetCreationTimestamp().Time, vip: vipMoveOfNNCP(policy)}
+				writtenAt: policy.GetCreationTimestamp().Time, vip: vipMoveOfNNCP(policy),
+				inFlight: policy.GetAnnotations()[networkInFlightAnnotation] != ""}
 			if at, err := time.Parse(time.RFC3339, policy.GetAnnotations()[networkWrittenAtAnnotation]); err == nil {
 				nncp.writtenAt = at
 			}
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMadeAnnotation]), &nncp.made)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMTUAnnotation]), &nncp.mtus)
+			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAnchoringAnnotation]), &nncp.anchoring)
 			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
 				written := nodeIntent{}
 				if json.Unmarshal([]byte(raw), &written) == nil {
@@ -982,6 +1148,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	made, _ := json.Marshal(p.made)
 	intent, _ := json.Marshal(p.intent)
 	mtus, _ := json.Marshal(p.mtus)
+	anchoring, _ := json.Marshal(p.anchoring)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(nncpGVK)
 	obj.SetName(networkNNCPName(d.apply))
@@ -1002,6 +1169,11 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		annotations[networkIntentAnnotation] = string(intent)
 		annotations[networkMTUAnnotation] = string(mtus)
 		annotations[networkWrittenAtAnnotation] = r.now().UTC().Format(time.RFC3339)
+		annotations[networkInFlightAnnotation] = labelTrue
+		delete(annotations, networkAnchoringAnnotation)
+		if len(p.anchoring) > 0 {
+			annotations[networkAnchoringAnnotation] = string(anchoring)
+		}
 		// Without a move of its own, one the VIP has not followed yet stays.
 		if p.vip != nil {
 			move, _ := json.Marshal(p.vip)
@@ -1023,7 +1195,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		applied = old.applied
 	}
 	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, mtus: p.mtus, written: &p.intent,
-		writtenAt: r.now(), vip: vipMoveOfNNCP(obj)}
+		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring, inFlight: true}
 	return nil
 }
 
@@ -1040,21 +1212,37 @@ func (r *NetworkReconciler) agentRestarted(w *networkWorld, node string) {
 // recordApplied remembers on each node's NNCP what nmstate applied there:
 // the intent the NNCP was written for, once nmstate says it is Available.
 // It does not depend on the plan: a change made while nmstate works, and
-// that the operator cannot plan, still finds the node's bridges in it.
+// that the operator cannot plan, still finds the node's bridges in it. And
+// that nmstate applied k4all's last write at all: the NNCP is no longer in
+// flight (networkInFlightAnnotation).
 func (r *NetworkReconciler) recordApplied(ctx context.Context, w *networkWorld) error {
 	for _, node := range sortedKeys(w.nncps) {
 		nncp := w.nncps[node]
-		if nncp.state != nncpAvailable || nncp.written == nil || nncp.written.hash() != nncp.hash ||
-			nncp.applied.hash() == nncp.hash {
+		if nncp.state != nncpAvailable {
 			continue
 		}
-		raw, _ := json.Marshal(nncp.written)
-		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
-			"annotations": map[string]interface{}{networkAppliedAnnotation: string(raw)}}})
+		annotations := map[string]interface{}{}
+		if nncp.inFlight {
+			annotations[networkInFlightAnnotation] = nil
+		}
+		// Not for an NNCP that only gives a bridge a port of its own name:
+		// what it was written for is applied with the next.
+		records := nncp.written != nil && nncp.written.hash() == nncp.hash && nncp.applied.hash() != nncp.hash && len(nncp.anchoring) == 0
+		if records {
+			raw, _ := json.Marshal(nncp.written)
+			annotations[networkAppliedAnnotation] = string(raw)
+		}
+		if len(annotations) == 0 {
+			continue
+		}
+		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": annotations}})
 		if err := r.Patch(ctx, nncp.obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
 			return fmt.Errorf("record what the NNCP %s applied: %w", nncp.obj.GetName(), err)
 		}
-		nncp.applied = *nncp.written
+		nncp.inFlight = false
+		if records {
+			nncp.applied = *nncp.written
+		}
 	}
 	return nil
 }

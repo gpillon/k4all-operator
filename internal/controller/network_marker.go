@@ -46,6 +46,18 @@ func bridgeMarker(existing map[string]interface{}, bond string, mtus map[string]
 	return map[string]interface{}{"external_ids": ids}
 }
 
+// keptMarker is the ovs-db section of a bridge that is written as the node
+// has it: what its marker says of its bond and of its NICs' MTUs stays.
+func keptMarker(existing map[string]interface{}) map[string]interface{} {
+	ids := map[string]interface{}{ovsMadeKey: ovsMadeBridge}
+	for _, key := range []string{ovsBondKey, ovsMTUKey} {
+		if value := ovsMark(existing, key); value != "" {
+			ids[key] = value
+		}
+	}
+	return map[string]interface{}{"external_ids": ids}
+}
+
 func ovsMark(iface map[string]interface{}, key string) string {
 	value, _, _ := unstructured.NestedString(iface, "ovs-db", "external_ids", key)
 	return value
