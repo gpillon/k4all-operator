@@ -398,9 +398,21 @@ func TestNetwork_AFailingNNCPShowsOnWhatIsApplied(t *testing.T) {
 	}
 	lab.reconcile()
 	lab.reconcile()
+	// The spec is what the node has again, and the node's NNCP is the one
+	// that failed: it is written again, in two NNCPs (the failed one
+	// vouches for no own port), and the bridge that is applied says so
+	// until nmstate has applied the second.
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || lab.upgradeWaits() == "" {
+		t.Fatalf("back to one bridge, the node's NNCP written again: %s (%s); an upgrade waits: %q", got.Status.Phase, got.Status.Message, lab.upgradeWaits())
+	}
 	lab.enacts("net-w1", "Available", "")
 	lab.reconcile()
-	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+	lab.whole("the second NNCP")
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || lab.upgradeWaits() == "" {
+		t.Fatalf("while nmstate applies the second NNCP: %s (%s); an upgrade waits: %q", got.Status.Phase, got.Status.Message, lab.upgradeWaits())
+	}
+	lab.applies()
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || lab.upgradeWaits() != "" {
 		t.Fatalf("back to one bridge: %s (%s)", got.Status.Phase, got.Status.Message)
 	}
 	// The NNCP of an older k4all, for the same spec, is written again.
@@ -415,8 +427,11 @@ func TestNetwork_AFailingNNCPShowsOnWhatIsApplied(t *testing.T) {
 		got.Status.Phase == k4allv1alpha1.NetworkPhaseReady {
 		t.Errorf("the bridge whose node's NNCP fails: %s; %+v", got.Status.Phase, s)
 	}
+	// nmstate applies it, and the second of the two NNCPs after it.
 	lab.enacts("net-w1", "Available", "")
 	lab.reconcile()
+	lab.whole("the second NNCP")
+	lab.applies()
 	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Errorf("once nmstate applied it: %s (%s)", got.Status.Phase, got.Status.Message)
 	}

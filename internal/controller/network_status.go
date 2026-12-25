@@ -107,7 +107,7 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 	same := false
 	if nncp, intent := v.world.nncps[node], p.intent.bridge(bridge); nncp != nil && intent != nil {
 		// nmstate moved the address: the bridge is done when the API VIP is.
-		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge) && !v.failsAsApplied(node)
+		same = nncp.applied.hasBridge(*intent) && (nncp.vip == nil || nncp.vip.To != bridge) && !v.failsAsApplied(node) && !v.owed(node)
 	}
 	view, moving := v.piecePhase(node, same)
 	entry.Phase, entry.Message, entry.Reason = view.phase, view.message, view.reason
@@ -120,6 +120,32 @@ func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNo
 func (v networkView) failsAsApplied(node string) bool {
 	nncp := v.world.nncps[node]
 	return nncp != nil && nncp.state == nncpFailing && nncp.applied.hash() == nncp.hash
+}
+
+// owed tells whether k4all owes a node its NNCP though the plan asks for
+// what nmstate last applied there, so that no piece of it is new: the
+// node's NNCP is of another spec, or parked, and is still to be written; or
+// k4all wrote it and nmstate has not applied it since; or it is the first
+// of the node's two; or it is to be written again as it is. A spec taken
+// back to what the node has, after its change failed there, is so: the
+// node's NNCP is the failed one. No piece would say it by itself (each is
+// as nmstate applied it), every object would say Ready, and an upgrade
+// would begin while the node's network is being written: all the pieces
+// say the node's step then. When a piece is new it says the step, and the
+// others on the node are as their spec says, whatever the rollout does.
+//
+// Not owed: what nmstate does by itself. It runs a node's NNCP again when
+// its handler starts, as after a reboot, and that NNCP asks for what the
+// node has: k4all wrote nothing (networkInFlightAnnotation). Nor a move of
+// the API VIP that nmstate's part is over for: the bridge that took the
+// address says it.
+func (v networkView) owed(node string) bool {
+	nncp, p := v.world.nncps[node], v.plan.nodes[node]
+	if nncp == nil || p == nil || p.waiting != "" || nncp.applied.hash() != p.hash || v.decision.nodes[node].step == rolloutDone {
+		return false
+	}
+	return nncp.hash != p.hash || nncp.state == nncpParked || nncp.inFlight || len(nncp.anchoring) > 0 ||
+		nncp.undoes(p, v.world.states[node])
 }
 
 // heldNote is the message of a network's interface that is being removed
@@ -460,7 +486,7 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 	case on.port:
 		same := false
 		if nncp, intent := v.world.nncps[node], p.intent.port(name); nncp != nil && intent != nil {
-			same = nncp.applied.hasPort(*intent) && !v.failsAsApplied(node)
+			same = nncp.applied.hasPort(*intent) && !v.failsAsApplied(node) && !v.owed(node)
 		}
 		var view nodeView
 		view, moving = v.piecePhase(node, same)

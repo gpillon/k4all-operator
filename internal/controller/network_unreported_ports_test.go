@@ -760,6 +760,7 @@ func TestNetwork_TheLabsChangeOnAReportFromInsideAFailingRound(t *testing.T) {
 			}
 			annotations := nncp.GetAnnotations()
 			delete(annotations, networkAnchoringAnnotation)
+			delete(annotations, networkInFlightAnnotation)
 			annotations[networkMadeAnnotation] = `["` + ifaceKey(nmstateOVSBridge, labBrlab) + `","` + portKey + `"]`
 			nncp.SetAnnotations(annotations)
 			if err := lab.c.Update(context.Background(), nncp); err != nil {
@@ -795,6 +796,18 @@ func TestNetwork_TheLabsChangeOnAReportFromInsideAFailingRound(t *testing.T) {
 				!strings.Contains(entryOf(t, first, labBrlab, nmstateOVSBridge), `"tag":7`) || !slices.Contains(lab.madeByNNCP(), portKey) {
 				t.Fatalf("the first NNCP (made %v): %v", lab.madeByNNCP(), first.desired)
 			}
+			// Two NNCPs are under way: neither the bridge nor the network
+			// says Ready, and an upgrade waits, until nmstate applied the
+			// second. (With the node access put back, the spec is what
+			// nmstate last applied, and both said Ready from here on.)
+			underWay := func(step string) {
+				t.Helper()
+				if b, n := lab.bridge(labBrlab), lab.network("stor7"); b.Status.Phase == k4allv1alpha1.NetworkPhaseReady ||
+					n.Status.Phase == k4allv1alpha1.NetworkPhaseReady || lab.upgradeWaits() == "" {
+					t.Errorf("%s: the bridge %s, the network %s; an upgrade waits: %q", step, b.Status.Phase, n.Status.Phase, lab.upgradeWaits())
+				}
+			}
+			underWay("the first NNCP written")
 
 			// nmstate applies it; the node reports the bridge as it is,
 			// with the ports of two pods.
@@ -819,6 +832,7 @@ func TestNetwork_TheLabsChangeOnAReportFromInsideAFailingRound(t *testing.T) {
 				t.Fatalf("the second NNCP: generation %d, removes %v: %v", got, removedBy(whole), whole.desired)
 			}
 			lab.whole("the second NNCP")
+			underWay("the second NNCP written")
 			lab.reports("net-w1", asReported(t, after, whole))
 			lab.applies()
 			lab.quiet("once the change is applied")

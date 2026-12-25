@@ -58,6 +58,13 @@ const (
 	// networkWrittenAtAnnotation on a node's NNCP is when the operator last
 	// wrote it (RFC 3339): how long nmstate has been at it.
 	networkWrittenAtAnnotation = "network.k4all.magesgate.com/written-at"
+	// networkInFlightAnnotation is on a node's NNCP from the moment k4all
+	// writes it until k4all sees that nmstate applied it (recordApplied):
+	// the node's network is being changed by k4all's own write. Without it
+	// an NNCP that nmstate works on is one nmstate runs again by itself
+	// (when its handler starts), which asks for what the node has. An NNCP
+	// of an operator before this annotation never has it.
+	networkInFlightAnnotation = "network.k4all.magesgate.com/in-flight"
 	// networkParkedKey in the nodeSelector of a node's NNCP matches no node:
 	// the NNCP is parked (nncpParked).
 	networkParkedKey = "network.k4all.magesgate.com/parked"
@@ -227,6 +234,9 @@ type nodeNNCP struct {
 	// anchoring are the bridges it only gives a port of their own name
 	// (networkAnchoringAnnotation).
 	anchoring []string
+	// inFlight: k4all wrote it, and has not seen nmstate apply it since
+	// (networkInFlightAnnotation).
+	inFlight bool
 }
 
 // asked is what nmstate was asked for, while the node's state may be from the
@@ -913,7 +923,8 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				continue
 			}
 			nncp := &nodeNNCP{obj: policy, hash: policy.GetAnnotations()[networkHashAnnotation],
-				writtenAt: policy.GetCreationTimestamp().Time, vip: vipMoveOfNNCP(policy)}
+				writtenAt: policy.GetCreationTimestamp().Time, vip: vipMoveOfNNCP(policy),
+				inFlight: policy.GetAnnotations()[networkInFlightAnnotation] != ""}
 			if at, err := time.Parse(time.RFC3339, policy.GetAnnotations()[networkWrittenAtAnnotation]); err == nil {
 				nncp.writtenAt = at
 			}
@@ -1158,6 +1169,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		annotations[networkIntentAnnotation] = string(intent)
 		annotations[networkMTUAnnotation] = string(mtus)
 		annotations[networkWrittenAtAnnotation] = r.now().UTC().Format(time.RFC3339)
+		annotations[networkInFlightAnnotation] = labelTrue
 		delete(annotations, networkAnchoringAnnotation)
 		if len(p.anchoring) > 0 {
 			annotations[networkAnchoringAnnotation] = string(anchoring)
@@ -1183,7 +1195,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		applied = old.applied
 	}
 	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, mtus: p.mtus, written: &p.intent,
-		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring}
+		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring, inFlight: true}
 	return nil
 }
 
@@ -1200,23 +1212,37 @@ func (r *NetworkReconciler) agentRestarted(w *networkWorld, node string) {
 // recordApplied remembers on each node's NNCP what nmstate applied there:
 // the intent the NNCP was written for, once nmstate says it is Available.
 // It does not depend on the plan: a change made while nmstate works, and
-// that the operator cannot plan, still finds the node's bridges in it.
+// that the operator cannot plan, still finds the node's bridges in it. And
+// that nmstate applied k4all's last write at all: the NNCP is no longer in
+// flight (networkInFlightAnnotation).
 func (r *NetworkReconciler) recordApplied(ctx context.Context, w *networkWorld) error {
 	for _, node := range sortedKeys(w.nncps) {
 		nncp := w.nncps[node]
-		if nncp.state != nncpAvailable || nncp.written == nil || nncp.written.hash() != nncp.hash ||
-			nncp.applied.hash() == nncp.hash || len(nncp.anchoring) > 0 {
-			// Also not for an NNCP that only gives a bridge a port of its
-			// own name: what it was written for is applied with the next.
+		if nncp.state != nncpAvailable {
 			continue
 		}
-		raw, _ := json.Marshal(nncp.written)
-		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
-			"annotations": map[string]interface{}{networkAppliedAnnotation: string(raw)}}})
+		annotations := map[string]interface{}{}
+		if nncp.inFlight {
+			annotations[networkInFlightAnnotation] = nil
+		}
+		// Not for an NNCP that only gives a bridge a port of its own name:
+		// what it was written for is applied with the next.
+		records := nncp.written != nil && nncp.written.hash() == nncp.hash && nncp.applied.hash() != nncp.hash && len(nncp.anchoring) == 0
+		if records {
+			raw, _ := json.Marshal(nncp.written)
+			annotations[networkAppliedAnnotation] = string(raw)
+		}
+		if len(annotations) == 0 {
+			continue
+		}
+		patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": annotations}})
 		if err := r.Patch(ctx, nncp.obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
 			return fmt.Errorf("record what the NNCP %s applied: %w", nncp.obj.GetName(), err)
 		}
-		nncp.applied = *nncp.written
+		nncp.inFlight = false
+		if records {
+			nncp.applied = *nncp.written
+		}
 	}
 	return nil
 }
