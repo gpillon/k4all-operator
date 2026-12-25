@@ -21,6 +21,46 @@ func certManager() k4allv1alpha1.ComponentSpec {
 	}
 }
 
+// StepAt gives a step of the path again: the one a component was moved to.
+// The release's own version is no step, and neither is a version the path
+// does not list.
+func TestStepAt(t *testing.T) {
+	spec := certManager()
+	spec.UpgradePath[1].HelmArgs = []string{"--set installCRDs=true"}
+	spec.UpgradePath[1].Values = &apiextensionsv1.JSON{Raw: []byte(`{"a":"b"}`)}
+	// The version asked for, and the step's version ("": no step).
+	for version, want := range map[string]string{
+		"v1.15.5": "v1.15.5",
+		"1.16.5":  "v1.16.5", // the same version, written another way
+		"v1.17.4": "",
+		"v1.16.0": "",
+		"v1.18.0": "",
+		"":        "",
+		"latest":  "",
+	} {
+		got, ok := StepAt(spec, version)
+		if ok != (want != "") || (ok && got.Version != want) {
+			t.Errorf("%q: a step %t at %q, want %q", version, ok, got.Version, want)
+		}
+	}
+	// The step's own arguments and values, as UpgradeStep gives them.
+	next, _ := UpgradeStep(spec, "v1.15.5")
+	again, _ := StepAt(spec, "v1.16.5")
+	if again.Version != "v1.16.5" || len(again.HelmArgs) != 1 || again.HelmArgs[0] != next.HelmArgs[0] ||
+		again.Values == nil || string(again.Values.Raw) != string(next.Values.Raw) {
+		t.Errorf("the step at v1.16.5: %+v, want what UpgradeStep gave for it: %+v", again, next)
+	}
+	// A release at a version of its own path has no step there.
+	spec.Version = "v1.16.5"
+	if _, ok := StepAt(spec, "v1.16.5"); ok {
+		t.Error("the release's version is on its path: taken as a step")
+	}
+	spec.Version = "latest"
+	if _, ok := StepAt(spec, "v1.15.5"); ok {
+		t.Error("a release version that is no semver: a step found")
+	}
+}
+
 func TestUpgradeStep_PicksTheNextVersionOnThePath(t *testing.T) {
 	cases := []struct {
 		installed string

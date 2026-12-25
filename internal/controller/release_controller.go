@@ -377,12 +377,17 @@ func (r *ReleaseReconciler) handleForceResync(
 				spec.Management == k4allv1alpha1.ComponentManagementUnmanaged) {
 			continue
 		}
-		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
+		pending := k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStatePending,
 			Message:            "force resync requested",
 			InstalledVersion:   st.InstalledVersion,
 			LastTransitionTime: metav1.Now(),
 		}
+		// At a step that was not seen rolled out: that step again.
+		if _, atStep := awaitedStep(rm.Spec.Components[name], st); atStep {
+			pending.Rollout = st.Rollout
+		}
+		rm.Status.Components[name] = pending
 		resetCount++
 	}
 
@@ -559,7 +564,7 @@ func heldFeatures(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1al
 // then: the status is written at the end of the reconcile only. It returns
 // false if any component failed, stepsLeft when some component is mid-path
 // or waits for its rollout, and hookRequeue when a hook's Sync asked to run
-// again that soon (0: none asked).
+// again that soon, or a late rollout is to be looked at (0: none asked).
 func (r *ReleaseReconciler) reconcileActiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, order []string,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
@@ -613,9 +618,6 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			// No hash: installed by an operator that did not record hashes.
 			// Adopt it instead of reinstalling every component on operator upgrade.
 			currentStatus.AppliedHash = hash
-			// An installed component waits for no rollout, whatever its
-			// status carries (keptWhileAwaited took the one that does).
-			currentStatus.Rollout = nil
 			// Back in the release after a refused or queued uninstall, or
 			// after it was left as it is for the CNI: nothing is being
 			// uninstalled or held now.
@@ -712,6 +714,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			allOK = false
 			// Keep the version still running: the next attempt resumes the path from it.
 			st.InstalledVersion = currentStatus.InstalledVersion
+			// A step that was not seen rolled out is tried again, not left.
+			if _, atStep := awaitedStep(spec, currentStatus); atStep {
+				st.Rollout = currentStatus.Rollout
+			}
 			if intermediate {
 				st.Message = fmt.Sprintf("upgrade step %s (towards %s): %s", toApply.Version, spec.Version, st.Message)
 			}

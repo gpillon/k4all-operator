@@ -123,6 +123,31 @@ func TestReconcile_AContainerThatRestartsBetweenTwoLooksIsNotInstalled(t *testin
 	}
 }
 
+// A pod is replaced between two looks: the pods have fewer restarts than at
+// the look before. The two looks did not see the same pods, so the row of
+// looks starts again.
+func TestReconcile_FewerRestartsStartTheLooksAgain(t *testing.T) {
+	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": webSpec("registry.example/web:v1")})
+	reconcileRelease(t, r)
+	rollOut(t, c, webKey)
+	webPod(t, c, 5)
+	reconcileRelease(t, r) // the first look: rolled out, five restarts
+	aLookAgo(t, c, workloadsSettle)
+	webPod(t, c, 1) // another pod now
+	reconcileRelease(t, r)
+	st := componentOf(t, c, "probe")
+	if st.State != k4allv1alpha1.ComponentStateInstalling || st.Rollout == nil || st.Rollout.Restarts != 1 ||
+		st.Rollout.RolledOutSince == nil || time.Since(st.Rollout.RolledOutSince.Time) > time.Minute {
+		t.Fatalf("fewer restarts than at the look before: %s (%s), rollout %+v, want Installing, the row of looks started again with 1 restart",
+			st.State, st.Message, st.Rollout)
+	}
+	aLookAgo(t, c, workloadsSettle)
+	reconcileRelease(t, r)
+	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled {
+		t.Fatalf("the same pods at two looks: %s (%s), want Installed", st.State, st.Message)
+	}
+}
+
 // The second look compares restarts. When they cannot be read, nobody knows
 // that no container restarted: the workloads are not rolled out, and the row
 // of looks starts again.
@@ -296,9 +321,12 @@ func TestApplyAgainDue(t *testing.T) {
 }
 
 // A late rollout heals with no new apply, at the next look: that look is
-// all that can end it, so it comes as soon as the looks before, not with the
-// backoff of failed components (five minutes in the end).
-func TestReconcile_ALateRolloutIsLookedAtAsOftenAsBefore(t *testing.T) {
+// all that can end it, so it comes once a minute, not with the backoff of
+// failed components (five minutes in the end). Not every ten seconds
+// either: see TestReconcile_ALateRolloutKeepsTheBackoffOfAFailedComponent.
+// When the workloads are rolled out, the second look comes ten seconds
+// later, as for any rollout.
+func TestReconcile_ALateRolloutIsLookedAtOnceAMinute(t *testing.T) {
 	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": webSpec("registry.example/web:no-such-tag")})
 	reconcileRelease(t, r)
 	longAgo(t, c)
@@ -317,16 +345,23 @@ func TestReconcile_ALateRolloutIsLookedAtAsOftenAsBefore(t *testing.T) {
 	}
 
 	res := reconcileRelease(t, r)
-	if res.RequeueAfter <= 0 || res.RequeueAfter > upgradeStepInterval {
-		t.Errorf("RequeueAfter %s for a rollout that is late, want the next look within %s", res.RequeueAfter, upgradeStepInterval)
+	if res.RequeueAfter <= upgradeStepInterval || res.RequeueAfter > workloadsLateLook {
+		t.Errorf("RequeueAfter %s for a rollout that is late, want the next look within %s, and not within %s",
+			res.RequeueAfter, workloadsLateLook, upgradeStepInterval)
 	}
 	if ready := readyOf(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != "ComponentsFailed" {
 		t.Errorf("Ready = %s %s, want False, ComponentsFailed", ready.Status, ready.Reason)
 	}
 
-	// The image is pushed: Installed from now, not from when it failed.
+	// The image is pushed: the second look comes soon, and the component is
+	// Installed from now, not from when it failed.
 	rollOut(t, c, webKey)
-	seenTwice(t, c, r)
+	res = reconcileRelease(t, r)
+	if res.RequeueAfter <= 0 || res.RequeueAfter > workloadsSettle {
+		t.Errorf("RequeueAfter %s when the late rollout is complete, want its second look within %s", res.RequeueAfter, workloadsSettle)
+	}
+	aLookAgo(t, c, workloadsSettle)
+	reconcileRelease(t, r)
 	st = componentOf(t, c, "probe")
 	if st.State != k4allv1alpha1.ComponentStateInstalled || time.Since(st.LastTransitionTime.Time) > time.Minute {
 		t.Errorf("rolled out: %s since %s (%s), want Installed since now", st.State, st.LastTransitionTime, st.Message)

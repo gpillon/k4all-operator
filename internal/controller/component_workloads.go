@@ -30,10 +30,13 @@ import (
 // the other components go on meanwhile.
 //
 // After workloadsWait the component is Failed, with the workload and what it
-// waits for in its message. It is still only looked at, as often as before:
+// waits for in its message. It is still only looked at, once a minute:
 // when the workload becomes ready the component is Installed, with no new
 // apply. Only a workload that is gone makes the operator apply the
 // component again (applyAgainDue).
+//
+// A component never leaves a step of its upgradePath whose workloads were
+// not seen rolled out (awaitedStep).
 //
 // The status carries all of it, so an operator that restarts goes on where
 // the one before stopped. An Installed component has no Rollout and is never
@@ -49,6 +52,12 @@ const workloadsWait = 10 * time.Minute
 // container restart, before their component is Installed: the time between
 // two looks.
 const workloadsSettle = upgradeStepInterval
+
+// workloadsLateLook is how often a rollout that is late is looked at. Not
+// every ten seconds as one that waits: every reconcile also tries every
+// component that failed for another reason, and the backoff of those must
+// hold while a rollout is late for hours.
+const workloadsLateLook = time.Minute
 
 // workloadsSettling is what a rollout waits for when its workloads are
 // rolled out and the second look is still to come.
@@ -102,14 +111,35 @@ func workloadsPending(st k4allv1alpha1.ComponentStatus) bool {
 //
 // A component that is out of the release keeps its rollout: one kept
 // Installed because its uninstall was refused is looked at again when it is
-// back (keptWhileAwaited).
+// back (keptWhileAwaited). So does one at a step of its upgradePath: there
+// the rollout says that the step is still to be seen rolled out
+// (awaitedStep).
 func dropUnreadRollouts(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1alpha1.ComponentSpec) {
-	for name := range active {
-		if st, ok := rm.Status.Components[name]; ok && st.Rollout != nil && !workloadsPending(st) {
-			st.Rollout = nil
-			rm.Status.Components[name] = st
+	for name, spec := range active {
+		st, ok := rm.Status.Components[name]
+		if !ok || st.Rollout == nil || workloadsPending(st) {
+			continue
 		}
+		if _, atStep := awaitedStep(spec, st); atStep {
+			continue
+		}
+		st.Rollout = nil
+		rm.Status.Components[name] = st
 	}
+}
+
+// awaitedStep returns the step of spec's upgradePath that the component was
+// applied at and whose workloads were not seen rolled out since, and
+// whether it is at one. A component never leaves such a step: whatever
+// makes the operator apply it again (a workload that is gone, other inputs,
+// a force-resync, an apply that failed) applies this step again, not the
+// next one. The path is there so that no step is jumped, and a step whose
+// workloads never ran was not taken.
+func awaitedStep(spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus) (k4allv1alpha1.ComponentSpec, bool) {
+	if st.Rollout == nil {
+		return spec, false
+	}
+	return engine.StepAt(spec, st.InstalledVersion)
 }
 
 // keptWhileAwaited turns st back into a component whose rollout is awaited
@@ -263,8 +293,10 @@ func applyAgainDue(rollout *k4allv1alpha1.ComponentRollout, now time.Time) bool 
 // are looked at.
 //
 // waits: its rollout is not over. st is written as it is, and the reconcile
-// comes back soon, also for a rollout that is late: the next look is all
-// that can end it. allOK is false for a late one.
+// comes back soon. For a rollout that is late it comes back once a minute
+// (workloadsLateLook), and at once at ten seconds when the workloads are
+// rolled out and their second look is to come. allOK is false for a late
+// one.
 //
 // Not waits, and again nil: there was nothing to wait for, or it is rolled
 // out and st is as workloadsDone leaves it. The reconcile goes on as for a
@@ -272,7 +304,8 @@ func applyAgainDue(rollout *k4allv1alpha1.ComponentRollout, now time.Time) bool 
 //
 // Not waits, and again set: a workload is gone, and the time to apply the
 // component again has come (applyAgainDue). The reconcile goes on to the
-// apply, and afterApply takes again.
+// apply, and afterApply takes again. A component at a step of its
+// upgradePath gets that step again (awaitedStep).
 func (r *ReleaseReconciler) awaitWorkloads(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, hash string, st *k4allv1alpha1.ComponentStatus, flags *reconcileFlags,
@@ -308,7 +341,11 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	if workloadsWaiting(st, seen, now) && !wasLate {
 		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
 	}
-	flags.stepsLeft = true
+	if st.State == k4allv1alpha1.ComponentStateFailed && !seen.settling {
+		flags.hookRequeue = sooner(flags.hookRequeue, workloadsLateLook)
+	} else {
+		flags.stepsLeft = true
+	}
 	flags.allOK = flags.allOK && st.State != k4allv1alpha1.ComponentStateFailed
 	return true, nil
 }
