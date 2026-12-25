@@ -284,7 +284,7 @@ func (l *portlessLab) says(step, network, node, phase, reason string, holds bool
 	l.reconcile()
 	n := l.network(network)
 	s := networkNode(n, node)
-	if n.Status.Phase != phase || s.Phase != phase || s.Reason != reason || !strings.Contains(s.Message, "no port of the bridge "+portlessBridge) ||
+	if n.Status.Phase != phase || s.Phase != phase || s.Reason != reason || !strings.Contains(s.Message, "ports of the bridge "+portlessBridge) ||
 		!strings.Contains(n.Status.Message, "node "+node) {
 		l.t.Errorf("%s: %s (%s); the node %+v", step, n.Status.Phase, n.Status.Message, s)
 	}
@@ -449,5 +449,46 @@ func TestNetwork_ANetworkDeletedOnAReportWithoutThePorts(t *testing.T) {
 				t.Errorf("on a true report the NNCP removes %v", gone)
 			}
 		})
+	}
+}
+
+// A bridge that k4all made really lost its ports on a node: a change of it
+// fails, and says the way out. The bridge is deleted on the node, and the
+// change makes it again, whole.
+func TestNetwork_ABridgeThatLostItsPortsIsMadeAgain(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge(labBrlab, nics("ens19"))
+	lab.create(&b)
+	stor := testNetwork("stor7", labBrlab, 7, staticAccess("net-w1", "192.168.77.10/24"))
+	lab.create(&stor)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", plainNode(ovsBridgeIface(labBrlab, "up")))
+	lab.reconcile()
+	before := lab.generations("net-w1")
+
+	changed := lab.bridge(labBrlab)
+	changed.Spec.MTU = ptr.To(int32(1400))
+	lab.update(changed)
+	lab.now = lab.now.Add(networkReportTimeout + time.Minute)
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBrlab), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed || s.Reason != k4allv1alpha1.NetworkReasonTimeout ||
+		!strings.Contains(s.Message, "can be deleted on the node instead, and this change makes it again") {
+		t.Errorf("the bridge lost its ports: %+v", s)
+	}
+	lab.untouched("the bridge lost its ports", before)
+
+	lab.reports("net-w1", plainNode())
+	lab.reconcile()
+	p := lab.written()
+	if got := bridgePorts(desiredIface(t, p, labBrlab, nmstateOVSBridge)); !reflect.DeepEqual(got, []string{"ens19", networkInterfaceName("stor7")}) ||
+		!p.writes("ens19", nmstateEthernet) || !p.writes(networkInterfaceName("stor7"), nmstateOVSInterface) || len(removedBy(p)) != 0 {
+		t.Fatalf("once it is deleted: %v", p.desired)
+	}
+	lab.reports("net-w1", asReported(t, plainNode(), p))
+	lab.applies()
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("at the end: %s (%s)", got.Status.Phase, got.Status.Message)
 	}
 }

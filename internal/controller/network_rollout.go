@@ -542,7 +542,7 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 // it is Failed then, which holds no upgrade, and still goes on by itself.
 func (ro *rollout) waitForPorts(n rolloutNode) rolloutStep {
 	if n.portlessLong {
-		return ro.fail(n, portlessOverdueMessage(n.portless), "whose reports name no port of "+portlessWords(n.portless), k4allv1alpha1.NetworkReasonTimeout)
+		return ro.fail(n, portlessOverdueMessage(n.portless), "whose reports leave out ports of "+portlessWords(n.portless), k4allv1alpha1.NetworkReasonTimeout)
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
 	return rolloutStep{step: rolloutPending, message: portlessMessage(n.portless), reason: k4allv1alpha1.NetworkReasonWaitsForBridge}

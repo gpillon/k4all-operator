@@ -162,12 +162,13 @@ func portlessWords(names string) string {
 // portlessMessage is what a node says while it waits for a report that names
 // their ports, and portlessOverdueMessage once none came in networkReportTimeout.
 func portlessMessage(names string) string {
-	return fmt.Sprintf("the last report of this node's network names no port of %s: k4all writes nothing on it, which could take "+
+	return fmt.Sprintf("the last report of this node's network leaves out ports of %s: k4all writes nothing on it, which could take "+
 		"the uplink away, and waits for the next report", portlessWords(names))
 }
 
 func portlessOverdueMessage(names string) string {
-	return fmt.Sprintf("for %s the reports of this node's network have named no port of %s: k4all writes nothing on them, which could take "+
-		"the uplink away, and goes on once a report names the ports (look at Open vSwitch and at nmstate's handler on the node)",
+	return fmt.Sprintf("for %s the reports of this node's network have left out ports of %s: k4all writes nothing on them, which could take "+
+		"the uplink away, and goes on once a report names the ports. Look at Open vSwitch and at nmstate's handler on the node. When the ports are "+
+		"really gone, put them back there; a bridge that does not carry the node's address can be deleted on the node instead, and this change makes it again",
 		networkReportTimeout, portlessWords(names))
 }
