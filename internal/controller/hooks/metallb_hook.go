@@ -75,9 +75,9 @@ func (h *MetalLBHook) deletePool(ctx context.Context) error {
 		obj.SetAPIVersion("metallb.io/v1beta1")
 		obj.SetKind(kind)
 		obj.SetNamespace(metalLBNamespace)
-		obj.SetName("k4all-ingress-pool")
+		obj.SetName(ingressPoolName)
 		if kind == "L2Advertisement" {
-			obj.SetName("k4all-l2adv")
+			obj.SetName(ingressAdvertisementName)
 		}
 		if err := h.client.Delete(ctx, obj); err != nil && !errors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 			return fmt.Errorf("delete %s: %w", kind, err)
@@ -130,7 +130,7 @@ func (h *MetalLBHook) ensureIPAddressPool(ctx context.Context, ips []string) err
 			"apiVersion": "metallb.io/v1beta1",
 			"kind":       "IPAddressPool",
 			"metadata": map[string]interface{}{
-				"name":      "k4all-ingress-pool",
+				"name":      ingressPoolName,
 				"namespace": metalLBNamespace,
 			},
 			"spec": map[string]interface{}{
@@ -149,12 +149,12 @@ func (h *MetalLBHook) ensureL2Advertisement(ctx context.Context) error {
 			"apiVersion": "metallb.io/v1beta1",
 			"kind":       "L2Advertisement",
 			"metadata": map[string]interface{}{
-				"name":      "k4all-l2adv",
+				"name":      ingressAdvertisementName,
 				"namespace": metalLBNamespace,
 			},
 			"spec": map[string]interface{}{
 				"ipAddressPools": []interface{}{
-					"k4all-ingress-pool",
+					ingressPoolName,
 				},
 			},
 		},

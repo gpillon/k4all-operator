@@ -82,9 +82,11 @@ An object that is being deleted cannot be kept, so the only way on is to finish 
    kubectl annotate releasemanifest k4all k4all.magesgate.com/force-resync=calico
    ```
 
-Before step 2, when the new CNI is Cilium: MetalLB is in the release with Calico, and with Cilium only while the
-ingress has a dedicated address. Without one the operator uninstalls MetalLB with Calico, and MetalLB's CRDs go
-with every pool and advertisement of the cluster. Save your own first:
+When the new CNI is Cilium and the ingress has no dedicated address, MetalLB leaves the release with Calico. From
+v0.8.2 it stays while you have pools or other objects of its own, and says what to do: see
+[When the dedicated address goes](#when-the-dedicated-address-goes). Cilium is installed all the same. `calico` says
+`uninstall queued:` until MetalLB is settled, so settle it before an upgrade. An older operator uninstalls MetalLB
+with every pool and advertisement of the cluster. Save your own before step 2:
 
 ```sh
 kubectl get ipaddresspools,l2advertisements,bgppeers,bgpadvertisements -A -o yaml > metallb-objects.yaml
@@ -150,6 +152,33 @@ delete its pods by hand: `kubectl -n kube-system delete pods -l io.cilium/app=op
 A Service without a class that has its address from a Cilium pool gets none from Cilium any more. Give it Cilium's
 class (the field cannot be changed on a LoadBalancer Service: create the Service again), or make a MetalLB
 IPAddressPool, with its L2Advertisement, for it.
+
+### When the dedicated address goes
+
+Without a dedicated address k4all does not need MetalLB on Cilium, so it uninstalls it. That deletes MetalLB's CRDs,
+and every object of theirs in the cluster. From v0.8.2 the operator refuses the uninstall while there is one that
+k4all did not write. (Before, it deleted them all.)
+
+- **What counts:** every IPAddressPool, L2Advertisement, BGPAdvertisement, BGPPeer, BFDProfile and Community, in any
+  namespace. k4all's own two do not: the pool `k4all-ingress-pool` and the advertisement `k4all-l2adv` in
+  `metallb-system`. When the operator cannot list a kind, it refuses too.
+- **MetalLB keeps running**, and your Services keep their addresses. It stays at the version it has: k4all does not
+  upgrade it meanwhile. k4all's own pool stays with it, with the old address. It gives that address only to a Service
+  that asks for it.
+- **What you see:** `metallb` is `Installed`, with a message that starts with `uninstall refused:` and names your
+  objects. The ReleaseManifest is not Ready, with the reason `UninstallRefused`. No upgrade and no cluster patch
+  waits for that.
+
+There are three ways on. The operator looks again every minute, and the refusal goes by itself:
+
+- **Set the dedicated address again.** MetalLB is in the release as before.
+- **Delete your objects.** MetalLB is then uninstalled.
+- **Keep MetalLB without a dedicated address.** It is yours from then on: k4all neither upgrades nor uninstalls it.
+  To give the ingress a dedicated address later, set it back to `Managed` first.
+
+  ```sh
+  kubectl patch releasemanifest k4all --type merge -p '{"spec":{"components":{"metallb":{"management":"Unmanaged"}}}}'
+  ```
 
 ## Secondary networks (`features.ovsCni`)
 
