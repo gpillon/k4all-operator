@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,6 +131,31 @@ func TestHelmReconcile_ARecentPendingRevisionIsLeftAlone(t *testing.T) {
 	}
 	if got := history(t, cfg); len(got) != 1 || got[1] != release.StatusPendingInstall {
 		t.Fatalf("history %v, want revision 1 still pending-install", got)
+	}
+}
+
+// The busy error is the component's message while it waits. It says when the
+// operation started, so it is the same at every reconcile: with its age to
+// the second it was a new status each time, and a status that changes starts
+// the next reconcile at once.
+func TestHelmReconcile_TheBusyErrorIsTheSameAtEveryReconcile(t *testing.T) {
+	started := testNow.Add(-20 * time.Second)
+	h := helmWith(t, pendingSince(1, "v1.21.3", release.StatusPendingInstall, started))
+	cfg := testConfig(t, h)
+
+	first := h.recoverPendingRelease(cfg, "cert-manager", testNow)
+	later := h.recoverPendingRelease(cfg, "cert-manager", testNow.Add(7*time.Second))
+
+	for _, err := range []error{first, later} {
+		if !errors.Is(err, ErrHelmReleaseBusy) {
+			t.Fatalf("recover: %v, want ErrHelmReleaseBusy", err)
+		}
+	}
+	if first.Error() != later.Error() {
+		t.Errorf("the error changed between two reconciles:\n%s\n%s", first, later)
+	}
+	if want := "revision 1 is pending-install since 2026-11-23T18:09:40Z"; !strings.Contains(first.Error(), want) {
+		t.Errorf("the error does not say %q: %s", want, first)
 	}
 }
 

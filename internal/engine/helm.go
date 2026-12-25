@@ -221,9 +221,13 @@ func (h *HelmInstaller) recoverPendingRelease(cfg *action.Configuration, name st
 	if last.Info == nil || !last.Info.Status.IsPending() {
 		return nil
 	}
-	if age := now.Sub(last.Info.LastDeployed.Time); age < pendingReleaseGrace {
+	if started := last.Info.LastDeployed.Time; now.Sub(started) < pendingReleaseGrace {
+		// The time it started, not how long ago: the error is the
+		// component's message while it waits, and a message that changes
+		// with the clock is a new status at every reconcile, which starts
+		// the next one at once.
 		return fmt.Errorf("helm release %s: revision %d is %s since %s: %w",
-			name, last.Version, last.Info.Status, age.Round(time.Second), ErrHelmReleaseBusy)
+			name, last.Version, last.Info.Status, started.UTC().Format(time.RFC3339), ErrHelmReleaseBusy)
 	}
 
 	deployed, err := cfg.Releases.Deployed(name)
