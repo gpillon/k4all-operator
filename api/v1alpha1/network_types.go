@@ -113,7 +113,9 @@ const (
 	// The Cilium agent k4all restarted was not ready in time: the rollout
 	// stopped, and the node's address has not moved (Failed).
 	NetworkReasonCiliumNotReady = "CiliumNotReady"
-	// The network waits for its bridge on the node (Pending).
+	// The network waits for its bridge on the node; or the node's change
+	// waits for a report of nmstate that names the ports of a bridge
+	// (Pending).
 	NetworkReasonWaitsForBridge = "WaitsForBridge"
 	// Another node goes first: one node at a time (Pending).
 	NetworkReasonWaitsForTurn = "WaitsForTurn"
@@ -135,7 +137,8 @@ const (
 	NetworkReasonApplyFailed = "ApplyFailed"
 	// The node stopped answering while nmstate applied its change (Failed).
 	NetworkReasonLost = "Lost"
-	// nmstate did not finish the node's change in time (Failed).
+	// nmstate did not finish the node's change in time, or did not report the
+	// ports of a bridge of the node's (Failed).
 	NetworkReasonTimeout = "Timeout"
 	// The spec cannot be made on the node, which never had it (Failed).
 	NetworkReasonUnplannable = "Unplannable"

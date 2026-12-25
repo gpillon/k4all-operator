@@ -136,6 +136,9 @@ type NetworkReconciler struct {
 
 	// late watches the kinds of nmstate and of Multus.
 	late lateWatch
+	// portlessSince is since when each node's reports leave out the ports of
+	// a bridge (nodePlan.portless), as far as this operator saw.
+	portlessSince map[string]time.Time
 }
 
 func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
@@ -682,10 +685,11 @@ func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
 		case step.reason == k4allv1alpha1.NetworkReasonVIPRefused || step.reason == k4allv1alpha1.NetworkReasonVIPNotMoved:
 			// The node is checked again, or the VIP may follow still.
 			next = sooner(next, nmstatePoll)
-		case step.step == rolloutApplying || step.step == rolloutWaiting || step.reason == k4allv1alpha1.NetworkReasonWaitsForCilium:
-			// A node at work, or one nmstate has not reported: their timeouts
-			// are watched by the clock. So is cilium-config, for a bridge that
-			// waits for Cilium.
+		case step.step == rolloutApplying || step.step == rolloutWaiting || step.reason == k4allv1alpha1.NetworkReasonWaitsForCilium ||
+			step.reason == k4allv1alpha1.NetworkReasonWaitsForBridge:
+			// A node at work, or one nmstate has not reported, or not with
+			// the ports of its bridges: their timeouts are watched by the
+			// clock. So is cilium-config, for a bridge that waits for Cilium.
 			next = sooner(next, networkApplyingPoll)
 		}
 	}
@@ -715,6 +719,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 	}
 	removalAway := w.cilium.Away(ready, false)
+	since := map[string]time.Time{}
 	for i := range w.nodes {
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
@@ -724,6 +729,13 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
+		}
+		if rn.portless = p.portless; rn.portless != "" {
+			first, seen := r.portlessSince[node.Name]
+			if !seen {
+				first = now
+			}
+			since[node.Name], rn.portlessLong = first, now.Sub(first) > networkReportTimeout
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message, rn.retries = nncp.state, nncp.hash, nncp.message, nncp.retries
@@ -756,6 +768,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		}
 		out = append(out, rn)
 	}
+	r.portlessSince = since
 	return out
 }
 

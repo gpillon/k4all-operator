@@ -1,0 +1,173 @@
+package controller
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// A node's report that names no port of a bridge that has ports. nmstate puts
+// a bridge's list together from reads of Open vSwitch's database, and was seen
+// to report a bridge with no list from inside a failing apply. It takes the
+// list it is given whole: one written on such a report, for a bridge k4all did
+// not make, has the networks' ports and not the uplink, and nmstate takes the
+// uplink off the bridge, which may cut the node off. So nothing is written for
+// the node on such a report (nodePlan.portless), and its step waits for one
+// that names the ports (rollout.turn).
+//
+// Which bridges are never without a port:
+//   - one k4all did not make: NetworkManager removes a bridge with its last
+//     port, and Open vSwitch makes one with a port of its name. Also before
+//     k4all wrote anything for the node;
+//   - one that k4all made and nmstate applied with an uplink.
+//
+// A bridge k4all made without an uplink is none of them: its last port may go,
+// and renderAnchoring answers for it. So it does for one that loses its uplink
+// in the spec, and does not carry the node's addresses.
+//
+// A bridge the report does not list at all is one of them while the report has
+// a trace of it: its internal interface, a port that names it, a network's
+// interface that nmstate applied on it. Without any, it is not on the node:
+// somebody deleted it, or the node never had it, and it is planned as one the
+// node does not have.
+
+// portlessBridges are the bridges of that kind in the node's report, of the
+// ones the node is to have, and of the ones k4all made that go.
+func (r *nodeRender) portlessBridges(bridges []k4allv1alpha1.NetworkBridge, selectors map[string]labels.Selector, node planNode) []string {
+	out := map[string]bool{}
+	wanted := map[string]bool{}
+	for i := range bridges {
+		b := &bridges[i]
+		if selector := selectors[b.Name]; selector != nil && !selector.Matches(labels.Set(node.labels)) {
+			continue
+		}
+		wanted[b.Name] = true
+		uplink := uplinkOn(b, node.name)
+		drops := uplink == nil || (!uplink.DefaultRoute && len(uplink.Interfaces) == 0)
+		if drops && r.made[ifaceKey(nmstateOVSBridge, b.Name)] && !r.carriesAddresses(b.Name) {
+			continue
+		}
+		out[b.Name] = r.isPortless(b.Name, true)
+	}
+	for _, b := range r.applied.Bridges {
+		if !wanted[b.Name] && r.made[ifaceKey(nmstateOVSBridge, b.Name)] {
+			out[b.Name] = r.isPortless(b.Name, false)
+		}
+	}
+	return slices.DeleteFunc(sortedKeys(out), func(name string) bool { return !out[name] })
+}
+
+// carriesAddresses tells whether a bridge has the node's addresses, by the
+// node's report or by the NNCP that gave them to it.
+func (r *nodeRender) carriesAddresses(bridge string) bool {
+	return addressed(r.state.iface(bridge, nmstateOVSInterface)) || slices.Contains(r.internals, bridge)
+}
+
+// isPortless tells whether the node's report names no port of a bridge that
+// has some; wanted: the node is to have it.
+func (r *nodeRender) isPortless(bridge string, wanted bool) bool {
+	existing := r.state.iface(bridge, nmstateOVSBridge)
+	if len(bridgePorts(existing)) > 0 {
+		return false
+	}
+	was, onIt := r.applied.bridge(bridge), slices.ContainsFunc(r.applied.Ports, func(p portIntent) bool { return p.Bridge == bridge && p.Adopted })
+	uplinked := was != nil && was.Port != ""
+	switch {
+	case r.made[ifaceKey(nmstateOVSBridge, bridge)] && !uplinked:
+		return false
+	case existing != nil:
+		return true
+	}
+	return wanted && (uplinked || onIt) && len(r.portsByTrace(bridge)) > 0
+}
+
+// portsByTrace are the ports of a bridge that the node's report has a trace
+// of, whatever it says of the bridge itself.
+func (r *nodeRender) portsByTrace(bridge string) []string {
+	var out []string
+	for _, i := range r.state.interfaces() {
+		name, of := str(i, "name"), str(i, "controller")
+		port := r.applied.port(name)
+		if of == bridge || (of == "" && str(i, "type") == nmstateOVSInterface && (name == bridge || (port != nil && port.Bridge == bridge))) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// withPorts is the node's state with the ports of its portless bridges, as far
+// as they are known: by their traces, and by what nmstate applied last. The
+// plan is made on it, so that it says what the spec asks of the node, with the
+// hash it has on a true report. Nothing of it is written.
+func (r *nodeRender) withPorts(portless []string) *networkState {
+	list := r.state.interfaces()
+	add := func(name, kind string, more map[string]interface{}) {
+		if r.state.iface(name, kind) == nil {
+			i := map[string]interface{}{"name": name, "type": kind, "state": nmstateUp}
+			maps.Copy(i, more)
+			list = append(list, i)
+		}
+	}
+	for _, bridge := range portless {
+		ports := r.portsByTrace(bridge)
+		if was := r.applied.bridge(bridge); was != nil && was.Port != "" {
+			ports = append(ports, was.Port)
+		}
+		if slices.Contains(r.internals, bridge) {
+			ports = append(ports, bridge)
+			add(bridge, nmstateOVSInterface, map[string]interface{}{"ipv4": map[string]interface{}{"enabled": true, "dhcp": true}})
+		}
+		for _, port := range r.applied.Ports {
+			if port.Bridge == bridge {
+				ports = append(ports, port.Name)
+				add(port.Name, nmstateOVSInterface, nil)
+			}
+		}
+		slices.Sort(ports)
+		entries := make([]interface{}, 0, len(ports))
+		for _, name := range slices.Compact(ports) {
+			entries = append(entries, map[string]interface{}{"name": name})
+		}
+		add(bridge, nmstateOVSBridge, nil)
+		for n, i := range list {
+			if str(i, "name") == bridge && str(i, "type") == nmstateOVSBridge {
+				list[n]["bridge"] = map[string]interface{}{"port": entries}
+			}
+		}
+	}
+	interfaces := make([]interface{}, 0, len(list))
+	for _, i := range list {
+		interfaces = append(interfaces, i)
+	}
+	current := maps.Clone(r.state.current)
+	_ = unstructured.SetNestedSlice(current, interfaces, "interfaces")
+	return &networkState{current: current}
+}
+
+// portlessWords are portless bridges in words: their names, with ", " between
+// several.
+func portlessWords(names string) string {
+	if strings.Contains(names, ", ") {
+		return "the bridges " + names
+	}
+	return "the bridge " + names
+}
+
+// portlessMessage is what a node says while it waits for a report that names
+// their ports, and portlessOverdueMessage once none came in networkReportTimeout.
+func portlessMessage(names string) string {
+	return fmt.Sprintf("the last report of this node's network names no port of %s: k4all writes nothing on it, which could take "+
+		"the uplink away, and waits for the next report", portlessWords(names))
+}
+
+func portlessOverdueMessage(names string) string {
+	return fmt.Sprintf("for %s the reports of this node's network have named no port of %s: k4all writes nothing on them, which could take "+
+		"the uplink away, and goes on once a report names the ports (look at Open vSwitch and at nmstate's handler on the node)",
+		networkReportTimeout, portlessWords(names))
+}

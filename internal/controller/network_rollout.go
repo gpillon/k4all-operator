@@ -98,7 +98,8 @@ const (
 	// minutes in a lab, where nmstate's DNS probe failed each time.
 	networkRetriesTimeout = 30 * time.Minute
 	// networkReportTimeout: a node that has been ready this long without a
-	// NodeNetworkState is passed by: nmstate does not run there.
+	// NodeNetworkState is passed by: nmstate does not run there. One whose
+	// reports leave out the ports of a bridge for this long stops the rollout.
 	networkReportTimeout = 10 * time.Minute
 )
 
@@ -140,6 +141,11 @@ type rolloutNode struct {
 	// when nmstate applied it and the node has not reported that port
 	// (nodeNNCP.waitsForOwnPort): the node's step is not over.
 	ownPort string
+	// portless names the bridges whose ports the node's report leaves out
+	// (nodePlan.portless): the node is not written on it. portlessLong: its
+	// reports do for longer than networkReportTimeout.
+	portless     string
+	portlessLong bool
 	// message is nmstate's, for an apply that failed; retries: nmstate goes
 	// on trying it (nodeNNCP.retries). betweenTries: it waits for its next
 	// try, and neither its NNCP nor the node's plan moves an address.
@@ -411,7 +417,7 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		// A node lost, or late, during an apply the spec has moved on from
 		// holds nobody: it takes the new spec as any node does.
 		return ro.progressing(n)
-	case !n.wanted:
+	case !n.wanted && n.portless == "":
 		// Nothing to make and nothing left to remove: the NNCP goes.
 		ro.d.remove = append(ro.d.remove, n.name)
 		return rolloutStep{step: rolloutDone}
@@ -438,7 +444,7 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 // nmstate is between two tries, and it is the node's turn. Otherwise the
 // node is at work until nmstate gives up, and is written after that.
 func (ro *rollout) replaces(n rolloutNode) bool {
-	return n.betweenTries && n.wanted && n.nncpHash != n.wantHash && n.refused == "" &&
+	return n.betweenTries && n.wanted && n.nncpHash != n.wantHash && n.refused == "" && n.portless == "" &&
 		ro.inProgress == n.name && !n.agentAway && !ro.behindIt && ro.stopped == "" && ro.busy == ""
 }
 
@@ -517,12 +523,29 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	if step, waits := ro.waits(n, n.takes); waits {
 		return step
 	}
+	if n.portless != "" {
+		return ro.waitForPorts(n)
+	}
 	if (n.takes || n.gives) && n.agentsAway != "" {
 		return ro.waitForCilium(n, fmt.Sprintf("waits for Cilium: %s, and no node's address moves meanwhile", n.agentsAway))
 	}
 	ro.d.apply, ro.inProgress = n.name, n.name
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
 	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
+}
+
+// waitForPorts is the step of a node in its turn whose report names no port of
+// a bridge that has some. Nothing is at work on it. It is Pending, and holds
+// the nodes after it, as a node nmstate has not reported: an upgrade waits when
+// another node has the change already, as for any rollout in the middle. That
+// ends with the next report that names the ports, or after networkReportTimeout:
+// it is Failed then, which holds no upgrade, and still goes on by itself.
+func (ro *rollout) waitForPorts(n rolloutNode) rolloutStep {
+	if n.portlessLong {
+		return ro.fail(n, portlessOverdueMessage(n.portless), "whose reports name no port of "+portlessWords(n.portless), k4allv1alpha1.NetworkReasonTimeout)
+	}
+	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+	return rolloutStep{step: rolloutPending, message: portlessMessage(n.portless), reason: k4allv1alpha1.NetworkReasonWaitsForBridge}
 }
 
 // waitForCilium is the step of a node that waits for Cilium in its turn, and

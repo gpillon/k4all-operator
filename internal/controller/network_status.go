@@ -125,8 +125,10 @@ func (v networkView) pendingOn(node, message, reason string) (string, string, bo
 func (v networkView) bridgeOn(bridge, node string) (entry k4allv1alpha1.BridgeNodeStatus, moving bool) {
 	p := v.plan.nodes[node]
 	on := p.bridges[bridge]
+	// (A report without the bridge's ports may leave out its own interface too:
+	// it does not take the bridge off Cilium's devices.)
 	entry = k4allv1alpha1.BridgeNodeStatus{Name: node, Phase: on.phase, Message: on.message, Reason: on.reason,
-		Uplink: on.uplink, Bond: on.bond, CarriesNodeAddress: on.carries}
+		Uplink: on.uplink, Bond: on.bond, CarriesNodeAddress: on.carries || (p.portless != "" && v.carried(bridge, node))}
 	switch {
 	case on.phase == k4allv1alpha1.NetworkPhaseSkipped && v.remembered(node, ifaceKey(nmstateOVSBridge, bridge)):
 		// The node left the nodeSelector, and still has the bridge.

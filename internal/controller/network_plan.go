@@ -99,6 +99,10 @@ type nodePlan struct {
 	// waiting says why the node has no plan yet: nmstate has not reported
 	// its network.
 	waiting string
+	// portless names the bridges whose ports the node's report leaves out,
+	// though they have some (network_portless.go), with ", " between several:
+	// nothing is written for the node on this plan. "" when there is none.
+	portless string
 	// intent is what the node gets, and hash names it: the NNCP is written
 	// again when the hash changes, and only then.
 	intent nodeIntent
@@ -298,6 +302,10 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	r.claimMarked(bridges, networks)
 	r.readMTUs(node)
+	if portless := r.portlessBridges(bridges, selectors, node); len(portless) > 0 {
+		p.portless = strings.Join(portless, ", ")
+		r.state = r.withPorts(portless)
+	}
 	// The NICs of the node's bridges, as nmstate applied them, stay theirs
 	// while they are wanted, even before nmstate reports them as their
 	// ports: a bridge whose plan fails keeps them (keep).
@@ -358,6 +366,10 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	r.releaseUnplanned(p)
 	p.mtus = r.recordMTUs(p)
 	r.render(p)
+	if p.portless != "" {
+		// No address moves on it either.
+		return p
+	}
 	p.vip = r.vipMoveOf(p)
 	p.vipLater = r.vipLater
 	for bridge, source := range r.sources {
