@@ -595,6 +595,12 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		// A node's NNCP keeps a port until the node reports another.
 		requeue = sooner(requeue, nmstatePoll)
 	}
+	for _, of := range attachments {
+		if of.waiting != "" {
+			// Nothing tells when a namespace is made, or its quota raised.
+			requeue = sooner(requeue, nmstatePoll)
+		}
+	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
@@ -1509,7 +1515,12 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	case !equality.Semantic.DeepEqual(before.Object, nad.Object):
 		err = r.Update(ctx, nad)
 	}
-	if err != nil {
+	switch {
+	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
+		return fmt.Sprintf("the namespace %s is being deleted", namespace), nil
+	case refusedByAPI(err):
+		return fmt.Sprintf("the NetworkAttachmentDefinition %s cannot be written: %v", key, err), nil
+	case err != nil:
 		return "", fmt.Errorf("write the NetworkAttachmentDefinition %s: %w", key, err)
 	}
 	return "", nil

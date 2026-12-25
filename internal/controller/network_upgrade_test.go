@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -138,6 +139,104 @@ func TestNetwork_ApplyingIsSaidBeforeTheNodeIsWritten(t *testing.T) {
 	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
 		t.Errorf("once nmstate applied it: %s (%s)", got.Status.Phase, got.Status.Message)
 	}
+}
+
+// A network's attachments cannot all be written: a namespace does not exist,
+// or is being deleted, or the API server refuses one. The node's side of a
+// change goes on and ends all the same. The network says Failed, and why, and
+// holds no upgrade, three days later as at once; and it gets its attachments
+// once it can.
+func TestNetwork_AnAttachmentThatCannotBeWrittenHoldsNoUpgrade(t *testing.T) {
+	const team = "net-attachments"
+	ctx := context.Background()
+	lab, _ := usedNetworkLab(t, "")
+	n := lab.network(labVMs)
+	n.Spec.WorkloadAccess.Namespaces = []string{metav1.NamespaceDefault, team}
+	lab.update(n)
+	namespace := func() *corev1.Namespace { return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: team}} }
+	// ends plays the namespace controller on a namespace that is deleted.
+	ends := func() {
+		ns := namespace()
+		if err := lab.c.Get(ctx, client.ObjectKeyFromObject(ns), ns); err != nil {
+			t.Fatal(err)
+		}
+		ns.Spec.Finalizers = nil
+		if err := lab.c.SubResource("finalize").Update(ctx, ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// changes gives the bridge an MTU, which writes the node and every
+	// attachment, and has nmstate apply it.
+	changes := func(mtu int32, says string) {
+		t.Helper()
+		before := lab.generations("net-w1")
+		b := lab.bridge(labBrlab)
+		b.Spec.MTU = ptr.To(mtu)
+		lab.update(b)
+		lab.reconcile()
+		if got := lab.generations("net-w1"); got["net-w1"] == before["net-w1"] || lab.upgradeWaits() == "" {
+			t.Errorf("%s: the node is not written (%v), or an upgrade does not wait (%q)", says, got, lab.upgradeWaits())
+		}
+		lab.enacts("net-w1", "Available", "")
+		if wait := lab.reconcile(); wait <= 0 || wait > nmstatePoll {
+			t.Errorf("%s: looked at again in %s", says, wait)
+		}
+		versions := ""
+		for range 3 {
+			got := lab.network(labVMs)
+			if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(got.Status.Message, says) || len(got.Status.Attachments) != 1 ||
+				got.Status.Nodes[0].Phase != k4allv1alpha1.NetworkPhaseReady || lab.bridge(labBrlab).Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+				t.Errorf("%s: %s (%s), %+v, %+v", says, got.Status.Phase, got.Status.Message, got.Status.Nodes, got.Status.Attachments)
+			}
+			if why := lab.upgradeWaits(); why != "" {
+				t.Errorf("%s: an upgrade waits: %s", says, why)
+			}
+			if is := got.ResourceVersion; versions != "" && versions != is {
+				t.Errorf("%s: the network is written again though nothing changed", says)
+			} else {
+				versions = is
+			}
+			lab.now = lab.now.Add(24 * time.Hour)
+			lab.reconcile()
+		}
+	}
+	ready := func(step string) {
+		t.Helper()
+		lab.reconcile()
+		if got := lab.network(labVMs); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || len(got.Status.Attachments) != 2 {
+			t.Errorf("%s: %s (%s), %+v", step, got.Status.Phase, got.Status.Message, got.Status.Attachments)
+		}
+	}
+
+	changes(9000, "the namespace net-attachments does not exist")
+	lab.create(namespace())
+	ready("the namespace is made")
+
+	if err := lab.c.Delete(ctx, namespace()); err != nil {
+		t.Fatal(err)
+	}
+	nad := &unstructured.Unstructured{}
+	nad.SetGroupVersionKind(nadGVK)
+	nad.SetNamespace(team)
+	nad.SetName(labVMs)
+	if err := lab.c.Delete(ctx, nad); err != nil {
+		t.Fatal(err)
+	}
+	changes(1400, "the namespace net-attachments is being deleted")
+	ends()
+	lab.create(namespace())
+	t.Cleanup(func() { _ = lab.c.Delete(ctx, namespace()); ends() })
+
+	served := lab.r.Client
+	lab.r.Client = hookedClient{Client: served, do: func(obj client.Object) error {
+		if obj == nil || obj.GetObjectKind().GroupVersionKind() != nadGVK || obj.GetNamespace() != team {
+			return nil
+		}
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "network-attachment-definitions"}, labVMs, errors.New("exceeded quota"))
+	}}
+	changes(9000, "exceeded quota")
+	lab.r.Client = served
+	ready("the quota is raised")
 }
 
 // Something begins to change a node while the rollout decides on its step:

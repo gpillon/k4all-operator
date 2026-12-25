@@ -574,9 +574,11 @@ func TestNetwork_NetworksAttachmentsAndFinalizers(t *testing.T) {
 	if len(got.Status.Nodes) != 1 || got.Status.Nodes[0].Phase != k4allv1alpha1.NetworkPhaseReady || got.Status.Nodes[0].Address != "192.168.77.10/24" {
 		t.Errorf("nodes = %+v", got.Status.Nodes)
 	}
-	// Multus is not there: workload access waits, the nodes' side is done.
-	if got.Status.Phase != k4allv1alpha1.NetworkPhasePending || !strings.Contains(got.Status.Message, "NetworkAttachmentDefinition API") {
-		t.Errorf("without Multus: %s, %q", got.Status.Phase, got.Status.Message)
+	// Multus is not there: workload access waits, the nodes' side is done,
+	// and an upgrade does not wait for it.
+	if got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || !strings.Contains(got.Status.Message, "NetworkAttachmentDefinition API") ||
+		lab.upgradeWaits() != "" {
+		t.Errorf("without Multus: %s, %q; an upgrade waits: %q", got.Status.Phase, got.Status.Message, lab.upgradeWaits())
 	}
 
 	serveCRDs(t, "multus.yaml")

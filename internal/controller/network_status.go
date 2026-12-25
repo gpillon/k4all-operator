@@ -504,9 +504,12 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 			if attachments.waiting == "" {
 				break
 			}
-			// The nodes' side still works; VMs and pods wait.
+			// The nodes' side still works; VMs and pods wait. That may take
+			// an admin (a namespace that does not exist), and nothing of it
+			// changes a node: as Pending, with every node Ready, it would
+			// hold an upgrade as a network in the middle of its rollout does.
 			if status.Phase == k4allv1alpha1.NetworkPhaseReady {
-				status.Phase, status.Message = k4allv1alpha1.NetworkPhasePending, attachments.waiting
+				status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, attachments.waiting
 			} else {
 				status.Message += "; " + attachments.waiting
 			}
