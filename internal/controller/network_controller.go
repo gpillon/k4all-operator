@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -215,8 +216,12 @@ type nodeNNCP struct {
 	// state is one of the nncp* states;
 	// message is nmstate's when it failed.
 	state, message string
-	hash           string
-	made           []string
+	// retries: a try of nmstate's failed, and nmstate goes on trying. state
+	// is nncpProgressing meanwhile, and message is nmstate's between two
+	// tries, "" during one.
+	retries bool
+	hash    string
+	made    []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
 	// mtus are the MTUs the NICs had, as the NNCP remembers them; nil when it
@@ -697,9 +702,10 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
-			rn.nncpState, rn.nncpHash, rn.message = nncp.state, nncp.hash, nncp.message
+			rn.nncpState, rn.nncpHash, rn.message, rn.retries = nncp.state, nncp.hash, nncp.message, nncp.retries
+			rn.betweenTries = nncp.retries && nncp.message != "" && nncp.vip == nil && !p.takes && !p.gives
 			rn.undoes = nncp.undoes(p, w.states[node.Name]) || nncp.followsUp(p)
-			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > networkApplyTimeout)
+			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > applyTimeout(nncp.retries))
 			if rn.ownPort = nncp.waitsForOwnPort(p); rn.ownPort != "" {
 				// nmstate is done, the node's report is not: the step ends
 				// with it, and has the time an apply has.
@@ -938,9 +944,9 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 					nncp.written = &written
 				}
 			}
-			nncp.state, nncp.message = enactmentState(policy, enactments, node.Name)
+			nncp.state, nncp.message, nncp.retries = enactmentState(policy, enactments, node.Name)
 			if _, parked, _ := unstructured.NestedString(policy.Object, "spec", "nodeSelector", networkParkedKey); parked {
-				nncp.state, nncp.message = nncpParked, ""
+				nncp.state, nncp.message, nncp.retries = nncpParked, "", false
 			}
 			w.nncps[node.Name] = nncp
 		}
@@ -1007,29 +1013,45 @@ func (r *NetworkReconciler) removeOrphans(ctx context.Context, w *networkWorld) 
 
 // enactmentState is how nmstate's apply of a node's NNCP went: its
 // enactment on the node, once that is of the NNCP as it is now.
-func enactmentState(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) (state, message string) {
+//
+// nmstate tries an NNCP that fails again by itself (five times, with pauses
+// of up to 30 seconds): between two tries its enactment is Failing and
+// Progressing, both True, and after the last one Failing alone. So the
+// conditions tell a try that failed from the end, not the words of the
+// message. During a try the enactment is Progressing as at the first one,
+// and its retryCount says how many failed (kubernetes-nmstate v0.87.3,
+// pkg/enactmentstatus).
+func enactmentState(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) (state, message string, retries bool) {
 	for i := range enactments {
 		e := &enactments[i]
 		if e.GetName() != node+"."+policy.GetName() {
 			continue
 		}
 		if generation, _, _ := unstructured.NestedInt64(e.Object, "status", "policyGeneration"); generation != policy.GetGeneration() {
-			return nncpProgressing, ""
+			return nncpProgressing, "", false
 		}
 		conditions, _, _ := unstructured.NestedSlice(e.Object, "status", "conditions")
-		for _, kind := range []string{"Failing", "Aborted", "Available"} {
+		tries := slices.ContainsFunc(conditions, func(c interface{}) bool {
+			cond, _ := c.(map[string]interface{})
+			return str(cond, "type") == nncpProgressing && str(cond, "status") == string(metav1.ConditionTrue)
+		})
+		for _, kind := range []string{nncpFailing, "Aborted", nncpAvailable} {
 			for _, c := range conditions {
 				cond, _ := c.(map[string]interface{})
 				if str(cond, "type") != kind || str(cond, "status") != string(metav1.ConditionTrue) {
 					continue
 				}
-				if kind == nncpAvailable {
-					return nncpAvailable, ""
+				switch {
+				case kind == nncpAvailable:
+					return nncpAvailable, "", false
+				case kind == nncpFailing && tries:
+					return nncpProgressing, nmstateFailure(str(cond, "message")), true
 				}
-				return nncpFailing, nmstateFailure(str(cond, "message"))
+				return nncpFailing, nmstateFailure(str(cond, "message")), false
 			}
 		}
-		return nncpProgressing, ""
+		failed, _, _ := unstructured.NestedInt64(e.Object, "status", "retryCount", strconv.FormatInt(policy.GetGeneration(), 10))
+		return nncpProgressing, "", tries && failed > 0
 	}
 	// No enactment: nmstate found no node for the policy, or has not seen
 	// it yet.
@@ -1037,10 +1059,10 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 	for _, c := range conditions {
 		cond, _ := c.(map[string]interface{})
 		if str(cond, "status") == string(metav1.ConditionTrue) && strings.Contains(str(cond, "reason"), "NoMatchingNode") {
-			return nncpFailing, "nmstate found no node for the policy: the node's kubernetes.io/hostname label is not its name"
+			return nncpFailing, "nmstate found no node for the policy: the node's kubernetes.io/hostname label is not its name", false
 		}
 	}
-	return nncpProgressing, ""
+	return nncpProgressing, "", false
 }
 
 // addFinalizers gives every bridge and network that is not being deleted

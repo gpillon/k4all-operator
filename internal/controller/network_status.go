@@ -176,7 +176,8 @@ func (v networkView) failsAsApplied(node string) bool {
 //
 // Not owed: what nmstate does by itself. It runs a node's NNCP again when
 // its handler starts, as after a reboot, and that NNCP asks for what the
-// node has: k4all wrote nothing (networkInFlightAnnotation). Nor a move of
+// node has: k4all wrote nothing (networkInFlightAnnotation). It is owed once
+// a try of that failed and nmstate goes on trying (retries). Nor a move of
 // the API VIP that nmstate's part is over for: the bridge that took the
 // address says it.
 func (v networkView) owed(node string) bool {
@@ -184,7 +185,7 @@ func (v networkView) owed(node string) bool {
 	if nncp == nil || p == nil || p.waiting != "" || !nncp.applied.hasAll(p.intent) || v.decision.nodes[node].step == rolloutDone {
 		return false
 	}
-	return nncp.hash != p.hash || nncp.state == nncpParked || nncp.inFlight || len(nncp.anchoring) > 0 ||
+	return nncp.hash != p.hash || nncp.state == nncpParked || nncp.inFlight || nncp.retries || len(nncp.anchoring) > 0 ||
 		nncp.undoes(p, v.world.states[node])
 }
 

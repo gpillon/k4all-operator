@@ -127,7 +127,8 @@ const (
 	// The rollout stopped at a node where the change failed (Pending): it
 	// goes on once the bridges or the networks change.
 	NetworkReasonStoppedByFailure = "StoppedByFailure"
-	// nmstate applies the node's change now (Applying).
+	// nmstate applies the node's change now, or tries it again after a try
+	// that failed: the message is nmstate's between two tries (Applying).
 	NetworkReasonApplying = "Applying"
 	// nmstate failed the node's change, or rolled the node back (Failed or
 	// RolledBack); the message is nmstate's.
