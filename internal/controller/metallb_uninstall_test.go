@@ -246,8 +246,7 @@ func TestMetalLB_StaysForTheAdminsPools(t *testing.T) {
 		t.Errorf("written again while the uninstall is refused:\nbefore %v\nafter  %v", before, after)
 	}
 
-	// The same IP again: MetalLB is not applied again, so its pool must
-	// still be there.
+	// The same IP again: MetalLB is not applied again.
 	lab.setDedicatedIP("192.0.2.10")
 	lab.reconcile()
 	if st := lab.status(metallbComponent); st.Message != engine.InstalledMessage {
@@ -288,6 +287,58 @@ func TestMetalLB_StaysForTheAdminsPools(t *testing.T) {
 	}
 	lab.wantReady("the admin's objects are gone")
 	lab.wantMetalLBLeft("the admin's objects are gone", false)
+}
+
+// The same dedicated IP set again, after a cleanup that took k4all's own pool
+// and advertisement too while a BGPPeer still held MetalLB: nothing is applied
+// again, but the hook writes both, or the ingress would have no address with
+// the ReleaseManifest Ready.
+func TestMetalLB_TheSameIPAgainBringsK4allsPoolBack(t *testing.T) {
+	lab := newMetalLBLab(t, ciliumCNI, "192.0.2.10")
+	peer := metalLBTestObject("BGPPeer", "router", nil)
+	peer.SetAPIVersion("metallb.io/v1beta2")
+	createAll(t, lab.c, peer)
+	lab.setDedicatedIP("")
+	lab.reconcile()
+	for _, obj := range ownPoolAndAdvertisement() {
+		if err := lab.c.Delete(context.Background(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lab.reconcile()
+	if st := lab.status(metallbComponent); !strings.HasPrefix(st.Message, "uninstall refused: 1 BGPPeer (metallb-system/router) exists") {
+		t.Fatalf("metallb is %s (%s), want the refusal for the BGPPeer", st.State, st.Message)
+	}
+
+	lab.setDedicatedIP("192.0.2.10")
+	lab.reconcile()
+
+	lab.wantReady("the IP is back")
+	if got, want := lab.addresses("k4all-ingress-pool"), []interface{}{"192.0.2.10/32"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("k4all-ingress-pool has %v, want %v", got, want)
+	}
+	if !lab.has(ownPoolAndAdvertisement()[1]) {
+		t.Error("the L2Advertisement k4all-l2adv is not there")
+	}
+}
+
+// metallb set Removed on Calico: the admin's pools hold it too. A dedicated IP
+// would not keep it there, so the message does not offer one.
+func TestMetalLB_RemovedIsRefusedToo(t *testing.T) {
+	lab := newMetalLBLab(t, calicoCNI, "")
+	createAll(t, lab.c, adminsPool()...)
+	lab.editMetalLB(func(spec *k4allv1alpha1.ComponentSpec) { spec.Management = k4allv1alpha1.ComponentManagementRemoved })
+
+	lab.reconcile()
+
+	if !lab.has(poolsCRD()) || lab.addresses("lan") == nil {
+		t.Fatal("MetalLB was removed with the admin's pool")
+	}
+	st := lab.status(metallbComponent)
+	if !strings.HasPrefix(st.Message, "uninstall refused: 1 IPAddressPool (metallb-system/lan)") ||
+		!strings.Contains(st.Message, "set metallb Unmanaged") || strings.Contains(st.Message, "dedicated IP") {
+		t.Errorf("metallb is %s (%s), want the refusal, without a dedicated IP as a way on", st.State, st.Message)
+	}
 }
 
 // The third way on: metallb Unmanaged. MetalLB and every object of it stay,

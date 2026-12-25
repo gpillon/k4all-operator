@@ -156,7 +156,8 @@ IPAddressPool, with its L2Advertisement, for it.
 ### When the dedicated address goes
 
 Without a dedicated address k4all does not need MetalLB on Cilium, so it uninstalls it. That deletes MetalLB's CRDs,
-and every object of theirs in the cluster. From v0.8.2 the operator refuses the uninstall while there is one that
+and every object of theirs in the cluster. It also deletes the namespace `metallb-system` with all in it, such as the
+Secrets of your BGP peers. From v0.8.2 the operator refuses the uninstall while there is an object of those CRDs that
 k4all did not write. (Before, it deleted them all.)
 
 - **What counts:** every IPAddressPool, L2Advertisement, BGPAdvertisement, BGPPeer, BFDProfile and Community, in any
@@ -169,16 +170,21 @@ k4all did not write. (Before, it deleted them all.)
   objects. The ReleaseManifest is not Ready, with the reason `UninstallRefused`. No upgrade and no cluster patch
   waits for that.
 
-There are three ways on. The operator looks again every minute, and the refusal goes by itself:
+There are three ways on. The operator looks again soon, within a minute, and the refusal goes by itself:
 
-- **Set the dedicated address again.** MetalLB is in the release as before.
+- **Set the dedicated address again.** MetalLB is in the release as before, with k4all's own pool.
 - **Delete your objects.** MetalLB is then uninstalled.
 - **Keep MetalLB without a dedicated address.** It is yours from then on: k4all neither upgrades nor uninstalls it.
-  To give the ingress a dedicated address later, set it back to `Managed` first.
+  To give the ingress a dedicated address later, set it back to `Managed` first. If you put a MetalLB of your own in
+  its place, set `defaultLBServiceIPAM: none` in `componentOverrides.cilium`: without a dedicated address the operator
+  sets that value only while the MetalLB that k4all installed is there.
 
   ```sh
   kubectl patch releasemanifest k4all --type merge -p '{"spec":{"components":{"metallb":{"management":"Unmanaged"}}}}'
   ```
+
+Do the last one also before you go back to an operator older than v0.8.2: while the uninstall is refused, an older one
+uninstalls MetalLB at once.
 
 ## Secondary networks (`features.ovsCni`)
 

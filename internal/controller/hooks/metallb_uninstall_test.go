@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/operatorscheme"
 )
 
@@ -141,6 +142,24 @@ func TestMetalLBGuard_TheReasonNamesTheObjectsAndTheWaysOn(t *testing.T) {
 		"keeps MetalLB too"
 	if err != nil || reason != want {
 		t.Errorf("reason %q, %v\nwant   %q", reason, err, want)
+	}
+}
+
+// With management Removed only the ways on that work there are offered.
+func TestMetalLBGuard_RemovedOffersNoDedicatedIP(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(operatorscheme.New()).
+		WithObjects(metalLBObject("IPAddressPool", "metallb-system", "lan")).Build()
+	guard, ok := NewRegistry(c, logr.Discard()).Get("metallb").(SpecUninstallGuard)
+	if !ok {
+		t.Fatal("the metallb hook does not read the component's management")
+	}
+	for management, want := range map[k4allv1alpha1.ComponentManagement]bool{
+		"": true, k4allv1alpha1.ComponentManagementManaged: true, k4allv1alpha1.ComponentManagementRemoved: false,
+	} {
+		reason, err := guard.UninstallBlockedFor(context.Background(), "metallb", k4allv1alpha1.ComponentSpec{Management: management})
+		if err != nil || !strings.Contains(reason, "set metallb Unmanaged") || strings.Contains(reason, "dedicated IP") != want {
+			t.Errorf("management %q: %q, %v; want a dedicated IP offered: %t", management, reason, err, want)
+		}
 	}
 }
 

@@ -8,6 +8,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
 // MetalLB's uninstall deletes the objects of its manifest, its CRDs among
@@ -45,13 +47,20 @@ func metalLBList(version, kind string) schema.GroupVersionKind {
 	return schema.GroupVersionKind{Group: "metallb.io", Version: version, Kind: kind + "List"}
 }
 
-// UninstallBlocked refuses the uninstall of MetalLB while an object of
+// UninstallBlocked is UninstallBlockedFor a metallb component whose
+// management is not known.
+func (h *MetalLBHook) UninstallBlocked(ctx context.Context, name string) (string, error) {
+	return h.UninstallBlockedFor(ctx, name, k4allv1alpha1.ComponentSpec{})
+}
+
+// UninstallBlockedFor refuses the uninstall of MetalLB while an object of
 // metalLBKinds exists that k4all did not write, in any namespace: the CRDs
 // go for the whole cluster. k4all's own pool and advertisement stay with
 // MetalLB then, as they are: the pool gives an address only to a Service that
 // asks for that one (ensureIPAddressPool), and none does once the ingress has
-// let it go.
-func (h *MetalLBHook) UninstallBlocked(ctx context.Context, name string) (string, error) {
+// let it go. The reason offers a dedicated IP as a way on, unless spec has
+// management Removed, where it changes nothing.
+func (h *MetalLBHook) UninstallBlockedFor(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) (string, error) {
 	found := make([]workloadsFound, 0, len(metalLBKinds))
 	for _, kind := range metalLBKinds {
 		names, err := h.notWrittenByK4all(ctx, kind)
@@ -64,8 +73,11 @@ func (h *MetalLBHook) UninstallBlocked(ctx context.Context, name string) (string
 	if reason == "" {
 		return "", nil
 	}
-	return reason + ". The uninstall deletes MetalLB's CRDs with every object of theirs, also what k4all did not make. " +
-		"On Cilium, a dedicated IP on the ingress (spec.ingress.traefik.dedicatedIP) keeps MetalLB too", nil
+	reason += ". The uninstall deletes MetalLB's CRDs with every object of theirs, also what k4all did not make"
+	if spec.Management != k4allv1alpha1.ComponentManagementRemoved {
+		reason += ". On Cilium, a dedicated IP on the ingress (spec.ingress.traefik.dedicatedIP) keeps MetalLB too"
+	}
+	return reason, nil
 }
 
 // notWrittenByK4all lists the objects of kind that k4all did not write, as

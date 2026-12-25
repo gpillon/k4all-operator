@@ -311,6 +311,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	config k4allv1alpha1.ClusterConfigSpec, hash string, st *k4allv1alpha1.ComponentStatus, flags *reconcileFlags,
 ) (waits bool, again *goneRollout) {
 	now := time.Now()
+	wasRefused := uninstallWasRefused(st.Message)
 	keptWhileAwaited(st, hash, now)
 	if !workloadsPending(*st) || st.AppliedHash != hash {
 		return false, nil
@@ -331,7 +332,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 		return false, &goneRollout{since: st.Rollout.Since, late: wasLate}
 	}
 	base := workloadsBase(st.Message)
-	postInstall := hookUnfinished(base)
+	postInstall := wasRefused || hookUnfinished(base)
 	if postInstall {
 		base = "" // the hook says it again, or it is over
 	}

@@ -607,6 +607,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// the rollout of the ones before does, and so is a component one of
 		// whose workloads is gone (again).
 		flags := reconcileFlags{allOK: allOK, stepsLeft: stepsLeft, hookRequeue: hookRequeue}
+		wasRefused := uninstallWasRefused(currentStatus.Message)
 		waits, again := r.awaitWorkloads(ctx, log, rm, name, spec, config, hash, &currentStatus, &flags)
 		allOK, stepsLeft, hookRequeue = flags.allOK, flags.stepsLeft, flags.hookRequeue
 		if waits {
@@ -624,8 +625,9 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			if keptOutOfRelease(currentStatus.Message) {
 				currentStatus.Message = engine.InstalledMessage
 			}
-			// A PostInstall that failed or waited runs again until it is done.
-			postInstall := hookUnfinished(currentStatus.Message)
+			// A PostInstall that failed or waited runs again until it is done,
+			// and once after a refused uninstall.
+			postInstall := wasRefused || hookUnfinished(currentStatus.Message)
 			hookRequeue = sooner(hookRequeue, r.runHooks(ctx, log, name, spec, config, &currentStatus, postInstall))
 			rm.Status.Components[name] = currentStatus
 			continue
@@ -1141,6 +1143,19 @@ func (r *ReleaseReconciler) markSwept(name string) {
 // (refusedRemoval).
 const uninstallRefusedPrefix = "uninstall refused: "
 
+// uninstallWasRefused tells, from the message of a component that is in the
+// release, that its uninstall was refused until now. It is not applied again
+// when its inputs are the ones it was applied from, so its PostInstall runs
+// once more: a person who cleaned up to let the uninstall go on may have
+// deleted what it writes (MetalLB: k4all's own address pool). The other
+// components with an UninstallGuard have no PostInstall, and a Sync runs at
+// every reconcile anyway. Not for a component that was queued or held for the
+// CNI (keptOutOfRelease): Calico's PostInstall would wait minutes for the CRDs
+// of a Calico that is gone, or write an Installation that no operator reads.
+func uninstallWasRefused(message string) bool {
+	return strings.HasPrefix(message, uninstallRefusedPrefix)
+}
+
 // uninstallRefusedReason is the Ready condition's reason while components
 // are kept, their uninstall or removal refused.
 const uninstallRefusedReason = "UninstallRefused"
@@ -1170,7 +1185,8 @@ func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string, s
 		reason, err = guard.UninstallBlocked(ctx, name)
 	}
 	if err != nil {
-		return fmt.Sprintf("cannot tell whether %s may be uninstalled: %v", name, err)
+		return fmt.Sprintf("cannot tell whether %s may be uninstalled: %v (asked again soon; to keep it, set %s Unmanaged)",
+			name, err, name)
 	}
 	return reason
 }
