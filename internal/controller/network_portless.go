@@ -104,7 +104,7 @@ func (r *nodeRender) losesUplink(bridge string, existing map[string]interface{})
 	list, _, _ := unstructured.NestedSlice(existing, "bridge", "port")
 	return len(r.lastUplink(bridge)) > 0 && !slices.ContainsFunc(list, func(p interface{}) bool {
 		port, _ := p.(map[string]interface{})
-		return port["link-aggregation"] != nil
+		return isOVSBond(port)
 	})
 }
 

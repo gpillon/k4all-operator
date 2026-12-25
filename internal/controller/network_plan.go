@@ -1435,12 +1435,14 @@ func (r *nodeRender) giveBack(doc *nmstateDoc, p *nodePlan) map[string]bool {
 // list in a desiredState: those nmstate manages (a NIC, a bond, an internal
 // interface), with their VLAN. What a CNI plugs into the bridge (the veth
 // of a pod, the tap of a VM) is not NetworkManager's, and nmstate leaves it.
+// A bond that Open vSwitch makes is a port with its NICs in it, and no
+// interface of its own: it stays whole, as the node reports it.
 func adoptedPorts(s *networkState, br map[string]interface{}) []map[string]interface{} {
 	list, _, _ := unstructured.NestedSlice(br, "bridge", "port")
 	var out []map[string]interface{}
 	for _, p := range list {
 		port, _ := p.(map[string]interface{})
-		managed := false
+		managed := isOVSBond(port)
 		for _, i := range s.named(str(port, "name")) {
 			kind := str(i, "type")
 			if (kind == nmstateOVSInterface || slices.Contains(uplinkTypes, kind)) && str(i, "state") == nmstateUp {
@@ -1453,6 +1455,10 @@ func adoptedPorts(s *networkState, br map[string]interface{}) []map[string]inter
 	}
 	return out
 }
+
+// isOVSBond tells whether a port of an OVS bridge is a bond that Open vSwitch
+// makes of NICs.
+func isOVSBond(port map[string]interface{}) bool { return port["link-aggregation"] != nil }
 
 // hasBridge tells whether the intent has a bridge exactly as b.
 func (i nodeIntent) hasBridge(b bridgeIntent) bool {

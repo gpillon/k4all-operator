@@ -305,6 +305,72 @@ func TestPlan_AdoptedBridge(t *testing.T) {
 	}
 }
 
+// An adopted bridge whose uplink is a bond that Open vSwitch makes: a port with
+// its NICs in it, and no interface of that name. Whatever changes of the
+// networks, the port list has the bond as the node reports it: without it
+// nmstate would take the uplink off the bridge. (v0.8.1 left it out.)
+func TestPlan_AdoptedBridgeOnAnOVSBond(t *testing.T) {
+	const main = "ovs-bridge"
+	first, second := ethernet("ens19", off, off), ethernet("ens20", off, off)
+	first["controller"], second["controller"] = main, main
+	has := plainNode(ovsBridgeIface(main, "up", main), ovsInternal(main, "up", static4("192.0.2.10")))
+	has.current["interfaces"].([]interface{})[1], has.current["interfaces"].([]interface{})[2] = first, second
+	bond := func() map[string]interface{} {
+		return map[string]interface{}{"name": "ovs-bond0", "vlan": map[string]interface{}{"mode": "trunk", "trunk-tags": []interface{}{}},
+			"link-aggregation": map[string]interface{}{"mode": "balance-slb", "bond-updelay": int64(100),
+				"port": []interface{}{map[string]interface{}{"name": "ens19"}, map[string]interface{}{"name": "ens20"}}}}
+	}
+	has = withIfaceChanged(t, has, main, nmstateOVSBridge, func(iface map[string]interface{}) {
+		iface["bridge"] = map[string]interface{}{"port": []interface{}{bond(), map[string]interface{}{"name": main},
+			map[string]interface{}{"name": "veth12ab"}}}
+	})
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge(main, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+	mig, stor := testNetwork("mig", main, 9, staticAccess("n1", "10.9.0.1/24")), testNetwork("stor", main, 8, staticAccess("n1", "10.8.0.1/24"))
+	moved := testNetwork("mig", main, 10, staticAccess("n1", "10.9.0.1/24"))
+
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: has}
+	for _, step := range []struct {
+		name     string
+		networks []k4allv1alpha1.ClusterNetwork
+		vlans    map[string]int64
+		removed  []string
+	}{
+		{"a network is added", []k4allv1alpha1.ClusterNetwork{mig}, map[string]int64{"mig": 9}, nil},
+		{"a second one", []k4allv1alpha1.ClusterNetwork{mig, stor}, map[string]int64{"mig": 9, "stor": 8}, nil},
+		{"one is changed", []k4allv1alpha1.ClusterNetwork{moved, stor}, map[string]int64{"mig": 10, "stor": 8}, nil},
+		{"and undone", []k4allv1alpha1.ClusterNetwork{mig, stor}, map[string]int64{"mig": 9, "stor": 8}, nil},
+		{"one is removed", []k4allv1alpha1.ClusterNetwork{stor}, map[string]int64{"stor": 8}, []string{"ovs-interface/mig"}},
+	} {
+		p := planOf(bridges, step.networks, node)
+		if p.portless != "" || p.bridges[main].phase != k4allv1alpha1.NetworkPhaseAdopted {
+			t.Fatalf("%s: portless %q, the bridge %+v", step.name, p.portless, p.bridges[main])
+		}
+		want := []interface{}{bond(), map[string]interface{}{"name": main}}
+		for _, name := range sortedKeys(step.vlans) {
+			want = append(want, map[string]interface{}{"name": name, "vlan": map[string]interface{}{"mode": "access", "tag": step.vlans[name]}})
+		}
+		br := desiredIface(t, p, main, nmstateOVSBridge)
+		got, _ := json.Marshal(br["bridge"].(map[string]interface{})["port"])
+		if wanted, _ := json.Marshal(want); string(got) != string(wanted) {
+			t.Errorf("%s: ports = %s, want %s", step.name, got, wanted)
+		}
+		if got := removedBy(p); !slices.Equal(got, step.removed) {
+			t.Errorf("%s: removes %v, want %v", step.name, got, step.removed)
+		}
+		// Its next plan is of the node as nmstate applied this one.
+		node.state, node.made, node.applied = asReported(t, node.state, p), p.made, p.intent
+		if again := planOf(bridges, step.networks, node); again.hash != p.hash {
+			t.Errorf("%s: applied, the hash is another", step.name)
+		}
+	}
+	// The last network goes: its interface is removed, and no port list is
+	// written.
+	p := planOf(bridges, nil, node)
+	if got := removedBy(p); !slices.Equal(got, []string{"ovs-interface/stor"}) || p.writes(main, nmstateOVSBridge) {
+		t.Errorf("without a network: removes %v: %v", got, p.desired)
+	}
+}
+
 // What the CRD cannot check is said in words a non-expert understands.
 func TestPlan_Validation(t *testing.T) {
 	old := metav1.NewTime(time.Unix(100, 0))
