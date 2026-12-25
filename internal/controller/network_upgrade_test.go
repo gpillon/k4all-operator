@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,8 +16,11 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	apiwait "k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
@@ -393,6 +397,97 @@ func TestClusterUpgrade_TheNetworkIsReadAgainBeforeAClusterPatch(t *testing.T) {
 	b.reconcile()
 	if got := asked(); got != clusterPatch {
 		t.Errorf("asked for again once the network is done: %q", got)
+	}
+}
+
+// The API server refuses a write with other words each time, as for a webhook
+// that cannot be called. With the manager, where the write of a status starts
+// the next reconcile: the status says why, with the first words, and is not
+// written again.
+func TestNetwork_ARefusalIsSaidOnce(t *testing.T) {
+	for name, c := range map[string]struct {
+		refused schema.GroupVersionKind
+		said    func(*networkLab) (says, version string)
+	}{
+		"the NNCP of a node": {nncpGVK, func(l *networkLab) (string, string) {
+			b := l.bridge(labBrlab)
+			return b.Status.Message, b.ResourceVersion
+		}},
+		"an attachment": {nadGVK, func(l *networkLab) (string, string) {
+			n := l.network(labVMs)
+			return n.Status.Message, n.ResourceVersion
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab, _ := usedNetworkLab(t, "")
+			mgr, err := ctrl.NewManager(envtestConfig(t), ctrl.Options{Scheme: gateScheme(t), Metrics: metricsserver.Options{BindAddress: "0"},
+				HealthProbeBindAddress: "0", Controller: ctrlConfigSkipNameValidation()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tries atomic.Int64
+			refuses := hookedClient{Client: mgr.GetClient(), do: func(obj client.Object) error {
+				if obj == nil || obj.GetObjectKind().GroupVersionKind() != c.refused {
+					return nil
+				}
+				return apierrors.NewInternalError(fmt.Errorf("failed calling webhook: dial tcp 192.0.2.1:443 from port %d: refused", 30000+tries.Add(1)))
+			}}
+			if err := (&NetworkReconciler{Client: refuses, APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- mgr.Start(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("manager: %v", err)
+				}
+			}()
+			b := lab.bridge(labBrlab)
+			b.Spec.MTU = ptr.To(int32(1400))
+			lab.update(b)
+			err = apiwait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(context.Context) (bool, error) {
+				says, _ := c.said(lab)
+				return strings.Contains(says, "failed calling webhook"), nil
+			})
+			if err != nil {
+				says, _ := c.said(lab)
+				t.Fatalf("the status does not say why: %q", says)
+			}
+			time.Sleep(time.Second)
+			says, version := c.said(lab)
+			before := tries.Load()
+			time.Sleep(3 * time.Second)
+			if again, is := c.said(lab); is != version {
+				t.Errorf("the status is written again (%d more tries): %q, then %q", tries.Load()-before, says, again)
+			}
+		})
+	}
+}
+
+// A status keeps the first words of a refusal for ten minutes. A write of
+// something else is another, and so is another reason.
+func TestRefusalWords(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	r := &NetworkReconciler{Now: func() time.Time { return now }}
+	for _, step := range []struct {
+		after            time.Duration
+		what, said, want string
+	}{
+		{0, "a", "one", "one"},
+		{9 * time.Minute, "a", "two", "one"},
+		{0, "b", "three", "three"},
+		{time.Minute, "a", "four", "four"},
+		{0, "b", "five", "three"},
+	} {
+		now = now.Add(step.after)
+		if got := r.refusalWords(step.what, errors.New(step.said)); got != step.want {
+			t.Errorf("%s, refused with %q: %q, want %q", step.what, step.said, got, step.want)
+		}
+	}
+	if got := r.refusalWords("a", apierrors.NewBadRequest("a schema")); got != "a schema" {
+		t.Errorf("refused for another reason: %q", got)
 	}
 }
 

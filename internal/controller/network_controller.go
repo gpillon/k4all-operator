@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -139,6 +140,9 @@ type NetworkReconciler struct {
 	// portlessSince is since when each node's reports leave out the ports of
 	// a bridge (nodePlan.portless), as far as this operator saw.
 	portlessSince map[string]time.Time
+	// refusals are the writes the API server refused, by what was written and
+	// the reason (refusalWords).
+	refusals map[string]refusal
 }
 
 func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
@@ -569,7 +573,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		if step := decision.nodes[decision.apply]; refusedByAPI(err) && step.step == rolloutApplying {
 			// It says Applying, and does until the node is written: also why
 			// it is not.
-			step.message = err.Error()
+			step.message = r.refusalWords("NNCP "+decision.apply+" "+plan.nodes[decision.apply].hash, err)
 			decision.nodes[decision.apply] = step
 			err = errors.Join(err, r.sayApplying(ctx, view, true))
 		}
@@ -1225,6 +1229,35 @@ func refusedByAPI(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsInternalError(err)
 }
 
+// refusal is a write the API server refused: its words, and when it said them.
+type refusal struct {
+	words string
+	at    time.Time
+}
+
+// refusalWordsTimeout is how long a status keeps the words of a refusal.
+const refusalWordsTimeout = 10 * time.Minute
+
+// refusalWords are the words of a refused write for a status: those of its
+// first refusal for that reason, for refusalWordsTimeout, whatever the next
+// ones say. what names the write, with what is written: one that the spec
+// changed is another. The words may differ each time (a port, the id of a
+// request), and each write of a status starts the next reconcile: said as they
+// come, they would be written many times a second, without end.
+func (r *NetworkReconciler) refusalWords(what string, err error) string {
+	now := r.now()
+	what += " " + string(apierrors.ReasonForError(err))
+	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.at) >= refusalWordsTimeout })
+	if was, said := r.refusals[what]; said {
+		return was.words
+	}
+	if r.refusals == nil {
+		r.refusals = map[string]refusal{}
+	}
+	r.refusals[what] = refusal{words: err.Error(), at: now}
+	return err.Error()
+}
+
 // act does what the rollout decided: it removes the NNCPs with nothing
 // left to say, parks those of an old spec on nodes that cannot take the
 // current one, and writes one node's NNCP, or restarts one node's Cilium
@@ -1517,7 +1550,8 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	}
 	annotations[nadResourceAnnotation] = "ovs-cni.network.kubevirt.io/" + n.Spec.Bridge
 	nad.SetAnnotations(annotations)
-	if err := unstructured.SetNestedField(nad.Object, attachmentConfig(n, mtu), "spec", "config"); err != nil {
+	config := attachmentConfig(n, mtu)
+	if err := unstructured.SetNestedField(nad.Object, config, "spec", "config"); err != nil {
 		return "", err
 	}
 	switch {
@@ -1533,7 +1567,8 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
 		return fmt.Sprintf("the namespace %s is being deleted", namespace), nil
 	case refusedByAPI(err):
-		return fmt.Sprintf("the NetworkAttachmentDefinition %s cannot be written: %v", key, err), nil
+		return fmt.Sprintf("the NetworkAttachmentDefinition %s cannot be written: %s", key,
+			r.refusalWords(fmt.Sprintf("NetworkAttachmentDefinition %s %s", key, config), err)), nil
 	case err != nil:
 		return "", fmt.Errorf("write the NetworkAttachmentDefinition %s: %w", key, err)
 	}
