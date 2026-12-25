@@ -143,8 +143,10 @@ type rolloutNode struct {
 	ownPort string
 	// portless names the bridges whose ports the node's report leaves out
 	// (nodePlan.portless): the node is not written on it. portlessLong: its
-	// reports do for longer than networkReportTimeout.
+	// reports do for longer than networkReportTimeout. missedUplink: the NICs
+	// that are looked for (nodePlan.missedUplink).
 	portless     string
+	missedUplink string
 	portlessLong bool
 	// message is nmstate's, for an apply that failed; retries: nmstate goes
 	// on trying it (nodeNNCP.retries). betweenTries: it waits for its next
@@ -542,10 +544,10 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 // it is Failed then, which holds no upgrade, and still goes on by itself.
 func (ro *rollout) waitForPorts(n rolloutNode) rolloutStep {
 	if n.portlessLong {
-		return ro.fail(n, portlessOverdueMessage(n.portless), "whose reports leave out ports of "+portlessWords(n.portless), k4allv1alpha1.NetworkReasonTimeout)
+		return ro.fail(n, portlessOverdueMessage(n.portless, n.missedUplink), "whose reports leave out ports of "+portlessWords(n.portless), k4allv1alpha1.NetworkReasonTimeout)
 	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
-	return rolloutStep{step: rolloutPending, message: portlessMessage(n.portless), reason: k4allv1alpha1.NetworkReasonWaitsForBridge}
+	return rolloutStep{step: rolloutPending, message: portlessMessage(n.portless, n.missedUplink), reason: k4allv1alpha1.NetworkReasonWaitsForBridge}
 }
 
 // waitForCilium is the step of a node that waits for Cilium in its turn, and

@@ -114,6 +114,15 @@ func (r *nodeRender) lastUplink(bridge string) []string {
 	return slices.DeleteFunc(slices.Clone(r.uplinks[bridge]), func(nic string) bool { return !r.stillOf(bridge, nic) })
 }
 
+// missedUplink are the NICs k4all looks for when the one portless bridge is the
+// main one, and the report names other ports of it (losesUplink); "" else.
+func (r *nodeRender) missedUplink(portless []string) string {
+	if len(portless) != 1 || len(bridgePorts(r.state.iface(portless[0], nmstateOVSBridge))) == 0 {
+		return ""
+	}
+	return strings.Join(r.lastUplink(portless[0]), " and ")
+}
+
 // portsByTrace are the ports of a bridge that the node's report has a trace
 // of, whatever it says of the bridge itself.
 func (r *nodeRender) portsByTrace(bridge string) []string {
@@ -190,12 +199,26 @@ func portlessWords(names string) string {
 
 // portlessMessage is what a node says while it waits for a report that names
 // their ports, and portlessOverdueMessage once none came in networkReportTimeout.
-func portlessMessage(names string) string {
+// uplink are the NICs that are missed (nodePlan.missedUplink).
+func portlessMessage(names, uplink string) string {
+	if uplink != "" {
+		return fmt.Sprintf("the last report of this node's network does not name %s among the ports of %s, whose last known uplink it is: "+
+			"k4all writes nothing on it, which could cut the node off, and waits for the next report", uplink, portlessWords(names))
+	}
 	return fmt.Sprintf("the last report of this node's network leaves out ports of %s: k4all writes nothing on it, which could take "+
 		"the uplink away, and waits for the next report", portlessWords(names))
 }
 
-func portlessOverdueMessage(names string) string {
+// (A veth or a team as the uplink is not in the port list that k4all would
+// write (adoptedPorts), and may go from the bridge. So the message does not say
+// how to make k4all forget the NIC.)
+func portlessOverdueMessage(names, uplink string) string {
+	if uplink != "" {
+		return fmt.Sprintf("for %s the reports of this node's network have not named %s among the ports of %s, whose last known uplink it is: "+
+			"k4all writes nothing on them, which could cut the node off. If %s is still the uplink, put it back into the bridge, or look at "+
+			"nmstate's handler on the node if it is there. If the bridge has another uplink now, that must be an ethernet interface, a bond or "+
+			"a VLAN: k4all knows no other kind", networkReportTimeout, uplink, portlessWords(names), uplink)
+	}
 	return fmt.Sprintf("for %s the reports of this node's network have left out ports of %s: k4all writes nothing on them, which could take "+
 		"the uplink away, and goes on once a report names the ports. Look at Open vSwitch and at nmstate's handler on the node. When the ports are "+
 		"really gone, put them back there; a bridge that does not carry the node's address can be deleted on the node instead, and this change makes it again",

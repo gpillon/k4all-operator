@@ -735,7 +735,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		if rn.waiting {
 			rn.overdue = now.Sub(readySince(node)) > networkReportTimeout
 		}
-		if rn.portless = p.portless; rn.portless != "" {
+		if rn.portless, rn.missedUplink = p.portless, p.missedUplink; rn.portless != "" {
 			first, seen := r.portlessSince[node.Name]
 			if !seen {
 				first = now

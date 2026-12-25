@@ -482,6 +482,7 @@ func TestPlan_AReportWithoutTheUplinkOfTheMainBridge(t *testing.T) {
 		"the NIC is left out":      {lists(port(portlessBridge), port("one")), had, true},
 		"and is a port of nothing": {nic(func(i map[string]interface{}) { delete(i, "controller") }), had, true},
 		"the bridge had no NIC":    {lists(port("veth0"), port(portlessBridge), port("one")), nil, false},
+		"it has another NIC now":   {lists(port("ens20"), port(portlessBridge), port("one")), had, false},
 		"Open vSwitch bonds the NICs": {lists(map[string]interface{}{"name": "bond0", "link-aggregation": map[string]interface{}{
 			"mode": "balance-slb", "port": []interface{}{port("ens18"), port("ens20")}}}, port(portlessBridge), port("one")), had, false},
 		"the NIC is on another bridge":     {nic(func(i map[string]interface{}) { i["controller"] = labBrlab }), had, false},
@@ -490,8 +491,8 @@ func TestPlan_AReportWithoutTheUplinkOfTheMainBridge(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := planOf(bridges, []k4allv1alpha1.ClusterNetwork{one, two}, planNode{name: "n1", kind: nodeTypeWorker, state: c.state,
 				made: first.made, applied: first.intent, uplinks: c.uplinks})
-			if (p.portless != "") != c.waits || p.desired == nil {
-				t.Errorf("%q: %v", p.portless, p.desired)
+			if (p.portless != "") != c.waits || p.desired == nil || (p.missedUplink == "ens18") != c.waits {
+				t.Errorf("%q, without %q: %v", p.portless, p.missedUplink, p.desired)
 			}
 			// The status keeps the NIC: the next look finds it there.
 			if on := p.bridges[portlessBridge]; c.waits && (!reflect.DeepEqual(on.uplink, []string{"ens18"}) || !on.carries) {
@@ -512,9 +513,18 @@ func TestNetwork_NothingIsWrittenOnAReportWithoutTheUplinkOfTheMainBridge(t *tes
 	l.reconcile()
 	l.second()
 	l.says("a second network", "two", portlessFirst, k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge, false)
+	message := func() string { return networkNode(l.network("two"), portlessFirst).Message }
+	if says := message(); !strings.Contains(says, "does not name ens18 among the ports") {
+		t.Errorf("the message does not name the NIC that is missed: %q", says)
+	}
 	l.now = l.now.Add(networkReportTimeout + time.Minute)
 	l.reconcile()
 	l.says("eleven minutes later", "two", portlessFirst, k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonTimeout, false)
+	for _, part := range []string{"have not named ens18 among the ports", "If ens18 is still the uplink, put it back", "If the bridge has another uplink now"} {
+		if says := message(); !strings.Contains(says, part) {
+			t.Errorf("the message does not say %q: %q", part, says)
+		}
+	}
 	l.untouched("on such a report", before)
 	l.reports(portlessFirst, l.has[portlessFirst])
 	l.reconcile()

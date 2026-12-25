@@ -106,6 +106,9 @@ type nodePlan struct {
 	// though they have some (network_portless.go), with ", " between several:
 	// nothing is written for the node on this plan. "" when there is none.
 	portless string
+	// missedUplink are the NICs that the report leaves out of the main bridge,
+	// while it names other ports of it (nodeRender.missedUplink).
+	missedUplink string
 	// intent is what the node gets, and hash names it: the NNCP is written
 	// again when the hash changes, and only then.
 	intent nodeIntent
@@ -307,7 +310,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	r.claimMarked(bridges, networks)
 	r.readMTUs(node)
 	if portless := r.portlessBridges(bridges, selectors, node); len(portless) > 0 {
-		p.portless = strings.Join(portless, ", ")
+		p.portless, p.missedUplink = strings.Join(portless, ", "), r.missedUplink(portless)
 		r.state = r.withPorts(portless)
 	}
 	// The NICs of the node's bridges, as nmstate applied them, stay theirs
