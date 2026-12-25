@@ -170,7 +170,7 @@ func TestClusterUpgrade_TheClusterStepWaitsForTheNetwork(t *testing.T) {
 		if err := b.c.Get(ctx, types.NamespacedName{Name: bridge.Name}, bridge); err != nil {
 			t.Fatal(err)
 		}
-		bridge.Status.Phase = phase
+		bridge.Status.Phase, bridge.Status.ObservedGeneration = phase, bridge.Generation
 		if err := b.c.Status().Update(ctx, bridge); err != nil {
 			t.Fatal(err)
 		}
@@ -239,7 +239,7 @@ func TestClusterUpgrade_AnUpgradeThatWaitsForTheNetworkDoesNotHoldIt(t *testing.
 		if err := b.c.Get(ctx, types.NamespacedName{Name: bridge.Name}, bridge); err != nil {
 			t.Fatal(err)
 		}
-		bridge.Status.Phase = phase
+		bridge.Status.Phase, bridge.Status.ObservedGeneration = phase, bridge.Generation
 		bridge.Status.Confirmation = &k4allv1alpha1.NetworkConfirmation{Generation: bridge.Generation, State: confirmation}
 		bridge.Status.Nodes = nil
 		for _, name := range names {

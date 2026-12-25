@@ -243,6 +243,20 @@ func (v networkView) kept(of func(p *nodePlan) bool) bool {
 	return false
 }
 
+// writes tells whether nmstate is at work on a node that keeps what it has of
+// a bridge or of a network whose plan failed: its NNCP is written back to
+// that, after one that nmstate failed. No piece of it is new (owed), so the
+// object says Applying, with why its plan failed: it may be the only one, and
+// an upgrade would begin meanwhile. The node's entry says the failure.
+func (v networkView) writes(of func(p *nodePlan) bool) bool {
+	for node, p := range v.plan.nodes {
+		if of(p) && v.decision.nodes[node].step == rolloutApplying && v.owed(node) {
+			return true
+		}
+	}
+	return false
+}
+
 // removalOn is the status on a node of something being removed there.
 func (v networkView) removalOn(node string) (phase, message string) {
 	step := v.decision.nodes[node]
@@ -383,6 +397,7 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	}
 	status.Phase = networkPhaseOf(phases)
 	status.Message = summary(status.Phase, names, phases, messages)
+	kept := func(p *nodePlan) bool { return p.bridges[b.Name].kept }
 	switch {
 	case held != "":
 		status.Message = held
@@ -395,9 +410,12 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 		}
 	case v.plan.bridgeErrors[b.Name] != "":
 		status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, v.plan.bridgeErrors[b.Name]
-		if v.kept(func(p *nodePlan) bool { return p.bridges[b.Name].kept }) {
+		if v.kept(kept) {
 			status.Message += keepsSeparator + nodesKeepNote
 		}
+	}
+	if v.writes(kept) {
+		status.Phase, settled = k4allv1alpha1.NetworkPhaseApplying, false
 	}
 	meta.SetStatusCondition(&status.Conditions, phaseReadyCondition(status.Phase == k4allv1alpha1.NetworkPhaseReady, status.Phase, status.Message, b.Generation))
 	if held != "" {
@@ -430,9 +448,10 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 	}
 	attachments := v.attachments[n.Name]
 	settled = true
+	kept := func(p *nodePlan) bool { return p.networks[n.Name].kept }
 	if why := v.plan.networkErrors[n.Name]; why != "" && !deleting {
 		status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, why
-		if v.kept(func(p *nodePlan) bool { return p.networks[n.Name].kept }) {
+		if v.kept(kept) {
 			status.Message += keepsSeparator + nodesKeepNote
 		}
 		// Its attachments stay as they are too (reconcileAttachments).
@@ -462,6 +481,9 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 				status.Message += "; " + attachments.waiting
 			}
 		}
+	}
+	if v.writes(kept) {
+		status.Phase, settled = k4allv1alpha1.NetworkPhaseApplying, false
 	}
 	if held != "" {
 		status.Message = held

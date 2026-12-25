@@ -266,10 +266,23 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // runActions runs Decide's actions on the Nodes and notes in status the
 // evictions refused. It returns the checks it ran to read the refusals.
+//
+// Before a cordon it reads the network once more: the readiness check took its
+// time since the last look, and a change may have begun
+// (NetworkReconciler.announce). Decide then answers again, with that.
 func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
 	log := logf.FromContext(ctx)
+	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool { return a.Kind == clusterupgrade.Cordon }) {
+		var err error
+		if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
+			return nil, err
+		}
+		if in.NetworkBusy != "" {
+			*status, actions = clusterupgrade.Decide(in)
+		}
+	}
 	var checks []*readinessCheck
 	for _, a := range actions {
 		log.Info("cluster upgrade step", "action", a.Kind, "node", a.Node, "release", a.Release)
@@ -470,8 +483,8 @@ func (r *ClusterUpgradeReconciler) networkBusy(ctx context.Context) (string, err
 }
 
 // networkObjects are the bridges and networks as an upgrade reads them:
-// status.phase, status.confirmation.state, and name, phase and reason of
-// each entry of status.nodes.
+// status.phase, status.confirmation.state, name, phase and reason of each
+// entry of status.nodes, and whether the status is of the spec as it is.
 func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) []clusterupgrade.NetworkObject {
 	confirmation := func(c *k4allv1alpha1.NetworkConfirmation) string {
 		if c == nil {
@@ -483,7 +496,8 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 	for i := range bridges {
 		b := &bridges[i]
 		o := clusterupgrade.NetworkObject{Kind: "NetworkBridge", Name: b.Name, Phase: b.Status.Phase,
-			Confirmation: confirmation(b.Status.Confirmation)}
+			Confirmation: confirmation(b.Status.Confirmation),
+			Behind:       b.Status.Phase == "" || b.Status.ObservedGeneration < b.Generation}
 		for _, n := range b.Status.Nodes {
 			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
 		}
@@ -492,7 +506,8 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 	for i := range networks {
 		c := &networks[i]
 		o := clusterupgrade.NetworkObject{Kind: "ClusterNetwork", Name: c.Name, Phase: c.Status.Phase,
-			Confirmation: confirmation(c.Status.Confirmation)}
+			Confirmation: confirmation(c.Status.Confirmation),
+			Behind:       c.Status.Phase == "" || c.Status.ObservedGeneration < c.Generation}
 		for _, n := range c.Status.Nodes {
 			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
 		}

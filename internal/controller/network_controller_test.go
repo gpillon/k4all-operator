@@ -75,7 +75,7 @@ func newNetworkLab(t *testing.T, nmstate bool, nodes ...*corev1.Node) *networkLa
 		serveCRDs(t, "nmstate.yaml")
 	}
 	lab := &networkLab{t: t, c: envtestClient(t), now: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)}
-	lab.r = &NetworkReconciler{Client: lab.c, APIReader: lab.c, Now: func() time.Time { return lab.now }}
+	lab.r = &NetworkReconciler{Client: announcedClient{Client: lab.c, lab: lab}, APIReader: lab.c, Now: func() time.Time { return lab.now }}
 	ctx := context.Background()
 	for _, n := range nodes {
 		if err := lab.c.Create(ctx, n); err != nil {
@@ -102,6 +102,72 @@ func newNetworkLab(t *testing.T, nmstate bool, nodes ...*corev1.Node) *networkLa
 		}
 	})
 	return lab
+}
+
+// announcedClient is the reconciler's client in a lab. Before it changes a
+// node's network (it writes the node's NNCP, or restarts its Cilium agent for
+// a bridge that waits for it), some bridge or network says Applying already:
+// that is what an upgrade reads, the operator's and the one a node starts by
+// itself. So every test of a lab checks it.
+type announcedClient struct {
+	client.Client
+	lab *networkLab
+}
+
+func (c announcedClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	c.changes(obj)
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c announcedClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	c.changes(obj)
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func (c announcedClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if pod, ok := obj.(*corev1.Pod); ok && pod.Labels["k8s-app"] == ciliumCNI {
+		c.lab.t.Helper()
+		bridges := &k4allv1alpha1.NetworkBridgeList{}
+		if err := c.lab.c.List(ctx, bridges); err != nil {
+			c.lab.t.Fatal(err)
+		}
+		for i := range bridges.Items {
+			if s := bridgeNode(&bridges.Items[i], pod.Spec.NodeName); s.Reason == k4allv1alpha1.NetworkReasonWaitsForCilium {
+				c.lab.t.Errorf("the Cilium agent of %s restarts, and the bridge %s says of it: %+v", pod.Spec.NodeName, bridges.Items[i].Name, s)
+			}
+		}
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func (c announcedClient) changes(obj client.Object) {
+	c.lab.t.Helper()
+	if obj.GetObjectKind().GroupVersionKind() != nncpGVK {
+		return
+	}
+	if applying, objects := c.lab.applying(); objects > 0 && applying == 0 {
+		c.lab.t.Errorf("the NNCP %s is written, and none of the %d bridges and networks says Applying", obj.GetName(), objects)
+	}
+}
+
+// applying is how many of the lab's bridges and networks say Applying, of
+// how many there are.
+func (l *networkLab) applying() (applying, objects int) {
+	l.t.Helper()
+	bridges, networks := &k4allv1alpha1.NetworkBridgeList{}, &k4allv1alpha1.ClusterNetworkList{}
+	if err := l.c.List(context.Background(), bridges); err != nil {
+		l.t.Fatal(err)
+	}
+	if err := l.c.List(context.Background(), networks); err != nil {
+		l.t.Fatal(err)
+	}
+	for _, o := range networkObjects(bridges.Items, networks.Items) {
+		objects++
+		if o.Phase == k4allv1alpha1.NetworkPhaseApplying {
+			applying++
+		}
+	}
+	return applying, objects
 }
 
 // wipe deletes every object of a kind, finalizers first.
@@ -1113,6 +1179,105 @@ func TestNetwork_UnplannableEditAfterAFailedApply(t *testing.T) {
 	if s := bridgeNode(lab.bridge("brlab"), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhaseFailed ||
 		s.Message != "the node has no interface named ens91; "+keptNote {
 		t.Errorf("the bridge on the node: %+v", s)
+	}
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || lab.upgradeWaits() == "" {
+		t.Errorf("while nmstate works on it: %s (%s); an upgrade waits: %q", got.Status.Phase, got.Status.Message, lab.upgradeWaits())
+	}
+	lab.settled("while nmstate works on it")
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	if got := lab.bridge("brlab"); got.Status.Phase != k4allv1alpha1.NetworkPhaseFailed || lab.upgradeWaits() != "" {
+		t.Errorf("once it is applied: %s (%s); an upgrade waits: %q", got.Status.Phase, got.Status.Message, lab.upgradeWaits())
+	}
+}
+
+// A change with a confirm timeout fails, and an edit that k4all cannot plan
+// comes after it: the change is on no node. While the node is written back
+// there is nothing to confirm; then it is a change that cannot be made, with
+// the time to repair it. It never says that it is there to be confirmed.
+func TestNetwork_AnEditThatIsOnNoNodeIsNotThereToConfirm(t *testing.T) {
+	const network, bridge = "vms", "brlab"
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge(bridge, nics("ens19"))
+	lab.create(&b)
+	n := testNetwork(network, bridge, 7, staticAccess("net-w1", "192.168.77.10/24"))
+	lab.create(&n)
+	state := plainNode()
+	applied := func() {
+		t.Helper()
+		lab.enacts("net-w1", "Available", "")
+		desired, _, _ := unstructured.NestedMap(lab.nncp("net-w1").Object, "spec", "desiredState")
+		state = asReported(t, state, &nodePlan{desired: desired})
+		lab.reports("net-w1", state)
+		lab.reconcile()
+	}
+	lab.reconcile()
+	applied()
+	// Of each its confirmation, and an edit that nmstate fails and one that
+	// k4all cannot plan.
+	bridgeOf := func(edit func(b *k4allv1alpha1.NetworkBridge)) func() *k4allv1alpha1.NetworkConfirmation {
+		return func() *k4allv1alpha1.NetworkConfirmation {
+			got := lab.bridge(bridge)
+			if edit != nil {
+				edit(got)
+				got.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+				lab.update(got)
+			}
+			return got.Status.Confirmation
+		}
+	}
+	networkOf := func(edit func(n *k4allv1alpha1.ClusterNetwork)) func() *k4allv1alpha1.NetworkConfirmation {
+		return func() *k4allv1alpha1.NetworkConfirmation {
+			got := lab.network(network)
+			if edit != nil {
+				edit(got)
+				got.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+				lab.update(got)
+			}
+			return got.Status.Confirmation
+		}
+	}
+	for name, c := range map[string]struct {
+		fails, cannot, is func() *k4allv1alpha1.NetworkConfirmation
+		stopped           string
+	}{
+		"a network": {is: networkOf(nil), stopped: "the change cannot be made, and is on no node: ",
+			fails:  networkOf(func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.VLAN = ptrTo(int32(8)) }),
+			cannot: networkOf(func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.CIDR = "192.168.77.0/33" })},
+		"a bridge": {is: bridgeOf(nil), stopped: "the change is on 0 of 1 nodes, and the rollout stopped at node net-w1: ",
+			fails:  bridgeOf(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.MTU = ptrTo(int32(9000)) }),
+			cannot: bridgeOf(func(b *k4allv1alpha1.NetworkBridge) { b.Spec.Uplink = nics("ens91") })},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.fails()
+			lab.reconcile()
+			lab.enacts("net-w1", "Failing", "it cannot")
+			lab.reconcile()
+			before := lab.generations("net-w1")
+			c.cannot()
+			lab.reconcile()
+			if got := lab.generations("net-w1"); got["net-w1"] == before["net-w1"] || lab.upgradeWaits() == "" {
+				t.Fatalf("the node is not written back, or an upgrade does not wait: %q", lab.upgradeWaits())
+			}
+			for range 3 {
+				if got := c.is(); got == nil || got.State != confirmationWaiting || got.Deadline != nil || !strings.HasPrefix(got.Message, "the change is going to the nodes") {
+					t.Fatalf("while the node is written back: %+v", got)
+				}
+				lab.now = lab.now.Add(2 * time.Minute)
+				lab.reconcile()
+			}
+			applied()
+			if got := c.is(); got == nil || got.Deadline == nil || !got.Deadline.Time.Equal(lab.now.Add(networkRepairTimeout)) || !strings.HasPrefix(got.Message, c.stopped) {
+				t.Errorf("once it is written back: %+v", got)
+			}
+			lab.now = lab.now.Add(networkRepairTimeout)
+			lab.reconcile()
+			lab.reconcile()
+			if got := c.is(); got.State != confirmationReverted {
+				t.Errorf("nobody repaired it: %+v", got)
+			}
+		})
 	}
 }
 

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -551,7 +552,24 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	view := networkView{world: w, plan: plan, decision: decision, networksOn: networksOn}
+	if decision.apply != "" || decision.restart != "" {
+		busy, err := r.announce(ctx, view)
+		if apierrors.IsConflict(err) || (err == nil && busy != "") {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if err := r.act(ctx, w, plan, decision); err != nil {
+		if step := decision.nodes[decision.apply]; refusedByAPI(err) && step.step == rolloutApplying {
+			// It says Applying, and does until the node is written: also why
+			// it is not.
+			step.message = err.Error()
+			decision.nodes[decision.apply] = step
+			err = errors.Join(err, r.sayApplying(ctx, view, true))
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -559,7 +577,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	view := networkView{world: w, plan: plan, decision: decision, attachments: attachments, networksOn: networksOn}
+	view.attachments = attachments
 	requeue, err := r.writeStatuses(ctx, view)
 	if err != nil {
 		if apierrors.IsConflict(err) {
@@ -1086,9 +1104,10 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 }
 
 // nodesBusy says what else changes a node now, "" when nothing (networkBusy).
+// Read past the cache, as the Nodes.
 func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
-	if err := r.Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
 		cu = nil
 	} else if err != nil {
 		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
@@ -1120,6 +1139,70 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 		}
 	}
 	return ""
+}
+
+// announce makes every bridge and network that the rollout's step changes say
+// Applying before the step is taken. An upgrade reads the phase alone, and
+// would start in the time between the write of a node's NNCP and that of the
+// statuses (writeStatuses), which comes after it. The upgrade reads the
+// phase once more before it cordons a node, and marks the node then. So the
+// nodes are read once more here, after the phase is written: busy says what
+// has begun to change one, and the step is not taken then.
+//
+// The world keeps the statuses from before the step, but for the objects'
+// versions: writeStatuses says what changed since, and writes the rest.
+func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, err error) {
+	if err := r.sayApplying(ctx, v, false); err != nil {
+		return "", err
+	}
+	nodes := &corev1.NodeList{}
+	if err := r.reader().List(ctx, nodes); err != nil {
+		return "", fmt.Errorf("list Nodes: %w", err)
+	}
+	return r.nodesBusy(ctx, nodes.Items)
+}
+
+// sayApplying writes the status of the bridges and networks that say Applying
+// now and did not, or, with why, that say it with another message.
+func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why bool) error {
+	news := func(is, message, was, said string) bool {
+		return is == k4allv1alpha1.NetworkPhaseApplying && (was != is || (why && message != said))
+	}
+	for i := range v.world.bridges {
+		b := &v.world.bridges[i]
+		status, _, _ := v.bridgeStatus(b)
+		if !news(status.Phase, status.Message, b.Status.Phase, b.Status.Message) {
+			continue
+		}
+		said := b.DeepCopy()
+		said.Status = status
+		if err := r.Status().Update(ctx, said); err != nil {
+			return err
+		}
+		b.ResourceVersion = said.ResourceVersion
+	}
+	for i := range v.world.networks {
+		n := &v.world.networks[i]
+		status, _, _ := v.networkStatus(n)
+		if !news(status.Phase, status.Message, n.Status.Phase, n.Status.Message) {
+			continue
+		}
+		said := n.DeepCopy()
+		said.Status = status
+		said.Status.Attachments = n.Status.Attachments // not looked at yet
+		if err := r.Status().Update(ctx, said); err != nil {
+			return err
+		}
+		n.ResourceVersion = said.ResourceVersion
+	}
+	return nil
+}
+
+// refusedByAPI tells whether the API server took a write and refused it (a
+// webhook, a quota, a schema): the same write is refused again, until somebody
+// changes something, and the reason belongs in a status.
+func refusedByAPI(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing

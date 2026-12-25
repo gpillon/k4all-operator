@@ -1,0 +1,554 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
+)
+
+// hookedClient calls do before and after each write of an object, and before
+// each write of a status.
+type hookedClient struct {
+	client.Client
+	do func(obj client.Object) error
+}
+
+func (c hookedClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if err := c.do(obj); err != nil {
+		return err
+	}
+	return errors.Join(c.Client.Create(ctx, obj, opts...), c.do(obj))
+}
+
+func (c hookedClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if err := c.do(obj); err != nil {
+		return err
+	}
+	return errors.Join(c.Client.Update(ctx, obj, opts...), c.do(obj))
+}
+
+func (c hookedClient) Status() client.SubResourceWriter {
+	_ = c.do(nil)
+	return c.Client.Status()
+}
+
+// hookedReader calls do after each list of the NetworkBridges.
+type hookedReader struct {
+	client.Reader
+	do func()
+}
+
+func (r hookedReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	err := r.Reader.List(ctx, list, opts...)
+	if _, bridges := list.(*k4allv1alpha1.NetworkBridgeList); bridges {
+		r.do()
+	}
+	return err
+}
+
+// The status says Applying before the node's NNCP is written, and whatever
+// comes of that write: an upgrade reads the phase alone. Without a change
+// nothing is written.
+func TestNetwork_ApplyingIsSaidBeforeTheNodeIsWritten(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge(labBrlab, nics("ens19"))
+	lab.create(&b)
+	vms := testNetwork("vms", labBrlab, 100, nil)
+	lab.create(&vms)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	lab.reports("net-w1", bridgedNode("192.168.77.11"))
+	lab.reconcile()
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady || lab.upgradeWaits() != "" {
+		t.Fatalf("at rest: %s (%s); an upgrade waits: %q", got.Status.Phase, got.Status.Message, lab.upgradeWaits())
+	}
+	lab.settled("at rest")
+
+	got := lab.bridge(labBrlab)
+	got.Spec.MTU = ptr.To(int32(9000))
+	lab.update(got)
+	if why := lab.upgradeWaits(); !strings.Contains(why, "k4all has not looked at yet") {
+		t.Errorf("before k4all looks at the change, an upgrade waits: %q", why)
+	}
+	before, writes := lab.generations("net-w1"), 0
+	announced, refused := lab.r.Client, errors.New("the API server does not answer")
+	lab.r.Client = hookedClient{Client: announced, do: func(obj client.Object) error {
+		if obj == nil || obj.GetObjectKind().GroupVersionKind() != nncpGVK {
+			return nil
+		}
+		writes++
+		return refused
+	}}
+	if _, err := lab.r.Reconcile(context.Background(), networkRequest); !errors.Is(err, refused) || writes != 1 {
+		t.Fatalf("the write of the NNCP: %v (%d of them)", err, writes)
+	}
+	is := lab.bridge(labBrlab)
+	if s := bridgeNode(is, "net-w1"); is.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+		is.Status.ObservedGeneration != is.Generation {
+		t.Errorf("as the NNCP is written: %s of generation %d (%d); the node %+v", is.Status.Phase, is.Status.ObservedGeneration, is.Generation, s)
+	}
+	lab.untouched("the write that failed", before)
+
+	// A write that is refused for good: the status says why, once.
+	refused = apierrors.NewForbidden(schema.GroupResource{Group: nncpGVK.Group, Resource: "nodenetworkconfigurationpolicies"}, networkNNCPName("net-w1"),
+		errors.New("no policy is taken now"))
+	version := ""
+	for try := range 3 {
+		if _, err := lab.r.Reconcile(context.Background(), networkRequest); !errors.Is(err, refused) {
+			t.Fatalf("the refused write: %v", err)
+		}
+		is := lab.bridge(labBrlab)
+		if s := bridgeNode(is, "net-w1"); is.Status.Phase != k4allv1alpha1.NetworkPhaseApplying || s.Phase != k4allv1alpha1.NetworkPhaseApplying ||
+			!strings.Contains(s.Message, "write the NNCP") || !strings.Contains(is.Status.Message, "no policy is taken now") {
+			t.Errorf("the refused write: %s (%s); the node %+v", is.Status.Phase, is.Status.Message, s)
+		}
+		if try > 0 && is.ResourceVersion != version {
+			t.Error("the refused write is said again though nothing changed")
+		}
+		version = is.ResourceVersion
+	}
+	lab.untouched("the refused write", before)
+	lab.r.Client = announced
+	lab.reconcile()
+	if got := lab.generations("net-w1"); got["net-w1"] == before["net-w1"] {
+		t.Error("the NNCP is not written once the API server answers")
+	}
+	if s := bridgeNode(lab.bridge(labBrlab), "net-w1"); s.Message != "" {
+		t.Errorf("once it is written the node says %q", s.Message)
+	}
+	lab.settled("while nmstate works")
+	lab.enacts("net-w1", "Available", "")
+	lab.reconcile()
+	if got := lab.bridge(labBrlab); got.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Errorf("once nmstate applied it: %s (%s)", got.Status.Phase, got.Status.Message)
+	}
+}
+
+// Something begins to change a node while the rollout decides on its step:
+// the nodes are read again once the status says Applying, and the step is
+// not taken. The object waits for that then, as for any upgrade.
+func TestNetwork_AStepIsNotTakenWhenANodeBecameBusyMeanwhile(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-w2", plainNode())
+	b := testBridge(labBrlab, nics("ens19"))
+	lab.create(&b)
+	announced, marked := lab.r.Client, false
+	lab.r.Client = hookedClient{Client: announced, do: func(obj client.Object) error {
+		if obj == nil && !marked {
+			marked = true
+			lab.switches("net-w2", `{"id":"0a1b2c3d"}`)
+		}
+		return nil
+	}}
+	if wait := lab.reconcile(); wait <= 0 || wait > time.Second || !marked {
+		t.Errorf("looked at again in %s (marked: %v)", wait, marked)
+	}
+	if lab.nncp("net-w1") != nil {
+		t.Fatal("the NNCP is written while another node is busy")
+	}
+	lab.reconcile()
+	if s := bridgeNode(lab.bridge(labBrlab), "net-w1"); s.Phase != k4allv1alpha1.NetworkPhasePending || s.Reason != k4allv1alpha1.NetworkReasonNodesBusy ||
+		lab.nncp("net-w1") != nil || lab.upgradeWaits() != "" {
+		t.Errorf("while the other node is busy: %+v; an upgrade waits: %q", s, lab.upgradeWaits())
+	}
+	lab.switches("net-w2", "")
+	lab.reconcile()
+	if lab.nncp("net-w1") == nil {
+		t.Error("the rollout did not go on")
+	}
+}
+
+// A network change begins while the upgrade checks whether the node is ready
+// to be drained, which takes its time: the network is read once more before
+// the cordon, and the upgrade waits for it.
+func TestClusterUpgrade_TheNetworkIsReadAgainBeforeACordon(t *testing.T) {
+	b, _ := clusterStepBed(t, "ra")
+	ctx := context.Background()
+	bridge := testBridge("rabr", nics("eth1"))
+	if err := b.c.Create(ctx, &bridge); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), &bridge) })
+	is := func(phase string) {
+		t.Helper()
+		bridge.Status.Phase, bridge.Status.ObservedGeneration = phase, bridge.Generation
+		if err := b.c.Status().Update(ctx, &bridge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	is(k4allv1alpha1.NetworkPhaseReady)
+	b.reconcile()
+	b.target("v2.8.3") // a hop: every node is on v2.8.0
+	reads := 0
+	b.r.APIReader = hookedReader{Reader: b.c, do: func() {
+		if reads++; reads == 1 {
+			is(k4allv1alpha1.NetworkPhaseApplying)
+		}
+	}}
+	cu := b.reconcile()
+	if n := b.node("ra-cp"); n.Spec.Unschedulable || n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+		t.Fatalf("the node is cordoned though the bridge is being applied (read %d times)", reads)
+	}
+	if !strings.Contains(cu.Status.Message, "the NetworkBridge rabr is being applied") || !clusterupgrade.WaitsForNetwork(cu.Status) {
+		t.Errorf("%s %q, waits for the network: %v", cu.Status.Phase, cu.Status.Message, clusterupgrade.WaitsForNetwork(cu.Status))
+	}
+	is(k4allv1alpha1.NetworkPhaseReady)
+	b.reconcile()
+	if !b.node("ra-cp").Spec.Unschedulable {
+		t.Error("the upgrade does not go on once the network is done")
+	}
+}
+
+// bothLab is a cluster that changes its network and upgrades its nodes: the
+// two reconcilers on one API server, with nmstate and k4all-upgrade played.
+type bothLab struct {
+	*owedLab
+	b *upgradeTestbed
+	// fails is how many tries of nmstate's fail on a node: of five it gives
+	// up.
+	fails map[string]int64
+	// at is where nmstate is with each node's NNCP.
+	at map[string]*nmstateAt
+	// round is how long a round of runs takes: a try of nmstate's takes two.
+	round time.Duration
+	// inside: one reconciler runs at a point inside the other.
+	inside, upgradeRead bool
+	rebooting           map[string]bool
+}
+
+type nmstateAt struct {
+	generation, failed int64
+	trying, done       bool
+}
+
+// newBothLab is one such cluster, with the bridge on every node. The test
+// serves nmstate's CRDs, once for all its cases.
+func newBothLab(t *testing.T) *bothLab {
+	t.Helper()
+	nodes := []string{owedFirst, owedSecond, owedLast}
+	objects := make([]*corev1.Node, 0, len(nodes))
+	for i, name := range nodes {
+		n := upgradeNode(name, []string{"control", "worker", "bootstrap"}[i], "v2.5.0")
+		n.Labels = map[string]string{corev1.LabelHostname: name}
+		objects = append(objects, n)
+	}
+	l := &bothLab{b: newUpgradeTestbed(t, objects...), round: 5 * time.Second, fails: map[string]int64{}, at: map[string]*nmstateAt{}, rebooting: map[string]bool{},
+		owedLab: &owedLab{networkLab: newNetworkLab(t, false), nodes: nodes, has: map[string]*networkState{}}}
+	for _, node := range nodes {
+		l.setReady(node, true)
+		l.has[node] = plainNode()
+		l.reports(node, l.has[node])
+	}
+	b := testBridge(owedBridge, nics("ens19"))
+	l.create(&b)
+	vms := testNetwork("vms", owedBridge, 8, nil)
+	l.create(&vms)
+	l.b.reconcile()
+	l.runs("the bridge is made", func() bool { return !l.networkMoves() })
+
+	// At each write of the network's the upgrade looks, and once it read the
+	// network, before the time its readiness check takes, the network does.
+	l.r.Client = hookedClient{Client: l.r.Client, do: func(client.Object) error { l.within(l.upgrade); return nil }}
+	l.b.r.APIReader = hookedReader{Reader: l.b.c, do: func() {
+		if !l.upgradeRead {
+			l.upgradeRead = true
+			l.within(func() { l.reconcile() })
+		}
+	}}
+	return l
+}
+
+func (l *bothLab) within(do func()) {
+	if l.inside {
+		return
+	}
+	l.inside = true
+	do()
+	l.inside = false
+	l.apart("in the middle of the other's reconcile")
+}
+
+func (l *bothLab) upgrade() {
+	l.upgradeRead = false
+	l.b.reconcile()
+}
+
+// networkMoves tells whether a bridge or a network is not at an end.
+func (l *bothLab) networkMoves() bool {
+	bridges, networks := l.objects()
+	for _, b := range bridges {
+		if b.Status.ObservedGeneration != b.Generation || !slices.Contains([]string{k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseFailed}, b.Status.Phase) {
+			return true
+		}
+	}
+	for _, n := range networks {
+		if n.Status.ObservedGeneration != n.Generation || !slices.Contains([]string{k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseFailed}, n.Status.Phase) {
+			return true
+		}
+	}
+	return false
+}
+
+// nmstate plays one step of nmstate's on a node that runs.
+func (l *bothLab) nmstate(node string) {
+	nncp := l.nncp(node)
+	if nncp == nil || l.rebooting[node] || !nodeReady(l.b.node(node)) {
+		return
+	}
+	at := l.at[node]
+	if at == nil || at.generation != nncp.GetGeneration() {
+		at = &nmstateAt{generation: nncp.GetGeneration()}
+		l.at[node] = at
+	}
+	switch {
+	case at.done || isParked(nncp):
+	case !at.trying:
+		at.trying = true
+		l.tries(node, at.failed)
+	case at.failed >= l.fails[node]:
+		at.done = true
+		l.applied(node)
+	default:
+		at.trying, at.failed = false, at.failed+1
+		if at.failed == 5 {
+			at.done = true
+			l.givesUp(node)
+		} else {
+			l.retries(node, at.failed)
+		}
+	}
+}
+
+// isParked: no node takes the NNCP.
+func isParked(nncp *unstructured.Unstructured) bool {
+	_, parked, _ := unstructured.NestedString(nncp.Object, "spec", "nodeSelector", networkParkedKey)
+	return parked
+}
+
+// works tells whether nmstate still has something to do on a node.
+func (l *bothLab) works(node string) bool {
+	nncp := l.nncp(node)
+	return nncp != nil && !isParked(nncp) && (l.at[node] == nil || l.at[node].generation != nncp.GetGeneration() || !l.at[node].done)
+}
+
+// tool plays k4all-upgrade on a node that the upgrade asked for a hop: it
+// waits for the network as it does (network_holds: the phase, the
+// confirmation, and the nodes' phase and reason, no generation), reboots the
+// node, and is done.
+func (l *bothLab) tool(node string) {
+	n := l.b.node(node)
+	target := n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]
+	switch {
+	case target == "" || n.Annotations[k4allv1alpha1.NodeUpgradeDoneAnnotation] == target:
+	case l.rebooting[node]:
+		l.rebooting[node] = false
+		l.setReady(node, true)
+		l.b.report(node, k4allv1alpha1.NodeReleaseAnnotation, target, k4allv1alpha1.NodeUpgradeDoneAnnotation, target)
+	case l.holdsHop(node) == "":
+		l.rebooting[node] = true
+		l.setReady(node, false)
+	}
+}
+
+// holdsHop is why k4all-upgrade does not start the hop of a node, "" when it
+// does.
+func (l *bothLab) holdsHop(hop string) string {
+	bridges, networks := l.objects()
+	out := make([]clusterupgrade.NetworkObject, 0, len(bridges)+len(networks))
+	for _, name := range sortedKeys(bridges) {
+		out = append(out, networkObjects([]k4allv1alpha1.NetworkBridge{*bridges[name]}, nil)...)
+	}
+	for _, name := range sortedKeys(networks) {
+		out = append(out, networkObjects(nil, []k4allv1alpha1.ClusterNetwork{*networks[name]})...)
+	}
+	for _, o := range out {
+		o.Behind = false
+		passed := len(o.Nodes)
+		o.Nodes = slices.DeleteFunc(o.Nodes, func(n clusterupgrade.NetworkObjectNode) bool {
+			return n.Name == hop && n.Phase == k4allv1alpha1.NetworkPhasePending &&
+				(n.Reason == k4allv1alpha1.NetworkReasonNotReady || n.Reason == k4allv1alpha1.NetworkReasonUnreported)
+		})
+		alone := len(o.Nodes) < passed && !slices.ContainsFunc(o.Nodes, func(n clusterupgrade.NetworkObjectNode) bool {
+			return n.Phase == k4allv1alpha1.NetworkPhasePending
+		})
+		if alone && o.Phase == k4allv1alpha1.NetworkPhasePending && o.Confirmation == "" {
+			continue // the rollout waits for this node alone
+		}
+		if why := clusterupgrade.NetworkBusy([]clusterupgrade.NetworkObject{o}); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
+// apart fails the test when a node is in its hop while nmstate has something
+// to do on one: what an upgrade and a network change must never do together.
+func (l *bothLab) apart(when string) {
+	l.t.Helper()
+	for _, node := range l.nodes {
+		if l.b.node(node).Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] == "" {
+			continue
+		}
+		for _, other := range l.nodes {
+			if l.works(other) {
+				l.t.Fatalf("%s: node %s is in its hop while nmstate works on node %s (%v)", when, node, other, l.on(other))
+			}
+		}
+	}
+}
+
+// runs plays the cluster until done, and fails the test when it is not after
+// many rounds: then something waits for ever.
+func (l *bothLab) runs(what string, done func() bool) {
+	l.t.Helper()
+	for range 120 {
+		l.reconcile()
+		l.apart(what)
+		l.upgrade()
+		l.apart(what)
+		if done() {
+			return
+		}
+		for _, node := range l.nodes {
+			l.nmstate(node)
+			l.tool(node)
+		}
+		l.now = l.now.Add(l.round)
+	}
+	cu := &k4allv1alpha1.ClusterUpgrade{}
+	_ = l.c.Get(context.Background(), types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu)
+	says := make([]string, 0, len(l.nodes))
+	for _, node := range l.nodes {
+		says = append(says, fmt.Sprintf("%s: %v", node, l.on(node)))
+	}
+	l.t.Fatalf("%s: never. The upgrade: %s %q; the network: %s", what, cu.Status.Phase, cu.Status.Message, strings.Join(says, "; "))
+}
+
+// upgraded tells whether every node runs the next release, and the upgrade
+// says so.
+func (l *bothLab) upgraded() bool {
+	cu := &k4allv1alpha1.ClusterUpgrade{}
+	if err := l.c.Get(context.Background(), types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); err != nil {
+		l.t.Fatal(err)
+	}
+	return cu.Status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && cu.Spec.TargetRelease == nextRelease
+}
+
+// mtu changes the bridge.
+func (l *bothLab) mtu(mtu int32) {
+	l.t.Helper()
+	b := l.bridge(owedBridge)
+	b.Spec.MTU = ptr.To(mtu)
+	l.update(b)
+}
+
+// A network change and an upgrade are asked for together, on one API server,
+// each reconciler running also at the points inside the other where that
+// matters. No node is in its hop while nmstate has work on any node, and
+// both come to their end: neither waits for the other for ever. Also when
+// nmstate fails and tries again, when it gives up, when the change is
+// corrected meanwhile, and when a node goes down.
+func TestNetwork_AnUpgradeAndANetworkChangeTakeTurns(t *testing.T) {
+	serveCRDs(t, "nmstate.yaml")
+	both := func(l *bothLab) func() bool {
+		return func() bool { return l.upgraded() && !l.networkMoves() }
+	}
+	ends := func(t *testing.T, l *bothLab, phase string) {
+		t.Helper()
+		if got := l.bridge(owedBridge).Status; got.Phase != phase {
+			t.Errorf("the bridge ends %s (%s), want %s", got.Phase, got.Message, phase)
+		}
+	}
+	const ready, failed = k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseFailed
+	t.Run("the upgrade first", func(t *testing.T) {
+		l := newBothLab(t)
+		l.b.targetNextRelease()
+		l.upgrade()
+		l.mtu(9000)
+		l.runs("both are done", both(l))
+		ends(t, l, ready)
+	})
+	t.Run("nmstate tries again, and applies it", func(t *testing.T) {
+		l := newBothLab(t)
+		l.fails[owedFirst], l.fails[owedSecond] = 2, 4
+		l.mtu(9000)
+		l.b.targetNextRelease()
+		l.runs("both are done", both(l))
+		ends(t, l, ready)
+	})
+	t.Run("each of nmstate's tries takes three minutes", func(t *testing.T) {
+		l := newBothLab(t)
+		l.round = 95 * time.Second
+		l.fails[owedFirst] = 4
+		l.mtu(9000)
+		l.b.targetNextRelease()
+		l.runs("both are done", both(l))
+		ends(t, l, ready)
+	})
+	t.Run("nmstate gives up", func(t *testing.T) {
+		l := newBothLab(t)
+		l.fails[owedFirst] = 5
+		l.mtu(9000)
+		l.b.targetNextRelease()
+		l.runs("both are done", both(l))
+		ends(t, l, failed)
+	})
+	t.Run("the change is corrected while nmstate tries again", func(t *testing.T) {
+		l := newBothLab(t)
+		l.fails[owedSecond] = 5
+		l.mtu(9000)
+		l.b.targetNextRelease()
+		l.runs("nmstate failed on the second node", func() bool { return l.at[owedSecond].failed == 2 })
+		l.fails[owedSecond] = 0
+		l.mtu(1400)
+		l.runs("both are done", both(l))
+		ends(t, l, ready)
+	})
+	t.Run("a node is down before it", func(t *testing.T) {
+		l := newBothLab(t)
+		l.setReady(owedLast, false)
+		l.mtu(9000)
+		l.b.targetNextRelease()
+		l.runs("the others have the change", func() bool {
+			return bridgeNode(l.bridge(owedBridge), owedFirst).Phase == ready && bridgeNode(l.bridge(owedBridge), owedSecond).Phase == ready &&
+				l.bridge(owedBridge).Status.ObservedGeneration > 1
+		})
+		l.setReady(owedLast, true)
+		l.runs("both are done", both(l))
+		ends(t, l, ready)
+	})
+	t.Run("a node goes down while nmstate tries again", func(t *testing.T) {
+		l := newBothLab(t)
+		l.fails[owedFirst] = 3
+		l.mtu(9000)
+		l.b.targetNextRelease()
+		l.runs("nmstate failed on the first node", func() bool { return l.at[owedFirst].failed == 1 })
+		l.setReady(owedFirst, false)
+		l.runs("the network stops there", func() bool { return l.bridge(owedBridge).Status.Phase == failed })
+		// Until k4all looks at the node that came back, its status says that
+		// the node was lost: the upgrade's own check takes longer than that.
+		l.setReady(owedFirst, true)
+		l.inside = true
+		l.reconcile()
+		l.inside = false
+		l.runs("both are done", both(l))
+		ends(t, l, ready)
+	})
+}
