@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -403,20 +405,29 @@ func TestClusterUpgrade_TheNetworkIsReadAgainBeforeAClusterPatch(t *testing.T) {
 // The API server refuses a write with other words each time, as for a webhook
 // that cannot be called. With the manager, where the write of a status starts
 // the next reconcile: the status says why, with the first words, and is not
-// written again.
+// written again. Nor is it when two webhooks take turns, one that refuses and
+// one that cannot be called.
 func TestNetwork_ARefusalIsSaidOnce(t *testing.T) {
-	for name, c := range map[string]struct {
+	type kind struct {
 		refused schema.GroupVersionKind
 		said    func(*networkLab) (says, version string)
-	}{
-		"the NNCP of a node": {nncpGVK, func(l *networkLab) (string, string) {
-			b := l.bridge(labBrlab)
-			return b.Status.Message, b.ResourceVersion
-		}},
-		"an attachment": {nadGVK, func(l *networkLab) (string, string) {
-			n := l.network(labVMs)
-			return n.Status.Message, n.ResourceVersion
-		}},
+		inTurn  bool
+	}
+	node := kind{refused: nncpGVK, said: func(l *networkLab) (string, string) {
+		b := l.bridge(labBrlab)
+		return b.Status.Message, b.ResourceVersion
+	}}
+	attachment := kind{refused: nadGVK, said: func(l *networkLab) (string, string) {
+		n := l.network(labVMs)
+		return n.Status.Message, n.ResourceVersion
+	}}
+	nodeInTurn, attachmentInTurn := node, attachment
+	nodeInTurn.inTurn, attachmentInTurn.inTurn = true, true
+	for name, c := range map[string]kind{
+		"the NNCP of a node":            node,
+		"an attachment":                 attachment,
+		"the NNCP, two reasons in turn": nodeInTurn,
+		"an attachment, two in turn":    attachmentInTurn,
 	} {
 		t.Run(name, func(t *testing.T) {
 			lab, _ := usedNetworkLab(t, "")
@@ -430,7 +441,11 @@ func TestNetwork_ARefusalIsSaidOnce(t *testing.T) {
 				if obj == nil || obj.GetObjectKind().GroupVersionKind() != c.refused {
 					return nil
 				}
-				return apierrors.NewInternalError(fmt.Errorf("failed calling webhook: dial tcp 192.0.2.1:443 from port %d: refused", 30000+tries.Add(1)))
+				try := tries.Add(1)
+				if c.inTurn && try%2 == 0 {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "objects"}, "it", fmt.Errorf("denied the request %d", try))
+				}
+				return apierrors.NewInternalError(fmt.Errorf("failed calling webhook: dial tcp 192.0.2.1:443 from port %d: refused", 30000+try))
 			}}
 			if err := (&NetworkReconciler{Client: refuses, APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 				t.Fatal(err)
@@ -449,7 +464,7 @@ func TestNetwork_ARefusalIsSaidOnce(t *testing.T) {
 			lab.update(b)
 			err = apiwait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(context.Context) (bool, error) {
 				says, _ := c.said(lab)
-				return strings.Contains(says, "failed calling webhook"), nil
+				return strings.Contains(says, "failed calling webhook") || strings.Contains(says, "denied the request"), nil
 			})
 			if err != nil {
 				says, _ := c.said(lab)
@@ -467,27 +482,104 @@ func TestNetwork_ARefusalIsSaidOnce(t *testing.T) {
 }
 
 // A status keeps the first words of a refusal for ten minutes. A write of
-// something else is another, and so is another reason.
+// something else is another, another reason is said at once, and one that comes
+// back is not. The log has the first of each reason, and then one a minute.
 func TestRefusalWords(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	r := &NetworkReconciler{Now: func() time.Time { return now }}
-	for _, step := range []struct {
-		after            time.Duration
-		what, said, want string
+	gone := func(says string) error { return apierrors.NewInternalError(errors.New(says)) }
+	denied := func(says string) error { return apierrors.NewBadRequest(says) }
+	for n, step := range []struct {
+		after time.Duration
+		what  string
+		err   error
+		want  string
+		toLog bool
 	}{
-		{0, "a", "one", "one"},
-		{9 * time.Minute, "a", "two", "one"},
-		{0, "b", "three", "three"},
-		{time.Minute, "a", "four", "four"},
-		{0, "b", "five", "three"},
+		{0, "a", gone("one"), "one", true},
+		{59 * time.Second, "a", gone("two"), "one", false},
+		{time.Second, "a", gone("three"), "one", true},
+		{0, "a", denied("four"), "four", true},
+		{0, "a", gone("five"), "four", false},
+		{0, "a", denied("six"), "four", false},
+		{0, "b", gone("seven"), "seven", true},
+		{8*time.Minute + 59*time.Second, "a", gone("eight"), "four", true},
+		// Ten minutes after the first refusal of each.
+		{time.Second, "a", denied("nine"), "nine", true},
+		{0, "b", gone("ten"), "seven", true},
+		{time.Minute, "b", gone("eleven"), "eleven", true},
 	} {
 		now = now.Add(step.after)
-		if got := r.refusalWords(step.what, errors.New(step.said)); got != step.want {
-			t.Errorf("%s, refused with %q: %q, want %q", step.what, step.said, got, step.want)
+		got, toLog := r.refusalWords(step.what, step.err)
+		if !strings.HasSuffix(got, step.want) || toLog != step.toLog {
+			t.Errorf("step %d, %s refused with %q: %q, logged: %v; want %q, %v", n, step.what, step.err, got, toLog, step.want, step.toLog)
 		}
 	}
-	if got := r.refusalWords("a", apierrors.NewBadRequest("a schema")); got != "a schema" {
-		t.Errorf("refused for another reason: %q", got)
+	if len(r.refusals) != 2 {
+		t.Errorf("%d refusals are remembered, want 2", len(r.refusals))
+	}
+}
+
+// What the API server says of an attachment is in the log too, where a new
+// cause is to be read while the status still has the first one. What it says
+// of an NNCP is in the error of the reconcile, which controller-runtime logs.
+func TestNetwork_ARefusalIsLogged(t *testing.T) {
+	lab, _ := usedNetworkLab(t, "")
+	served := lab.r.Client
+	refuses := func(gvk schema.GroupVersionKind, says string) {
+		lab.r.Client = hookedClient{Client: served, do: func(obj client.Object) error {
+			if obj == nil || obj.GetObjectKind().GroupVersionKind() != gvk {
+				return nil
+			}
+			return apierrors.NewInternalError(errors.New(says))
+		}}
+	}
+	var lines []string
+	ctx := logf.IntoContext(context.Background(), funcr.New(func(_, line string) { lines = append(lines, line) }, funcr.Options{}))
+	logs := func(step string, want ...string) {
+		t.Helper()
+		lines = nil
+		for range 3 {
+			if _, err := lab.r.Reconcile(ctx, networkRequest); err != nil {
+				t.Fatalf("%s: %v", step, err)
+			}
+		}
+		if len(lines) != len(want) {
+			t.Fatalf("%s: the log has %d lines, want %d: %q", step, len(lines), len(want), lines)
+		}
+		for i := range want {
+			if !strings.Contains(lines[i], want[i]) || !strings.Contains(lines[i], "default/"+labVMs) {
+				t.Errorf("%s: the log says %q, want %q", step, lines[i], want[i])
+			}
+		}
+		if says := lab.network(labVMs).Status.Message; !strings.Contains(says, "the first cause") {
+			t.Errorf("%s: the status says %q", step, says)
+		}
+	}
+	n := lab.network(labVMs)
+	n.Spec.MTU = ptr.To(int32(1400))
+	lab.update(n)
+	lab.reconcile()
+	lab.enacts("net-w1", "Available", "")
+	served = lab.r.Client
+	if err := lab.c.Delete(context.Background(), lab.attachment()); err != nil {
+		t.Fatal(err)
+	}
+	refuses(nadGVK, "the first cause")
+	logs("refused", "the first cause")
+	refuses(nadGVK, "the second cause")
+	logs("another cause at once")
+	lab.now = lab.now.Add(refusalLogPause)
+	logs("another cause a minute later", "the second cause")
+
+	b := lab.bridge(labBrlab)
+	b.Spec.MTU = ptr.To(int32(1450))
+	lab.update(b)
+	for _, says := range []string{"the first cause", "the second cause"} {
+		refuses(nncpGVK, says)
+		if _, err := lab.r.Reconcile(ctx, networkRequest); err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("the NNCP is refused for %s: the reconcile returns %v", says, err)
+		}
 	}
 }
 

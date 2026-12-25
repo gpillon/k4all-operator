@@ -140,8 +140,8 @@ type NetworkReconciler struct {
 	// portlessSince is since when each node's reports leave out the ports of
 	// a bridge (nodePlan.portless), as far as this operator saw.
 	portlessSince map[string]time.Time
-	// refusals are the writes the API server refused, by what was written and
-	// the reason (refusalWords).
+	// refusals are the writes the API server refused, by what was written
+	// (refusalWords).
 	refusals map[string]refusal
 }
 
@@ -573,7 +573,8 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		if step := decision.nodes[decision.apply]; refusedByAPI(err) && step.step == rolloutApplying {
 			// It says Applying, and does until the node is written: also why
 			// it is not.
-			step.message = r.refusalWords("NNCP "+decision.apply+" "+plan.nodes[decision.apply].hash, err)
+			// (The error is returned, and so logged at each try.)
+			step.message, _ = r.refusalWords("NNCP "+decision.apply+" "+plan.nodes[decision.apply].hash, err)
 			decision.nodes[decision.apply] = step
 			err = errors.Join(err, r.sayApplying(ctx, view, true))
 		}
@@ -1236,33 +1237,53 @@ func refusedByAPI(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsInternalError(err)
 }
 
-// refusal is a write the API server refused: its words, and when it said them.
+// refusal is a write the API server refused, for the first time at: the words
+// that a status has of it, and when each of its reasons was logged last.
 type refusal struct {
-	words string
-	at    time.Time
+	words  string
+	at     time.Time
+	logged map[metav1.StatusReason]time.Time
 }
 
-// refusalWordsTimeout is how long a status keeps the words of a refusal.
-const refusalWordsTimeout = 10 * time.Minute
+const (
+	// refusalWordsTimeout is how long a status keeps the words of a refusal.
+	refusalWordsTimeout = 10 * time.Minute
+	// refusalLogPause is the time between two lines of the log on one write
+	// that is refused for one reason.
+	refusalLogPause = time.Minute
+)
 
 // refusalWords are the words of a refused write for a status: those of its
-// first refusal for that reason, for refusalWordsTimeout, whatever the next
-// ones say. what names the write, with what is written: one that the spec
-// changed is another. The words may differ each time (a port, the id of a
-// request), and each write of a status starts the next reconcile: said as they
-// come, they would be written many times a second, without end.
-func (r *NetworkReconciler) refusalWords(what string, err error) string {
-	now := r.now()
-	what += " " + string(apierrors.ReasonForError(err))
+// first refusal, for refusalWordsTimeout, whatever the next ones say, or of the
+// first one for another reason. what names the write, with what is written: one
+// that the spec changed is another. The words may differ each time (a port, the
+// id of a request), or two reasons may take turns (one webhook refuses, another
+// cannot be called), and each write of a status starts the next reconcile: said
+// as they come, they would be written many times a second, without end. So a
+// reason is said once, and one that comes back changes nothing.
+//
+// toLog tells whether this refusal is due in the log, which is where to read
+// what the status does not say: the first one for a reason, and then one in
+// refusalLogPause.
+func (r *NetworkReconciler) refusalWords(what string, err error) (words string, toLog bool) {
+	now, reason := r.now(), apierrors.ReasonForError(err)
 	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.at) >= refusalWordsTimeout })
-	if was, said := r.refusals[what]; said {
-		return was.words
+	was, refused := r.refusals[what]
+	if !refused {
+		was = refusal{at: now, logged: map[metav1.StatusReason]time.Time{}}
+	}
+	logged, said := was.logged[reason]
+	if !said {
+		was.words = err.Error()
+	}
+	if toLog = !said || now.Sub(logged) >= refusalLogPause; toLog {
+		was.logged[reason] = now
 	}
 	if r.refusals == nil {
 		r.refusals = map[string]refusal{}
 	}
-	r.refusals[what] = refusal{words: err.Error(), at: now}
-	return err.Error()
+	r.refusals[what] = was
+	return was.words, toLog
 }
 
 // act does what the rollout decided: it removes the NNCPs with nothing
@@ -1574,8 +1595,11 @@ func (r *NetworkReconciler) ensureAttachment(ctx context.Context, n *k4allv1alph
 	case apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause):
 		return fmt.Sprintf("the namespace %s is being deleted", namespace), nil
 	case refusedByAPI(err):
-		return fmt.Sprintf("the NetworkAttachmentDefinition %s cannot be written: %s", key,
-			r.refusalWords(fmt.Sprintf("NetworkAttachmentDefinition %s %s", key, config), err)), nil
+		words, toLog := r.refusalWords(fmt.Sprintf("NetworkAttachmentDefinition %s %s", key, config), err)
+		if toLog {
+			logf.FromContext(ctx).Info("warning: the API server refuses a NetworkAttachmentDefinition", "attachment", key.String(), "refusal", err.Error())
+		}
+		return fmt.Sprintf("the NetworkAttachmentDefinition %s cannot be written: %s", key, words), nil
 	case err != nil:
 		return "", fmt.Errorf("write the NetworkAttachmentDefinition %s: %w", key, err)
 	}
