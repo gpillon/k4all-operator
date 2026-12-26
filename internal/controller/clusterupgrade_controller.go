@@ -698,6 +698,7 @@ func decideNode(n *corev1.Node) clusterupgrade.Node {
 	return clusterupgrade.Node{
 		Name: n.Name, Annotations: n.Annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
 		ControlPlane: controlPlane, Deleting: n.DeletionTimestamp != nil,
+		KubeletVersion: n.Status.NodeInfo.KubeletVersion,
 	}
 }
 

@@ -1142,3 +1142,51 @@ func TestDecide_DrainDoesNotEvictABarePod(t *testing.T) {
 		}
 	})
 }
+
+// v2.6.9 stands for a minor that was given up, with a newer Kubernetes than
+// v2.7.0, which takes its place: the graph has no v2.6.9. No node is cordoned
+// for a hop that k4all-upgrade would refuse.
+func TestDecide_AnOlderKubernetesIsRefusedBeforeTheDrain(t *testing.T) {
+	kubelets := func(nodes []Node, versions ...string) []Node {
+		for i, v := range versions {
+			nodes[i].KubeletVersion = v
+		}
+		return nodes
+	}
+	cases := map[string]struct {
+		target  string
+		nodes   []Node // w-0, cp-1, cp-0
+		message string // "" when the upgrade starts
+	}{
+		"every node has a newer minor": {"v2.7.0", kubelets(threeNodes("v2.6.9"), "v1.37.1", "v1.37.1", "v1.37.1"),
+			"v2.7.0 has Kubernetes 1.36.6, and cp-0 runs 1.37.1. Kubernetes does not go back to an older minor: " +
+				"this cluster cannot go to v2.7.0, and has to be installed again"},
+		"one node has it": {"v2.7.0", kubelets(threeNodes("v2.6.9"), "v1.35.11", "v1.37.1", "v1.35.11"),
+			"v2.7.0 has Kubernetes 1.36.6, and cp-1 runs 1.37.1. Kubernetes does not go back to an older minor: " +
+				"this cluster cannot go to v2.7.0, and has to be installed again"},
+		"on the way to the target": {"v2.7.0", kubelets(threeNodes("v2.5.0"), "v1.36.6", "v1.36.6", "v1.36.6"),
+			"v2.6.0 has Kubernetes 1.35.10, and cp-0 runs 1.36.6. Kubernetes does not go back to an older minor: " +
+				"this cluster cannot go to v2.7.0, and has to be installed again"},
+		"an older patch of the same minor": {"v2.6.0", kubelets(threeNodes("v2.5.0"), "v1.35.12", "v1.35.12", "v1.35.12"), ""},
+		"a worker is behind": {"v2.7.0", kubelets([]Node{node("w-0", "worker", "v2.5.0"), node("cp-1", "control", "v2.7.0"),
+			node("cp-0", "bootstrap", "v2.7.0")}, "v1.35.10", "v1.36.6", "v1.36.6"), ""},
+		"the version is not known": {"v2.7.0", threeNodes("v2.6.9"), ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			status, actions := Decide(Input{Spec: target(c.target), Nodes: c.nodes, Graph: graph(t), Now: now})
+			failed := condition(status, k4allv1alpha1.ConditionFailed)
+			if c.message == "" {
+				if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || len(actions) == 0 {
+					t.Errorf("phase %s %q, actions %v: want the upgrade to start", status.Phase, status.Message, actions)
+				}
+				return
+			}
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, c.message)
+			if failed == nil || failed.Status != metav1.ConditionTrue || failed.Reason != "OlderKubernetes" {
+				t.Errorf("Failed = %+v, want True/OlderKubernetes", failed)
+			}
+		})
+	}
+}
