@@ -16,7 +16,7 @@ import (
 
 // CalicoHook handles post-install logic for Calico:
 //   - Puts the pod network of ClusterConfig into the release's Installation
-//     CR before it is applied (MutateManifest)
+//     CR before it is applied, or the pools that Calico has (MutateManifest)
 //   - Waits for the Tigera Operator CRDs to become available
 //   - Creates the Installation CR with the pod CIDR from ClusterConfig, and
 //     the APIServer CR, where the release has none (PostInstall)
@@ -59,8 +59,8 @@ func (h *CalicoHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 }
 
 // calicoIPPools is the ipPools of k4all's Installation: one pool, the
-// cluster's pod network. The release's Installation gets it before its apply
-// (MutateManifest), an Installation without pools in PostInstall.
+// cluster's pod network. A new Installation gets it before its apply
+// (MutateManifest), one without pools in PostInstall.
 func calicoIPPools(podCIDR string) []interface{} {
 	return []interface{}{
 		map[string]interface{}{
@@ -86,12 +86,30 @@ func (h *CalicoHook) MutatesManifest(obj *unstructured.Unstructured) bool {
 // but until an apply succeeded where this one failed in between, or where the
 // tigera operator wrote back the pools it had just read (k4all-operator#213).
 //
+// That is for a new Calico. An Installation that is there keeps its list of
+// pools, an empty one too: from the install on it is the admin's. The tigera
+// operator deletes a pool that leaves the list, with the network of the pods
+// in it, and each apply of Calico did that to a second pool, or to the only
+// one after a move to another (k4all-operator#214). So a later change of
+// spec.cluster.podNetwork moves no pool, as with Cilium (ReadCiliumIPAM).
+//
 // The hash of the component does not cover this: an operator that brings it
 // applies nothing again.
 func (h *CalicoHook) MutateManifest(_ context.Context, _ k4allv1alpha1.ComponentSpec,
-	config k4allv1alpha1.ClusterConfigSpec, desired, _ *unstructured.Unstructured) error {
-	if err := unstructured.SetNestedSlice(desired.Object, calicoIPPools(podNetwork(config)), "spec", "calicoNetwork", "ipPools"); err != nil {
-		return fmt.Errorf("set the pod network of Calico's Installation: %w", err)
+	config k4allv1alpha1.ClusterConfigSpec, desired, live *unstructured.Unstructured) error {
+	path := []string{"spec", "calicoNetwork", "ipPools"}
+	pools := calicoIPPools(podNetwork(config))
+	if live != nil {
+		have, found, err := unstructured.NestedSlice(live.Object, path...)
+		if err != nil {
+			return fmt.Errorf("read the pools of Calico's Installation: %w", err)
+		}
+		if found {
+			pools = have
+		}
+	}
+	if err := unstructured.SetNestedSlice(desired.Object, pools, path...); err != nil {
+		return fmt.Errorf("set the pools of Calico's Installation: %w", err)
 	}
 	return nil
 }

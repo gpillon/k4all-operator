@@ -657,7 +657,8 @@ type ControlPlaneConfig struct {
 	// HA configuration
 	// +optional
 	HA HAConfig `json:"ha,omitempty"`
-	// Pod network CIDR (default: "10.100.0.1/18")
+	// Pod network CIDR (default: "10.100.0.1/18"). It is read when the CNI is
+	// installed: a later change does not move the pods.
 	// +optional
 	PodNetwork string `json:"podNetwork,omitempty"`
 	// Service network CIDR (default: "10.96.0.0/16")
