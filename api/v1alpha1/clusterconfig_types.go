@@ -153,6 +153,14 @@ type NodeRolloutApproval struct {
 	// Apply runs the remediation. Accept goes on without it: the disruption
 	// happens; for a finding that blocks, the node is cordoned and drained
 	// anyway. Left out: Apply.
+	//
+	// An Accept counts for the whole finding: one of its remediations in mode
+	// auto does not run either. An Apply of any remediation of the finding wins
+	// over an Accept. A change that is made already stays until the node is
+	// done; rollout.paused puts it back before the node is cordoned.
+	//
+	// For acknowledge every decision means Accept. A pod that declares no
+	// controller is then deleted by the drain, and nothing makes it again.
 	// +optional
 	Decision ApprovalDecision `json:"decision,omitempty"`
 	// The status.nodes.settingsHash it was given for. An approval for another

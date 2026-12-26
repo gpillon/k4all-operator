@@ -1097,3 +1097,88 @@ func TestRemediation_AFixThatFailsWhileDraining(t *testing.T) {
 		t.Errorf("blockers %+v", n.Blockers)
 	}
 }
+
+// An Accept goes on without the fix, also when a fix of the finding is in
+// mode auto: nothing is changed, and the node is cordoned.
+func TestRemediation_AcceptWinsOverAuto(t *testing.T) {
+	const ask, auto = k4allv1alpha1.RemediationModeAsk, k4allv1alpha1.RemediationModeAuto
+	webVM := ref("kubevirt.io", "VirtualMachine", "vms", "web-01")
+	db, vm := cnpgWith(ask, auto, ask), vmShutdown
+	vm.Remediations = []k4allv1alpha1.RemediationOption{opt("vm-migrate-first", webVM, ask), opt("vm-stop-start", webVM, auto)}
+	accept := func(id string, target k4allv1alpha1.ObjectRef, node string) k4allv1alpha1.RemediationApproval {
+		return approve(id, target, k4allv1alpha1.ApprovalAccept, node)
+	}
+	otherRelease := accept(window, pgCluster, "cp-0")
+	otherRelease.Release = "v2.6.0"
+	otherDB := pgCluster
+	otherDB.Name = "other-pg"
+	for name, tc := range map[string]struct {
+		finding readiness.Finding
+		answer  k4allv1alpha1.RemediationApproval
+		applied string // the fix that is applied all the same; "" none
+	}{
+		"a database, the fix in auto accepted":           {db, accept(window, pgCluster, "cp-0"), ""},
+		"a database, another fix of the finding":         {db, accept("cnpg-disable-pdb", pgCluster, "cp-0"), ""},
+		"a database, accepted for every node":            {db, accept(window, pgCluster, ""), ""},
+		"a VM, the fix in auto accepted":                 {vm, accept("vm-stop-start", webVM, "cp-0"), ""},
+		"a VM, another fix of the finding":               {vm, accept("vm-migrate-first", webVM, "cp-0"), ""},
+		"an Accept for another node answers nothing":     {db, accept(window, pgCluster, "w-0"), window},
+		"an Accept for another release answers nothing":  {db, otherRelease, window},
+		"an Accept about another object answers nothing": {db, accept(window, otherDB, "cp-0"), window},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, map[string][]readiness.Finding{"cp-0": {tc.finding}}, tc.answer).decide()
+			if tc.applied != "" {
+				w.expectKinds(ApplyRemediation)
+				if len(w.actions) == 1 && w.actions[0].Record.Remediation != tc.applied {
+					t.Errorf("applied %s, want %s", w.actions[0].Record.Remediation, tc.applied)
+				}
+				return
+			}
+			w.expectKinds(Cordon)
+			for _, r := range w.status.Remediations {
+				t.Errorf("k4all applied %s (by %s) on a finding that was accepted", r.Remediation, r.By)
+			}
+		})
+	}
+}
+
+// While the node drains, too.
+func TestRemediation_AcceptWinsOverAutoWhileDraining(t *testing.T) {
+	in := draining(t, now.Add(-time.Minute), 1)
+	in.Catalog = catalog(t)
+	in.Spec.TargetRelease = lastRelease
+	in.Spec.Approvals = []k4allv1alpha1.RemediationApproval{approve(window, pgCluster, k4allv1alpha1.ApprovalAccept, "cp-0")}
+	in.Previous.Nodes[0].Blockers = []k4allv1alpha1.Finding{{Severity: k4allv1alpha1.FindingBlocks, Kind: readiness.KindEvictionRefused,
+		Object:       pgCluster,
+		Remediations: cnpgWith(k4allv1alpha1.RemediationModeAsk, k4allv1alpha1.RemediationModeAuto).Remediations}}
+	_, actions := Decide(in)
+	for _, a := range actions {
+		if a.Kind == ApplyRemediation {
+			t.Errorf("k4all applied %s on a finding that was accepted", a.Record.Remediation)
+		}
+	}
+}
+
+// The fix in mode auto failed, and k4all has just put it back: an Accept of
+// another fix of the finding lets the node go at once.
+func TestRemediation_AcceptOfAnotherFixAfterAutoFailed(t *testing.T) {
+	w := newWorld(t, map[string][]readiness.Finding{"cp-0": {cnpgWith(k4allv1alpha1.RemediationModeAsk, k4allv1alpha1.RemediationModeAuto)}}).decide()
+	w.expectKinds(ApplyRemediation)
+	putBack := now.Add(11 * time.Minute)
+	w.in.Now = putBack
+	w.decide()
+	w.expectKinds(RestoreRemediation)
+	r := w.windowRecord()
+	if r == nil || !remediation.FailedApply(*r) {
+		t.Fatalf("record %+v, want a failed apply", r)
+	}
+	in := w.in
+	in.Now = putBack.Add(10 * time.Second)
+	in.Spec.Approvals = []k4allv1alpha1.RemediationApproval{approve("cnpg-disable-pdb", pgCluster, k4allv1alpha1.ApprovalAccept, "cp-0")}
+	in.Records = []remediation.Observed{{RemediationRecordStatus: *r, RestoreStarted: putBack}}
+	status, actions := Decide(in)
+	if len(actions) != 1 || actions[0].Kind != Cordon {
+		t.Errorf("actions %+v (%q), want the cordon", actions, status.Message)
+	}
+}

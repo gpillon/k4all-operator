@@ -480,8 +480,9 @@ func (l *Ledger) Status(ended bool) []k4allv1alpha1.RemediationRecordStatus {
 // answer is how the approvals and modes answer a finding of a node.
 type answer struct {
 	// The option to apply: the first, in offer order, that an Apply
-	// approval names, else the first in mode auto that allows it; an
-	// option whose apply failed for the node in this hop is skipped.
+	// approval names, else, without an Accept, the first in mode auto that
+	// allows it; an option whose apply failed for the node in this hop is
+	// skipped.
 	chosen *k4allv1alpha1.RemediationOption
 	by     k4allv1alpha1.RemediationTrigger
 	// An Accept of any of its options (any answer of acknowledge): the
@@ -503,7 +504,7 @@ type failedOption struct {
 
 // answer is the answer to finding f of node: the approvals that name one
 // of its options, for every node or this one, then the options in mode
-// auto. An approval of an option in mode off applies nothing. Ceph's
+// auto: an Apply wins over an Accept, and an Accept over auto. An approval of an option in mode off applies nothing. Ceph's
 // health gate is accepted only for one node (node set). An option whose
 // apply failed for node in this hop is not chosen again (failed): the
 // retry annotation drops its record, so that the next answer chooses it
@@ -534,7 +535,11 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 		o := &f.Remediations[i]
 		if e := l.entry(o.Remediation); e.Changes() && e.AutoAllowed && o.Mode == k4allv1alpha1.RemediationModeAuto &&
 			!a.skipFailed(l, o, node) {
-			a.chosen, a.by = o, k4allv1alpha1.RemediationByAuto
+			// Accepted: go on without it. The loop runs all the same: an
+			// option that failed counts as answered (a.failed).
+			if !a.accepted {
+				a.chosen, a.by = o, k4allv1alpha1.RemediationByAuto
+			}
 			break
 		}
 	}
