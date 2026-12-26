@@ -54,13 +54,13 @@ func (h *CalicoHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 		return fmt.Errorf("ensure Calico APIServer: %w", err)
 	}
 
-	h.log.Info("Calico post-install complete", "podCIDR", podCIDR)
+	h.log.Info("Calico post-install complete")
 	return nil
 }
 
 // calicoIPPools is the ipPools of k4all's Installation: one pool, the
-// cluster's pod network. A new Installation gets it before its apply
-// (MutateManifest), one without pools in PostInstall.
+// cluster's pod network. An Installation without a list gets it before its
+// apply (MutateManifest), or in PostInstall where the release has none.
 func calicoIPPools(podCIDR string) []interface{} {
 	return []interface{}{
 		map[string]interface{}{

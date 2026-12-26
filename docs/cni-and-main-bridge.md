@@ -121,13 +121,18 @@ To leave Calico for good, delete the namespace too.
 ### Calico's pools of pod addresses
 
 k4all gives Calico one pool when it installs it: `spec.cluster.podNetwork` of the ClusterConfig, in the list
-`spec.calicoNetwork.ipPools` of the Installation. After that the list is yours, and k4all does not write it again. A
-second pool in it stays, and so does another pool that you moved the pods to.
+`spec.calicoNetwork.ipPools` of the Installation. After that the list is yours, and k4all keeps it as it is. A second
+pool in it stays, and so does another pool that you moved the pods to.
 
 - **A later change of `podNetwork` moves nothing**, with Calico and with Cilium.
 - **Calico deletes a pool that you take out of the list**, also with pods in it. These pods lose their network.
-- A pool that you make as an `IPPool` object of its own, not in the Installation, works too. Calico's operator does not
-  touch it.
+- **k4all does not repair a wrong list either.** Change it by hand: `kubectl edit installation default`. The network of a
+  pool cannot be changed, so add the right pool first, move the pods to it, and take the wrong one out last.
+- **For no pool in the list set `ipPools: []`.** When the field is missing, k4all writes its own pool.
+- **When the Installation was deleted and k4all makes it again,** the list has only k4all's pool. Write yours again, or
+  Calico deletes the others.
+- A pool that you make as an `IPPool` object of its own, not in the Installation, works too. Calico's operator leaves it
+  alone, unless it has the label `app.kubernetes.io/managed-by: tigera-operator`: take that out when you copy a pool.
 - To see the pools: `kubectl get ippools.projectcalico.org`.
 
 **Before the first release after v0.8.2** each apply of Calico wrote the list with k4all's pool only, for example after a
