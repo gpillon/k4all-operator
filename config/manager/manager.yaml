@@ -34,6 +34,12 @@ spec:
         control-plane: controller-manager
         app.kubernetes.io/name: k4all-operator
     spec:
+      # The DNS servers of the node, not CoreDNS. The operator repairs the
+      # cluster's network, so it must not need it: without this, an update that
+      # brings the repair could not be downloaded (#229). It asks for no name
+      # inside the cluster, and the nodes resolve the names of the images and of
+      # the NFS servers the same way.
+      dnsPolicy: Default
       # Deliberately not the scaffold's commented-out architecture affinity.
       # The operator tolerates the cordon (below); with more nodes, a
       # cordoned node would be as good a fit as any, so the drain that evicts
