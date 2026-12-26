@@ -194,8 +194,9 @@ type RemediationApproval struct {
 	//
 	// An Accept counts for the whole finding: one of its remediations in mode
 	// auto does not run either. An Apply of any remediation of the finding wins
-	// over an Accept. A change that is made already stays until the node is
-	// done; spec.paused puts it back before the node is cordoned.
+	// over an Accept, unless its mode is off or it has failed. A change that is
+	// made already stays while the node waits and is updated; spec.paused puts
+	// it back before the node is cordoned.
 	//
 	// For acknowledge every decision means Accept. A pod that declares no
 	// controller is then deleted by the drain, and nothing makes it again.

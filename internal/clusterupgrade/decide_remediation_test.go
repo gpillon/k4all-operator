@@ -1110,6 +1110,9 @@ func TestRemediation_AcceptWinsOverAuto(t *testing.T) {
 	}
 	otherRelease := accept(window, pgCluster, "cp-0")
 	otherRelease.Release = "v2.6.0"
+	noRoom := vmShutdown // vm-migrate-first is not offered now
+	noRoom.Remediations = []k4allv1alpha1.RemediationOption{opt("vm-stop-start", webVM, auto)}
+	otherVM := ref("kubevirt.io", "VirtualMachine", "vms", "web-02")
 	otherDB := pgCluster
 	otherDB.Name = "other-pg"
 	for name, tc := range map[string]struct {
@@ -1122,6 +1125,9 @@ func TestRemediation_AcceptWinsOverAuto(t *testing.T) {
 		"a database, accepted for every node":            {db, accept(window, pgCluster, ""), ""},
 		"a VM, the fix in auto accepted":                 {vm, accept("vm-stop-start", webVM, "cp-0"), ""},
 		"a VM, another fix of the finding":               {vm, accept("vm-migrate-first", webVM, "cp-0"), ""},
+		"a VM, a fix that is not offered any more":       {noRoom, accept("vm-migrate-first", webVM, "cp-0"), ""},
+		"not offered any more, for another VM":           {noRoom, accept("vm-migrate-first", otherVM, "cp-0"), "vm-stop-start"},
+		"a fix that is for another finding":              {noRoom, accept("cnpg-disable-pdb", webVM, "cp-0"), "vm-stop-start"},
 		"an Accept for another node answers nothing":     {db, accept(window, pgCluster, "w-0"), window},
 		"an Accept for another release answers nothing":  {db, otherRelease, window},
 		"an Accept about another object answers nothing": {db, accept(window, otherDB, "cp-0"), window},
