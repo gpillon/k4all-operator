@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	goerrors "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -165,47 +166,25 @@ func (m *ManifestApplier) serverSideApplyWithRetry(
 	}
 }
 
+// Delete deletes what Apply wrote (objectsOf), last first. All manifests are
+// read before the first deletion: without one of them nothing is deleted, and
+// the next try finds the component whole. A deletion that fails does not stop
+// the others, and is in the error. An object that is gone, or whose kind is,
+// needs none.
 func (m *ManifestApplier) Delete(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) error {
-	urls := spec.Sources
-	if len(urls) == 0 && spec.Source != "" {
-		urls = []string{spec.Source}
+	objects, err := m.objectsOf(ctx, spec)
+	if err != nil {
+		return fmt.Errorf("nothing deleted, as its manifests cannot be read: %w", err)
 	}
-
-	for _, url := range urls {
-		objects, err := m.fetchAndDecode(ctx, url)
-		if err != nil {
-			m.log.V(1).Info("skipping delete fetch failure", "url", url, "error", err)
-			continue
-		}
-
-		for i := len(objects) - 1; i >= 0; i-- {
-			obj := &objects[i]
-			if err := m.client.Delete(ctx, obj); err != nil && !errors.IsNotFound(err) {
-				m.log.V(1).Info("delete failed", "kind", obj.GetKind(), "name", obj.GetName(), "error", err)
-			}
+	m.log.Info("deleting manifests", "component", name, "objects", len(objects))
+	var failed []error
+	for i := len(objects) - 1; i >= 0; i-- {
+		obj := &objects[i]
+		if err := m.client.Delete(ctx, obj); err != nil && !errors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+			failed = append(failed, fmt.Errorf("delete %s %s: %w", obj.GetKind(), client.ObjectKeyFromObject(obj), err))
 		}
 	}
-
-	for i, raw := range spec.InlineManifests {
-		objects, err := decodeMultiDoc([]byte(raw))
-		if err != nil {
-			m.log.V(1).Info("skipping inline manifest decode failure on delete", "index", i, "error", err)
-			continue
-		}
-		for j := len(objects) - 1; j >= 0; j-- {
-			obj := &objects[j]
-			if spec.Namespace != "" && obj.GetNamespace() == "" {
-				if isNamespaced(*obj) {
-					obj.SetNamespace(spec.Namespace)
-				}
-			}
-			if err := m.client.Delete(ctx, obj); err != nil && !errors.IsNotFound(err) {
-				m.log.V(1).Info("inline manifest delete failed", "kind", obj.GetKind(), "name", obj.GetName(), "error", err)
-			}
-		}
-	}
-
-	return nil
+	return goerrors.Join(failed...)
 }
 
 func (m *ManifestApplier) fetchAndDecode(ctx context.Context, url string) ([]unstructured.Unstructured, error) {

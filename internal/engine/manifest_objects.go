@@ -21,13 +21,18 @@ import (
 // Remover). Any source or inline manifest that cannot be read fails the
 // whole list: a partial one must not pass for what the component has.
 func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
+	return (&ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}).objectsOf(ctx, spec)
+}
+
+// objectsOf is ManifestObjects with the applier's client. A spec whose URLs
+// are templated already stays as it is.
+func (m *ManifestApplier) objectsOf(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
 		urls = []string{spec.Source}
 	}
 	// The URL templating of Engine.templateSpec, which runs before Apply.
 	template := strings.NewReplacer("{{ version }}", spec.Version, "{{ arch }}", goArchToK8s(runtime.GOARCH))
-	m := &ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}
 	var objects []unstructured.Unstructured
 	add := func(objs []unstructured.Unstructured) {
 		for _, obj := range objs {
@@ -38,9 +43,10 @@ func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]u
 		}
 	}
 	for _, url := range urls {
-		objs, err := m.fetchAndDecode(ctx, template.Replace(url))
+		url = template.Replace(url)
+		objs, err := m.fetchAndDecode(ctx, url)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("fetch %s: %w", url, err)
 		}
 		add(objs)
 	}
