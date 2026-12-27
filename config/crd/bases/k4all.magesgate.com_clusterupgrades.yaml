@@ -232,7 +232,8 @@ spec:
                   GraphAvailable (the graph was read; False with the error), and
                   Progressing, Succeeded, Failed, True in the phase of the same name.
                   Their reason is machine-readable: the phase, a NodeUpgradeReason, or
-                  for Failed without a node NoPath, Downgrade, NodeNotReported.
+                  for Failed without a node NoPath, Downgrade, OlderKubernetes,
+                  NodeNotReported.
                   Blocked: True while the next node waits on a blocker or an answer.
                   RulesInvalid: True while a readiness rule does not compile or fails.
                 items:

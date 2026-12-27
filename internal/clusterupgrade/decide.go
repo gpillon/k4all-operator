@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	drainpkg "github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
@@ -30,6 +31,8 @@ type Node struct {
 	// Deleting: it has a deletionTimestamp. Only SyncNode reads the two.
 	ControlPlane bool
 	Deleting     bool
+	// KubeletVersion: status.nodeInfo.kubeletVersion.
+	KubeletVersion string
 }
 
 // ActionKind is a change the controller makes to a Node.
@@ -703,6 +706,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 	if err != nil {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: err.Error(), reason: "NoPath"}
 	}
+	if why := olderKubernetes(in.Nodes, hops, target); why != "" {
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: why, reason: "OlderKubernetes"}
+	}
 	synced := syncedRelease(in, status.NodeRelease)
 	status.Path = doneHops(in, status.NodeRelease, target)
 	var first *upgradegraph.Release
@@ -735,6 +741,32 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{clusterPatch: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	}
 	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+}
+
+// olderKubernetes says why the nodes cannot make a hop to an older Kubernetes
+// minor, "" when none has to. A k4all minor that was given up can have a newer
+// Kubernetes than the minor that takes its place, and the graph does not know
+// the given-up one. k4all-upgrade refuses such a hop too, but only on a node
+// that was drained for it. A node at the hop or past it does not make it: a
+// worker that is behind has an older Kubernetes than the control plane.
+func olderKubernetes(nodes []Node, hops []upgradegraph.Release, target string) string {
+	for _, hop := range hops {
+		to, err := semver.NewVersion(hop.Kubernetes)
+		if err != nil || hop.ClusterPatch {
+			continue
+		}
+		for _, n := range sortedNodes(nodes, "") {
+			runs, err := semver.NewVersion(n.KubeletVersion)
+			if err != nil || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
+				continue
+			}
+			if runs.Major() > to.Major() || runs.Major() == to.Major() && runs.Minor() > to.Minor() {
+				return fmt.Sprintf("%s has Kubernetes %s, and %s runs %s. Kubernetes does not go back to an older minor: "+
+					"this cluster cannot go to %s, and has to be installed again", hop.Version, to, n.Name, runs, target)
+			}
+		}
+	}
+	return ""
 }
 
 // pathClusterPatch is the cluster patch the path ends with, done or not; ""
