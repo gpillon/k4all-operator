@@ -339,10 +339,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	seen := r.lookOnce(ctx, name, st, now)
 	if seen.rolledOut {
 		log.Info("the component's workloads are rolled out", "name", name, "version", st.InstalledVersion)
-		if wasLate {
-			r.event(rm, corev1.EventTypeNormal, rolloutCompleteReason, rolloutAction,
-				name+": its workloads are rolled out, after the time limit")
-		}
+		r.rolloutEnded(rm, name, wasLate)
 		r.workloadsDone(ctx, name, spec, st, now)
 		return false, nil
 	}
@@ -359,7 +356,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	flags.hookRequeue = sooner(flags.hookRequeue, r.runHooks(ctx, log, name, spec, config, st, postInstall))
 	// One Event when the rollout goes late, not one at every look after.
 	if workloadsWaiting(st, seen, now, r.rolloutLimit(name)) && !wasLate {
-		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
+		r.rolloutLate(rm, name, st.Message)
 	}
 	if st.State == k4allv1alpha1.ComponentStateFailed && !seen.settling {
 		flags.hookRequeue = sooner(flags.hookRequeue, workloadsLateLook)
@@ -412,13 +409,36 @@ func (r *ReleaseReconciler) afterApply(
 	after = r.runHooks(ctx, log, name, spec, config, st, true)
 	if seen.rolledOut {
 		st.Rollout = nil
+		if !intermediate {
+			r.rolloutEnded(rm, name, false)
+		}
 		return after, true
 	}
 	log.Info("the component is applied, its workloads are not rolled out yet", "name", name, "waits", seen.waits)
 	if workloadsWaiting(st, seen, now, r.rolloutLimit(name)) && (again == nil || !again.late) {
-		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
+		r.rolloutLate(rm, name, st.Message)
 	}
 	return after, false
+}
+
+// rolloutLate records the Event of a component whose rollout goes late.
+func (r *ReleaseReconciler) rolloutLate(rm *k4allv1alpha1.ReleaseManifest, name, message string) {
+	r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name, name+": "+message)
+	if r.late == nil {
+		r.late = map[string]bool{}
+	}
+	r.late[name] = true
+}
+
+// rolloutEnded records the Event that answers rolloutLate's, if there was
+// one: wasLate, or a rollout that went late since the operator started and
+// was replaced by the one of other inputs, whose status does not say it.
+func (r *ReleaseReconciler) rolloutEnded(rm *k4allv1alpha1.ReleaseManifest, name string, wasLate bool) {
+	if wasLate || r.late[name] {
+		r.event(rm, corev1.EventTypeNormal, rolloutCompleteReason, rolloutAction, name,
+			name+": its workloads are rolled out, after the time limit")
+	}
+	delete(r.late, name)
 }
 
 // workloadsBase is message without its rollout part: what a hook or an
