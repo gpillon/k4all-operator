@@ -113,6 +113,9 @@ func TestEvictionRefused(t *testing.T) {
 		budget, budget,
 		webhook("apps/virt-launcher-moves-abcde", `Eviction triggered evacuation of VMI "apps/moves"`),
 		webhook("apps/virt-launcher-moves-abcde", `Evacuation in progress: Eviction triggered evacuation of VMI "apps/moves"`),
+		webhook("apps/virt-launcher-moves-abcde", "Eviction request for target Pod"),
+		webhook("apps/virt-launcher-arrives-abcde", "Eviction request for target Pod"),
+		webhook("apps/hp-volume-abcde", "cannot evict hotplug pod: hp-volume-abcde associated with running vmi: moves in namespace apps"),
 		webhook("apps/virt-launcher-stuck-abcde", `VMI apps/stuck is configured with an eviction strategy but is not live-migratable`),
 	}, rs)
 

@@ -1,6 +1,7 @@
 package readiness
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -17,10 +18,25 @@ import (
 // budget that never allows a disruption, in the drain's words.
 const KindCNPGSingleInstance = "CNPGSingleInstance"
 
-// evacuationInProgress is KubeVirt's denial of the eviction of a launcher pod
-// whose VM is migrating already: the drain waits for it, as for a pod that
-// is terminating.
-const evacuationInProgress = "Evacuation in progress"
+// kubeVirtMoves are the denials of KubeVirt's eviction webhook that say no
+// more than that the VM is on its way: the drain waits for the pod, as for
+// one that is terminating. They are the same in KubeVirt 1.9 and 1.10
+// (pod-eviction-admitter.go).
+var kubeVirtMoves = []string{
+	// Its VM migrates already.
+	"Evacuation in progress",
+	// The VM runs in another pod: it has just left this one, or migrates
+	// into it (k4all-operator#185).
+	"Eviction request for target Pod",
+	// The pod of a disk that was added while the VM ran. It goes with the
+	// VM's own pod, whose eviction says so when the VM cannot move.
+	"cannot evict hotplug pod",
+}
+
+// kubeVirtMovesIt tells whether message is one of kubeVirtMoves.
+func kubeVirtMovesIt(message string) bool {
+	return slices.ContainsFunc(kubeVirtMoves, func(denial string) bool { return strings.Contains(message, denial) })
+}
 
 // Hold is what holds a node before its cordon.
 type Hold struct {
@@ -133,8 +149,8 @@ func uniqBlockers(in []drain.Blocker) []drain.Blocker {
 // server names, else the pod, with the refusal's message and the
 // remediations the node's findings about that pod offer. r is a check of
 // node (nil: none ran). A refusal a rule expects (KubeVirt's evacuation of a
-// VM that migrates), and KubeVirt's "Evacuation in progress" of a VM that is
-// migrating, are no blockers: the drain waits for them.
+// VM that migrates), and one of KubeVirt's for a VM that is on its way
+// (kubeVirtMoves), are no blockers: the drain waits for them.
 func (r *Result) EvictionRefused(node string, refused []drain.Refusal, rs *RuleSet) []k4allv1alpha1.Finding {
 	var found []Finding
 	if r != nil {
@@ -145,7 +161,7 @@ func (r *Result) EvictionRefused(node string, refused []drain.Refusal, rs *RuleS
 	var out []k4allv1alpha1.Finding
 	seen := map[string]bool{}
 	for _, ref := range refused {
-		if seen[ref.Pod] || strings.Contains(ref.Message, evacuationInProgress) {
+		if seen[ref.Pod] || kubeVirtMovesIt(ref.Message) {
 			continue
 		}
 		seen[ref.Pod] = true

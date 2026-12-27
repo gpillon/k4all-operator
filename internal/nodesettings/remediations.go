@@ -105,7 +105,7 @@ func (d *decision) halted() bool {
 	if d.in.Spec != nil && d.in.Spec.Rollout != nil && d.in.Spec.Rollout.Paused {
 		return true
 	}
-	return Validate(d.desired, d.in.Nodes, d.in.PodNetwork) != ""
+	return d.unfit() != ""
 }
 
 // newLedger is the ledger of this Decide: the rollout's records, the
