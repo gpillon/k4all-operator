@@ -162,6 +162,9 @@ type bridgeOnNode struct {
 	carries bool
 	// kept: its plan failed, and the node keeps the bridge as it has it.
 	kept bool
+	// warning is what a person has to correct though the bridge is Ready: the
+	// bridge's own message says it too.
+	warning string
 }
 
 // networkOnNode is a ClusterNetwork on one node.
@@ -356,17 +359,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 			r.mtu[b.Name] = *b.Spec.MTU
 		}
 	}
-	for i := range networks {
-		n := &networks[i]
-		on, intent := r.network(n, checks[n.Name], p.bridges, node.name)
-		if intent == nil {
-			on, intent = r.keepPort(n, on, p, node.applied)
-		}
-		p.networks[n.Name] = on
-		if intent != nil {
-			p.intent.Ports = append(p.intent.Ports, *intent)
-		}
-	}
+	r.planPorts(p, networks, checks, node)
 	sort.Slice(p.intent.Bridges, func(a, b int) bool { return p.intent.Bridges[a].Name < p.intent.Bridges[b].Name })
 	sort.Slice(p.intent.Ports, func(a, b int) bool { return p.intent.Ports[a].Name < p.intent.Ports[b].Name })
 	p.hash = p.intent.hash()
@@ -384,6 +377,100 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	p.gives = len(r.given) > 0
 	return p
+}
+
+// planPorts plans the interfaces of the networks on the node.
+func (r *nodeRender) planPorts(p *nodePlan, networks []k4allv1alpha1.ClusterNetwork, checks map[string]networkCheck, node planNode) {
+	wants := make([]portWish, len(networks))
+	for i := range networks {
+		n := &networks[i]
+		w := &wants[i]
+		w.network = n.Name
+		w.on, w.intent = r.network(n, checks[n.Name], p.bridges, node.name)
+		w.applied = node.applied.port(networkInterfaceName(n.Name))
+		// What the node keeps of the network when it cannot have it as asked.
+		failed := w.on
+		if w.intent != nil {
+			failed = networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed}
+		}
+		_, w.kept = r.keepPort(n, failed, p, node.applied)
+	}
+	shareAddresses(wants)
+	for i := range networks {
+		w := &wants[i]
+		on, intent := w.on, w.intent
+		if w.refused != "" {
+			on, intent = networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, message: w.refused, reason: k4allv1alpha1.NetworkReasonUnplannable}, nil
+		}
+		if intent == nil {
+			on, intent = r.keepPort(&networks[i], on, p, node.applied)
+		}
+		p.networks[w.network] = on
+		if intent != nil {
+			p.intent.Ports = append(p.intent.Ports, *intent)
+		}
+	}
+}
+
+// portWish is what a network wants on a node: intent, nil when it cannot have
+// it or wants none.
+type portWish struct {
+	network string
+	on      networkOnNode
+	intent  *portIntent
+	// applied is its interface there as nmstate last applied it, and kept
+	// what stays of it when the network cannot have what it wants.
+	applied, kept *portIntent
+	// refused says why it cannot: another network has the address.
+	refused string
+}
+
+// shareAddresses refuses the address of a network that another network has on
+// the node. nmstate would fail on it after five tries, and not say why. The
+// address stays where it is on the node: then the older network has it (wants
+// is by age). An interface that stays because its network was refused holds its
+// address too, so this goes on until nothing more is refused.
+func shareAddresses(wants []portWish) {
+	for again := true; again; {
+		again = false
+		holders := map[netip.Addr]string{}
+		// take gives the address of port to the network, unless another has it.
+		take := func(network string, port *portIntent) (holder string, address netip.Addr) {
+			if port == nil {
+				return "", netip.Addr{}
+			}
+			prefix, err := netip.ParsePrefix(port.Address)
+			if err != nil {
+				return "", netip.Addr{} // DHCP
+			}
+			if has := holders[prefix.Addr()]; has != "" {
+				return has, prefix.Addr()
+			}
+			holders[prefix.Addr()] = network
+			return "", netip.Addr{}
+		}
+		ask := func(w *portWish) {
+			if holder, address := take(w.network, w.intent); holder != "" {
+				w.refused, again = fmt.Sprintf("the network %s has the address %s on this node: give the node another one here", holder, address), true
+			}
+		}
+		stays := func(w *portWish) bool { return w.applied != nil && w.intent.Address == w.applied.Address }
+		for i := range wants {
+			if w := &wants[i]; w.intent != nil && w.refused == "" && stays(w) {
+				ask(w)
+			}
+		}
+		for i := range wants {
+			if w := &wants[i]; w.intent == nil || w.refused != "" {
+				take(w.network, w.kept)
+			}
+		}
+		for i := range wants {
+			if w := &wants[i]; w.intent != nil && w.refused == "" && !stays(w) {
+				ask(w)
+			}
+		}
+	}
 }
 
 // nodeSelectorOf is the nodeSelector of a bridge or of a firewall rule,
@@ -496,7 +583,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 	s := r.state
 	existing := s.iface(b.Name, nmstateOVSBridge)
 	if existing != nil && !r.made[ifaceKey(nmstateOVSBridge, b.Name)] {
-		return r.adopt(b.Name, existing), nil
+		return r.adopt(b, existing), nil
 	}
 	asked := r.asked.bridge(b.Name)
 	if named := s.named(b.Name); existing == nil && len(named) > 0 && (asked == nil || s.iface(b.Name, nmstateOVSInterface) == nil) {
@@ -582,12 +669,44 @@ func ovsInternals(desiredState map[string]interface{}) []string {
 	return out
 }
 
+// unappliedMTU says what becomes of the MTU asked for a bridge that the node had
+// before k4all managed it, "" when the bridge has that MTU: k4all gives it to the
+// networks on the bridge that name none. tooBig: the uplink has less. Said and
+// not corrected: an MTU that followed nmstate's report would have the node's NNCP
+// written again for a report that leaves the uplink out for a moment, and
+// without the uplink among the bridge's ports.
+func (r *nodeRender) unappliedMTU(uplink []string, asked int32) (note string, tooBig bool) {
+	var has int32
+	if len(uplink) > 0 {
+		has = r.overlayMTU(uplink)
+	}
+	switch {
+	case has == asked:
+		return "", false
+	case has == 0:
+		return fmt.Sprintf("spec.mtu %d is only for the networks on it that name none, not for the bridge", asked), false
+	case has < asked:
+		return fmt.Sprintf("spec.mtu %d is more than its uplink has (%d), and k4all does not change this uplink: the networks on the bridge "+
+			"that name no MTU have %d, and what they send in larger packets than %d is lost. Set spec.mtu to %d", asked, has, asked, has, has), true
+	}
+	return fmt.Sprintf("spec.mtu %d is only for the networks on it that name none, not for the bridge: its uplink has the MTU %d", asked, has), false
+}
+
 // adopt is a bridge the node had before k4all managed it: k4all leaves it
-// as it is, and its NICs are its own.
-func (r *nodeRender) adopt(name string, existing map[string]interface{}) bridgeOnNode {
+// as it is, its MTU too, and its NICs are its own.
+func (r *nodeRender) adopt(b *k4allv1alpha1.NetworkBridge, existing map[string]interface{}) bridgeOnNode {
+	name := b.Name
 	on := bridgeOnNode{phase: k4allv1alpha1.NetworkPhaseAdopted, reason: k4allv1alpha1.NetworkReasonAdopted, uplink: r.state.uplinkPorts(existing),
 		carries: addressed(r.state.iface(name, nmstateOVSInterface)),
 		message: "the node had this OVS bridge before k4all managed it: k4all leaves it as it is, and networks can use it"}
+	if b.Spec.MTU != nil {
+		if note, tooBig := r.unappliedMTU(on.uplink, *b.Spec.MTU); note != "" {
+			on.message += ". " + note
+			if tooBig {
+				on.warning = note
+			}
+		}
+	}
 	for _, nic := range on.uplink {
 		r.taken[nic] = name
 	}

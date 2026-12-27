@@ -305,6 +305,128 @@ func TestPlan_AdoptedBridge(t *testing.T) {
 	}
 }
 
+// adoptedState is a node with the bridge ovs-bridge, which k4all did not make,
+// whose uplink ens19 has an MTU; 0: nmstate reports none.
+func adoptedState(mtu int64) *networkState {
+	const bridge = "ovs-bridge"
+	uplink := ethernet("ens19", off, off)
+	uplink["controller"] = bridge
+	if mtu > 0 {
+		uplink["mtu"] = mtu
+	}
+	state := plainNode(ovsBridgeIface(bridge, "up", "ens19", bridge), ovsInternal(bridge, "up", off))
+	state.current["interfaces"].([]interface{})[1] = uplink
+	return state
+}
+
+// The spec.mtu of an adopted bridge is not applied to it: the networks on it
+// that name none get it, and the status says so, and what to do when the uplink
+// has less. What nmstate reports of the uplink changes only what is said: the
+// node's NNCP is not written again for it (#178).
+func TestPlan_AdoptedBridgeWithAnMTU(t *testing.T) {
+	const main = "ovs-bridge"
+	const only = "spec.mtu 9000 is only for the networks on it that name none, not for the bridge"
+	b := testBridge(main, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	quiet := planOne(t, []k4allv1alpha1.NetworkBridge{b}, nil, adoptedState(1500)).bridges[main].message
+	b.Spec.MTU = ptr.To(int32(9000))
+	small := testNetwork("small", main, 10, staticAccess("n1", "10.10.0.1/24"))
+	small.Spec.MTU = ptr.To(int32(1300))
+	networks := []k4allv1alpha1.ClusterNetwork{testNetwork("mig", main, 9, staticAccess("n1", "10.9.0.1/24")), small}
+	hashes := map[string]bool{}
+	for name, c := range map[string]struct {
+		state         *networkState
+		note, warning string
+	}{
+		"as the uplink": {state: adoptedState(9000)},
+		"more than the uplink has": {state: adoptedState(1450), warning: "spec.mtu 9000 is more than its uplink has (1450), and k4all does not " +
+			"change this uplink: the networks on the bridge that name no MTU have 9000, and what they send in larger packets than 1450 is lost. " +
+			"Set spec.mtu to 1450"},
+		"less than the uplink has": {state: adoptedState(9216), note: only + ": its uplink has the MTU 9216"},
+		"the uplink says no MTU":   {state: adoptedState(0), note: only},
+		"the uplink is not there":  {state: plainNode(ovsBridgeIface(main, "up", main), ovsInternal(main, "up", off)), note: only},
+	} {
+		p := planOne(t, []k4allv1alpha1.NetworkBridge{b}, networks, c.state)
+		want := quiet
+		if note := c.note + c.warning; note != "" {
+			want += ". " + note
+		}
+		if on := p.bridges[main]; on.phase != k4allv1alpha1.NetworkPhaseAdopted || on.message != want || on.warning != c.warning {
+			t.Errorf("%s: %s, %q, warning %q; want %q", name, on.phase, on.message, on.warning, want)
+		}
+		if port := p.intent.port("mig"); port == nil || port.MTU != 9000 {
+			t.Errorf("%s: a network with no MTU gets %+v, want 9000", name, port)
+		}
+		if port := p.intent.port("small"); port == nil || port.MTU != 1300 {
+			t.Errorf("%s: a network with its own MTU gets %+v, want 1300", name, port)
+		}
+		hashes[p.hash] = true
+	}
+	if len(hashes) != 1 {
+		t.Errorf("the NNCP follows the uplink's report: %d plans, want one", len(hashes))
+	}
+}
+
+// Two networks give a node the same address: it stays where it is on the node,
+// else with the older network, and the other one fails there and names it. An
+// interface that stays, because its network cannot have what it asks for, holds
+// its address too.
+func TestPlan_TwoNetworksWithOneAddress(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge("brlab", nics("ens19"))}
+	const x, y, z = "10.9.0.1/24", "10.9.0.2/24", "10.9.0.3/24"
+	bad := "10.9.0.300/24" // no address: the network has no plan on the node
+	for name, c := range map[string]struct {
+		// had and asks are the addresses of the networks a, b and c, the
+		// oldest first; "" for none.
+		had, asks, want [3]string
+		refused         string
+	}{
+		"two new ones":                              {asks: [3]string{x, "10.9.0.1/16"}, want: [3]string{x}, refused: "b"},
+		"the younger one had another":               {had: [3]string{"", y}, asks: [3]string{x, x}, want: [3]string{x, y}, refused: "b"},
+		"the older one asks for the younger one's":  {had: [3]string{y, x}, asks: [3]string{x, x}, want: [3]string{y, x}, refused: "a"},
+		"the older one is new on the node":          {had: [3]string{"", x}, asks: [3]string{x, x}, want: [3]string{"", x}, refused: "a"},
+		"both had it":                               {had: [3]string{x, x}, asks: [3]string{x, x}, want: [3]string{x, x}, refused: "b"},
+		"the older one has no plan and keeps it":    {had: [3]string{x}, asks: [3]string{bad, x}, want: [3]string{x}, refused: "b"},
+		"it moves to the younger one":               {had: [3]string{x, y}, asks: [3]string{y, x}, want: [3]string{y, x}},
+		"it is free, and the older one takes it":    {had: [3]string{"", x}, asks: [3]string{x, y}, want: [3]string{x, y}},
+		"the one before stays, for a third has its": {had: [3]string{x, y, z}, asks: [3]string{y, z, z}, want: [3]string{x, y, z}, refused: "ab"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			applied := nodeIntent{Bridges: []bridgeIntent{{Name: "brlab", Port: "ens19"}}}
+			made := []string{ifaceKey(nmstateOVSBridge, "brlab")}
+			var networks []k4allv1alpha1.ClusterNetwork
+			for i, id := range []string{"a", "b", "c"} {
+				if c.had[i] != "" {
+					applied.Ports = append(applied.Ports, portIntent{Name: id, Bridge: "brlab", VLAN: int32(i + 1), Address: c.had[i]})
+					made = append(made, ifaceKey(nmstateOVSInterface, id))
+				}
+				if c.asks[i] != "" {
+					networks = append(networks, testNetwork(id, "brlab", int32(i+1), staticAccess("n1", c.asks[i])))
+				}
+			}
+			n1 := planNetwork(bridges, networks, []planNode{{name: "n1", state: plainNode(), applied: applied, made: made}}).nodes["n1"]
+			for i, id := range []string{"a", "b", "c"} {
+				got := ""
+				if port := n1.intent.port(id); port != nil {
+					got = port.Address
+				}
+				if got != c.want[i] {
+					t.Errorf("the address of %s: %q, want %q", id, got, c.want[i])
+				}
+				on := n1.networks[id]
+				if refused := strings.Contains(on.message, "has the address"); refused != strings.Contains(c.refused, id) {
+					t.Errorf("%s: %+v; want it refused: %v", id, on, !refused)
+				} else if refused && (on.phase != k4allv1alpha1.NetworkPhaseFailed || !strings.HasSuffix(on.message, "on this node: give the node another one here"+
+					map[bool]string{true: keepsSeparator + nodeKeepsNote}[c.had[i] != ""])) {
+					t.Errorf("%s: %+v", id, on)
+				}
+			}
+			if name == "both had it" && n1.hash != applied.hash() {
+				t.Error("two networks that have one address already write the node again")
+			}
+		})
+	}
+}
+
 // An adopted bridge whose uplink is a bond that Open vSwitch makes: a port with
 // its NICs in it, and no interface of that name. Whatever changes of the
 // networks, the port list has the bond as the node reports it: without it

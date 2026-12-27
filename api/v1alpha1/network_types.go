@@ -277,6 +277,9 @@ type NetworkBridgeSpec struct {
 	// addresses, nothing of the bridge itself takes it: it is then only the
 	// MTU of the bridge's ClusterNetworks that name none, on their node
 	// interfaces and attachments.
+	// A bridge that the node had before k4all managed it (Adopted) keeps its
+	// own MTU: this one is then only for those ClusterNetworks, and the
+	// status says when it is more than the bridge's uplink has.
 	// +optional
 	// +kubebuilder:validation:Minimum=576
 	// +kubebuilder:validation:Maximum=9216

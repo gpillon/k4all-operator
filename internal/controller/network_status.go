@@ -429,6 +429,14 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	}
 	status.Phase = networkPhaseOf(phases)
 	status.Message = summary(status.Phase, names, phases, messages)
+	if status.Phase == k4allv1alpha1.NetworkPhaseReady {
+		for _, name := range names {
+			if warning := v.plan.nodes[name].bridges[b.Name].warning; warning != "" {
+				status.Message += "; node " + name + ": " + warning
+				break
+			}
+		}
+	}
 	kept := func(p *nodePlan) bool { return p.bridges[b.Name].kept }
 	switch {
 	case held != "":

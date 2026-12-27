@@ -371,6 +371,51 @@ func TestNetwork_AHeldAttachmentFollowsItsNetwork(t *testing.T) {
 	}
 }
 
+// The spec.mtu of a bridge that the node had before k4all managed it is more than
+// the uplink has: the bridge is Ready and its own message says what to set, until
+// that is so. The attachment and the node's NNCP have what the spec says, whatever
+// nmstate reports of the uplink (#178).
+func TestNetwork_AnMTUThatTheUplinkOfAnAdoptedBridgeDoesNotHave(t *testing.T) {
+	const main = "ovs-bridge"
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	serveCRDs(t, "multus.yaml")
+	lab.c = envtestClient(t)
+	lab.r.Client, lab.r.APIReader = lab.c, lab.c
+	b := testBridge(main, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	b.Spec.MTU = ptr.To(int32(9000))
+	lab.create(&b)
+	n := testNetwork(labVMs, main, 7, nil)
+	n.Spec.WorkloadAccess = &k4allv1alpha1.NetworkWorkloadAccess{Enabled: true}
+	lab.create(&n)
+	is := func(when string, uplink int64, mtu int, says bool) {
+		t.Helper()
+		lab.reports("net-w1", adoptedState(uplink))
+		for range 2 {
+			lab.reconcile()
+			status := lab.bridge(main).Status
+			told := strings.Contains(status.Message, "ready on 1 of 1 nodes; node net-w1: spec.mtu 9000 is more than its uplink has (1450)") &&
+				strings.HasSuffix(status.Message, "Set spec.mtu to 1450")
+			if status.Phase != k4allv1alpha1.NetworkPhaseReady || told != says {
+				t.Errorf("%s: %s %q", when, status.Phase, status.Message)
+			}
+			nad := lab.attachment()
+			if nad == nil {
+				t.Fatalf("%s: no attachment", when)
+			}
+			if config, _, _ := unstructured.NestedString(nad.Object, "spec", "config"); !strings.Contains(config, fmt.Sprintf(`"mtu":%d`, mtu)) {
+				t.Errorf("%s: the attachment is %s, want the MTU %d", when, config, mtu)
+			}
+		}
+	}
+	is("more than the uplink has", 1450, 9000, true)
+	is("the uplink says none for a moment", 0, 9000, false)
+	is("the uplink has it", 9000, 9000, false)
+	bridge := lab.bridge(main)
+	bridge.Spec.MTU = ptr.To(int32(1450))
+	lab.update(bridge)
+	is("the spec is corrected", 1450, 1450, false)
+}
+
 // The network and its bridge deleted together, as kubectl delete -f does,
 // under a running pod: both stay, the bridge held by the network and by the
 // pod. Before, the network went at once with its attachment, and the bridge
