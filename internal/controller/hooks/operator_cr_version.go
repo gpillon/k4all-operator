@@ -25,6 +25,13 @@ func operatorCRVersion(
 	if err != nil || !found {
 		return "", false, err
 	}
+	return crVersion(cr, kind, key, observedField, targetField)
+}
+
+// crVersion is operatorCRVersion of a CR that was read.
+func crVersion(
+	cr *unstructured.Unstructured, kind string, key types.NamespacedName, observedField, targetField string,
+) (string, bool, error) {
 	observed, _, _ := unstructured.NestedString(cr.Object, "status", observedField)
 	if observed == "" {
 		return "", false, fmt.Errorf("%s %s %w: is its operator running?", kind, key, engine.ErrNoVersionYet)
@@ -35,10 +42,46 @@ func operatorCRVersion(
 	return observed, ready, nil
 }
 
+// operatorCRWaits says what a KubeVirt-style operator still has to do before
+// version runs everywhere, "" when nothing: the version it runs is older, it
+// is still rolling something out (ready of operatorCRVersion), or it has not
+// finished with the CR as it is now. KubeVirt writes observedGeneration once
+// all is ready; CDI has no such field. gone: the CR is not there.
+//
+// A person can pin another version of KubeVirt in the CR (spec.imageTag):
+// then the version that was applied is not what comes, and it is not asked
+// for.
+func operatorCRWaits(
+	ctx context.Context, c client.Reader, apiVersion, kind string, key types.NamespacedName, observedField, targetField, version string,
+) (waits string, gone bool) {
+	cr, found, err := getOperatorCR(ctx, c, apiVersion, kind, key)
+	if err != nil {
+		return err.Error(), false
+	}
+	if !found {
+		return fmt.Sprintf("the %s resource %s is not in the cluster", kind, key.Name), true
+	}
+	running, ready, err := crVersion(cr, kind, key, observedField, targetField)
+	if err != nil {
+		return fmt.Sprintf("%s is being installed: its operator has not reported a version yet", kind), false
+	}
+	pinned, _, _ := unstructured.NestedString(cr.Object, "spec", "imageTag")
+	if order, ok := engine.CompareVersions(running, version); ok && order < 0 && pinned == "" {
+		return fmt.Sprintf("%s runs %s, and its operator is rolling out %s", kind, running, version), false
+	}
+	if !ready {
+		return fmt.Sprintf("the operator of %s is still rolling out its workloads", kind), false
+	}
+	if seen, has, _ := unstructured.NestedInt64(cr.Object, "status", "observedGeneration"); has && seen != cr.GetGeneration() {
+		return fmt.Sprintf("the operator of %s has not finished with the last change of its resource", kind), false
+	}
+	return "", false
+}
+
 // getOperatorCR reads an operator's CR; found is false when neither the CR
 // nor its CRD exists yet.
 func getOperatorCR(
-	ctx context.Context, c client.Client, apiVersion, kind string, key types.NamespacedName,
+	ctx context.Context, c client.Reader, apiVersion, kind string, key types.NamespacedName,
 ) (cr *unstructured.Unstructured, found bool, err error) {
 	cr = &unstructured.Unstructured{}
 	cr.SetAPIVersion(apiVersion)

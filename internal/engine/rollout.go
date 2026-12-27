@@ -382,6 +382,12 @@ func (n *nodesUp) get(ctx context.Context, c client.Reader) (up map[string]bool,
 	return n.up, someDown, n.err
 }
 
+// SomeNodeDown tells whether a node of the cluster is down (nodeDown).
+func SomeNodeDown(ctx context.Context, c client.Reader) (bool, error) {
+	_, down, err := (&nodesUp{}).get(ctx, c)
+	return down, err
+}
+
 // nodeDown tells a node whose kubelet no longer reports: its Ready condition
 // is Unknown (powered off, rebooting, cut off). Not a node that says itself
 // that it is not ready: its kubelet runs, and its pods are expected to

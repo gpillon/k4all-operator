@@ -477,7 +477,7 @@ func TestWorkloadsWaiting_FailsOnlyPastTheTimeLimit(t *testing.T) {
 		late  bool
 	}{{0, false}, {workloadsWait, false}, {workloadsWait + time.Second, true}, {24 * time.Hour, true}} {
 		st := status()
-		late := workloadsWaiting(st, workloadsLook{waits: "deployment a/b: 0 of 1 replicas are updated"}, applied.Add(c.after))
+		late := workloadsWaiting(st, workloadsLook{waits: "deployment a/b: 0 of 1 replicas are updated"}, applied.Add(c.after), workloadsWait)
 		wantState := k4allv1alpha1.ComponentStateInstalling
 		wantMessage := "applied, rollout not complete: deployment a/b: 0 of 1 replicas are updated"
 		wantSince := applied
@@ -495,13 +495,13 @@ func TestWorkloadsWaiting_FailsOnlyPastTheTimeLimit(t *testing.T) {
 	// Rolled out past the time limit, the second look still to come: that
 	// is not late. A rollout that was late stays late until that look.
 	st := status()
-	if workloadsWaiting(st, workloadsLook{settling: true, waits: workloadsSettling}, applied.Add(time.Hour)) ||
+	if workloadsWaiting(st, workloadsLook{settling: true, waits: workloadsSettling}, applied.Add(time.Hour), workloadsWait) ||
 		st.State != k4allv1alpha1.ComponentStateInstalling || st.Message != workloadsWaitingPrefix+workloadsSettling {
 		t.Errorf("rolled out an hour after the apply, looking again: %s: %q, want Installing", st.State, st.Message)
 	}
 	st = status()
 	st.State = k4allv1alpha1.ComponentStateFailed
-	if !workloadsWaiting(st, workloadsLook{settling: true, waits: workloadsSettling}, applied.Add(time.Hour)) ||
+	if !workloadsWaiting(st, workloadsLook{settling: true, waits: workloadsSettling}, applied.Add(time.Hour), workloadsWait) ||
 		st.State != k4allv1alpha1.ComponentStateFailed || !st.LastTransitionTime.Time.Equal(applied) ||
 		st.Message != workloadsLatePrefix+"10 minutes: "+workloadsSettling {
 		t.Errorf("late, then rolled out, looking again: %s since %s: %q, want Failed since %s",
@@ -516,7 +516,7 @@ func TestWorkloadsWaiting_FailsOnlyPastTheTimeLimit(t *testing.T) {
 		for _, after := range []time.Duration{time.Minute, time.Hour} {
 			st := status()
 			st.Message = front
-			workloadsWaiting(st, workloadsLook{waits: "deployment a/b: 0 of 1 replicas are updated"}, applied.Add(after))
+			workloadsWaiting(st, workloadsLook{waits: "deployment a/b: 0 of 1 replicas are updated"}, applied.Add(after), workloadsWait)
 			if !strings.HasPrefix(st.Message, front+"; ") || workloadsBase(st.Message) != front {
 				t.Errorf("%q, %s after the apply: message %q, base %q", front, after, st.Message, workloadsBase(st.Message))
 			}
