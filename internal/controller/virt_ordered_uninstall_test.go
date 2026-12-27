@@ -132,7 +132,7 @@ func TestReconcile_KubeVirtGoesBeforeVirtOperator(t *testing.T) {
 		t.Fatalf("kubevirt: %s at %q (%s), want Uninstalling at v1, waiting for virt-operator",
 			st.State, st.InstalledVersion, st.Message)
 	}
-	if ready := readyCondition(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != "ComponentsUninstalling" {
+	if ready := readyCondition(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != componentsUninstallingReason {
 		t.Fatalf("Ready %s (%s: %s), want False, ComponentsUninstalling", ready.Status, ready.Reason, ready.Message)
 	}
 
@@ -402,7 +402,7 @@ func TestSetReadySummary_NotReadyWhileAComponentIsHalfRemoved(t *testing.T) {
 	}{
 		{"its operator uninstalls it", k4allv1alpha1.ComponentStatus{
 			State: k4allv1alpha1.ComponentStateUninstalling, Message: "waiting for virt-operator to remove KubeVirt kubevirt/kubevirt",
-		}, true, metav1.ConditionFalse, "ComponentsUninstalling", "components being uninstalled (see their status): kubevirt"},
+		}, true, metav1.ConditionFalse, componentsUninstallingReason, "components being uninstalled (see their status): kubevirt"},
 		{"its uninstall is stuck", k4allv1alpha1.ComponentStatus{
 			State: k4allv1alpha1.ComponentStateFailed, Message: "uninstall stuck: waiting for virt-operator …",
 		}, false, metav1.ConditionFalse, componentsFailedReason, "one or more components failed to reconcile"},
