@@ -13,9 +13,10 @@ import (
 const controlPlaneLabel = "node-role.kubernetes.io/control-plane"
 
 // IsEtcdMember tells whether p is the static pod of an etcd member on a control
-// plane, as kubeadm makes it.
+// plane, as kubeadm makes it: not a pod of a backup with the same labels.
 func IsEtcdMember(p *corev1.Pod) bool {
-	return p.Namespace == "kube-system" && p.Labels["component"] == "etcd" && p.Labels["tier"] == "control-plane"
+	_, static := p.Annotations[corev1.MirrorPodAnnotationKey]
+	return static && p.Namespace == "kube-system" && p.Labels["component"] == "etcd" && p.Labels["tier"] == "control-plane"
 }
 
 // etcdAway are the members of etcd that are away on other nodes, when the reboot
@@ -57,13 +58,13 @@ func (c *checker) etcdAway(name string) []Finding {
 	if len(pods) == 0 || members < 3 || ready >= quorum || !podIsReady(pods[name]) {
 		return nil
 	}
-	ref := nodeRef(away[0])
+	ref, why := nodeRef(away[0]), "has no pod on "
 	if p := pods[away[0]]; p != nil {
-		ref = podKey(p).ref()
+		ref, why = podKey(p).ref(), "is not Ready on "
 	}
 	return []Finding{finding(k4allv1alpha1.FindingBlocks, KindEtcdMemberAway, ref,
-		fmt.Sprintf("etcd on %s is not Ready: the reboot of %s would leave %d of %d members, etcd needs %d, and the Kubernetes API would stop",
-			strings.Join(away, ", "), name, ready, members, quorum))}
+		fmt.Sprintf("etcd %s%s: the reboot of %s would leave %d of %d members, etcd needs %d, and the Kubernetes API would stop",
+			why, strings.Join(away, ", "), name, ready, members, quorum))}
 }
 
 func controlPlane(n *corev1.Node) bool {

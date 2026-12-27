@@ -30,10 +30,10 @@ func TestEtcdMemberAwayHoldsTheOtherControlPlanes(t *testing.T) {
 		says    string
 	}{
 		"three members":                      {members: []corev1.ConditionStatus{up, up, up}},
-		"one of three is away":               {members: []corev1.ConditionStatus{down, up, up}, held: []string{"cp-1", "cp-2"}, says: "etcd on cp-0 is not Ready: the reboot of cp-1 would leave 1 of 3 members, etcd needs 2"},
-		"its pod is not there":               {members: []corev1.ConditionStatus{none, up, up}, held: []string{"cp-1", "cp-2"}, says: "etcd on cp-0 is not Ready"},
+		"one of three is away":               {members: []corev1.ConditionStatus{down, up, up}, held: []string{"cp-1", "cp-2"}, says: "etcd is not Ready on cp-0: the reboot of cp-1 would leave 1 of 3 members, etcd needs 2"},
+		"its pod is not there":               {members: []corev1.ConditionStatus{none, up, up}, held: []string{"cp-1", "cp-2"}, says: "etcd has no pod on cp-0: the reboot"},
 		"one of five: the others are enough": {members: []corev1.ConditionStatus{down, up, up, up, up}},
-		"two of five are away":               {members: []corev1.ConditionStatus{down, down, up, up, up}, held: []string{"cp-2", "cp-3", "cp-4"}, says: "etcd on cp-0, cp-1 is not Ready"},
+		"two of five are away":               {members: []corev1.ConditionStatus{down, down, up, up, up}, held: []string{"cp-2", "cp-3", "cp-4"}, says: "etcd is not Ready on cp-0, cp-1"},
 		"two members: every reboot stops it": {members: []corev1.ConditionStatus{down, up}},
 		"one control plane":                  {members: []corev1.ConditionStatus{down}},
 		"etcd is outside the cluster":        {members: []corev1.ConditionStatus{none, none, none}},
@@ -41,6 +41,9 @@ func TestEtcdMemberAwayHoldsTheOtherControlPlanes(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := &Snapshot{Nodes: []corev1.Node{node("w-0", "worker")}}
+			job := etcdMember("cp-0", corev1.ConditionFalse) // a backup's, with the same labels
+			job.Name, job.Annotations = "etcd-backup", nil
+			s.Pods = append(s.Pods, job)
 			for i, ready := range tc.members {
 				cp := "cp-" + string(rune('0'+i))
 				s.Nodes = append(s.Nodes, node(cp, "control", func(n *corev1.Node) { n.Labels[controlPlaneLabel] = "" }))

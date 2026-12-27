@@ -665,12 +665,13 @@ func (l *Ledger) option(r *record) k4allv1alpha1.RemediationOption {
 }
 
 // answers tells whether approval ap answers option o of a finding of kind
-// on node.
+// on node. Of Ceph's health and of an etcd member that is away it must name the
+// node: what was right for one reboot is not for the next.
 func answers(ap remediation.Approval, o k4allv1alpha1.RemediationOption, node, kind string) bool {
 	if ap.Remediation != o.Remediation || ap.Target != o.Target {
 		return false
 	}
-	if kind == readiness.KindCephNotHealthy {
+	if kind == readiness.KindCephNotHealthy || kind == readiness.KindEtcdMemberAway {
 		return ap.Node == node
 	}
 	return ap.Node == "" || ap.Node == node

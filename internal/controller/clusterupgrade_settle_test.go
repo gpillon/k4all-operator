@@ -140,7 +140,7 @@ func TestClusterUpgrade_TheNextControlPlaneWaitsForEtcd(t *testing.T) {
 	if err := b.c.Status().Update(context.Background(), &cu); err != nil {
 		t.Fatal(err)
 	}
-	waits(next + " is held: EtcdMemberAway kube-system/etcd-cu-a: etcd on cu-a is not Ready: the reboot of cu-b would leave 1 of 3 members")
+	waits(next + " is held: EtcdMemberAway kube-system/etcd-cu-a: etcd is not Ready on cu-a: the reboot of cu-b would leave 1 of 3 members")
 
 	b.setReady(members[last], corev1.ConditionTrue, time.Now())
 	if cu := b.reconcile(); !b.node(next).Spec.Unschedulable {
