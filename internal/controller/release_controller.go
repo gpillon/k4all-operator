@@ -327,9 +327,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	dropUnreadRollouts(rm, active)
-	r.keepFailureTexts(before, rm)
+	hookRequeue = sooner(hookRequeue, r.keepFailureTexts(before, rm))
 	r.noteFailedTries(rm)
-	keepFailedSince(before, rm, r.tries)
+	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
 	setReadySummary(rm, inactiveOK && activeOK && removedOK, len(active))
@@ -359,7 +359,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if veleroComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, veleroReadyPollInterval)
 	}
-	requeue = sooner(requeue, failedRetry(rm, time.Now()))
+	requeue = sooner(requeue, r.failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }
 

@@ -62,10 +62,10 @@ type failedTry struct {
 	// it began, with the hash of each.
 	hash      string
 	installed map[string]string
-	// count is how many tries failed with that. restarted: this one was the
-	// first after a change, so the failure counts from it (keepFailedSince).
-	count     int
-	restarted bool
+	// count is how many tries failed with that, since when the first of them
+	// failed: zero when it is what the status says (failedSince).
+	count int
+	since time.Time
 	// at is when its reconcile was over, message what the status said then.
 	at      time.Time
 	message string
@@ -87,12 +87,12 @@ type failedTry struct {
 func (r *ReleaseReconciler) retryNotDue(rm *k4allv1alpha1.ReleaseManifest, name, hash string,
 	st k4allv1alpha1.ComponentStatus, atOnce bool, allOK *bool) bool {
 	last, tried := r.tries[name]
-	try := failedTry{hash: hash, installed: installedComponents(rm), count: last.count}
+	try := failedTry{hash: hash, installed: installedComponents(rm), count: last.count, since: last.since}
 	if tried && (last.hash != hash || gotInstalled(last.installed, try.installed)) {
-		try.count, try.restarted = 0, true
+		try.count, try.since = 0, time.Now()
 	}
 	if !atOnce && try.count > 1 && retried(st) && st.Message == last.message &&
-		time.Now().Before(last.at.Add(retryAfter(last.at.Sub(st.LastTransitionTime.Time)))) {
+		time.Now().Before(last.at.Add(retryAfter(last.at.Sub(last.failedSince(st))))) {
 		*allOK = false
 		return true
 	}
@@ -101,6 +101,16 @@ func (r *ReleaseReconciler) retryNotDue(rm *k4allv1alpha1.ReleaseManifest, name,
 	}
 	r.tries[name] = try // noteFailedTries completes it when it fails
 	return false
+}
+
+// failedSince is what the backoff of a Failed component counts from: the
+// first try that failed after a change that could help, or else the time its
+// status says it is Failed since, which such a change does not move.
+func (t failedTry) failedSince(st k4allv1alpha1.ComponentStatus) time.Time {
+	if t.since.After(st.LastTransitionTime.Time) {
+		return t.since
+	}
+	return st.LastTransitionTime.Time
 }
 
 // installedComponents are the Installed components with their applied hash.
@@ -134,10 +144,14 @@ func (r *ReleaseReconciler) noteFailedTries(rm *k4allv1alpha1.ReleaseManifest) {
 			delete(r.tries, name)
 			continue
 		}
-		if try.at.IsZero() {
-			try.count, try.at, try.message = try.count+1, time.Now(), st.Message
-			r.tries[name] = try
+		if !try.at.IsZero() {
+			continue // not of this reconcile
 		}
+		try.count, try.at, try.message = try.count+1, time.Now(), st.Message
+		if try.count == 1 && !try.since.IsZero() {
+			try.since = try.at
+		}
+		r.tries[name] = try
 	}
 }
 
@@ -145,23 +159,27 @@ func (r *ReleaseReconciler) noteFailedTries(rm *k4allv1alpha1.ReleaseManifest) {
 // of a DNS error, an age.
 var number = regexp.MustCompile(`\d+`)
 
-// keepFailureTexts keeps the text that a failed hook or uninstall had, when
-// the new one differs by its numbers only, for retryBackoff[0]. Those are
-// tried at every reconcile, and a new text is a new status, which starts the
-// next reconcile at once: 219 calls of one PostInstall in 8 s. An apply has
-// retryNotDue for that.
-func (r *ReleaseReconciler) keepFailureTexts(before map[string]k4allv1alpha1.ComponentStatus, rm *k4allv1alpha1.ReleaseManifest) {
+// keepFailureTexts keeps the text that a failure or a refusal had, when the
+// new one differs by its numbers only, for retryBackoff[0]. A hook, an
+// uninstall and a guard are asked at every reconcile, and a new text is a new
+// status, which starts the next reconcile at once: 219 calls of one
+// PostInstall in 8 s. It returns when to look again at a text that it kept
+// (0: none). An apply has retryNotDue for that, and the numbers of a late
+// rollout say how far it is.
+func (r *ReleaseReconciler) keepFailureTexts(before map[string]k4allv1alpha1.ComponentStatus, rm *k4allv1alpha1.ReleaseManifest) time.Duration {
+	var again time.Duration
 	for name, st := range rm.Status.Components {
 		prev := before[name]
-		ofHookOrUninstall := strings.HasPrefix(st.Message, hookFailedPrefix) ||
-			strings.HasPrefix(st.Message, uninstallFailedPrefix) || strings.HasPrefix(st.Message, removalFailedPrefix)
-		if !ofHookOrUninstall || prev.State != st.State || prev.Message == st.Message ||
+		try, tried := r.tries[name]
+		if (!retried(st) && !uninstallWasRefused(st.Message)) || st.Rollout != nil || (tried && try.at.IsZero()) ||
+			prev.State != st.State || prev.Message == st.Message ||
 			number.ReplaceAllString(prev.Message, "#") != number.ReplaceAllString(st.Message, "#") {
 			continue
 		}
-		if time.Since(r.texts[name]) < retryBackoff[0] {
+		if left := retryBackoff[0] - time.Since(r.texts[name]); left > 0 {
 			st.Message = prev.Message
 			rm.Status.Components[name] = st
+			again = sooner(again, left)
 			continue
 		}
 		if r.texts == nil {
@@ -169,17 +187,18 @@ func (r *ReleaseReconciler) keepFailureTexts(before map[string]k4allv1alpha1.Com
 		}
 		r.texts[name] = time.Now()
 	}
+	return again
 }
 
 // failedRetry is how soon the reconcile comes back to try the failed
 // components of the release again (retryAfter), 0 when none failed.
-func failedRetry(rm *k4allv1alpha1.ReleaseManifest, now time.Time) time.Duration {
+func (r *ReleaseReconciler) failedRetry(rm *k4allv1alpha1.ReleaseManifest, now time.Time) time.Duration {
 	var next time.Duration
 	for name, st := range rm.Status.Components {
 		if _, inRelease := rm.Spec.Components[name]; !inRelease || !retried(st) {
 			continue
 		}
-		next = sooner(next, retryAfter(now.Sub(st.LastTransitionTime.Time)))
+		next = sooner(next, retryAfter(now.Sub(r.tries[name].failedSince(st))))
 	}
 	return next
 }
@@ -188,14 +207,12 @@ func failedRetry(rm *k4allv1alpha1.ReleaseManifest, now time.Time) time.Duration
 // reconcile and still is the lastTransitionTime it had: the time it went
 // Failed, which retryAfter counts from. Each try writes a new status, and its
 // time would restart the backoff (and, a new status at every try, start the
-// next reconcile at once). A try after a change that can help is a new
-// failure, with a backoff of its own, unless it fails with the same text
-// (keepUnchangedSince).
-func keepFailedSince(before map[string]k4allv1alpha1.ComponentStatus, rm *k4allv1alpha1.ReleaseManifest, tries map[string]failedTry) {
+// next reconcile at once).
+func keepFailedSince(before map[string]k4allv1alpha1.ComponentStatus, rm *k4allv1alpha1.ReleaseManifest) {
 	for name, st := range rm.Status.Components {
 		prev, ok := before[name]
 		if !ok || st.State != k4allv1alpha1.ComponentStateFailed || prev.State != k4allv1alpha1.ComponentStateFailed ||
-			prev.LastTransitionTime.IsZero() || tries[name].restarted {
+			prev.LastTransitionTime.IsZero() {
 			continue
 		}
 		st.LastTransitionTime = prev.LastTransitionTime

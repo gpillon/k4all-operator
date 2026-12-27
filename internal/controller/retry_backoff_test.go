@@ -287,9 +287,7 @@ func TestReconcile_AFailedComponentStartsOverWhenSomethingChanged(t *testing.T) 
 		}
 		tries += 2
 		probe.expect(t, step, tries)
-		if ago := time.Since(cl.manifest().Status.Components["probe"].LastTransitionTime.Time); ago > 10*time.Second {
-			t.Errorf("%s: Failed for %s, want it to count from the change", step, ago)
-		}
+		requeueNear(t, step, cl.reconcile().RequeueAfter, 30*time.Second)
 		cl.older("probe", 100*time.Second)
 		cl.reconcile()
 		tries++
@@ -371,6 +369,84 @@ func TestRetryNotDue_OnlyWhileTheStatusHasThatFailure(t *testing.T) {
 	}
 }
 
+// The slots count from the end of the first try after a change, and what is
+// Installed is taken as the try begins.
+func TestRetryNotDue_CountsFromTheEndOfTheTry(t *testing.T) {
+	failed := func(since time.Duration) k4allv1alpha1.ComponentStatus {
+		return k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateFailed, Message: "timed out",
+			LastTransitionTime: metav1.NewTime(time.Now().Add(-since))}
+	}
+	rm := &k4allv1alpha1.ReleaseManifest{Spec: k4allv1alpha1.ReleaseManifestSpec{
+		Components: map[string]k4allv1alpha1.ComponentSpec{"probe": {}, "crds": {}}}}
+	rm.Status.Components = map[string]k4allv1alpha1.ComponentStatus{"probe": failed(0)}
+	r := &ReleaseReconciler{tries: map[string]failedTry{"probe": {hash: "h", count: 1}}}
+	held := func(hash string) bool {
+		allOK := true
+		return r.retryNotDue(rm, "probe", hash, rm.Status.Components["probe"], false, &allOK)
+	}
+
+	// The engine dates the status before it applies: this try took 40 s.
+	if held("h") {
+		t.Fatal("the second try waits")
+	}
+	rm.Status.Components["probe"] = failed(40 * time.Second)
+	r.noteFailedTries(rm)
+	if !held("h") {
+		t.Error("not held after a try that took longer than the pause")
+	}
+
+	// crds follows probe in the same reconcile.
+	triesPass(r, time.Hour)
+	if held("h") {
+		t.Fatal("held although its slot is long over")
+	}
+	rm.Status.Components["crds"] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled}
+	r.noteFailedTries(rm)
+	if held("h") {
+		t.Error("held although another component got Installed since the try began")
+	}
+
+	// Other inputs, and the same text again: Failed for an hour, but the
+	// next try is 30 s away.
+	rm.Status.Components["probe"] = failed(time.Hour)
+	if held("other") {
+		t.Fatal("held although its inputs are new")
+	}
+	r.noteFailedTries(rm)
+	requeueNear(t, "failed with new inputs", r.failedRetry(rm, time.Now()), 30*time.Second)
+}
+
+// A failing hook is called at every reconcile. A text with another number
+// each time is written once, and looked at again when it may be written.
+func TestReconcile_ATextWithOtherNumbersDoesNotStartTheNextReconcile(t *testing.T) {
+	probe := &postInstallProbe{}
+	for n := range 5 {
+		probe.errs = append(probe.errs, fmt.Errorf("read udp 10.0.0.1:4%d: i/o timeout", n))
+	}
+	cl := newCluster(t,
+		map[string]k4allv1alpha1.ComponentSpec{"probe": {Type: "unsupported", Version: "1"}},
+		map[string]k4allv1alpha1.ComponentStatus{"probe": {
+			State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1",
+			Message: hookFailedPrefix + "read udp 10.0.0.1:1: i/o timeout", LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Hour)),
+		}},
+	)
+	cl.r.hookReg = hooks.NewRegistry(cl.c, logr.Discard())
+	cl.r.hookReg.Register("probe", probe)
+	cl.reconcile()
+	first := cl.manifest()
+	for range 3 {
+		requeueNear(t, "a text that was kept", cl.reconcile().RequeueAfter, 30*time.Second)
+	}
+	if now := cl.manifest(); !reflect.DeepEqual(now.Status, first.Status) {
+		t.Errorf("the status changed: %+v, then %+v", first.Status, now.Status)
+	}
+	cl.r.texts["probe"] = time.Now().Add(-time.Minute)
+	cl.reconcile()
+	if msg := cl.manifest().Status.Components["probe"].Message; probe.calls != 5 || !strings.HasSuffix(msg, ":44: i/o timeout") {
+		t.Errorf("%d calls, message %q; want the text of the fifth", probe.calls, msg)
+	}
+}
+
 // A failed hook or uninstall is tried at every reconcile. A text that
 // differs by its numbers must not be the reason for the next one.
 func TestKeepFailureTexts_NumbersAloneDoNotStartTheNextTry(t *testing.T) {
@@ -394,6 +470,9 @@ func TestKeepFailureTexts_NumbersAloneDoNotStartTheNextTry(t *testing.T) {
 		{"the first new number", hook(2), status(installed, hook(1)), status(installed, hook(2))},
 		{"the next one, too early", hook(2), status(installed, hook(2)), status(installed, hook(3))},
 		{"an uninstall", fmt.Sprintf(dns, 1), status(failed, fmt.Sprintf(dns, 1)), status(failed, fmt.Sprintf(dns, 2))},
+		{"a refused uninstall", uninstallRefusedPrefix + "port 1", status(installed, uninstallRefusedPrefix+"port 1"),
+			status(installed, uninstallRefusedPrefix+"port 2")},
+		{"a refused step", "not upgrading to 2: port 1", status(failed, "not upgrading to 2: port 1"), status(failed, "not upgrading to 2: port 2")},
 		{"another text", "removal failed: forbidden", status(failed, fmt.Sprintf(dns, 1)), status(failed, "removal failed: forbidden")},
 		{"a failure that is over", engine.InstalledMessage, status(installed, hook(3)), status(installed, engine.InstalledMessage)},
 	} {
@@ -401,7 +480,9 @@ func TestKeepFailureTexts_NumbersAloneDoNotStartTheNextTry(t *testing.T) {
 			t.Errorf("%s: %q, want %q", tc.step, got, tc.want)
 		}
 	}
-	if got := pass(status(failed, "1 of 3 pods are ready"), status(failed, "2 of 3 pods are ready")); got != "2 of 3 pods are ready" {
+	late, later := status(failed, "1 of 3 pods are ready"), status(failed, "2 of 3 pods are ready")
+	later.Rollout = &k4allv1alpha1.ComponentRollout{}
+	if got := pass(late, later); got != later.Message {
 		t.Errorf("a late rollout says %q, want how far it is now", got)
 	}
 }
