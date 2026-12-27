@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,8 +60,8 @@ func (h *MetalLBHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compone
 // announceFromControlPlane is networking.loadBalancer.announceFromControlPlane
 // when set. Left out, it is true while no node outside the control plane can
 // run pods: then the control plane is the only place MetalLB can announce
-// from. A worker counts whether it is Ready or not, so that the answer does
-// not change while a node restarts.
+// from. The answer does not change while a node restarts or is drained
+// (announcingWorker): each change restarts every speaker.
 func announceFromControlPlane(ctx context.Context, c client.Reader, config k4allv1alpha1.ClusterConfigSpec) (bool, error) {
 	if lb := config.Networking.LoadBalancer; lb != nil && lb.AnnounceFromControlPlane != nil {
 		return *lb.AnnounceFromControlPlane, nil
@@ -68,21 +71,40 @@ func announceFromControlPlane(ctx context.Context, c client.Reader, config k4all
 		return false, fmt.Errorf("list nodes: %w", err)
 	}
 	for i := range nodes.Items {
-		if schedulableWorker(&nodes.Items[i]) {
+		if announcingWorker(&nodes.Items[i], time.Now()) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-// schedulableWorker tells a node that is not a control plane and takes pods.
-func schedulableWorker(n *corev1.Node) bool {
-	if _, cp := n.Labels[controlPlaneRoleName]; cp || n.Spec.Unschedulable {
+// workerAwayFor is how long a worker that is not Ready still counts: longer
+// than a restart, also one into a new image. After that the control plane
+// announces in its place.
+const workerAwayFor = 15 * time.Minute
+
+// announcingWorker tells a node that is not a control plane and takes pods. One
+// that k4all drains counts: it is back in minutes. So does one with a taint that
+// comes and goes with a node's condition (passingTaint). A cordon by hand can
+// stay for days, with the pods on the control plane: such a node does not count.
+func announcingWorker(n *corev1.Node, now time.Time) bool {
+	if _, cp := n.Labels[controlPlaneRoleName]; cp {
+		return false
+	}
+	// k4all marks a node that it drains, and notes a cordon that was there.
+	if n.Spec.Unschedulable && (n.Labels[drain.Label] == "" ||
+		n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] == k4allv1alpha1.NodeCordonedAlready ||
+		nodesettings.CordonedByHand(n.Annotations[nodesettings.StepAnnotation])) {
 		return false
 	}
 	for _, t := range n.Spec.Taints {
-		if t.Effect == corev1.TaintEffectNoSchedule || t.Effect == corev1.TaintEffectNoExecute {
+		if (t.Effect == corev1.TaintEffectNoSchedule || t.Effect == corev1.TaintEffectNoExecute) && !passingTaint(t.Key) {
 			return false
+		}
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady && c.Status != corev1.ConditionTrue {
+			return now.Sub(c.LastTransitionTime.Time) < workerAwayFor
 		}
 	}
 	return true
