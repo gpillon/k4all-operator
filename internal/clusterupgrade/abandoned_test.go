@@ -8,6 +8,8 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // toGoOn ends the message of an upgrade whose step was given up on a node.
@@ -381,6 +383,73 @@ func TestDecide_NoClusterPatchAfterAHopGivenUp(t *testing.T) {
 	u.goesOn()
 	if asked := u.annotations()[k4allv1alpha1.NodeUpgradeTargetAnnotation]; asked != u.in.Spec.TargetRelease {
 		t.Errorf("asked for %q, want the cluster patch", asked)
+	}
+}
+
+// The last hop is given up after the reboot, before the sync: its node runs the
+// target and the cluster does not. The upgrade says so, and what to do, until the
+// manifest is there; a retry has no hop to ask for (#256).
+func TestDecide_TheLastHopGivenUpBeforeItsSync(t *testing.T) {
+	const last = "v2.8.3"
+	for name, tc := range map[string]struct {
+		manifest string // before the hop
+		noSync   bool   // the release syncs no manifest
+		role     string
+		want     k4allv1alpha1.ClusterUpgradePhase
+	}{
+		"before the sync":                {manifest: imageRelease, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeFailed},
+		"after the sync":                 {manifest: last, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"the release syncs none":         {manifest: imageRelease, noSync: true, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"on a node that syncs none":      {manifest: imageRelease, role: "control", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"the manifest names no release":  {manifest: "", role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"the manifest is another's work": {manifest: "main", role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := graph28(t)
+			for i := range g.Releases {
+				if g.Releases[i].Version == last {
+					g.Releases[i].SyncManifest = !tc.noSync
+				}
+			}
+			u := &asking{t: t, node: "cp-0", in: Input{Spec: target(last), Nodes: []Node{node("cp-0", tc.role, imageRelease)},
+				ManifestRelease: tc.manifest, Graph: g, Now: now}}
+			for range 4 {
+				u.pass()
+			}
+			if u.annotations()[k4allv1alpha1.NodeUpgradeTargetAnnotation] != last {
+				t.Fatalf("the node was not asked: %v, %q", u.done, u.in.Previous.Message)
+			}
+			u.annotations()[k4allv1alpha1.NodeReleaseAnnotation] = last
+			u.giveUp()
+			says := func(when string, want k4allv1alpha1.ClusterUpgradePhase) {
+				t.Helper()
+				for range 3 {
+					status := u.pass()
+					if told := strings.Contains(status.Message, "on cp-0 before they were updated. To update them, run there: sudo k4all-upgrade sync-manifest"); status.Phase != want ||
+						told != (want == k4allv1alpha1.ClusterUpgradeFailed) {
+						t.Fatalf("%s: %s %q, want %s", when, status.Phase, status.Message, want)
+					}
+				}
+				if on := u.annotations(); on[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" || on[k4allv1alpha1.NodeUpgradeTargetAnnotation] != "" {
+					t.Errorf("%s: the node is not let go: %v", when, on)
+				}
+			}
+			says("given up", tc.want)
+			if tc.want != k4allv1alpha1.ClusterUpgradeFailed {
+				return
+			}
+			c := meta.FindStatusCondition(u.in.Previous.Conditions, k4allv1alpha1.ConditionFailed)
+			if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "NotSynced" {
+				t.Errorf("the condition Failed is %+v", c)
+			}
+			u.in.Retry = true
+			says("a retry", k4allv1alpha1.ClusterUpgradeFailed)
+			u.in.ManifestRelease = last
+			says("synced by hand", k4allv1alpha1.ClusterUpgradeSucceeded)
+			if left := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; left != "" {
+				t.Errorf("upgrade-asked is still %q", left)
+			}
+		})
 	}
 }
 

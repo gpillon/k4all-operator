@@ -823,6 +823,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		status.Path = append(status.Path, hop)
 	}
 	if first == nil {
+		if why := notSynced(in, status.NodeRelease); why != "" {
+			return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: why, reason: "NotSynced"}
+		}
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
 	}
 	status.CurrentHop = first.Version
@@ -830,6 +833,26 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{clusterPatch: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	}
 	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+}
+
+// notSynced says that every node runs release and the cluster does not have its
+// manifest, because the bootstrap node gave the hop up (ABANDONED) after its
+// reboot and before the sync; "" when that is not so. Only a person can make up
+// for it: no node has a hop left, and k4all-upgrade takes none before the sync.
+// A release that syncs no manifest leaves the one of a release before it.
+func notSynced(in Input, release string) string {
+	r, ok := in.Graph.Find(release)
+	if !ok || !r.SyncManifest || !after(release, in.ManifestRelease) {
+		return ""
+	}
+	for _, n := range sortedNodes(in.Nodes, "") {
+		if n.Annotations[k4allv1alpha1.NodeTypeAnnotation] == "bootstrap" &&
+			n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned {
+			return fmt.Sprintf("every node runs %s, but the cluster's components are still those of %s: the hop was abandoned on %s "+
+				"before they were updated. To update them, run there: sudo k4all-upgrade sync-manifest", release, in.ManifestRelease, n.Name)
+		}
+	}
+	return ""
 }
 
 // olderKubernetes says why the nodes cannot make a hop to an older Kubernetes
