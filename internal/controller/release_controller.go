@@ -383,9 +383,10 @@ func (r *ReleaseReconciler) handleForceResync(
 		if resyncTarget != "all" && name != resyncTarget {
 			continue
 		}
-		if spec, exists := rm.Spec.Components[name]; exists &&
-			(spec.Management == k4allv1alpha1.ComponentManagementRemoved ||
-				spec.Management == k4allv1alpha1.ComponentManagementUnmanaged) {
+		// One that the release does not list any more would stay Pending.
+		spec, exists := rm.Spec.Components[name]
+		if !exists || spec.Management == k4allv1alpha1.ComponentManagementRemoved ||
+			spec.Management == k4allv1alpha1.ComponentManagementUnmanaged {
 			continue
 		}
 		pending := k4allv1alpha1.ComponentStatus{
@@ -395,7 +396,7 @@ func (r *ReleaseReconciler) handleForceResync(
 			LastTransitionTime: metav1.Now(),
 		}
 		// At a step that was not seen rolled out: that step again.
-		if _, atStep := awaitedStep(rm.Spec.Components[name], st); atStep {
+		if _, atStep := awaitedStep(spec, st); atStep {
 			pending.Rollout = st.Rollout
 		}
 		rm.Status.Components[name] = pending
@@ -473,14 +474,9 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 		}
 	}
 	installed := make(map[string]bool, len(inactive))
-	for name, spec := range inactive {
+	for name := range inactive {
 		prevStatus := rm.Status.Components[name]
-		// A refused downgrade is Failed but still runs its installedVersion.
-		// A component whose rollout is not over was applied: its objects are
-		// in the cluster.
-		installed[name] = prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
-			uninstallUnfinished(prevStatus) || strings.HasPrefix(prevStatus.Message, downgradeRefusedPrefix) ||
-			workloadsPending(prevStatus) || pendingInstalled(prevStatus) || r.engine.IsInstalled(ctx, name, spec, &prevStatus)
+		installed[name] = inCluster(prevStatus) || uninstallUnfinished(prevStatus)
 	}
 	plan := planRemoval(inactive)
 	refused := r.uninstallRefusals(ctx, log, rm, plan, installed)
@@ -1059,10 +1055,8 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			allOK = false
 			continue
 		}
-		if hasPrev && (prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
-			prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
-			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling || workloadsPending(prevStatus) ||
-			pendingInstalled(prevStatus)) {
+		if hasPrev && (inCluster(prevStatus) || prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
+			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling) {
 			if !uninstallStarted(prevStatus) {
 				if reason := r.uninstallRefusal(ctx, name, spec); reason != "" {
 					log.Info("removal refused by the component's hook", "name", name, "reason", reason)
@@ -1238,19 +1232,29 @@ func refusedUninstall(prev k4allv1alpha1.ComponentStatus, reason string) k4allv1
 	return st
 }
 
-// pendingInstalled tells whether a component waits to be applied again where
-// it runs already: after a force-resync, or behind another component. Out of
-// the release it is uninstalled, or kept, as an Installed one: it was Skipped
-// or Removed, with all of it still in the cluster (k4all-operator#207).
-func pendingInstalled(st k4allv1alpha1.ComponentStatus) bool {
-	return st.State == k4allv1alpha1.ComponentStatePending && st.InstalledVersion != ""
+// inCluster tells whether a component was applied and not uninstalled since,
+// whatever it waits for or failed at now: only an apply writes an
+// installedVersion, and the end of an uninstall drops it. Out of the release
+// such a component is uninstalled, or kept with the reason. One that was
+// Pending, Failed or between two steps was Skipped, or Removed, with all of it
+// still running (k4all-operator#207).
+func inCluster(st k4allv1alpha1.ComponentStatus) bool {
+	return st.State == k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != ""
 }
+
+// applyAgainHash is the appliedHash of a component that is to be applied when
+// it is back in the release, whatever its inputs are then. An empty one says
+// that an operator which wrote none installed it: it is adopted as it is.
+const applyAgainHash = "to be applied again"
 
 // keptInstalled is prev, Installed: a component kept at the version it runs
 // though it is out of the release.
 func keptInstalled(prev k4allv1alpha1.ComponentStatus) k4allv1alpha1.ComponentStatus {
 	st := prev
 	if st.State != k4allv1alpha1.ComponentStateInstalled {
+		if st.AppliedHash == "" {
+			st.AppliedHash = applyAgainHash
+		}
 		st.State = k4allv1alpha1.ComponentStateInstalled
 		st.LastTransitionTime = metav1.Now()
 	}

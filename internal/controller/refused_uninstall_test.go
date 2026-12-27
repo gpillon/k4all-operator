@@ -134,20 +134,95 @@ func TestForceResync_BringsAHeldCNIBackWithoutAReconcileBetween(t *testing.T) {
 	}
 }
 
-// A component that waits to be applied again and is then taken out: it was
-// Removed with its objects left in the cluster.
-func TestReconcileRemoved_UninstallsAPendingComponentThatRuns(t *testing.T) {
-	if pendingInstalled(k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStatePending}) {
-		t.Error("a component that was never applied counts as installed")
+// setStatus gives a component another status, as an earlier reconcile left it.
+func (l *cniLab) setStatus(name string, edit func(*k4allv1alpha1.ComponentStatus)) {
+	l.t.Helper()
+	rm := releaseOf(l.t, l.c)
+	st := rm.Status.Components[name]
+	edit(&st)
+	rm.Status.Components[name] = st
+	if err := l.c.Status().Update(context.Background(), rm); err != nil {
+		l.t.Fatal(err)
 	}
+}
+
+// What a component waits for, or failed at, does not say that it is gone: out
+// of the release its hook is asked, and it is uninstalled when that lets it
+// go. It was Skipped, or Removed, with all of it still running.
+func TestReconcile_AComponentThatRunsIsNotLeftBehind(t *testing.T) {
+	for name, was := range map[string]k4allv1alpha1.ComponentStatus{
+		"an apply of it failed":      {State: k4allv1alpha1.ComponentStateFailed, InstalledVersion: "v1", Message: "no answer"},
+		"it is between two steps":    {State: k4allv1alpha1.ComponentStateUpgrading, InstalledVersion: "v1", Message: "waiting"},
+		"it is to be applied again":  {State: k4allv1alpha1.ComponentStatePending, InstalledVersion: "v1", Message: "force resync requested"},
+		"its downgrade was refused":  {State: k4allv1alpha1.ComponentStateFailed, InstalledVersion: "v1", Message: downgradeRefusedPrefix + "x"},
+		"it is Installed, no hash":   {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "v1"},
+		"its version is not written": {State: k4allv1alpha1.ComponentStateInstalled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab := newMetalLBLab(t, ciliumCNI, "192.0.2.10")
+			createAll(t, lab.c, adminsPool()...)
+			lab.setStatus(metallbComponent, func(st *k4allv1alpha1.ComponentStatus) { *st = was })
+			lab.setDedicatedIP("")
+			lab.reconcile()
+			st := lab.status(metallbComponent)
+			if st.State != k4allv1alpha1.ComponentStateInstalled || !strings.HasPrefix(st.Message, uninstallRefusedPrefix) {
+				t.Errorf("with the admin's pools: %s (%s), want it kept, with the refusal", st.State, st.Message)
+			}
+			for _, obj := range adminsPool() {
+				if err := lab.c.Delete(context.Background(), obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lab.setStatus(metallbComponent, func(st *k4allv1alpha1.ComponentStatus) { *st = was })
+			lab.editMetalLB(func(s *k4allv1alpha1.ComponentSpec) { s.Management = k4allv1alpha1.ComponentManagementRemoved })
+			lab.reconcile()
+			if lab.has(componentObject(metallbComponent)) {
+				t.Errorf("management Removed: MetalLB is still there, its status is %+v", lab.status(metallbComponent))
+			}
+		})
+	}
+}
+
+// The force-resync of a kept component is not lost: it is applied when it is
+// back in the release, with the inputs of that time. With no hash in its
+// status it was adopted, and what changed meanwhile was never written.
+func TestForceResync_AKeptComponentIsAppliedWhenItIsBack(t *testing.T) {
 	lab := newMetalLBLab(t, ciliumCNI, "192.0.2.10")
-	lab.forceResync(metallbComponent)
-	if st := lab.status(metallbComponent); st.State != k4allv1alpha1.ComponentStatePending {
-		t.Fatalf("metallb is %s, want Pending", st.State)
-	}
-	lab.editMetalLB(func(s *k4allv1alpha1.ComponentSpec) { s.Management = k4allv1alpha1.ComponentManagementRemoved })
+	createAll(t, lab.c, adminsPool()...)
+	lab.setDedicatedIP("")
+	lab.reconcileHeld("the IP is cleared")
+	lab.forceResync("all")
 	lab.reconcile()
-	if lab.has(componentObject(metallbComponent)) {
-		t.Errorf("MetalLB is still there, its status is %+v", lab.status(metallbComponent))
+	lab.wantMetalLBKept("after the force-resync")
+
+	added := componentObject("metallb-added")
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), added) })
+	lab.editMetalLB(func(s *k4allv1alpha1.ComponentSpec) {
+		s.InlineManifests = append(s.InlineManifests, "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: "+added.Name+"\n  namespace: "+added.Namespace+"\n")
+	})
+	lab.setDedicatedIP("192.0.2.10")
+	lab.installMetalLB()
+	if !lab.has(added) {
+		t.Error("what the release added to MetalLB meanwhile is not in the cluster")
+	}
+	if st := lab.status(metallbComponent); st.AppliedHash == "" || st.AppliedHash == applyAgainHash {
+		t.Errorf("appliedHash %q after the apply", st.AppliedHash)
+	}
+	lab.wantReady("MetalLB is back")
+}
+
+// A component that the release does not list any more has nothing to be
+// applied from: Pending, it held Ready for good.
+func TestForceResync_LeavesAComponentAloneThatTheReleaseDoesNotList(t *testing.T) {
+	gone := k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1"}
+	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{}, map[string]k4allv1alpha1.ComponentStatus{"gone": gone})
+	rm := cl.manifest()
+	rm.Annotations = map[string]string{ForceResyncAnnotation: "all"}
+	if err := cl.c.Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	cl.reconcile()
+	if st := cl.manifest().Status.Components["gone"]; st.State != gone.State {
+		t.Errorf("gone is %s (%s), want it as it was", st.State, st.Message)
 	}
 }
