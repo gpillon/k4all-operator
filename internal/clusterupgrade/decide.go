@@ -889,8 +889,21 @@ func missingAnnotation(nodes []Node) string {
 // unreadable, the message says so (#124). A node let go gets its
 // completedAt: its drain moved pods, so the next drain waits the settle time
 // after it too.
+//
+// A hop that was given up, and then done another way (k4all-upgrade run by
+// hand), is over too: the operator's marks come off, and nothing is drained.
 func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatus, i int, hop string, rm *remediations) []Action {
 	n := &status.Nodes[i]
+	if release, _ := askedFor(node); node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" &&
+		askedNow(in, node) && stepDone(in, node, release) {
+		n.Phase = k4allv1alpha1.NodeUpgradeDone
+		completed := metav1.NewTime(in.Now)
+		n.CompletedAt = &completed
+		if hop != "" {
+			status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
+		}
+		return []Action{{Kind: Finish, Node: n.Name}}
+	}
 	if hop == "" && node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" {
 		if graphUnreadable(in) {
 			if in.Retry || !stopped(in, node, n) {

@@ -321,6 +321,46 @@ func TestDecide_AHopGivenUpAndDoneAnotherWay(t *testing.T) {
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "")
 }
 
+// The same with the operator's cordon still on the node, as k4all-upgrade
+// leaves it: it comes off, with no drain, also with no graph for a pass, on a
+// retry, and when it was the only node.
+func TestDecide_AHopGivenUpAndDoneByHand(t *testing.T) {
+	for name, tc := range map[string]struct {
+		nodes          []Node
+		noGraph, retry bool
+	}{
+		"three nodes": {nodes: threeNodes("v2.5.0")}, "one node": {nodes: []Node{node(opNode, "bootstrap", "v2.5.0")}},
+		"no graph": {nodes: threeNodes("v2.5.0"), noGraph: true}, "a retry": {nodes: threeNodes("v2.5.0"), retry: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := &asking{t: t, node: opNode, in: Input{Spec: target("v2.7.0"), Nodes: tc.nodes, Graph: graph(t), Now: now}}
+			for range 4 {
+				u.pass()
+			}
+			u.giveUp()
+			u.waits()
+			on := u.annotations()
+			delete(on, k4allv1alpha1.NodeUpgradePhaseAnnotation)
+			on[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
+			u.in.Pods = map[string][]Pod{opNode: appPods(1, now)}
+			if on[k4allv1alpha1.NodeUpgradeCordonedAnnotation] == "" {
+				t.Fatal("the operator's cordon is gone: the test shows nothing")
+			}
+			if u.in.Retry = tc.retry; tc.noGraph {
+				u.in.Graph, u.in.GraphErr = nil, errors.New("503")
+			}
+			status, actions := Decide(u.in)
+			expectActions(t, actions, Action{Kind: Finish, Node: opNode})
+			if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
+				t.Errorf("%s %q, want the upgrade to go on", status.Phase, status.Message)
+			}
+			if n := status.Nodes[0]; n.Name != opNode || n.Phase != k4allv1alpha1.NodeUpgradeDone || n.CompletedAt == nil {
+				t.Errorf("%+v, want it Done", n)
+			}
+		})
+	}
+}
+
 // The last hop before a cluster patch is given up after the reboot: its node
 // runs the release, and the cluster patch is not asked for all the same.
 func TestDecide_NoClusterPatchAfterAHopGivenUp(t *testing.T) {
