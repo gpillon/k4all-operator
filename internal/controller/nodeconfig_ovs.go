@@ -198,14 +198,15 @@ var defaultMetrics = map[string]int64{"ethernet": 100, "bond": 300, "vlan": 400}
 // reports NetworkManager's own metric like one that a person set. Written on
 // the bridge it would stay for ever, and the bridge would be no better than
 // the next Ethernet NIC (k4all-operator#228): such a route gets
-// mainBridgeMetric, and any other metric moves as it is.
+// mainBridgeMetric, and any other metric moves as it is. So does a route that
+// another interface beats today: k4all makes none win that does not.
 func (s *networkState) uplinkRoutes(nic uplinkNIC) []interface{} {
 	routes := s.movedRoutes(nic.name, ovsBridgeName)
 	own, known := defaultMetrics[nic.kind]
 	for _, r := range routes {
 		route, _ := r.(map[string]interface{})
 		metric, ok := num(route, "metric")
-		if !known || !ok {
+		if !known || !ok || s.beaten(nic.name, str(route, "destination"), metric) {
 			continue
 		}
 		// Two routes of the NIC keep their order, and stay under 100.
@@ -214,6 +215,17 @@ func (s *networkState) uplinkRoutes(nic uplinkNIC) []interface{} {
 		}
 	}
 	return routes
+}
+
+// beaten tells whether an interface other than name has a route to
+// destination with a better metric.
+func (s *networkState) beaten(name, destination string, metric int64) bool {
+	routes, _, _ := unstructured.NestedSlice(s.current, "routes", "running")
+	return slices.ContainsFunc(routes, func(r interface{}) bool {
+		route, _ := r.(map[string]interface{})
+		other, ok := num(route, "metric")
+		return ok && other < metric && str(route, "destination") == destination && str(route, "next-hop-interface") != name
+	})
 }
 
 // movedRoutes are the routes configured on the interface from (not those

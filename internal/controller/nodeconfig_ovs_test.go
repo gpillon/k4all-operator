@@ -326,17 +326,21 @@ func TestNetworkState_TheMetricOfTheMainBridgesRoutes(t *testing.T) {
 	for _, c := range []struct {
 		name, kind  string
 		metric, set interface{}
+		// other is the metric of eno2's default route.
+		other int64
 	}{
-		{"an Ethernet NIC", "ethernet", int64(100), int64(90)},
-		{"the second Ethernet NIC", "ethernet", int64(101), int64(91)},
-		{"the last one that stays under 100", "ethernet", int64(109), int64(99)},
-		{"one more", "ethernet", int64(110), int64(110)},
-		{"a bond", "bond", int64(300), int64(90)},
-		{"a VLAN", "vlan", int64(400), int64(90)},
-		{"better than the default", "ethernet", int64(50), int64(50)},
-		{"another type's default", "bond", int64(100), int64(100)},
-		{"worse than the default", "vlan", int64(1024), int64(1024)},
-		{"no metric", "ethernet", nil, nil},
+		{"an Ethernet NIC", "ethernet", int64(100), int64(90), 1000},
+		{"the second Ethernet NIC", "ethernet", int64(101), int64(91), 1000},
+		{"the last one that stays under 100", "ethernet", int64(109), int64(99), 1000},
+		{"one more", "ethernet", int64(110), int64(110), 1000},
+		{"a bond", "bond", int64(300), int64(90), 1000},
+		{"a VLAN", "vlan", int64(400), int64(90), 1000},
+		{"better than the default", "ethernet", int64(50), int64(50), 1000},
+		{"another type's default", "bond", int64(100), int64(100), 1000},
+		{"worse than the default", "vlan", int64(1024), int64(1024), 1000},
+		{"no metric", "ethernet", nil, nil, 100},
+		{"another NIC is better", "ethernet", int64(105), int64(105), 100},
+		{"another NIC is as good", "ethernet", int64(100), int64(90), 100},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			route := defaultRoute("eno1", "192.0.2.1")
@@ -344,8 +348,9 @@ func TestNetworkState_TheMetricOfTheMainBridgesRoutes(t *testing.T) {
 				route["metric"] = c.metric
 			}
 			other := defaultRoute("eno2", "203.0.113.1")
-			other["metric"] = int64(100)
-			s := &networkState{current: currentState(nil, nil, []interface{}{route, other}, nil)}
+			other["metric"] = c.other
+			elsewhere := map[string]interface{}{"destination": "198.51.100.0/24", "next-hop-interface": "eno2", "metric": int64(1)}
+			s := &networkState{current: currentState(nil, []interface{}{route, other, elsewhere}, []interface{}{route, other}, nil)}
 
 			routes := s.uplinkRoutes(uplinkNIC{name: "eno1", kind: c.kind})
 
