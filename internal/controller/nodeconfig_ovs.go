@@ -182,10 +182,38 @@ func ipConfig(nic map[string]interface{}, family string) map[string]interface{} 
 	return out
 }
 
+// mainBridgeMetric is the metric of ovs-bridge's routes: better than
+// NetworkManager's 100 for an Ethernet NIC, so a NIC that the node gets later
+// does not take its default route (k4all#384). The k4all image sets the same
+// one for a bridge with DHCP (40-k4all-main-bridge.conf).
+const mainBridgeMetric = 90
+
+// defaultMetrics are NetworkManager's own metrics for the routes of an
+// uplink, by its nmstate type (nm_device_get_route_metric_default). A second
+// NIC of a type gets one more than the first, and so on.
+var defaultMetrics = map[string]int64{"ethernet": 100, "bond": 300, "vlan": 400}
+
 // uplinkRoutes are the routes configured on the uplink (not those DHCP or
-// the kernel adds), moved to the internal interface of ovs-bridge.
-func (s *networkState) uplinkRoutes(uplink string) []interface{} {
-	return s.movedRoutes(uplink, ovsBridgeName)
+// the kernel adds), moved to the internal interface of ovs-bridge. nmstate
+// reports NetworkManager's own metric like one that a person set. Written on
+// the bridge it would stay for ever, and the bridge would be no better than
+// the next Ethernet NIC (k4all-operator#228): such a route gets
+// mainBridgeMetric, and any other metric moves as it is.
+func (s *networkState) uplinkRoutes(nic uplinkNIC) []interface{} {
+	routes := s.movedRoutes(nic.name, ovsBridgeName)
+	own, known := defaultMetrics[nic.kind]
+	for _, r := range routes {
+		route, _ := r.(map[string]interface{})
+		metric, ok := num(route, "metric")
+		if !known || !ok {
+			continue
+		}
+		// Two routes of the NIC keep their order, and stay under 100.
+		if more := metric - own; more >= 0 && mainBridgeMetric+more < defaultMetrics["ethernet"] {
+			route["metric"] = mainBridgeMetric + more
+		}
+	}
+	return routes
 }
 
 // movedRoutes are the routes configured on the interface from (not those
@@ -270,7 +298,7 @@ func buildOVSBridgeNNCP(name, nodeName string, nic uplinkNIC, state *networkStat
 			},
 		},
 	}
-	if routes := state.uplinkRoutes(nic.name); len(routes) > 0 {
+	if routes := state.uplinkRoutes(nic); len(routes) > 0 {
 		desired["routes"] = map[string]interface{}{"config": routes}
 	}
 	if dns := state.dnsConfig(); dns != nil {

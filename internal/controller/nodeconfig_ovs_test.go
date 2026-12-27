@@ -306,7 +306,7 @@ func TestNodeConfig_TheBridgeKeepsAStaticAddress(t *testing.T) {
 	}
 	routes, _, _ := unstructured.NestedSlice(nncp.Object, "spec", "desiredState", "routes", "config")
 	wantRoute := map[string]interface{}{"destination": "0.0.0.0/0", "next-hop-address": "192.0.2.1",
-		"next-hop-interface": ovsBridgeName, "metric": int64(100)}
+		"next-hop-interface": ovsBridgeName, "metric": int64(mainBridgeMetric)}
 	if !reflect.DeepEqual(routes, []interface{}{wantRoute}) {
 		t.Errorf("routes = %v, want %v", routes, []interface{}{wantRoute})
 	}
@@ -316,6 +316,50 @@ func TestNodeConfig_TheBridgeKeepsAStaticAddress(t *testing.T) {
 	}
 	if st.Phase != "" {
 		t.Errorf("phase %q for a node whose bridge k4all writes", st.Phase)
+	}
+}
+
+// nmstate reports NetworkManager's own metric of the uplink's routes like a
+// person's: on ovs-bridge such a route is better than the next Ethernet NIC's
+// 100, and what a person chose stays (k4all-operator#228).
+func TestNetworkState_TheMetricOfTheMainBridgesRoutes(t *testing.T) {
+	for _, c := range []struct {
+		name, kind  string
+		metric, set interface{}
+	}{
+		{"an Ethernet NIC", "ethernet", int64(100), int64(90)},
+		{"the second Ethernet NIC", "ethernet", int64(101), int64(91)},
+		{"the last one that stays under 100", "ethernet", int64(109), int64(99)},
+		{"one more", "ethernet", int64(110), int64(110)},
+		{"a bond", "bond", int64(300), int64(90)},
+		{"a VLAN", "vlan", int64(400), int64(90)},
+		{"better than the default", "ethernet", int64(50), int64(50)},
+		{"another type's default", "bond", int64(100), int64(100)},
+		{"worse than the default", "vlan", int64(1024), int64(1024)},
+		{"no metric", "ethernet", nil, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			route := defaultRoute("eno1", "192.0.2.1")
+			if c.metric != nil {
+				route["metric"] = c.metric
+			}
+			other := defaultRoute("eno2", "203.0.113.1")
+			other["metric"] = int64(100)
+			s := &networkState{current: currentState(nil, nil, []interface{}{route, other}, nil)}
+
+			routes := s.uplinkRoutes(uplinkNIC{name: "eno1", kind: c.kind})
+
+			want := defaultRoute(ovsBridgeName, "192.0.2.1")
+			if c.set != nil {
+				want["metric"] = c.set
+			}
+			if !reflect.DeepEqual(routes, []interface{}{want}) {
+				t.Errorf("routes = %v, want %v", routes, want)
+			}
+			if !reflect.DeepEqual(route["metric"], c.metric) {
+				t.Errorf("the node's state was changed: %v", route)
+			}
+		})
 	}
 }
 
