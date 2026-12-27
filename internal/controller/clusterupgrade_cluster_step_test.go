@@ -259,7 +259,7 @@ func TestClusterUpgrade_AnUpgradeThatWaitsForTheNetworkDoesNotHoldIt(t *testing.
 	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
 	busyForNetwork := func() string {
 		t.Helper()
-		busy, err := network.nodesBusy(ctx, nodes())
+		busy, _, err := network.nodesBusy(ctx, nodes())
 		if err != nil {
 			t.Fatal(err)
 		}

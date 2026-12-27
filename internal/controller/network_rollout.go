@@ -157,6 +157,9 @@ type rolloutNode struct {
 	// revertOnly: all the node's change puts back what nobody confirmed. It
 	// goes past a failure on another node, one node at a time.
 	revertOnly bool
+	// pastBusy: such a change that also goes past what keeps the nodes busy
+	// (undoPasses).
+	pastBusy bool
 	// refused says why the node's change was not made at all: the API VIP
 	// could not follow the node's address.
 	refused string
@@ -263,8 +266,10 @@ func ownPortOverdueMessage(names string) string {
 
 // rolloutDecision is the rollout's next step.
 type rolloutDecision struct {
-	// apply names the node whose NNCP is written now; "" for none.
-	apply string
+	// apply names the node whose NNCP is written now; "" for none. pastBusy:
+	// it goes past what keeps the nodes busy (rolloutNode.pastBusy).
+	apply    string
+	pastBusy bool
 	// restart names the node whose Cilium agent is restarted now; "" for
 	// none. Never with apply. removal: because a bridge left Cilium's
 	// devices, not for a bridge that takes the node's address next.
@@ -346,8 +351,10 @@ type rollout struct {
 	stopped       string
 	stoppedReason string
 	failed        bool
-	// forCilium: they wait behind a node that waits for Cilium.
+	// forCilium: they wait behind a node that waits for Cilium. forBusy:
+	// behind one that waits for what keeps the nodes busy.
 	forCilium bool
+	forBusy   bool
 	// addressesStay says why no node gives its address to a bridge now.
 	addressesStay string
 }
@@ -447,7 +454,7 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 // node is at work until nmstate gives up, and is written after that.
 func (ro *rollout) replaces(n rolloutNode) bool {
 	return n.betweenTries && n.wanted && n.nncpHash != n.wantHash && n.refused == "" && n.portless == "" &&
-		ro.inProgress == n.name && !n.agentAway && !ro.behindIt && ro.stopped == "" && ro.busy == ""
+		ro.inProgress == n.name && !n.agentAway && !ro.behindIt && ro.stopped == "" && (ro.busy == "" || n.pastBusy)
 }
 
 // unreported is the step of a node nmstate has not reported: it holds the
@@ -531,7 +538,7 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	if (n.takes || n.gives) && n.agentsAway != "" {
 		return ro.waitForCilium(n, fmt.Sprintf("waits for Cilium: %s, and no node's address moves meanwhile", n.agentsAway))
 	}
-	ro.d.apply, ro.inProgress = n.name, n.name
+	ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
 	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
 }
@@ -561,8 +568,9 @@ func (ro *rollout) waitForCilium(n rolloutNode, why string) rolloutStep {
 // waits is why it is not the turn of a ready node; moves: its address is to
 // move.
 func (ro *rollout) waits(n rolloutNode, moves bool) (step rolloutStep, waits bool) {
+	past := n.revertOnly && (ro.failed || ro.forCilium || (ro.forBusy && n.pastBusy))
 	switch {
-	case ro.stopped != "" && ((!ro.failed && !ro.forCilium) || !n.revertOnly):
+	case ro.stopped != "" && !past:
 		// Behind a node that waits for Cilium the rollout has ended too, for
 		// now: it may take an admin, and the change of another object that
 		// nobody confirms meanwhile is undone.
@@ -574,8 +582,9 @@ func (ro *rollout) waits(n rolloutNode, moves bool) (step rolloutStep, waits boo
 	case ro.addressesStay != "" && moves && !n.revertOnly:
 		// The nodes after it whose address stays go on.
 		return rolloutStep{step: rolloutPending, message: ro.addressesStay, reason: k4allv1alpha1.NetworkReasonStoppedByFailure, ended: true}, true
-	case ro.busy != "":
+	case ro.busy != "" && !n.pastBusy:
 		ro.d.held = ro.busy
+		ro.forBusy = ro.forBusy || ro.stopped == ""
 		ro.stop("waits: "+ro.busy, false, k4allv1alpha1.NetworkReasonNodesBusy)
 		return rolloutStep{step: rolloutPending, message: "waits: " + ro.busy, reason: k4allv1alpha1.NetworkReasonNodesBusy}, true
 	}
@@ -607,7 +616,7 @@ func (ro *rollout) ciliumTurn(n rolloutNode, other rolloutStep) rolloutStep {
 	case ro.stopped == "" && ro.inProgress == "" && n.vipStays != "":
 		return ro.fail(n, vipRefusedPrefix+n.vipStays+vipKeepsTrying, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)
 	}
-	n.revertOnly = false // of its other changes, which are done
+	n.revertOnly, n.pastBusy = false, false // of its other changes, which are done
 	if step, not := ro.waits(n, true); not {
 		// The bridge itself waits: its rollout has not ended behind Cilium.
 		step.ended = step.ended && (ro.failed || !ro.forCilium)
