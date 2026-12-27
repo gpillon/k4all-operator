@@ -73,6 +73,30 @@ func TestVirtHook_IsNotReadyWhileAVersionRollsOut(t *testing.T) {
 	}
 }
 
+// k4all-operator#201: a version that a person applied is the target long
+// before it is the one that runs.
+func TestTargetVersion_IsTheOneThatRollsOut(t *testing.T) {
+	cdi := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": cdiAPIVersion, "kind": cdiKind, "metadata": map[string]interface{}{"name": cdiKey.Name},
+		"status": map[string]interface{}{"observedVersion": "v1.65.0", "targetVersion": "v1.66.1"},
+	}}
+	c := fake.NewClientBuilder().WithObjects(kubeVirtCR("v1.7.0", "v1.7.4", nil), cdi).Build()
+	none := fake.NewClientBuilder().Build()
+	for name, tc := range map[string]struct {
+		reporter engine.TargetReporter
+		want     string
+	}{
+		"KubeVirt":    {NewVirtHook(c, logr.Discard()), "v1.7.4"},
+		"CDI":         {NewCDIHook(c, logr.Discard()), "v1.66.1"},
+		"no KubeVirt": {NewVirtHook(none, logr.Discard()), ""},
+		"no CDI":      {NewCDIHook(none, logr.Discard()), ""},
+	} {
+		if got, err := tc.reporter.TargetVersion(context.Background()); err != nil || got != tc.want {
+			t.Errorf("%s: %q, %v, want %q", name, got, err, tc.want)
+		}
+	}
+}
+
 // noKubeVirtCRD is a fake API server without the KubeVirt CRD.
 func noKubeVirtCRD() client.Client {
 	return fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{

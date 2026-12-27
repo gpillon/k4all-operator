@@ -44,6 +44,11 @@ func (h *CDIHook) RunningVersion(ctx context.Context) (string, bool, error) {
 	return operatorCRVersion(ctx, h.client, cdiAPIVersion, cdiKind, cdiKey, "observedVersion", "targetVersion")
 }
 
+// TargetVersion implements engine.TargetReporter.
+func (h *CDIHook) TargetVersion(ctx context.Context) (string, error) {
+	return operatorCRTarget(ctx, h.client, cdiAPIVersion, cdiKind, cdiKey, "targetVersion")
+}
+
 // RolloutWaits and RolloutLimit implement RolloutReporter: cdi-operator
 // replaces the apiserver, the controller and the upload proxy once it runs
 // itself.
