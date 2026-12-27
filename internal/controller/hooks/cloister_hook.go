@@ -121,6 +121,9 @@ func (h *CloisterHook) objects(ctx context.Context, kinds []servedKind, namespac
 	return found, nil
 }
 
+// RemovesByManifests implements ManifestRemover.
+func (h *CloisterHook) RemovesByManifests() {}
+
 // Remove deletes the objects of the component's manifest (the release's file
 // at the component's version), the last first, but keeps:
 //   - the CRDs, as Helm keeps a chart's and the snapshot controller's hook

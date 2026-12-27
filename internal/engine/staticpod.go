@@ -70,9 +70,17 @@ func staticPodResult(st *k4allv1alpha1.ComponentStatus, name string, err error) 
 		return err
 	}
 	st.State = k4allv1alpha1.ComponentStateUnmanaged
-	st.Message = fmt.Sprintf("%s: %v; set management: Unmanaged in the ReleaseManifest", name, err)
+	st.Message = ForeignManifestMessage(name)
 	st.LastTransitionTime = metav1.Now()
 	return nil
+}
+
+// ForeignManifestMessage is the message of the static pod name whose manifest
+// on the node the operator did not write.
+func ForeignManifestMessage(name string) string {
+	return fmt.Sprintf("%s: %v; set management: Unmanaged in the ReleaseManifest, or delete that manifest on the node and "+
+		"annotate the ReleaseManifest with k4all.magesgate.com/force-resync=%s to have the k4all-operator's own",
+		name, errForeignManifest, name)
 }
 
 // foreignManifestMark is the termination message of a Job that found a
