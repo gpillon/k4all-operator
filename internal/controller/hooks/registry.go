@@ -78,14 +78,16 @@ type ClusterInputs interface {
 // DaemonSets of its node plugin get ready only on a node that has the volume
 // group). The reconciler does not wait for a workload the hook skips: the
 // component is Installed when its other workloads are rolled out, and
-// nothing says whether the skipped ones run.
+// nothing says whether the skipped ones run, unless the hook is a
+// RolloutReporter too.
 type RolloutSkipper interface {
 	SkipsRollout(spec k4allv1alpha1.ComponentSpec, workload k4allv1alpha1.WorkloadReference) bool
 }
 
 // RolloutReporter is implemented by a hook whose component is an operator
-// that makes the real workloads itself, after the apply (KubeVirt, CDI). The
-// workloads of the apply say only that this operator runs. Once they are
+// that makes the real workloads itself, after the apply (KubeVirt, CDI), or
+// has workloads it skips and still asks something of (TopoLVM). The
+// workloads of the apply do not say it all. Once they are
 // rolled out, the reconciler asks RolloutWaits at every look: what the
 // rollout of version still waits for, "" when it is over, and gone when what
 // the operator reads is no longer in the cluster, so that only an apply
