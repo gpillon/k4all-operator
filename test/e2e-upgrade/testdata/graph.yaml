@@ -77,6 +77,10 @@ metadata:
   name: graph
   namespace: k4all-e2e-upgrade
 spec:
+  # The operator asks the DNS of its node (dnsPolicy: Default), which does not
+  # know the name of a Service: graphURL has this address. It is in the part of
+  # kind's Service network that the API server does not give out by itself.
+  clusterIP: 10.96.0.200
   selector:
     app: graph
   ports:
