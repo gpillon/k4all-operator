@@ -384,76 +384,46 @@ func approved(in Input, f readiness.Finding, node string, blocks bool) bool {
 	return false
 }
 
-// abandonedSync finds the node that was asked for the cluster patch release
-// and whose request is gone although the step is not done: someone removed
-// upgrade-target, on the node or by hand. The step then stops, as a hop
-// does, until the retry annotation asks again; a new targetRelease starts
-// over too. -1 when there is none.
+// abandonedSync is the node that gave the cluster patch release up
+// (gaveUpSync): the step stops, as a hop does, until the retry annotation
+// asks again; a new targetRelease starts over too. -1 when there is none.
 func abandonedSync(in Input, nodes []Node, release string) int {
 	if in.Retry {
 		return -1
 	}
-	if i := askedAndGone(in, nodes, release); i >= 0 {
-		return i
-	}
-	if in.Previous.CurrentHop != release {
-		return -1
-	}
-	for i, n := range nodes {
-		switch prev := previous(in, n.Name); {
-		case prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
-			return i
-		case prev.Phase != k4allv1alpha1.NodeUpgradeFailed:
-		case prev.Reason == k4allv1alpha1.NodeReasonHostHold, prev.Reason == k4allv1alpha1.NodeReasonTargetRejected,
-			prev.Reason == k4allv1alpha1.NodeReasonAbandoned:
-			return i
-		}
-	}
-	return -1
+	return gaveUpSync(in, nodes, release)
 }
 
-// askedAndGone is the node that this request asked for the cluster patch
-// release and that has no upgrade-target any more, -1 when there is none
-// (askedNow). The operator takes both off in one patch.
-func askedAndGone(in Input, nodes []Node, release string) int {
-	return slices.IndexFunc(nodes, func(n Node) bool {
-		asked, _ := askedFor(n)
-		return askedNow(in, n) && same(asked, release) && n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == ""
-	})
-}
-
-// abandonedAfterApply tells whether the cluster step to release was open on
-// a node in the last status (asked, or failed there), its request is gone,
-// and that node says ABANDONED or HOLD: the sync was given up after its
-// apply, and the step is not done although the manifest names release.
-// k4all-upgrade's clear-hold --abandon removes the request itself and says
-// ABANDONED; between the two, in either order, the node still says HOLD. A
-// request removed by another hand from a held sync is the same. Only the
-// node's phase tells this from a step that was done: a request the operator
-// took off, in a pass whose status write was lost, leaves neither phase,
-// since a node that answered upgrade-done is in no HOLD. The retry
-// annotation asks again from here, as after any abandon.
+// abandonedAfterApply tells whether the cluster step to release was given up
+// after its apply: it is not done although the manifest names release. The
+// retry annotation asks again from here, as after any abandon.
 func abandonedAfterApply(in Input, nodes []Node, release string) bool {
-	if askedAndGone(in, nodes, release) >= 0 {
-		return true
-	}
-	if in.Previous.CurrentHop != release {
-		return false
-	}
-	for _, n := range nodes {
-		if phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]; phase != hostAbandoned && phase != hostHold {
-			continue
+	return gaveUpSync(in, nodes, release) >= 0
+}
+
+// gaveUpSync is the node that this request asked for the cluster patch
+// release, and whose request is gone although the step is not done (gaveUp),
+// -1 when there is none.
+//
+// A node that an older operator asked says it with the last status (asked, or
+// failed there) and its phase. k4all-upgrade's clear-hold --abandon removes
+// the request itself and says ABANDONED; between the two, in either order,
+// the node still says HOLD. Without its phase nothing tells it from a step
+// that was done or taken back, in a pass whose status write was lost.
+func gaveUpSync(in Input, nodes []Node, release string) int {
+	return slices.IndexFunc(nodes, func(n Node) bool {
+		if asked, _ := askedFor(n); asked != "" {
+			return gaveUp(in, n) && same(asked, release)
 		}
-		switch prev := previous(in, n.Name); {
-		case prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
-			return true
-		case prev.Phase != k4allv1alpha1.NodeUpgradeFailed:
-		case prev.Reason == k4allv1alpha1.NodeReasonHostHold, prev.Reason == k4allv1alpha1.NodeReasonTargetRejected,
-			prev.Reason == k4allv1alpha1.NodeReasonAbandoned:
-			return true
+		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
+		if in.Previous.CurrentHop != release || phase != hostAbandoned && phase != hostHold {
+			return false
 		}
-	}
-	return false
+		prev := previous(in, n.Name)
+		return prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading || prev.Phase == k4allv1alpha1.NodeUpgradeFailed &&
+			(prev.Reason == k4allv1alpha1.NodeReasonHostHold || prev.Reason == k4allv1alpha1.NodeReasonTargetRejected ||
+				prev.Reason == k4allv1alpha1.NodeReasonAbandoned)
+	})
 }
 
 // moveClusterStep moves on the request of a cluster step that node carries.

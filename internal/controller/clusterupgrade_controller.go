@@ -828,6 +828,12 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 				k4allv1alpha1.NodeUpgradeAskedAnnotation:  nil,
 			}},
 		})
+	case clusterupgrade.NoteAsked:
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+				k4allv1alpha1.NodeUpgradeAskedAnnotation: clusterupgrade.Asked(a.Release, target),
+			}},
+		})
 	case clusterupgrade.ForgetAsked:
 		return r.patchNode(ctx, a.Node, map[string]interface{}{
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{k4allv1alpha1.NodeUpgradeAskedAnnotation: nil}},

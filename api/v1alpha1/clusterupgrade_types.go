@@ -52,8 +52,9 @@ const (
 	// Written with upgrade-target, in one patch: "<release> for
 	// <targetRelease>". It stays when k4all-upgrade or a person removes
 	// upgrade-target before the step is done, so that a step which was given
-	// up is never asked again by the same request, whatever the status says.
-	// Gone with the step, with a retry, and with the request.
+	// up is never asked again by the same request, whatever the status says,
+	// and no other node is. Gone with the step, with a retry, and with the
+	// request; a request that is changed while the step goes on takes it over.
 	NodeUpgradeAskedAnnotation = "k4all.magesgate.com/upgrade-asked"
 	// The node's part of the readiness report (DrainReadiness, JSON), for
 	// k4all-upgrade on that node.

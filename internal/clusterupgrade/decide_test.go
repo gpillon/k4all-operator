@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,8 +52,12 @@ func node(name, role, release string) Node {
 // firstHop is the hop from v2.5.0, where most cases start.
 const firstHop = "v2.6.0"
 
+// expectActions compares the actions but for NoteAsked, which these tests get
+// for the requests they write on a Node without upgrade-asked, as an older
+// operator does (abandoned_test.go).
 func expectActions(t *testing.T, got []Action, want ...Action) {
 	t.Helper()
+	got = slices.DeleteFunc(slices.Clone(got), func(a Action) bool { return a.Kind == NoteAsked })
 	if len(got) == 0 && len(want) == 0 {
 		return
 	}
@@ -241,6 +246,7 @@ func upgrading(t *testing.T, release string, annotations ...string) Input {
 	cp0 := &in.Nodes[2]
 	cp0.Annotations[k4allv1alpha1.NodeReleaseAnnotation] = release
 	cp0.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] = firstHop
+	cp0.Annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = Asked(firstHop, in.Spec.TargetRelease)
 	for i := 0; i+1 < len(annotations); i += 2 {
 		cp0.Annotations[annotations[i]] = annotations[i+1]
 	}
@@ -982,7 +988,7 @@ func letGo(nodes []Node, name string) []Node {
 				annotations[k] = v
 			}
 			for _, key := range []string{k4allv1alpha1.NodeUpgradeCordonedAnnotation,
-				k4allv1alpha1.NodeUpgradeTargetAnnotation, k4allv1alpha1.NodeUpgradeDoneAnnotation} {
+				k4allv1alpha1.NodeUpgradeTargetAnnotation, k4allv1alpha1.NodeUpgradeDoneAnnotation, k4allv1alpha1.NodeUpgradeAskedAnnotation} {
 				delete(annotations, key)
 			}
 			n.Annotations, n.Unschedulable = annotations, false

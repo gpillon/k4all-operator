@@ -872,7 +872,7 @@ func TestClusterStep_AnUnreadableGraphTakesNothingBack(t *testing.T) {
 // A request that is gone before the step is done was removed on the node or
 // by hand: the upgrade stops, as for a hop, until the retry annotation.
 func TestClusterStep_ARequestRemovedStopsTheUpgrade(t *testing.T) {
-	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync)
+	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync, k4allv1alpha1.NodeUpgradeAskedAnnotation, Asked(wantedPatch, wantedPatch))
 	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
 	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradePhaseAnnotation)
 	want := "cp-0: upgrade-target was removed before the sync of v2.8.2 was done" + toGoOn
@@ -889,7 +889,7 @@ func TestClusterStep_ARequestRemovedStopsTheUpgrade(t *testing.T) {
 
 	in.Retry = true
 	status, actions := Decide(in)
-	expectActions(t, actions, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
+	expectActions(t, actions, Action{Kind: ForgetAsked, Node: opNode}, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: asked cp-0 to sync the cluster patch")
 }
 

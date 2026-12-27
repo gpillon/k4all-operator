@@ -659,6 +659,7 @@ func TestRemediation_RestoreAnnotationForcesIt(t *testing.T) {
 	cp0 := &w.in.Nodes[2]
 	cp0.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
 	cp0.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] = firstHop
+	cp0.Annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = Asked(firstHop, w.in.Spec.TargetRelease)
 	cp0.Ready = false
 	w.in.Readiness = nil
 	w.decide()

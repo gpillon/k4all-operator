@@ -51,6 +51,8 @@ func (u *asking) decide() k4allv1alpha1.ClusterUpgradeStatus {
 		switch a.Kind {
 		case Cordon:
 			on[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
+		case Uncordon:
+			on[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonReleased
 		case Evict:
 			u.in.Pods = nil
 		case SetTarget:
@@ -64,6 +66,8 @@ func (u *asking) decide() k4allv1alpha1.ClusterUpgradeStatus {
 			}
 		case ForgetAsked:
 			delete(on, k4allv1alpha1.NodeUpgradeAskedAnnotation)
+		case NoteAsked:
+			on[k4allv1alpha1.NodeUpgradeAskedAnnotation] = Asked(a.Release, u.in.Spec.TargetRelease)
 		default:
 			u.t.Fatalf("action %+v", a)
 		}
@@ -91,14 +95,14 @@ func (u *asking) giveUp() {
 	u.done = nil
 }
 
-// waits expects that no pass asks the node, or takes a pod off it, and that
-// the upgrade says how to go on.
+// waits expects that no pass asks a node, or cordons one, or takes a pod off
+// it, and that the upgrade says how to go on.
 func (u *asking) waits() {
 	u.t.Helper()
 	for range 3 {
 		u.pass()
 	}
-	for _, kind := range []ActionKind{SetTarget, Evict} {
+	for _, kind := range []ActionKind{Cordon, SetTarget, Evict} {
 		if slices.Contains(u.done, kind) {
 			u.t.Fatalf("a step that was given up goes on by itself: %v", u.done)
 		}
@@ -132,6 +136,9 @@ func TestDecide_AStepGivenUpIsAskedAgainByAPersonOnly(t *testing.T) {
 	for name, start := range map[string]func(t *testing.T) *asking{
 		"hop": func(t *testing.T) *asking {
 			return &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
+		},
+		"hop of a single node": func(t *testing.T) *asking {
+			return &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0")[2:], Graph: graph(t), Now: now}}
 		},
 		"cluster patch": func(t *testing.T) *asking {
 			return &asking{t: t, node: opNode, in: clusterStepInput(t)}
@@ -176,6 +183,18 @@ func TestDecide_AStepGivenUpIsAskedAgainByAPersonOnly(t *testing.T) {
 				joined := node("w-9", "worker", "")
 				joined.Annotations = map[string]string{}
 				u.in.Nodes = append(slices.Clone(all), joined)
+				u.pass()
+				u.pass()
+				u.in.Nodes = all
+			},
+			"a node joins, reports, and is behind the hop too": func(u *asking) {
+				u.pass()
+				all := u.in.Nodes
+				joined := node("cp-00", "control", "")
+				joined.Annotations = map[string]string{}
+				u.in.Nodes = append(slices.Clone(all), joined)
+				u.pass()
+				u.in.Nodes = append(slices.Clone(all), node("cp-00", "control", all[0].Annotations[k4allv1alpha1.NodeReleaseAnnotation]))
 				u.pass()
 				u.pass()
 				u.in.Nodes = all
@@ -241,9 +260,113 @@ func TestDecide_AnotherTargetAsksAgain(t *testing.T) {
 	}
 }
 
-// An older operator asked the node, and wrote no upgrade-asked: the last
-// status tells that the step was given up, also over a graph that cannot be
-// read.
+// The target is changed while the hop goes on, with no Stop: the hop belongs
+// to the new request then, and so does giving it up. Also when both happen
+// between two passes, and nothing tells which came first.
+func TestDecide_AHopGivenUpAfterTheTargetWasChanged(t *testing.T) {
+	for name, seen := range map[string]bool{"a pass sees the new target": true, "both between two passes": false} {
+		t.Run(name, func(t *testing.T) {
+			u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
+			for range 4 {
+				u.pass()
+			}
+			u.annotations()[k4allv1alpha1.NodeUpgradePhaseAnnotation] = "STAGE"
+			u.pass()
+			u.in.Spec = target("v2.6.1")
+			if seen {
+				u.pass()
+			}
+			u.giveUp()
+			u.waits()
+			if asked := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; asked != "v2.6.0 for v2.6.1" {
+				t.Errorf("upgrade-asked is %q", asked)
+			}
+			u.in.Retry = true
+			u.goesOn()
+		})
+	}
+}
+
+// The cluster patch was given up, and then applied another way (k4all-upgrade
+// by hand, or its timer): the step is done, and nothing is left to give up.
+func TestDecide_AStepGivenUpAndDoneAnotherWay(t *testing.T) {
+	u := &asking{t: t, node: opNode, in: clusterStepInput(t)}
+	u.pass()
+	u.giveUp()
+	u.waits()
+	delete(u.annotations(), k4allv1alpha1.NodeUpgradePhaseAnnotation)
+	delete(u.annotations(), k4allv1alpha1.NodeUpgradeMessageAnnotation)
+	u.in.ManifestRelease = wantedPatch
+	u.pass()
+	expectPhase(t, u.in.Previous, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if left := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; left != "" {
+		t.Errorf("upgrade-asked is still %q", left)
+	}
+}
+
+// So is a hop: the upgrade goes on with the next node.
+func TestDecide_AHopGivenUpAndDoneAnotherWay(t *testing.T) {
+	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
+	for range 4 {
+		u.pass()
+	}
+	u.giveUp()
+	u.waits()
+	on := u.annotations()
+	delete(on, k4allv1alpha1.NodeUpgradePhaseAnnotation)
+	delete(on, k4allv1alpha1.NodeUpgradeCordonedAnnotation)
+	on[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
+	status, actions := Decide(u.in)
+	expectActions(t, actions, Action{Kind: ForgetAsked, Node: "cp-0"}, Action{Kind: Cordon, Node: "cp-1"})
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "")
+}
+
+// The last hop before a cluster patch is given up after the reboot: its node
+// runs the release, and the cluster patch is not asked for all the same.
+func TestDecide_NoClusterPatchAfterAHopGivenUp(t *testing.T) {
+	const last = "v2.8.3"
+	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.8.4"), Nodes: []Node{node("cp-0", "bootstrap", imageRelease)},
+		ManifestRelease: imageRelease, Graph: graph28(t), Now: now}}
+	u.pass()
+	u.annotations()[k4allv1alpha1.NodeUpgradePhaseAnnotation] = hostSync
+	u.pass()
+	u.annotations()[k4allv1alpha1.NodeReleaseAnnotation], u.in.ManifestRelease = last, last
+	u.giveUp()
+	u.pass()
+	if u.in.Previous.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+		t.Errorf("%s %q in the pass that lets the node go, want Failed", u.in.Previous.Phase, u.in.Previous.Message)
+	}
+	u.waits()
+	u.in.Retry = true
+	u.goesOn()
+	if asked := u.annotations()[k4allv1alpha1.NodeUpgradeTargetAnnotation]; asked != u.in.Spec.TargetRelease {
+		t.Errorf("asked for %q, want the cluster patch", asked)
+	}
+}
+
+// The status of the pass that ended a hop is lost, and the patch that asks for
+// the next one fails once: the last status still has the node in its hop, and
+// nobody gave anything up.
+func TestDecide_ALostStatusIsNoStepGivenUp(t *testing.T) {
+	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: []Node{node("cp-0", "bootstrap", "v2.5.0")}, Graph: graph(t), Now: now}}
+	u.pass()
+	on := u.annotations()
+	on[k4allv1alpha1.NodeUpgradePhaseAnnotation] = "COMMIT"
+	u.pass()
+	delete(on, k4allv1alpha1.NodeUpgradePhaseAnnotation)
+	on[k4allv1alpha1.NodeUpgradeDoneAnnotation], on[k4allv1alpha1.NodeReleaseAnnotation] = firstHop, firstHop
+	u.decide() // Finish
+	delete(on, k4allv1alpha1.NodeUpgradeDoneAnnotation)
+	u.decide() // Cordon and SetTarget: the second patch fails
+	delete(on, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	delete(on, k4allv1alpha1.NodeUpgradeAskedAnnotation)
+	u.goesOn()
+}
+
+// An older operator asked the node, and wrote no upgrade-asked: this one
+// writes it while the step goes on, and else the last status tells that the
+// step was given up, also over a graph that cannot be read or a node that has
+// not reported.
 func TestDecide_AStepGivenUpUnderAnOlderOperator(t *testing.T) {
 	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
 	for range 4 {
@@ -257,6 +380,19 @@ func TestDecide_AStepGivenUpUnderAnOlderOperator(t *testing.T) {
 	u.pass()
 	u.in.Graph, u.in.GraphErr = readable, nil
 	u.waits()
+	all := u.in.Nodes
+	joined := node("w-9", "worker", "")
+	joined.Annotations = map[string]string{}
+	u.in.Nodes = append(slices.Clone(all), joined)
+	u.pass()
+	u.in.Nodes = all
+	u.waits()
 	u.in.Retry = true
 	u.goesOn()
+
+	delete(u.annotations(), k4allv1alpha1.NodeUpgradeAskedAnnotation)
+	u.pass()
+	if asked := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; asked != "v2.6.0 for v2.7.0" {
+		t.Errorf("upgrade-asked is %q in the middle of the hop", asked)
+	}
 }
