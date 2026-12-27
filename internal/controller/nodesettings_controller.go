@@ -434,10 +434,17 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 }
 
 // networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
-// change (clusterupgrade.NetworkBusyForSettings), "" when none is.
+// change (clusterupgrade.NetworkBusyForSettings), or the node whose Cilium agent
+// k4all restarts for one, "" when there is none.
 func (r *NodeSettingsReconciler) networkBusy(ctx context.Context) (string, error) {
 	objects, err := liveNetworkObjects(ctx, r.reader())
-	return clusterupgrade.NetworkBusyForSettings(objects), err
+	if err != nil {
+		return "", err
+	}
+	if busy := clusterupgrade.NetworkBusyForSettings(objects); busy != "" {
+		return busy, nil
+	}
+	return agentRestartHolds(ctx, r.reader(), "the node settings wait")
 }
 
 // upgradeBusy says what of an upgrade keeps a node-settings step from

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -323,6 +324,20 @@ func (a *CiliumAgents) replaced(node string) bool {
 // neither ready nor late.
 func (a *CiliumAgents) RestartGoesOn(node string) bool {
 	return a != nil && a.managed && a.replaced(node) && !agentReady(a.pods[node]) && a.now.Sub(a.restarts[node].At) < CiliumAgentTimeout
+}
+
+// Restarting is the first node whose agent k4all restarted, and which is neither
+// ready nor late (RestartGoesOn), "" when there is none.
+func (a *CiliumAgents) Restarting() string {
+	if a == nil {
+		return ""
+	}
+	for _, node := range slices.Sorted(maps.Keys(a.restarts)) {
+		if a.RestartGoesOn(node) {
+			return node
+		}
+	}
+	return ""
 }
 
 // Away says why no node's address moves now, and k4all restarts no agent: an

@@ -1017,8 +1017,12 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 // readClusterConfig is the cluster's ClusterConfig (the first by name, as
 // the ReleaseReconciler takes it); nil when it has none.
 func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
+	return liveClusterConfig(ctx, r.reader())
+}
+
+func liveClusterConfig(ctx context.Context, live client.Reader) (*k4allv1alpha1.ClusterConfig, error) {
 	configs := &k4allv1alpha1.ClusterConfigList{}
-	if err := r.reader().List(ctx, configs); err != nil {
+	if err := live.List(ctx, configs); err != nil {
 		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
 	}
 	if len(configs.Items) == 0 {
@@ -1032,11 +1036,15 @@ func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alph
 // cluster runs (runningCNI: a switch that is refused does not count); nil
 // otherwise.
 func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (*hooks.CiliumAgents, error) {
+	return liveCilium(ctx, r.reader(), config, r.now())
+}
+
+func liveCilium(ctx context.Context, live client.Reader, config *k4allv1alpha1.ClusterConfig, now time.Time) (*hooks.CiliumAgents, error) {
 	if config == nil || runningCNI(config) != ciliumCNI {
 		return nil, nil
 	}
 	releases := &k4allv1alpha1.ReleaseManifestList{}
-	if err := r.reader().List(ctx, releases); err != nil {
+	if err := live.List(ctx, releases); err != nil {
 		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
 	}
 	namespace, managed := "", false
@@ -1047,13 +1055,34 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	agents, err := hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	agents, err := hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
 	if err != nil {
 		return nil, err
 	}
 	// Multus is there with the feature on, and while its removal is refused
 	// (status.features.ovsCniReady, as the release reconcile writes it).
 	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
+}
+
+// agentRestartHolds says that k4all restarts the Cilium agent of a node, ""
+// when it does not: the network rollout does that after the last bridge is gone
+// too, when no NetworkBridge says any more that something is in work (#255). No
+// other node is taken meanwhile. It ends with the agent, or with the time that
+// one may take. waits is who waits, as clusterupgrade.NetworkBusy says it.
+func agentRestartHolds(ctx context.Context, live client.Reader, waits string) (string, error) {
+	config, err := liveClusterConfig(ctx, live)
+	if err != nil {
+		return "", err
+	}
+	agents, err := liveCilium(ctx, live, config, time.Now())
+	if err != nil {
+		return "", err
+	}
+	node := agents.Restarting()
+	if node == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("k4all restarts the Cilium agent of node %s after a change of the network: %s until it is ready", node, waits), nil
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
