@@ -1,6 +1,7 @@
 package clusterupgrade
 
 import (
+	"cmp"
 	"errors"
 	"slices"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -503,5 +505,55 @@ func TestDecide_AStepGivenUpUnderAnOlderOperator(t *testing.T) {
 	u.pass()
 	if asked := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; asked != "v2.6.0 for v2.7.0" {
 		t.Errorf("upgrade-asked is %q in the middle of the hop", asked)
+	}
+}
+
+// What k4all-upgrade writes on the node while the sync of an abandoned hop is
+// missing (sync_pending_message), alone or before the word of the abandoned hop.
+const syncIsPending = "the ReleaseManifest of " + nodePatch + " is not synced: its hop was abandoned after the reboot. " +
+	"Run `sudo k4all-upgrade sync-manifest` on this node, or `k4all-upgrade clear-hold --sync-done` once it was synced otherwise"
+
+// The sync was given up after the manifest was written, for a component that
+// failed: the cluster names the release, and the node takes no hop before the
+// sync. The node's own word counts, however the hop came to its end.
+func TestDecide_TheNodeSaysThatItsSyncIsMissing(t *testing.T) {
+	const failed = "ComponentsFailed: metallb"
+	blocked := streamUpTo(t, nodePatch, true)
+	for name, tc := range map[string]struct {
+		message, phase, manifest, unsettled string
+		role                                string
+		graph                               *upgradegraph.Graph
+		says                                string // "": Succeeded
+	}{
+		"a component failed":         {message: syncIsPending + "; hop abandoned", phase: hostAbandoned, unsettled: failed, says: "had ended (" + failed + "). To finish it, run there: "},
+		"the component is well now":  {message: syncIsPending, phase: hostAbandoned, says: "had ended. To finish it, run there: "},
+		"the node forgot the hop":    {message: syncIsPending, says: "had ended. To finish it"},
+		"a hop by hand, not synced":  {message: syncIsPending, manifest: imageRelease, says: "are still those of " + imageRelease},
+		"the release is blocked":     {message: syncIsPending, graph: blocked, says: "had ended. To finish it"},
+		"synced since":               {message: "hop abandoned with `k4all-upgrade clear-hold --abandon`", phase: hostAbandoned, unsettled: failed},
+		"the word of another node":   {message: syncIsPending, role: "control", unsettled: failed},
+		"a component failed, no hop": {unsettled: failed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := node("cp-0", cmp.Or(tc.role, "bootstrap"), nodePatch)
+			n.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation] = tc.message
+			n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] = tc.phase
+			g := tc.graph
+			if g == nil {
+				g = streamUpTo(t, nodePatch, false)
+			}
+			for i := range g.Releases {
+				g.Releases[i].SyncManifest = true
+			}
+			status, actions := Decide(Input{Spec: target(nodePatch), Nodes: []Node{n}, ManifestRelease: cmp.Or(tc.manifest, nodePatch),
+				ManifestUnsettled: tc.unsettled, Graph: g, Now: now})
+			want := k4allv1alpha1.ClusterUpgradeSucceeded
+			if tc.says != "" {
+				want = k4allv1alpha1.ClusterUpgradeFailed
+			}
+			if status.Phase != want || !strings.Contains(status.Message, tc.says) || len(actions) != 0 {
+				t.Errorf("%s %q, %v; want %s %q", status.Phase, status.Message, actions, want, tc.says)
+			}
+		})
 	}
 }

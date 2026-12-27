@@ -222,7 +222,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if report != nil {
-		in.Readiness = report.res
+		in.Readiness, in.CheckAsked = report.res, wantCheck
 	}
 	if err := m.observe(ctx, in.Records, report); err != nil {
 		return ctrl.Result{}, err

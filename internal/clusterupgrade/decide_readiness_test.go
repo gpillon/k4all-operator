@@ -425,6 +425,16 @@ func TestDecide_TheReportGoesWithItsUpgrade(t *testing.T) {
 			}
 		})
 	}
+	// A check about no release is the status when a person asked for it, and not
+	// when it was only for the facts of a remediation put back at the end.
+	for _, asked := range []bool{true, false} {
+		in := patched
+		in.Previous.Readiness = &k4allv1alpha1.ReadinessReport{Release: newestPatch, CheckedAt: metav1.NewTime(now.Add(-time.Minute))}
+		in.Readiness, in.CheckAsked = &readiness.Result{Report: k4allv1alpha1.ReadinessReport{CheckedAt: metav1.NewTime(now)}}, asked
+		if status, _ := Decide(in); (status.Readiness != nil) != asked {
+			t.Errorf("asked by a person: %v; readiness = %+v", asked, status.Readiness)
+		}
+	}
 	// What a person asks for now is about no release, so that it stays.
 	for name, in := range map[string]Input{"with a target": patched, "without": byHand} {
 		if p := PlanReadiness(in); p.Release != "" || p.Periodic {

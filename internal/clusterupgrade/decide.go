@@ -116,6 +116,10 @@ type Input struct {
 	// it is that node's live check, with dry-run evictions: what it finds
 	// that blocks holds the node, not cordoned (readiness.Result.Hold).
 	Readiness *readiness.Result
+	// CheckAsked: a person asked for that check (the check-readiness
+	// annotation). One about no release that nobody asked for is for the facts
+	// of the remediation records alone, and is not status.readiness.
+	CheckAsked bool
 	// Graph is nil when it could not be read (GraphErr).
 	Graph    *upgradegraph.Graph
 	GraphErr error
@@ -220,7 +224,7 @@ func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 	status, actions, why := decide(in)
 	// The last report stays until a new check, or until its upgrade is over.
 	status.Readiness = in.Previous.Readiness
-	if in.Readiness != nil {
+	if in.Readiness != nil && (in.CheckAsked || in.Readiness.Report.Release != "") {
 		report := in.Readiness.Report
 		status.Readiness = &report
 	} else if reportIsOver(in, status) {
@@ -792,7 +796,7 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		// R-9): the clusters that synced it did what was asked, and are
 		// not Failed.
 		status.Path = reachedPath(in, target)
-		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+		return arrived(in, status.NodeRelease)
 	}
 	if err != nil {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: err.Error(), reason: "NoPath"}
@@ -825,10 +829,7 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		status.Path = append(status.Path, hop)
 	}
 	if first == nil {
-		if why := notSynced(in, status.NodeRelease); why != "" {
-			return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: why, reason: "NotSynced"}
-		}
-		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+		return arrived(in, status.NodeRelease)
 	}
 	status.CurrentHop = first.Version
 	if first.ClusterPatch {
@@ -837,24 +838,51 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 }
 
-// notSynced says that every node runs release and the cluster does not have its
-// manifest, because the bootstrap node gave the hop up (ABANDONED) after its
-// reboot and before the sync; "" when that is not so. Only a person can make up
-// for it: no node has a hop left, and k4all-upgrade takes none before the sync.
-// A release that syncs no manifest leaves the one of a release before it.
+// arrived is the end of an upgrade whose nodes all run release: Succeeded, or
+// Failed while the sync of its manifest is not done.
+func arrived(in Input, release string) nextStep {
+	if why := notSynced(in, release); why != "" {
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: why, reason: "NotSynced"}
+	}
+	return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+}
+
+// notSynced says that every node runs release and the sync of its manifest was
+// given up on the bootstrap node, after the reboot of its hop; "" when that is
+// not so. Only a person can make up for it: no node has a hop left, and
+// k4all-upgrade takes none before the sync. The node says so (syncPending); one
+// that says ABANDONED alone does too, while the cluster has the manifest of a
+// release before. A release that syncs no manifest leaves that one.
 func notSynced(in Input, release string) string {
 	r, ok := in.Graph.Find(release)
-	if !ok || !r.SyncManifest || !after(release, in.ManifestRelease) {
-		return ""
-	}
+	older := ok && r.SyncManifest && after(release, in.ManifestRelease)
 	for _, n := range sortedNodes(in.Nodes, "") {
-		if n.Annotations[k4allv1alpha1.NodeTypeAnnotation] == "bootstrap" &&
-			n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned {
+		if n.Annotations[k4allv1alpha1.NodeTypeAnnotation] != "bootstrap" {
+			continue
+		}
+		pending := syncPending(n)
+		switch {
+		case older && (pending || n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned):
 			return fmt.Sprintf("every node runs %s, but the cluster's components are still those of %s: the hop was abandoned on %s "+
 				"before they were updated. To update them, run there: sudo k4all-upgrade sync-manifest", release, in.ManifestRelease, n.Name)
+		case pending:
+			why := fmt.Sprintf("every node runs %s, but the hop was abandoned on %s before the update of the cluster's components had ended", release, n.Name)
+			if in.ManifestUnsettled != "" {
+				why += " (" + in.ManifestUnsettled + ")"
+			}
+			return why + ". To finish it, run there: sudo k4all-upgrade sync-manifest"
 		}
 	}
 	return ""
+}
+
+// syncPending tells whether the node says that it gave a hop up after its reboot
+// and before the end of the sync (syncPending in its state.json): it takes no
+// other hop until then, whatever manifest the cluster has. k4all-upgrade says it
+// in upgrade-message only, which begins so (its sync_pending_message).
+func syncPending(node Node) bool {
+	message := node.Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]
+	return strings.HasPrefix(message, "the ReleaseManifest of ") && strings.Contains(message, " is not synced: its hop was abandoned")
 }
 
 // olderKubernetes says why the nodes cannot make a hop to an older Kubernetes
