@@ -163,6 +163,10 @@ type Input struct {
 	// are Failed (Components), sorted. The next node waits for the first
 	// kind, for a time (waitForComponents); the status names the others.
 	Components []Component
+	// ManifestPaused: the release controller stands still for a hop, or has
+	// not looked again since (ManifestPausedReason): Components are from
+	// before that hop.
+	ManifestPaused bool
 	// Agents are the DaemonSet pods that are not Ready on the node that
 	// finished last (LastDone): the next node waits for them, for a time.
 	Agents []AgentPod
@@ -345,7 +349,7 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		status.Message = hop + ": " + in.NetworkBusy
 		return nil, ""
 	}
-	for _, wait := range []string{waitForAgents(in), waitForComponents(in)} {
+	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in)} {
 		if wait != "" {
 			status.Message = hop + ": " + wait
 			return nil, ""

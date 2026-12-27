@@ -90,6 +90,41 @@ func TestDecide_TheNextNodeWaitsForTheDaemonSetPodsOfTheLastOne(t *testing.T) {
 	}
 }
 
+// Right after a node's hop two looks are still to come: the release
+// controller's at the components, and, when the operator stopped before it
+// wrote that the node is done, its own at the node's pods.
+func TestDecide_TheNextNodeWaitsForTheLooksAfterAHop(t *testing.T) {
+	nodes := []Node{node("cp-0", "bootstrap", "v2.6.0"), node("cp-1", "control", "v2.5.0"), node("w-0", "worker", "v2.5.0")}
+	done := func(m float64) k4allv1alpha1.ClusterUpgradeStatus {
+		started, completed := metav1.NewTime(minutesAgo(m+5)), metav1.NewTime(minutesAgo(m))
+		return k4allv1alpha1.ClusterUpgradeStatus{Nodes: []k4allv1alpha1.NodeUpgradeStatus{
+			{Name: "cp-0", Phase: k4allv1alpha1.NodeUpgradeDone, StartedAt: &started, CompletedAt: &completed}}}
+	}
+	notWritten := done(0)
+	notWritten.Nodes[0].Phase, notWritten.Nodes[0].CompletedAt = k4allv1alpha1.NodeUpgradeUpgrading, nil
+	for name, c := range map[string]struct {
+		previous k4allv1alpha1.ClusterUpgradeStatus
+		paused   bool
+		message  string // "" when the next node starts
+	}{
+		"the release controller has not looked": {done(1), true, "v2.6.0: waiting for k4all to look at the components after the hop of cp-0"},
+		"it does not look for five minutes":     {done(5), true, ""},
+		"it has looked":                         {done(1), false, ""},
+		"no node finished yet":                  {k4allv1alpha1.ClusterUpgradeStatus{}, true, ""},
+		"the end of the hop was not written":    {notWritten, false, "v2.6.0: waiting for a look at the DaemonSet pods on cp-0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, actions := Decide(Input{Spec: target("v2.6.0"), Previous: c.previous, Nodes: nodes, Graph: graph(t), Now: now, ManifestPaused: c.paused})
+			if c.message == "" {
+				expectActions(t, actions, Action{Kind: Cordon, Node: "cp-1"})
+				return
+			}
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, c.message)
+		})
+	}
+}
+
 // Components reads the time of the apply, and leaves out what does not roll
 // out: an Installed component, one that is being removed or that waits.
 func TestComponents(t *testing.T) {

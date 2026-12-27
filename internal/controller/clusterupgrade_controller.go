@@ -594,7 +594,8 @@ func syncInWork(nodes []corev1.Node) string {
 //     controller holds components, "" otherwise;
 //   - ManifestUnsettled, the reason and message of that condition while a
 //     component failed or still changes;
-//   - Components, those that are not Installed.
+//   - Components, those that are not Installed, and ManifestPaused, when
+//     their states are from before a hop.
 //
 // Read past the cache, as the Nodes: the status must not name a cluster patch
 // before the manifest says it. A cluster has one ReleaseManifest; of several,
@@ -622,6 +623,9 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 	} else if c != nil && c.Status == metav1.ConditionFalse && clusterupgrade.ManifestUnsettled(c.Reason) {
 		in.ManifestUnsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ") + unsettledComponents(first)
 	}
+	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil {
+		in.ManifestPaused = c.Status == metav1.ConditionFalse && c.Reason == clusterupgrade.ManifestPausedReason
+	}
 	in.ManifestRelease = first.Spec.OSImage.ImageTag
 	in.Components = clusterupgrade.Components(first.Status.Components)
 	return nil
@@ -644,7 +648,7 @@ func (r *ClusterUpgradeReconciler) announceNotInstalled(
 	for _, n := range cu.Status.Nodes {
 		if n.StartedAt != nil && !n.StartedAt.Equal(started[n.Name]) {
 			r.Recorder.Eventf(cu, nil, corev1.EventTypeWarning, "ComponentsNotInstalled", drainEventAction, "%s",
-				eventNote(fmt.Sprintf("node %s starts its hop with %s", n.Name, note)))
+				eventNote(fmt.Sprintf("the upgrade goes on with node %s, and there are %s", n.Name, note)))
 		}
 	}
 }
