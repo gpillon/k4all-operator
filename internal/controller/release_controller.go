@@ -76,6 +76,10 @@ type ReleaseReconciler struct {
 	// swept are the Removed components whose hook's SweepRemoved has run
 	// since the operator started (sweepRemoved).
 	swept map[string]bool
+	// tries are the last tries of the Failed components (retryNotDue).
+	tries map[string]failedTry
+	// texts is when the text of a failure last changed (keepFailureTexts).
+	texts map[string]time.Time
 	// late are the components of the release whose rollout went late since
 	// the operator started, and has not ended (rolloutLate).
 	late map[string]bool
@@ -109,6 +113,9 @@ type ReleaseReconciler struct {
 
 const ForceResyncAnnotation = "k4all.magesgate.com/force-resync"
 
+// forceResyncAll is the value of ForceResyncAnnotation for every component.
+const forceResyncAll = "all"
+
 // AllowDowngradeAnnotation on the ReleaseManifest names the downgrades a
 // person allows, as "component=version" entries separated by commas.
 // Without one the operator never applies a version lower than the one a
@@ -127,6 +134,10 @@ const upgradeStepInterval = 10 * time.Second
 
 // upgradePollInterval is how often a paused reconcile checks whether the hop is over.
 const upgradePollInterval = 30 * time.Second
+
+// componentsFailedReason is the Ready condition's reason while a component
+// is Failed, or could not be reconciled.
+const componentsFailedReason = "ComponentsFailed"
 
 // pausedReason is the reason of the ReleaseManifest's Ready condition while
 // a node upgrade pauses the reconcile.
@@ -319,6 +330,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	dropUnreadRollouts(rm, active)
+	hookRequeue = sooner(hookRequeue, r.keepFailureTexts(before, rm))
+	r.noteFailedTries(rm)
 	maps.DeleteFunc(r.late, func(name string, _ bool) bool { _, isActive := active[name]; return !isActive })
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
@@ -350,7 +363,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if veleroComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, veleroReadyPollInterval)
 	}
-	requeue = sooner(requeue, failedRetry(rm, time.Now()))
+	requeue = sooner(requeue, r.failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }
 
@@ -366,6 +379,11 @@ func (r *ReleaseReconciler) handleForceResync(
 		rm.Status.Components = make(map[string]k4allv1alpha1.ComponentStatus)
 	}
 
+	if resyncTarget == forceResyncAll {
+		clear(r.tries)
+	} else {
+		delete(r.tries, resyncTarget) // a Failed one is tried at once
+	}
 	resetCount := 0
 	for name, st := range rm.Status.Components {
 		// A component whose rollout does not end is applied again too: only
@@ -373,7 +391,7 @@ func (r *ReleaseReconciler) handleForceResync(
 		if st.State != k4allv1alpha1.ComponentStateInstalled && !workloadsPending(st) {
 			continue
 		}
-		if resyncTarget != "all" && name != resyncTarget {
+		if resyncTarget != forceResyncAll && name != resyncTarget {
 			continue
 		}
 		if spec, exists := rm.Spec.Components[name]; exists &&
@@ -398,7 +416,7 @@ func (r *ReleaseReconciler) handleForceResync(
 	if resetCount > 0 {
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ForceResync",
 			fmt.Sprintf("force resync in progress (%d components)", resetCount))
-	} else if resyncTarget != "all" {
+	} else if resyncTarget != forceResyncAll {
 		log.Info("force-resync target not found or not in Installed state", "target", resyncTarget)
 	}
 
@@ -504,9 +522,8 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 			uninstallErrs := r.uninstallWithCleanup(ctx, log, name, spec, prevStatus.InstalledVersion, config)
 			if len(uninstallErrs) > 0 {
 				rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
-					State: k4allv1alpha1.ComponentStateFailed,
-					Message: fmt.Sprintf("uninstall failed (feature gate disabled): %s",
-						strings.Join(uninstallErrs, "; ")),
+					State:              k4allv1alpha1.ComponentStateFailed,
+					Message:            uninstallFailedPrefix + " (feature gate disabled): " + strings.Join(uninstallErrs, "; "),
 					InstalledVersion:   prevStatus.InstalledVersion,
 					LastTransitionTime: metav1.Now(),
 				}
@@ -649,7 +666,9 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 
 		toApply, intermediate, ok := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
-		if !ok {
+		// After nextStep: a step that a hook refuses is asked at every
+		// reconcile. A workload that is gone has a pause of its own (again).
+		if !ok || r.retryNotDue(rm, name, hash, currentStatus, again != nil, &allOK) {
 			continue
 		}
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
@@ -1080,7 +1099,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			if len(uninstallErrs) > 0 {
 				rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 					State:              k4allv1alpha1.ComponentStateFailed,
-					Message:            fmt.Sprintf("removal failed: %s", strings.Join(uninstallErrs, "; ")),
+					Message:            removalFailedPrefix + strings.Join(uninstallErrs, "; "),
 					InstalledVersion:   prevStatus.InstalledVersion,
 					LastTransitionTime: metav1.Now(),
 				}
@@ -1398,7 +1417,7 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 	}
 	switch {
 	case !allOK && (failed || len(refused) == 0):
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsFailed",
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsFailedReason,
 			"one or more components failed to reconcile")
 	case len(refused) > 0:
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, uninstallRefusedReason,
