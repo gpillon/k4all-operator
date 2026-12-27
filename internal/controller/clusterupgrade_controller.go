@@ -243,6 +243,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, fmt.Errorf("patch ClusterUpgrade status: %w", err)
 	}
 	announceBlockers(r.Recorder, cu, upgradeBlockers(base.Status), upgradeBlockers(cu.Status), checks)
+	r.announceNotInstalled(in, cu, base.Status)
 	announceRemediations(ctx, r.Recorder, m.act, cu, base.Status.Remediations, cu.Status.Remediations)
 	recordUpgradeMetrics(cu.Status)
 	if report != nil {
@@ -457,14 +458,18 @@ func (u upgradeNotes) restoreFailed(id, why string) {
 func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status, id) }
 
 // clusterState fills in what Decide needs of the cluster besides its Nodes:
-// the PodDisruptionBudgets short of healthy pods, the release of the
-// cluster's manifest, and the network change in work.
+// the PodDisruptionBudgets short of healthy pods, the release and the
+// components of the cluster's manifest, the DaemonSet pods that are not back
+// on the node that finished last, and the network change in work.
 func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, in *clusterupgrade.Input) error {
 	var err error
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return err
 	}
-	if in.ManifestRelease, in.ManifestHeld, in.ManifestUnsettled, err = r.manifestRelease(ctx); err != nil {
+	if err := r.manifestState(ctx, in); err != nil {
+		return err
+	}
+	if in.Agents, err = d.agentsNotReady(ctx, clusterupgrade.LastDone(in.Previous, in.Now)); err != nil {
 		return err
 	}
 	in.NetworkBusy, err = r.networkBusy(ctx)
@@ -581,22 +586,27 @@ func syncInWork(nodes []corev1.Node) string {
 	return clusterupgrade.SyncInWork(in)
 }
 
-// manifestRelease is spec.osImage.imageTag of the cluster's ReleaseManifest,
-// the release whose manifest the cluster last synced: "" when there is no
-// ReleaseManifest or it names none. Read past the cache, as the Nodes: the
-// status must not name a cluster patch before the manifest says it. A
-// cluster has one ReleaseManifest; of several, the first by name counts.
-// held is the message of its Ready condition while the release controller
-// holds components (clusterupgrade.Input.ManifestHeld), "" otherwise;
-// unsettled is its reason and message while a component failed or still
-// changes (clusterupgrade.Input.ManifestUnsettled).
-func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, held, unsettled string, err error) {
+// manifestState fills in what Decide reads of the cluster's ReleaseManifest:
+//   - ManifestRelease, its spec.osImage.imageTag: the release whose manifest
+//     the cluster last synced. "" when there is no ReleaseManifest or it
+//     names none;
+//   - ManifestHeld, the message of its Ready condition while the release
+//     controller holds components, "" otherwise;
+//   - ManifestUnsettled, the reason and message of that condition while a
+//     component failed or still changes;
+//   - Components, those that are not Installed, and ManifestPaused, when
+//     their states are from before a hop.
+//
+// Read past the cache, as the Nodes: the status must not name a cluster patch
+// before the manifest says it. A cluster has one ReleaseManifest; of several,
+// the first by name counts.
+func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *clusterupgrade.Input) error {
 	list := &k4allv1alpha1.ReleaseManifestList{}
 	if err := r.liveReader().List(ctx, list); err != nil {
-		return "", "", "", fmt.Errorf("list ReleaseManifests: %w", err)
+		return fmt.Errorf("list ReleaseManifests: %w", err)
 	}
 	if len(list.Items) == 0 {
-		return "", "", "", nil
+		return nil
 	}
 	first := &list.Items[0]
 	for i := range list.Items {
@@ -606,14 +616,41 @@ func (r *ClusterUpgradeReconciler) manifestRelease(ctx context.Context) (tag, he
 	}
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil && c.Status == metav1.ConditionFalse &&
 		c.Reason == clusterupgrade.ManifestHeldReason {
-		held = c.Message
-		if held == "" {
-			held = c.Reason
+		in.ManifestHeld = c.Message
+		if in.ManifestHeld == "" {
+			in.ManifestHeld = c.Reason
 		}
 	} else if c != nil && c.Status == metav1.ConditionFalse && clusterupgrade.ManifestUnsettled(c.Reason) {
-		unsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ") + unsettledComponents(first)
+		in.ManifestUnsettled = strings.TrimSuffix(c.Reason+": "+c.Message, ": ") + unsettledComponents(first)
 	}
-	return first.Spec.OSImage.ImageTag, held, unsettled, nil
+	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil {
+		in.ManifestPaused = c.Status == metav1.ConditionFalse && c.Reason == clusterupgrade.ManifestPausedReason
+	}
+	in.ManifestRelease = first.Spec.OSImage.ImageTag
+	in.Components = clusterupgrade.Components(first.Status.Components)
+	return nil
+}
+
+// announceNotInstalled records an Event when a node was cordoned while
+// components are not Installed (clusterupgrade.NotInstalled): one for each
+// node, at its cordon. previous is the status before.
+func (r *ClusterUpgradeReconciler) announceNotInstalled(
+	in clusterupgrade.Input, cu *k4allv1alpha1.ClusterUpgrade, previous k4allv1alpha1.ClusterUpgradeStatus,
+) {
+	note := clusterupgrade.NotInstalled(in)
+	if r.Recorder == nil || note == "" {
+		return
+	}
+	started := map[string]*metav1.Time{}
+	for _, n := range previous.Nodes {
+		started[n.Name] = n.StartedAt
+	}
+	for _, n := range cu.Status.Nodes {
+		if n.StartedAt != nil && !n.StartedAt.Equal(started[n.Name]) {
+			r.Recorder.Eventf(cu, nil, corev1.EventTypeWarning, "ComponentsNotInstalled", drainEventAction, "%s",
+				eventNote(fmt.Sprintf("the upgrade goes on with node %s, and there are %s", n.Name, note)))
+		}
+	}
 }
 
 // unsettledComponents names the components of rm that failed and those that
