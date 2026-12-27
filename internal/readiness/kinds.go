@@ -51,6 +51,9 @@ const (
 	KindCephBelowMinSize = "CephBelowMinSize"
 	// Disrupts (cluster): a pool keeps one copy.
 	KindCephNoRedundancy = "CephNoRedundancy"
+	// Disrupts (cluster): the next update of the OSDs by Rook does not end, for
+	// a pool of one copy.
+	KindRookUpdateStalls = "RookUpdateStalls"
 	// Blocks (cluster): a node is not Ready.
 	KindNodeNotReady = "NodeNotReady"
 	// Info (cluster): a budget is short of healthy pods; the next node
@@ -70,7 +73,7 @@ var builtinKinds = map[string]bool{
 	KindCapacity: true, KindAllReplicasHere: true, KindEmptyDir: true,
 	KindStopsAtReboot: true, KindSingleNodeShortStop: true, KindOperatorHere: true,
 	KindCephNotHealthy: true, KindCephHealthy: true, KindCephBelowMinSize: true,
-	KindCephNoRedundancy: true, KindNodeNotReady: true, KindPDBShort: true,
+	KindCephNoRedundancy: true, KindRookUpdateStalls: true, KindNodeNotReady: true, KindPDBShort: true,
 	KindEvictionRefused: true, KindRemediationFailed: true,
 }
 
