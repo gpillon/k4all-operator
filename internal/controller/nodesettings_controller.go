@@ -344,11 +344,11 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 			Room: roomOf(n),
 		}
 		if nodesettings.Pending(node, desired) {
-			load, err := d.load(ctx, n.Name)
+			pods, err := d.podsOn(ctx, n.Name)
 			if err != nil {
 				return in, nil, err
 			}
-			node.Load = load
+			node.Load, node.Stays = loadOf(pods)
 		}
 		in.Nodes = append(in.Nodes, node)
 		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {

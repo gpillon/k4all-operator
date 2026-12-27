@@ -93,13 +93,20 @@ func (d drainer) podsOn(ctx context.Context, nodeName string) ([]corev1.Pod, err
 	return out, nil
 }
 
-// load is what the pods of nodeName take of it: all but the finished ones,
-// as kubelet counts them when it starts, the static ones too.
-func (d drainer) load(ctx context.Context, nodeName string) (nodesettings.Load, error) {
-	load := nodesettings.Load{Hugepages: map[string]int64{}}
-	pods, err := d.podsOn(ctx, nodeName)
-	if err != nil {
-		return load, err
+// loadOf is what the pods of a node take of it, as kubelet counts them when
+// it starts: all but the finished ones. stays is the part of the pods that a
+// drain leaves there: the static and the DaemonSet ones.
+func loadOf(pods []corev1.Pod) (all, stays nodesettings.Load) {
+	add := func(l *nodesettings.Load, requests corev1.ResourceList) {
+		l.Pods++
+		l.CPU += requests.Cpu().MilliValue()
+		l.Memory += requests.Memory().Value()
+		for size, bytes := range hugepagesOf(requests) {
+			if l.Hugepages == nil {
+				l.Hugepages = map[string]int64{}
+			}
+			l.Hugepages[size] += bytes
+		}
 	}
 	for i := range pods {
 		p := &pods[i]
@@ -107,14 +114,12 @@ func (d drainer) load(ctx context.Context, nodeName string) (nodesettings.Load, 
 			continue
 		}
 		requests := resourcehelper.PodRequests(p, resourcehelper.PodResourcesOptions{})
-		load.Pods++
-		load.CPU += requests.Cpu().MilliValue()
-		load.Memory += requests.Memory().Value()
-		for size, bytes := range hugepagesOf(requests) {
-			load.Hugepages[size] += bytes
+		add(&all, requests)
+		if _, mirror := p.Annotations[corev1.MirrorPodAnnotationKey]; mirror || ownedByDaemonSet(*p) {
+			add(&stays, requests)
 		}
 	}
-	return load, nil
+	return all, stays
 }
 
 // roomOf is what n has for its pods now.

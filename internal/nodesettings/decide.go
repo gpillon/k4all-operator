@@ -318,7 +318,7 @@ func (d *decision) run() {
 		d.block("KubeletConfigMissing", "kube-system/kubelet-config not found: kubeadm keeps the kubelet settings of every node there")
 		return
 	}
-	if msg := d.unfit(); msg != "" {
+	if msg := Validate(d.desired, d.in.Nodes, d.in.PodNetwork); msg != "" {
 		d.block("Invalid", "the node settings do not fit: "+msg)
 		return
 	}
@@ -357,6 +357,11 @@ func (d *decision) run() {
 	if d.in.Spec != nil && d.in.Spec.Rollout != nil && d.in.Spec.Rollout.Paused {
 		d.setPhase(k4allv1alpha1.NodeRolloutPaused, "Paused",
 			fmt.Sprintf("paused by spec.nodes.rollout.paused: %d nodes left (%s)", len(pending), d.names(pending)))
+		return
+	}
+	// Last, as the pods come and go: a pause or an upgrade says so first.
+	if msg := d.noRoom(); msg != "" {
+		d.block("Invalid", "the node settings do not fit: "+msg)
 		return
 	}
 	for _, n := range d.nodes {

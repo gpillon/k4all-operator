@@ -39,8 +39,9 @@ func expectStarts(t *testing.T, in Input, node string) {
 func TestDecide_MaxPodsStaysAboveThePodsOfTheFullestNode(t *testing.T) {
 	nodes := []Node{loaded("cp-0", "bootstrap", 36, 0, 0), loaded("w-1", "worker", 12, 0, 0), loaded(w0, "worker", 9, 0, 0)}
 	expectUnfit(t, input(maxPodsSpec(20), nodes...),
-		"maxPods 20: node cp-0 has 36 pods, and kubelet stops those that do not fit: at least 46")
-	expectUnfit(t, input(maxPodsSpec(45), nodes...), "at least 46")
+		"maxPods 20: node cp-0 has 36 pods. kubelet stops those above the limit, and an update starts new pods beside the old ones: "+
+			"set at least 46, or run fewer pods there")
+	expectUnfit(t, input(maxPodsSpec(45), nodes...), "set at least 46")
 	expectStarts(t, input(maxPodsSpec(46), nodes...), w0)
 	expectUnfit(t, input(maxPodsSpec(20), nodes[0]), "node cp-0 has 36 pods")
 }
@@ -79,7 +80,7 @@ func TestDecide_AClearedMaxPodsIsCheckedToo(t *testing.T) {
 		t.Fatal(err)
 	}
 	in.KubeletConfig, in.Record = doc, &Record{Hash: s.Hash(), Settings: s, Prior: prior}
-	expectUnfit(t, in, "maxPods 110: node cp-0 has 105 pods, and kubelet stops those that do not fit: at least 115")
+	expectUnfit(t, in, "maxPods 110 (the value without spec.nodes.kubelet.maxPods): node cp-0 has 105 pods.")
 	in.Nodes[0].Load.Pods = 100
 	expectStarts(t, in, "cp-0")
 }
@@ -93,8 +94,12 @@ func reservedSpec(cpus string) *k4allv1alpha1.NodesConfig {
 func TestDecide_ReservedCPUsLeaveASingleNodesPodsTheirRequests(t *testing.T) {
 	full := loaded("cp-0", "bootstrap", 36, 6430, 0) // of 8000
 	expectUnfit(t, input(reservedSpec("0-1"), full),
-		"reservedSystemCPUs 0-1 leaves 6 CPUs to the pods of node cp-0, and they request 6.43: kubelet stops those that do not fit")
+		"reservedSystemCPUs 0-1 leaves 6 CPUs to the pods of node cp-0, and they request 6430m. "+
+			"kubelet stops those that do not fit: reserve at most 1, or run fewer pods there")
 	expectStarts(t, input(reservedSpec("0"), full), "cp-0")
+	full.Load.CPU = 6000 // they just fit
+	expectStarts(t, input(reservedSpec("0-1"), full), "cp-0")
+	full.Load.CPU = 6430
 	expectStarts(t, input(reservedSpec("0-1"), full, loaded(w0, "worker", 10, 7000, 0)), w0)
 
 	// The CPUs are reserved already: another setting takes nothing.
@@ -105,17 +110,26 @@ func TestDecide_ReservedCPUsLeaveASingleNodesPodsTheirRequests(t *testing.T) {
 func TestDecide_HugepagesLeaveASingleNodesPodsTheirMemory(t *testing.T) {
 	full := loaded("cp-0", "bootstrap", 36, 0, 25*gib) // of 32
 	expectUnfit(t, input(hugepagesSpec(8), full),
-		"the hugepages leave 24576Mi of memory to the pods of node cp-0, and they request 25600Mi: kubelet stops those that do not fit")
+		"the hugepages leave 24576Mi of memory to the pods of node cp-0, and they request 25600Mi. "+
+			"kubelet stops those that do not fit: set at most 7168Mi of hugepages, or run fewer pods there")
 	expectStarts(t, input(hugepagesSpec(7), full), "cp-0")
 	expectStarts(t, input(hugepagesSpec(8), full, loaded(w0, "worker", 10, 0, 30*gib)), w0)
 
-	// 4 GiB are hugepages already, and a VM has them.
+	// 4 GiB are k4all's hugepages already, and a VM has them.
+	had := hugepagesSpec(4)
+	full.Annotations[TargetAnnotation], full.Annotations[AppliedAnnotation] = FromSpec(had).Hash(), FromSpec(had).Hash()
 	full.Room.Memory, full.Room.Hugepages = 28*gib, map[string]int64{"1Gi": 4 * gib}
 	full.Load.Hugepages = map[string]int64{"1Gi": 4 * gib}
-	expectStarts(t, input(hugepagesSpec(7), full), "cp-0")
-	expectUnfit(t, input(hugepagesSpec(8), full), "the hugepages leave 24576Mi")
-	expectUnfit(t, input(hugepagesSpec(2), full),
-		"hugepages 1Gi: 2: the pods of node cp-0 request 4, and kubelet stops those that do not fit")
+	then := func(spec *k4allv1alpha1.NodesConfig) Input {
+		in := input(spec, full)
+		in.Record = rolled(had)
+		return in
+	}
+	expectStarts(t, then(hugepagesSpec(7)), "cp-0")
+	expectUnfit(t, then(hugepagesSpec(8)), "the hugepages leave 24576Mi")
+	expectUnfit(t, then(hugepagesSpec(2)), "hugepages 1Gi: the pods of node cp-0 request 4, more than 2. "+
+		"kubelet stops those that do not fit: set at least 4, or run fewer pods there")
+	expectUnfit(t, then(nil), "hugepages 1Gi: the pods of node cp-0 request 4, more than 0.")
 }
 
 // The pods change between two nodes: the rollout looks again before each.
@@ -127,4 +141,69 @@ func TestDecide_LooksAtThePodsAgainBeforeEachNode(t *testing.T) {
 	in.Record = rolled(spec)
 	in.KubeletConfig, _, _, _ = MergeKubelet(kubeadmKubelet, FromSpec(spec).Kubelet, nil)
 	expectUnfit(t, in, "node cp-0 has 45 pods")
+}
+
+// The pods of a node that is drained go to the next ones. They leave there
+// too before the kubelet of that node starts, so the rollout goes on.
+func TestDecide_PodsThatADrainMovesDoNotStopTheRolloutHalfway(t *testing.T) {
+	spec := reservedSpec("0")
+	spec.Kubelet.MaxPods = ptr(int32(60))
+	done := loaded(w0, "worker", 5, 0, 0)
+	done.Annotations[TargetAnnotation], done.Annotations[AppliedAnnotation] = FromSpec(spec).Hash(), FromSpec(spec).Hash()
+	crowded := loaded("w-1", "worker", 75, 0, 0)
+	crowded.Stays = Load{Pods: 5, CPU: 500}
+	in := input(spec, loaded("cp-0", "bootstrap", 20, 0, 0), done, crowded)
+	in.Record = rolled(spec)
+	in.KubeletConfig, _, _, _ = MergeKubelet(kubeadmKubelet, FromSpec(spec).Kubelet, nil)
+	expectStarts(t, in, "w-1")
+}
+
+// Static and DaemonSet pods stay through a drain, so they must fit.
+func TestDecide_PodsThatADrainLeavesMustFit(t *testing.T) {
+	cp := loaded("cp-0", "bootstrap", 30, 3000, 0)
+	cp.CPUs, cp.Room.CPU = 4, 4000
+	cp.Stays = Load{Pods: 12, CPU: 1200}
+	expectUnfit(t, input(reservedSpec("0-2"), cp, loaded(w0, "worker", 10, 0, 0)),
+		"reservedSystemCPUs 0-2 leaves 1 CPUs to the pods of node cp-0, and they request 1200m. "+
+			"kubelet stops those that do not fit: reserve at most 2, or run fewer pods there")
+	expectStarts(t, input(reservedSpec("0-1"), cp, loaded(w0, "worker", 10, 0, 0)), w0)
+}
+
+// Hugepages set by hand are not k4all's: they stay, whatever it sets.
+func TestDecide_HugepagesSetByHandAreLeftOutOfTheCheck(t *testing.T) {
+	n := loaded("cp-0", "bootstrap", 36, 0, 27*gib)
+	n.Room.Memory, n.Room.Hugepages = 28*gib, map[string]int64{"2Mi": 4 * gib}
+	n.Load.Hugepages = map[string]int64{"2Mi": 2 * gib}
+	expectStarts(t, input(maxPodsSpec(240), n), "cp-0")
+	expectUnfit(t, input(hugepagesSpec(4), n), "the hugepages leave 24576Mi of memory to the pods of node cp-0")
+	expectStarts(t, input(hugepagesSpec(1), n), "cp-0")
+}
+
+// A pause and an upgrade say so before the pods, which come and go.
+func TestDecide_APauseIsNamedBeforeTheRoom(t *testing.T) {
+	in := input(maxPodsSpec(20), loaded("cp-0", "bootstrap", 36, 0, 0))
+	in.UpgradeBusy = "node cp-0 is in its upgrade hop"
+	expectRollout(t, Decide(in), k4allv1alpha1.NodeRolloutBlocked, ReasonUpgradeInProgress)
+	in.UpgradeBusy = ""
+	in.Spec.Rollout = &k4allv1alpha1.NodeRollout{Paused: true}
+	expectRollout(t, Decide(in), k4allv1alpha1.NodeRolloutPaused, "Paused")
+}
+
+// The settings change while a node drains, to some that its pods do not
+// fit: the node goes on with the old ones.
+func TestDecide_SettingsWithoutRoomDoNotReplaceTheOnesOfAStep(t *testing.T) {
+	was := reservedSpec("0")
+	n := inStep(loaded("cp-0", "bootstrap", 36, 6430, 0), was, CordonByK4all, now)
+	in := input(reservedSpec("0-1"), n)
+	in.Record = rolled(was)
+	in.KubeletConfig, _, _, _ = MergeKubelet(kubeadmKubelet, FromSpec(was).Kubelet, nil)
+	for _, a := range Decide(in).Actions {
+		if a.Kind == UpdateStep || a.Kind == WriteConfig || a.Kind == SetTarget && a.Hash != FromSpec(was).Hash() {
+			t.Errorf("action %s %s, want the step to keep its settings", a.Kind, a.Hash)
+		}
+	}
+	in.Nodes[0].Load.CPU = 5000
+	if got := kinds(Decide(in).Actions); len(got) < 2 || got[0] != "WriteConfig " || got[1] != "UpdateStep cp-0" {
+		t.Errorf("actions = %v, want the new settings once the pods fit", got)
+	}
 }
