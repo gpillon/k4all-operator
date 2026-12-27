@@ -83,6 +83,8 @@ type ReleaseReconciler struct {
 	// late are the components of the release whose rollout went late since
 	// the operator started, and has not ended (rolloutLate).
 	late map[string]bool
+	// leftoversAsked is when leftovers last looked, by component.
+	leftoversAsked map[string]time.Time
 	// veleroLocations are the storage locations VeleroReady was last
 	// computed from while it waits on them; nil when it does not.
 	veleroLocations atomic.Pointer[veleroLocationsSeen]
@@ -507,7 +509,7 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 
 	allOK := true
 	gone := make(map[string]bool, len(inactive))
-	readBy := time.Now().Add(manifestsReadWait) // for all of them (leftovers)
+	var readBy time.Time // for all of them (leftovers)
 	for _, name := range plan.order {
 		spec := inactive[name]
 		prevStatus := rm.Status.Components[name]
@@ -544,10 +546,14 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 		}
 		gone[name] = true
 
-		if prevStatus.State == k4allv1alpha1.ComponentStateSkipped && strings.HasPrefix(prevStatus.Message, skippedMessage) {
+		if prevStatus.State == k4allv1alpha1.ComponentStateSkipped && strings.HasPrefix(prevStatus.Message, skippedMessage) &&
+			(prevStatus.Message == skippedMessage || time.Since(r.leftoversAsked[name]) < leftoversAgain) {
 			continue
 		}
 		if !installed[name] {
+			if readBy.IsZero() {
+				readBy = time.Now().Add(manifestsReadWait)
+			}
 			message += r.leftovers(ctx, log, rm, name, spec, readBy)
 		}
 		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
@@ -561,18 +567,26 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 
 // leftovers says what the first install of a component left in the cluster when
 // it failed half way, "" when nothing is known of any (k4all-operator#252). It
-// is asked once, as its feature goes off. Nothing of it is deleted: an object
-// of that name can be a person's, and the operator's mark on it does not say
-// who made it (Engine.LeftBehind).
+// is asked as its feature goes off, and every leftoversAgain while there is
+// something to say. Nothing of it is deleted: an object of that name can be a
+// person's, and the operator's mark on it does not say who made it
+// (Engine.LeftBehind).
 func (r *ReleaseReconciler) leftovers(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
 	spec k4allv1alpha1.ComponentSpec, readBy time.Time,
 ) string {
-	switch rm.Status.Components[name].State {
+	if r.leftoversAsked == nil {
+		r.leftoversAsked = map[string]time.Time{}
+	}
+	r.leftoversAsked[name] = time.Now()
+	was := rm.Status.Components[name]
+	switch was.State {
 	case k4allv1alpha1.ComponentStateFailed, k4allv1alpha1.ComponentStatePending,
 		k4allv1alpha1.ComponentStateInstalling, k4allv1alpha1.ComponentStateUpgrading:
 	default:
-		return "" // never applied, or uninstalled since
+		if _, said := strings.CutPrefix(was.Message, skippedMessage+"; "); !said {
+			return "" // never applied, or uninstalled since
+		}
 	}
 	left, unknown := r.engine.LeftBehind(ctx, name, spec, readBy)
 	if len(left) == 0 && unknown == nil {
@@ -589,10 +603,13 @@ func (r *ReleaseReconciler) leftovers(
 	if unknown != nil {
 		found += fmt.Sprintf(" (there can be more: %v)", unknown)
 	}
-	r.event(rm, corev1.EventTypeWarning, leftoversReason, removeComponentAction, name,
-		fmt.Sprintf("%s is turned off, and its install had failed half way: %s stay in the cluster", name, found))
-	return "; its install had failed half way, and this stays in the cluster: " + found +
-		". k4all-operator does not delete it, as some of it can be yours: turn the feature on again, or delete the rest by hand"
+	message := "; its install had failed half way, and this stays in the cluster: " + found +
+		". k4all-operator does not delete it, as some of it can be yours: turn the feature on again, or delete by hand what nothing uses"
+	if !strings.HasSuffix(was.Message, message) {
+		r.event(rm, corev1.EventTypeWarning, leftoversReason, removeComponentAction, name,
+			fmt.Sprintf("%s is turned off, and its install had failed half way: %s stay in the cluster", name, found))
+	}
+	return message
 }
 
 const (
@@ -601,6 +618,9 @@ const (
 	leftoversReason = "LeftInCluster"
 	// leftoversNamed is how many objects leftovers names.
 	leftoversNamed = 5
+	// leftoversAgain is how soon leftovers looks again: a person may have
+	// deleted them, or a source that did not answer does now.
+	leftoversAgain = time.Hour
 )
 
 // skippedMessage is the message of a component its feature gate or the CNI

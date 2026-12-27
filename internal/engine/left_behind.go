@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"helm.sh/helm/v3/pkg/storage/driver"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -80,12 +81,16 @@ func (h *HelmInstaller) ownRelease(ctx context.Context, name, namespace string) 
 }
 
 // ownObjects names those of objects that this operator applied. unknown is what
-// is not known already, or an object that could not be read.
+// is not known already, or an object that could not be read. A Namespace is not
+// named: another component can run in it, and an empty one does no harm.
 func (m *ManifestApplier) ownObjects(
 	ctx context.Context, objects []unstructured.Unstructured, unknown error,
 ) ([]string, error) {
 	var left []string
 	for i := range objects {
+		if objects[i].GroupVersionKind().GroupKind() == corev1.SchemeGroupVersion.WithKind("Namespace").GroupKind() {
+			continue
+		}
 		own, err := m.isOwn(ctx, &objects[i])
 		if err != nil {
 			return left, err // the cluster does not answer: not asked for each of them
@@ -98,9 +103,8 @@ func (m *ManifestApplier) ownObjects(
 }
 
 // isOwn tells whether obj is in the cluster and this operator applied it. The
-// API server notes no manager for an apply that sets no field, as that of a
-// Namespace with only a name: an object with no manager at all is taken as the
-// operator's. A create, by kubectl too, always leaves one on a Namespace.
+// API server notes no manager for an apply that sets no field: an object with
+// no manager at all is taken as the operator's.
 func (m *ManifestApplier) isOwn(ctx context.Context, obj *unstructured.Unstructured) (bool, error) {
 	live := &unstructured.Unstructured{}
 	live.SetGroupVersionKind(obj.GroupVersionKind())

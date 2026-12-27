@@ -87,6 +87,61 @@ func TestReconcile_AHalfInstalledComponentNamesWhatStays(t *testing.T) {
 	}
 }
 
+// What stays is looked at again after a time: the message goes when a person has
+// deleted it, and a source that did not answer is asked again. A Namespace is
+// not named, as another component can run in it.
+func TestReconcile_WhatStaysIsLookedAtAgain(t *testing.T) {
+	const space = "apiVersion: v1\nkind: Namespace\nmetadata: {name: shared-by-two, labels: {a: b}}\n"
+	ctx := context.Background()
+	answers := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !answers {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(unmanagedObject))
+	}))
+	t.Cleanup(srv.Close)
+	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"probe": {
+		Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1",
+		Sources: []string{srv.URL + "/there.yaml", goneSource(t) + "/gone.yaml"}, InlineManifests: []string{space},
+	}}, nil)
+	recorder := events.NewFakeRecorder(20)
+	cl.r.Recorder = recorder
+	cl.reconcile()
+	cl.updateSpec("probe", func(s *k4allv1alpha1.ComponentSpec) { s.FeatureGate, s.Sources = gateOff, s.Sources[:1] })
+	answers = false
+	look := func(after time.Duration, want string) {
+		t.Helper()
+		if last, asked := cl.r.leftoversAsked["probe"]; asked {
+			cl.r.leftoversAsked["probe"] = last.Add(-after)
+		}
+		cl.reconcile()
+		st := cl.manifest().Status.Components["probe"]
+		if st.State != k4allv1alpha1.ComponentStateSkipped || !strings.HasPrefix(st.Message, skippedMessage+want) ||
+			(want == "" && st.Message != skippedMessage) || strings.Contains(st.Message, "Namespace") {
+			t.Errorf("%s (%s), want it Skipped with %q", st.State, st.Message, want)
+		}
+	}
+	const stays = "; its install had failed half way, and this stays in the cluster: ConfigMap default/restored. "
+	look(0, "; it was never installed whole, and whether a part of it is in the cluster is not known: ")
+	answers = true
+	look(leftoversAgain/2, "; it was never installed whole, ")
+	look(leftoversAgain, stays)
+	look(2*leftoversAgain, stays)
+	if said := leftEvents(recorder); said != 1 {
+		t.Errorf("%d Events say what stays, want 1", said)
+	}
+	if err := cl.c.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "restored", Namespace: "default"}}); err != nil {
+		t.Fatal(err)
+	}
+	look(0, stays)
+	look(leftoversAgain, "")
+	if last := cl.r.leftoversAsked["probe"]; time.Since(last) > time.Minute {
+		t.Errorf("the last look was at %s", last)
+	}
+}
+
 // Whatever cannot be read, a component that never was installed can be turned
 // off: it is Skipped at once, and says that it does not know.
 func TestReconcile_AComponentThatNeverCameIsSkipped(t *testing.T) {
