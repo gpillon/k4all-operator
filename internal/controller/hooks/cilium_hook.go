@@ -31,8 +31,11 @@ type CiliumHook struct {
 	// operator that never annotated it.
 	before *ciliumConfigBefore
 	// bridges are the NetworkBridges the apply under way names among the
-	// devices.
-	bridges []string
+	// devices; bridgesRead is false until this process has read them for an
+	// apply. PostInstall also runs without one: again after a "waiting"
+	// message, by an operator that has just started.
+	bridges     []string
+	bridgesRead bool
 	// staying are the NetworkBridges that keep a node at the apply under way
 	// (stays): one of them that leaves the devices is still on its nodes,
 	// and no agent is restarted for it (changedKeys).
@@ -97,7 +100,7 @@ func (h *CiliumHook) PreInstall(ctx context.Context, name string, spec k4allv1al
 	for k, v := range extra {
 		values[k] = v
 	}
-	h.bridges, h.staying = bridges, staying
+	h.bridges, h.staying, h.bridgesRead = bridges, staying, true
 	h.remember(h.ciliumConfig(ctx, spec))
 	return values, nil
 }
