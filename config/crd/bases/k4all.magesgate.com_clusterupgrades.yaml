@@ -302,7 +302,8 @@ spec:
                   clusterPatches with that image release, blocked or not; or, when the
                   graph does not list it, a version after nodeRelease and before the
                   next node release), else nodeRelease. So it never names a cluster
-                  patch the cluster did not sync. Before v0.8.0 it was the oldest
+                  patch the cluster did not sync, and it names one only once its sync is
+                  done and its components are settled. Before v0.8.0 it was the oldest
                   release among the nodes, which is nodeRelease now.
                 type: string
               currentReleaseInfo:
