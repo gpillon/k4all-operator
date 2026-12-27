@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -282,6 +283,91 @@ func TestNetwork_NetworkInUseByAPod(t *testing.T) {
 	}
 	if !lab.goneFromTheNode(false) {
 		t.Error("the network nothing uses any more is still there")
+	}
+}
+
+// workloadAccess is turned off, or loses the namespace, under a pod or a
+// VirtualMachine: the attachment stays while one uses it, and the network says
+// so. Before, it went at once: the pod did not start again, and the network
+// could then be deleted under it (#187).
+func TestNetwork_AnAttachmentStaysWhileItIsUsed(t *testing.T) {
+	const why = "workloadAccess does not ask for the attachment in default any more, and it stays while it is used by "
+	pod, stopped := attachedPod("default", "attached", labVMs), machine("default", "stopped", labVMs)
+	for name, tc := range map[string]struct {
+		edit  func(*k4allv1alpha1.ClusterNetwork)
+		user  client.Object
+		phase string
+		want  string
+	}{
+		"turned off, under a pod": {
+			edit: func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.WorkloadAccess = nil },
+			user: &pod, phase: k4allv1alpha1.NetworkPhaseReady, want: "; " + why + "the pod default/attached",
+		},
+		"turned off, with a machine that does not run": {
+			edit: func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.WorkloadAccess = nil },
+			user: &stopped, phase: k4allv1alpha1.NetworkPhaseReady, want: "; " + why + "the VirtualMachine default/stopped",
+		},
+		"for a namespace that is not there": {
+			edit: func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.WorkloadAccess.Namespaces = []string{"not-made-yet"} },
+			user: &pod, phase: k4allv1alpha1.NetworkPhaseFailed,
+			want: "the namespace not-made-yet does not exist; " + why + "the pod default/attached",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab, rec := usedNetworkLab(t, "")
+			virtWorkloadAPIs(t)
+			lab.c = envtestClient(t)
+			lab.r.Client, lab.r.APIReader = lab.c, lab.c
+			user := tc.user.DeepCopyObject().(client.Object)
+			lab.uses(user)
+			recorded(rec)
+			before := lab.generations("net-w1")
+			n := lab.network(labVMs)
+			tc.edit(n)
+			lab.update(n)
+			for range 3 {
+				requeue := lab.reconcile()
+				n = lab.network(labVMs)
+				if lab.attachment() == nil {
+					t.Fatal("the attachment was deleted while it is used")
+				}
+				if n.Status.Phase != tc.phase || !strings.HasSuffix(n.Status.Message, tc.want) || len(n.Status.Attachments) != 1 {
+					t.Errorf("%s: %q, attachments %+v", n.Status.Phase, n.Status.Message, n.Status.Attachments)
+				}
+				if requeue <= 0 || requeue > bridgeInUsePoll {
+					t.Errorf("looked at again in %s, want within %s", requeue, bridgeInUsePoll)
+				}
+			}
+			if got := recorded(rec); len(got) != 1 || !strings.Contains(got[0], attachmentInUseReason) {
+				t.Errorf("the events: %q, want one", got)
+			}
+			lab.untouched("a network whose attachment is held", before)
+
+			lab.letsGo(user)
+			lab.reconcile()
+			if n = lab.network(labVMs); lab.attachment() != nil || strings.Contains(n.Status.Message, "it stays while") || len(n.Status.Attachments) != 0 {
+				t.Errorf("nothing uses it: attachment there %v, %q, %+v", lab.attachment() != nil, n.Status.Message, n.Status.Attachments)
+			}
+		})
+	}
+}
+
+// An attachment that is held follows its network: a pod that is made again
+// there gets the VLAN that the network has now.
+func TestNetwork_AHeldAttachmentFollowsItsNetwork(t *testing.T) {
+	lab, _ := usedNetworkLab(t, "")
+	pod := attachedPod("default", "attached", labVMs)
+	lab.uses(&pod)
+	n := lab.network(labVMs)
+	n.Spec.VLAN, n.Spec.WorkloadAccess = ptr.To(int32(8)), nil
+	lab.update(n)
+	lab.reconcile()
+	nad := lab.attachment()
+	if nad == nil {
+		t.Fatal("the attachment was deleted while it is used")
+	}
+	if config, _, _ := unstructured.NestedString(nad.Object, "spec", "config"); !strings.Contains(config, `"vlan":8`) {
+		t.Errorf("the held attachment has the VLAN of before: %s", config)
 	}
 }
 
