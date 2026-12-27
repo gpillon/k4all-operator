@@ -32,6 +32,12 @@ type runningProbe struct {
 	ready   bool
 	err     error
 	target  string
+	values  error // of PreInstall
+}
+
+func (p *runningProbe) PreInstall(_ context.Context, _ string, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec,
+	values map[string]interface{}) (map[string]interface{}, error) {
+	return values, p.values
 }
 
 func (p *runningProbe) RunningVersion(context.Context) (string, bool, error) {

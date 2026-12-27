@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -284,7 +285,10 @@ func TestReconcile_ALateStepWhoseWorkloadIsGoneDoesNotJumpItsPath(t *testing.T) 
 // hand, and then something made the operator apply it again: it put the step
 // back, below what ran. The path goes on from what runs now.
 func TestReconcile_AStepIsNotPutBackBelowWhatRuns(t *testing.T) {
-	const between, above = "v3.5.4", "v3.7.0"
+	const (
+		between, above = "v3.5.4", "v3.7.0"
+		installing     = k4allv1alpha1.ComponentStateInstalling
+	)
 	for name, tc := range map[string]struct {
 		running runningProbe
 		image   string // in the cluster after two reconciles
@@ -292,37 +296,111 @@ func TestReconcile_AStepIsNotPutBackBelowWhatRuns(t *testing.T) {
 		message string
 	}{
 		"it runs a version after the step": {
-			running: runningProbe{version: between, ready: true}, image: webImageAt(webTo), state: k4allv1alpha1.ComponentStateInstalling},
+			running: runningProbe{version: between, target: between, ready: true}, image: webTo, state: installing},
 		"it runs the release's": {
-			running: runningProbe{version: webTo, ready: true}, image: webImageAt(webTo), state: k4allv1alpha1.ComponentStateInstalling},
-		"it still rolls it out": {
-			running: runningProbe{version: webFrom, target: between}, image: webImageAt(webStep), state: k4allv1alpha1.ComponentStatePending, message: "waiting for it to run"},
+			running: runningProbe{version: webTo, target: webTo, ready: true}, image: webTo, state: installing},
+		"it rolls out the release's": { // applied again: an apply that failed half way is finished
+			running: runningProbe{version: webFrom, target: webTo}, image: webTo, state: installing},
+		"it rolls out another one": {
+			running: runningProbe{version: webFrom, target: between}, image: webStep, state: k4allv1alpha1.ComponentStatePending,
+			message: pastStepPrefix + webStep + " to " + between + ", which is not of the release: waiting for it to run"},
 		"it runs a newer one than the release's": {
-			running: runningProbe{version: above, ready: true}, image: webImageAt(webStep), state: k4allv1alpha1.ComponentStateFailed, message: "not downgrading it"},
+			running: runningProbe{version: above, target: above, ready: true}, image: webStep, state: k4allv1alpha1.ComponentStateFailed,
+			message: "runs " + above + ", newer than the release's " + webTo + ": not downgrading it"},
 		"nothing can be read": {
-			running: runningProbe{err: errors.New("no answer")}, image: webImageAt(webStep), state: k4allv1alpha1.ComponentStateUpgrading},
+			running: runningProbe{err: errors.New("no answer")}, image: webStep, state: k4allv1alpha1.ComponentStateUpgrading},
 	} {
 		t.Run(name, func(t *testing.T) {
 			probe := &runningProbe{version: webFrom, ready: true}
 			c, r := awaitedStepOnEnvtest(t, probe)
 			*probe = tc.running
-			rm := releaseOf(t, c)
-			rm.Annotations = map[string]string{ForceResyncAnnotation: "all"}
-			if err := c.Update(context.Background(), rm); err != nil {
-				t.Fatal(err)
-			}
+			forceResyncAll(t, c)
 			for range 2 {
 				reconcileRelease(t, r)
 			}
 			st := componentOf(t, c, "probe")
-			if got := webImage(t, c); got != tc.image {
-				t.Errorf("image %s, want %s", got, tc.image)
+			if got := webImage(t, c); got != webImageAt(tc.image) {
+				t.Errorf("image %s, want %s", got, webImageAt(tc.image))
 			}
 			if st.State != tc.state || !strings.Contains(st.Message, tc.message) {
 				t.Errorf("probe is %s (%s), want %s with %q", st.State, st.Message, tc.state, tc.message)
 			}
+			// Without it, nobody would know that it is in the cluster.
+			if st.InstalledVersion != tc.image {
+				t.Errorf("installedVersion %q, want %s", st.InstalledVersion, tc.image)
+			}
 		})
 	}
+}
+
+func forceResyncAll(t *testing.T, c client.Client) {
+	t.Helper()
+	rm := releaseOf(t, c)
+	rm.Annotations = map[string]string{ForceResyncAnnotation: "all"}
+	if err := c.Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The version that a person moved it to never gets ready: after the time of a
+// rollout the component is Failed, with that version in the message, and one
+// Event. When it runs after all, the path goes on.
+func TestReconcile_AVersionByHandThatNeverRunsIsFailed(t *testing.T) {
+	const byHand = "v3.5.4"
+	probe := &runningProbe{version: webFrom, ready: true}
+	c, r := awaitedStepOnEnvtest(t, probe)
+	rec := events.NewFakeRecorder(10)
+	r.Recorder = rec
+	longAgo(t, c) // the step itself was late: its time is not the one of what a person did
+	*probe = runningProbe{version: webFrom, target: byHand}
+	forceResyncAll(t, c)
+	reconcileRelease(t, r)
+	timePasses(t, c, workloadsWait+time.Minute) // Pending for another reason, for a long time
+	for range 2 {
+		reconcileRelease(t, r)
+	}
+	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStatePending {
+		t.Fatalf("probe is %s (%s), want Pending", st.State, st.Message)
+	}
+	recordedEvents(rec)
+	timePasses(t, c, workloadsWait+time.Minute)
+	for range 2 {
+		reconcileRelease(t, r)
+	}
+	st := componentOf(t, c, "probe")
+	if want := "it does not run after 10 minutes"; st.State != k4allv1alpha1.ComponentStateFailed ||
+		!strings.Contains(st.Message, byHand) || !strings.Contains(st.Message, want) {
+		t.Errorf("probe is %s (%s), want Failed, naming %s and %q", st.State, st.Message, byHand, want)
+	}
+	if ready := readyOf(t, c); !strings.HasSuffix(ready.Reason, "Failed") {
+		t.Errorf("Ready %s (%s), want ComponentsFailed", ready.Reason, ready.Message)
+	}
+	if got := recordedEvents(rec); len(got) != 1 || !strings.HasPrefix(got[0], "Warning RolloutLate probe: ") {
+		t.Errorf("Events %q, want one Warning RolloutLate", got)
+	}
+	*probe = runningProbe{version: byHand, target: byHand, ready: true}
+	reconcileRelease(t, r)
+	if got := webImage(t, c); got != webImageAt(webTo) {
+		t.Errorf("image %s once it runs, want the release's", got)
+	}
+}
+
+// Values that cannot be prepared: nothing was applied, so the component is
+// still at the step, and that is what comes next.
+func TestReconcile_AStepSurvivesValuesThatCannotBePrepared(t *testing.T) {
+	probe := &runningProbe{version: webFrom, ready: true}
+	c, r := awaitedStepOnEnvtest(t, probe)
+	probe.values = errors.New("no answer")
+	forceResyncAll(t, c)
+	for range 2 {
+		reconcileRelease(t, r)
+	}
+	if st := expectAtStep(t, c, k4allv1alpha1.ComponentStateFailed, "the values fail"); !strings.Contains(st.Message, "no answer") {
+		t.Errorf("message %q, want the reason", st.Message)
+	}
+	probe.values = nil
+	reconcileRelease(t, r)
+	expectAtStep(t, c, k4allv1alpha1.ComponentStateUpgrading, "the values are there again")
 }
 
 // Whatever applies a component again while it is at a step that was not

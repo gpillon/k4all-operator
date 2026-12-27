@@ -669,11 +669,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 		if valuesErr != nil {
 			log.Error(valuesErr, "preparing component values failed", "name", name)
-			rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
-				State:              k4allv1alpha1.ComponentStateFailed,
-				Message:            fmt.Sprintf("preparing values failed: %v", valuesErr),
-				LastTransitionTime: metav1.Now(),
-			}
+			rm.Status.Components[name] = r.valuesFailed(name, spec, currentStatus, valuesErr)
 			allOK = false
 			continue
 		}
@@ -1726,6 +1722,21 @@ func (r *ReleaseReconciler) appliedHashWithInputs(
 		return hex.EncodeToString(sum[:])
 	}
 	return mix(hash), mix(v06), nil
+}
+
+// valuesFailed is the status of a component whose values cannot be prepared.
+// Nothing was applied: it runs what it ran, at the step it was. Between two
+// steps what runs is read again before the next one (upgradePathStart).
+func (r *ReleaseReconciler) valuesFailed(
+	name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus, err error,
+) k4allv1alpha1.ComponentStatus {
+	if st.State == k4allv1alpha1.ComponentStateUpgrading && st.Rollout == nil && r.versionReporter(name, spec) != nil {
+		st.InstalledVersion = ""
+	}
+	st.State = k4allv1alpha1.ComponentStateFailed
+	st.Message = fmt.Sprintf("preparing values failed: %v", err)
+	st.LastTransitionTime = metav1.Now()
+	return st
 }
 
 // componentValues returns the values the engine layers on top of the
