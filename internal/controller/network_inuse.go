@@ -59,6 +59,9 @@ const (
 	// networkInUseReason is its reason and its Event's.
 	networkInUseCondition = k4allv1alpha1.ClusterNetworkConditionInUse
 	networkInUseReason    = k4allv1alpha1.ClusterNetworkInUseReason
+	// attachmentInUseReason is the reason of the Event of a network with an
+	// attachment that its spec does not ask for (attachmentsHeldMessage).
+	attachmentInUseReason = "AttachmentInUse"
 	// bridgeUsersNamed is how many users the message names: the rest is
 	// counted.
 	bridgeUsersNamed = 10
@@ -332,6 +335,36 @@ func networkUsers(networks []string, nads []unstructured.Unstructured, pods []co
 	return out
 }
 
+// attachmentUsers are the pods that have not ended and the VirtualMachines,
+// running or not, that name each attachment, both by namespace/name: the pods
+// first, sorted.
+func attachmentUsers(pods []corev1.Pod, vms []unstructured.Unstructured) map[string][]string {
+	onPods, onVMs := map[string][]string{}, map[string][]string{}
+	add := func(to map[string][]string, refs []string, user string) {
+		for _, ref := range refs {
+			if !slices.Contains(to[ref], user) {
+				to[ref] = append(to[ref], user)
+			}
+		}
+	}
+	for i := range pods {
+		if phase := pods[i].Status.Phase; phase != corev1.PodSucceeded && phase != corev1.PodFailed {
+			add(onPods, podAttachments(&pods[i]), "the pod "+pods[i].Namespace+"/"+pods[i].Name)
+		}
+	}
+	for i := range vms {
+		add(onVMs, machineAttachments(&vms[i]), "the VirtualMachine "+vms[i].GetNamespace()+"/"+vms[i].GetName())
+	}
+	for ref := range onPods {
+		sort.Strings(onPods[ref])
+	}
+	for ref, names := range onVMs {
+		sort.Strings(names)
+		onPods[ref] = append(onPods[ref], names...)
+	}
+	return onPods
+}
+
 // networkInUseMessage says why a network that is being deleted stays: the
 // pods attached through its attachments, at most bridgeUsersNamed by name.
 // "" when none is.
@@ -349,6 +382,22 @@ func networkInUseMessage(pods []string) string {
 		list += fmt.Sprintf(" and %d more", len(pods)-len(named))
 	}
 	return "the network is not removed: " + list + " " + verb + "; delete them, or take them off the network, first" + heldDeleteNote
+}
+
+// attachmentsHeldMessage says why a network has attachments that its spec does
+// not ask for: what uses them, by namespace.
+func attachmentsHeldMessage(users map[string][]string) string {
+	namespaces := sortedKeys(users)
+	var names []string
+	for _, ns := range namespaces {
+		names = append(names, users[ns]...)
+	}
+	list := strings.Join(names[:min(len(names), bridgeUsersNamed)], ", ")
+	if more := len(names) - bridgeUsersNamed; more > 0 {
+		list += fmt.Sprintf(" and %d more", more)
+	}
+	return fmt.Sprintf("workloadAccess does not ask for the attachment in %s any more, and it stays while it is used by %s",
+		strings.Join(namespaces, ", "), list)
 }
 
 // inUseMessage says why a bridge that is being deleted stays: what is on it,
@@ -443,6 +492,24 @@ func (r *NetworkReconciler) kindAbsent(ctx context.Context, crd string, listErr 
 	return false, fmt.Errorf("%w, though the cluster has the kind (CustomResourceDefinition %s)", listErr, crd)
 }
 
+// listKind lists every object of a kind whose CustomResourceDefinition is crd:
+// none, and no error, on a cluster without the kind (kindAbsent).
+func (r *NetworkReconciler) listKind(ctx context.Context, gvk schema.GroupVersionKind, crd string) ([]unstructured.Unstructured, error) {
+	l := &unstructured.UnstructuredList{}
+	l.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+	failed := r.reader().List(ctx, l)
+	if failed == nil {
+		return l.Items, nil
+	}
+	err := fmt.Errorf("list %s: %w", gvk.Kind, failed)
+	if isNoMatchError(failed) || apierrors.IsNotFound(failed) {
+		// Absent: no error, and nothing of the kind. Else the error that
+		// says why this is no cluster without the kind.
+		_, err = r.kindAbsent(ctx, crd, err)
+	}
+	return nil, err
+}
+
 // readBridgeUse reads what uses the bridges and the networks that are being
 // deleted, into the world: nothing is read while none is. A cluster without Multus's kind
 // has no attachment, and one without KubeVirt's no VirtualMachine: that is no
@@ -464,22 +531,7 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 	if len(deleting)+len(deletingNetworks) == 0 {
 		return nil
 	}
-	list := func(gvk schema.GroupVersionKind, crd string) ([]unstructured.Unstructured, error) {
-		l := &unstructured.UnstructuredList{}
-		l.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
-		failed := r.reader().List(ctx, l)
-		if failed == nil {
-			return l.Items, nil
-		}
-		err := fmt.Errorf("list %s: %w", gvk.Kind, failed)
-		if isNoMatchError(failed) || apierrors.IsNotFound(failed) {
-			// Absent: no error, and nothing of the kind. Else the error
-			// that says why this is no cluster without the kind.
-			_, err = r.kindAbsent(ctx, crd, err)
-		}
-		return nil, err
-	}
-	nads, err := list(nadGVK, nadCRDName)
+	nads, err := r.listKind(ctx, nadGVK, nadCRDName)
 	if err != nil {
 		return err
 	}
@@ -498,7 +550,7 @@ func (r *NetworkReconciler) readBridgeUse(ctx context.Context, w *networkWorld) 
 	if slices.ContainsFunc(nads, func(nad unstructured.Unstructured) bool {
 		return slices.ContainsFunc(attachmentBridges(&nad), func(bridge string) bool { return slices.Contains(deleting, bridge) })
 	}) {
-		if vms, err = list(vmGVK, vmCRDName); err != nil {
+		if vms, err = r.listKind(ctx, vmGVK, vmCRDName); err != nil {
 			return err
 		}
 	}

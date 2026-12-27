@@ -1485,6 +1485,9 @@ type attachmentsOf struct {
 	waiting string
 	// left: attachments of the network that are still being removed.
 	left int
+	// held says which attachments the network's spec no longer asks for, and
+	// what keeps them (attachmentsHeldMessage).
+	held string
 }
 
 // reconcileAttachments makes the NetworkAttachmentDefinitions of the
@@ -1505,6 +1508,12 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	mtus := map[string]*int32{}
 	for _, b := range w.bridges {
 		mtus[b.Name] = b.Spec.MTU
+	}
+	mtuOf := func(n *k4allv1alpha1.ClusterNetwork) *int32 {
+		if n.Spec.MTU != nil {
+			return n.Spec.MTU
+		}
+		return mtus[n.Spec.Bridge]
 	}
 	wanted := map[string]bool{}
 	// A network that fails as a whole keeps its attachments as they are: a
@@ -1537,14 +1546,10 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		if len(namespaces) == 0 {
 			namespaces = []string{metav1.NamespaceDefault}
 		}
-		mtu := n.Spec.MTU
-		if mtu == nil {
-			mtu = mtus[n.Spec.Bridge]
-		}
 		var problems []string
 		for _, ns := range namespaces {
 			wanted[ns+"/"+n.Name] = true
-			why, err := r.ensureAttachment(ctx, n, ns, mtu)
+			why, err := r.ensureAttachment(ctx, n, ns, mtuOf(n))
 			switch {
 			case err != nil:
 				return nil, err
@@ -1556,6 +1561,9 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		}
 		res.waiting = strings.Join(problems, "; ")
 		out[n.Name] = res
+	}
+	if err := r.heldAttachments(ctx, w, existing.Items, wanted, failed, mtuOf, out); err != nil {
+		return nil, err
 	}
 	for i := range existing.Items {
 		nad := &existing.Items[i]
@@ -1577,6 +1585,66 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		}
 	}
 	return out, nil
+}
+
+// heldAttachments keeps the attachments that a network stays without by its
+// spec (a namespace taken out of workloadAccess, or that turned off) while a
+// pod or a VirtualMachine uses them: without one nothing says that it is on
+// the network, which could then be deleted under it, and it would not start
+// again (k4all-operator#187). They follow the network's spec meanwhile. They
+// are added to wanted and to out. What uses them is read only when there is
+// such an attachment.
+func (r *NetworkReconciler) heldAttachments(
+	ctx context.Context, w *networkWorld, nads []unstructured.Unstructured, wanted, failed map[string]bool,
+	mtuOf func(*k4allv1alpha1.ClusterNetwork) *int32, out map[string]attachmentsOf,
+) error {
+	stays := map[string]*k4allv1alpha1.ClusterNetwork{}
+	for i := range w.networks {
+		if n := &w.networks[i]; !failed[n.Name] && !w.networkGoes(n) {
+			stays[n.Name] = n
+		}
+	}
+	var unasked []k4allv1alpha1.NetworkAttachmentRef
+	for i := range nads {
+		// k4all gives an attachment the name of its network.
+		if name := nads[i].GetName(); stays[name] != nil && nads[i].GetLabels()[networkNameLabel] == name && !wanted[nads[i].GetNamespace()+"/"+name] {
+			unasked = append(unasked, k4allv1alpha1.NetworkAttachmentRef{Namespace: nads[i].GetNamespace(), Name: name})
+		}
+	}
+	if len(unasked) == 0 {
+		return nil
+	}
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.UnsafeDisableDeepCopy); err != nil {
+		return fmt.Errorf("list Pods: %w", err)
+	}
+	vms, err := r.listKind(ctx, vmGVK, vmCRDName)
+	if err != nil {
+		return err
+	}
+	users := attachmentUsers(pods.Items, vms)
+	held := map[string]map[string][]string{}
+	for _, ref := range unasked {
+		key := ref.Namespace + "/" + ref.Name
+		if len(users[key]) == 0 {
+			continue
+		}
+		n := stays[ref.Name]
+		// One that cannot be written stays as it is: it is on its way out.
+		if _, err := r.ensureAttachment(ctx, n, ref.Namespace, mtuOf(n)); err != nil {
+			return err
+		}
+		if held[n.Name] == nil {
+			held[n.Name] = map[string][]string{}
+		}
+		held[n.Name][ref.Namespace] = users[key]
+		wanted[key] = true
+		res := out[n.Name]
+		res.refs = append(res.refs, ref)
+		res.held = attachmentsHeldMessage(held[n.Name])
+		out[n.Name] = res
+	}
+	return nil
 }
 
 // attachmentConfig is the CNI configuration of a network's attachment.
