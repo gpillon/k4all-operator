@@ -7,6 +7,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
@@ -224,5 +225,69 @@ func TestForceResync_LeavesAComponentAloneThatTheReleaseDoesNotList(t *testing.T
 	cl.reconcile()
 	if st := cl.manifest().Status.Components["gone"]; st.State != gone.State {
 		t.Errorf("gone is %s (%s), want it as it was", st.State, st.Message)
+	}
+}
+
+// guardedRunning reports the version it runs, and refuses its uninstall.
+type guardedRunning struct {
+	runningProbe
+	asked int
+}
+
+func (p *guardedRunning) UninstallBlocked(context.Context, string) (string, error) {
+	p.asked++
+	return "a VM exists", nil
+}
+
+// probeFeature turns the feature of the component "probe" on or off.
+func probeFeature(t *testing.T, c client.Client, on bool) {
+	t.Helper()
+	spec := releaseOf(t, c).Spec.Components["probe"]
+	if spec.FeatureGate = "virt"; on {
+		spec.FeatureGate = ""
+	}
+	setProbe(t, c, spec)
+}
+
+// A component that is kept between two steps of its path does not jump one
+// when it is back: the step was applied, and what runs has not got there.
+func TestReconcile_AComponentKeptBetweenTwoStepsJumpsNone(t *testing.T) {
+	for name, resync := range map[string]bool{"off and on": false, "a force-resync meanwhile": true} {
+		t.Run(name, func(t *testing.T) {
+			probe := &guardedRunning{runningProbe: runningProbe{version: webFrom, ready: true}}
+			c, r := awaitedStepOnEnvtest(t, &probe.runningProbe)
+			r.hookReg.Register("probe", probe)
+			probe.ready = false
+			rollOut(t, c, webKey)
+			seenTwice(t, c, r)
+			if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateUpgrading || st.Rollout != nil {
+				t.Fatalf("probe is %s, rollout %+v, want it between two steps", st.State, st.Rollout)
+			}
+			probeFeature(t, c, false)
+			reconcileRelease(t, r)
+			if st := componentOf(t, c, "probe"); probe.asked == 0 || !strings.HasPrefix(st.Message, uninstallRefusedPrefix) {
+				t.Fatalf("asked %d times, probe is %s (%s), want the refusal", probe.asked, st.State, st.Message)
+			}
+			if resync {
+				rm := releaseOf(t, c)
+				rm.Annotations = map[string]string{ForceResyncAnnotation: "all"}
+				if err := c.Update(context.Background(), rm); err != nil {
+					t.Fatal(err)
+				}
+				reconcileRelease(t, r)
+			}
+			probeFeature(t, c, true)
+			for range 3 {
+				reconcileRelease(t, r)
+			}
+			if got := webImage(t, c); got != webImageAt(webStep) {
+				t.Errorf("image %s while %s runs, want the step's", got, probe.version)
+			}
+			probe.version, probe.ready = webStep, true
+			reconcileRelease(t, r)
+			if got := webImage(t, c); got != webImageAt(webTo) {
+				t.Errorf("image %s once the step runs, want the release's", got)
+			}
+		})
 	}
 }

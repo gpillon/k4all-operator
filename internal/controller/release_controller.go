@@ -398,6 +398,8 @@ func (r *ReleaseReconciler) handleForceResync(
 		// At a step that was not seen rolled out: that step again.
 		if _, atStep := awaitedStep(spec, st); atStep {
 			pending.Rollout = st.Rollout
+		} else if betweenSteps(st) {
+			pending.AppliedHash = nextStepHash
 		}
 		rm.Status.Components[name] = pending
 		resetCount++
@@ -820,7 +822,8 @@ func (r *ReleaseReconciler) upgradePathStart(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus,
 ) (string, error) {
 	switchedToManaged := st.InstalledVersion == ""
-	if len(spec.UpgradePath) == 0 || (!switchedToManaged && st.State != k4allv1alpha1.ComponentStateUpgrading) {
+	if len(spec.UpgradePath) == 0 ||
+		(!switchedToManaged && st.State != k4allv1alpha1.ComponentStateUpgrading && !betweenSteps(st)) {
 		return st.InstalledVersion, nil
 	}
 	reporter := r.versionReporter(name, spec)
@@ -1247,12 +1250,26 @@ func inCluster(st k4allv1alpha1.ComponentStatus) bool {
 // that an operator which wrote none installed it: it is adopted as it is.
 const applyAgainHash = "to be applied again"
 
+// nextStepHash is the appliedHash of a component that was between two steps
+// of its upgradePath and is not Upgrading any more: the step was applied, and
+// nobody has seen it run. The path goes on from what runs (upgradePathStart),
+// not from the installedVersion, or a step would be jumped.
+const nextStepHash = "to be applied again, from the version that runs"
+
+// betweenSteps tells whether a component was applied at a step of its path
+// whose workloads are rolled out, and what runs was not seen at it yet.
+func betweenSteps(st k4allv1alpha1.ComponentStatus) bool {
+	return st.State == k4allv1alpha1.ComponentStateUpgrading && st.Rollout == nil || st.AppliedHash == nextStepHash
+}
+
 // keptInstalled is prev, Installed: a component kept at the version it runs
 // though it is out of the release.
 func keptInstalled(prev k4allv1alpha1.ComponentStatus) k4allv1alpha1.ComponentStatus {
 	st := prev
 	if st.State != k4allv1alpha1.ComponentStateInstalled {
-		if st.AppliedHash == "" {
+		if betweenSteps(st) {
+			st.AppliedHash = nextStepHash
+		} else if st.AppliedHash == "" {
 			st.AppliedHash = applyAgainHash
 		}
 		st.State = k4allv1alpha1.ComponentStateInstalled
