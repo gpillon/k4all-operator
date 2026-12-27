@@ -480,8 +480,9 @@ func (l *Ledger) Status(ended bool) []k4allv1alpha1.RemediationRecordStatus {
 // answer is how the approvals and modes answer a finding of a node.
 type answer struct {
 	// The option to apply: the first, in offer order, that an Apply
-	// approval names, else the first in mode auto that allows it; an
-	// option whose apply failed for the node in this hop is skipped.
+	// approval names, else, without an Accept, the first in mode auto that
+	// allows it; an option whose apply failed for the node in this hop is
+	// skipped.
 	chosen *k4allv1alpha1.RemediationOption
 	by     k4allv1alpha1.RemediationTrigger
 	// An Accept of any of its options (any answer of acknowledge): the
@@ -503,11 +504,12 @@ type failedOption struct {
 
 // answer is the answer to finding f of node: the approvals that name one
 // of its options, for every node or this one, then the options in mode
-// auto. An approval of an option in mode off applies nothing. Ceph's
-// health gate is accepted only for one node (node set). An option whose
-// apply failed for node in this hop is not chosen again (failed): the
-// retry annotation drops its record, so that the next answer chooses it
-// again, and an Apply approval of another option chooses that one.
+// auto: an Apply wins over an Accept, and an Accept over auto. An approval
+// of an option in mode off applies nothing. Ceph's health gate is accepted
+// only for one node (node set). An option whose apply failed for node in
+// this hop is not chosen again (failed): the retry annotation drops its
+// record, so that the next answer chooses it again, and an Apply approval
+// of another option chooses that one.
 func (l *Ledger) answer(f readiness.Finding, node string) answer {
 	var a answer
 	for i := range f.Remediations {
@@ -530,15 +532,41 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 	if a.chosen != nil {
 		return a
 	}
+	a.accepted = a.accepted || l.acceptedEarlier(f, node)
 	for i := range f.Remediations {
 		o := &f.Remediations[i]
 		if e := l.entry(o.Remediation); e.Changes() && e.AutoAllowed && o.Mode == k4allv1alpha1.RemediationModeAuto &&
 			!a.skipFailed(l, o, node) {
+			// Accepted: go on without it. The loop runs all the same: an
+			// option that failed counts as answered (a.failed).
+			if a.accepted {
+				continue
+			}
 			a.chosen, a.by = o, k4allv1alpha1.RemediationByAuto
 			break
 		}
 	}
 	return a
+}
+
+// acceptedEarlier tells whether an Accept answers finding f of node through
+// an option that f does not offer any more: vm-migrate-first goes when no
+// node has room for the VM, and the Accept of it still says that the VM may
+// shut down.
+func (l *Ledger) acceptedEarlier(f readiness.Finding, node string) bool {
+	for _, ap := range l.in.Approvals {
+		e := l.entry(ap.Remediation)
+		if ap.Decision != k4allv1alpha1.ApprovalAccept || e == nil || !slices.Contains(e.For, f.Kind) ||
+			!answers(ap, k4allv1alpha1.RemediationOption{Remediation: ap.Remediation, Target: ap.Target}, node, f.Kind) {
+			continue
+		}
+		for _, o := range f.Remediations {
+			if o.Target == ap.Target {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // skipFailed tells whether option o has a record for node in this hop

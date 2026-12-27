@@ -650,3 +650,23 @@ func TestRollout_AFixThatFailsWhileDraining(t *testing.T) {
 		t.Errorf("applied %+v", a)
 	}
 }
+
+// The rollout reads the answers with the same code: an Accept wins over a
+// fix in mode auto here too.
+func TestRollout_AcceptWinsOverAuto(t *testing.T) {
+	spec := hugepagesSpec(4)
+	hash := FromSpec(spec).Hash()
+	f := readiness.Finding{Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks, Kind: readiness.KindCNPGSingleInstance,
+		Object: pgCluster, Message: "single-instance CloudNativePG primary", Remediations: []k4allv1alpha1.RemediationOption{
+			opt("cnpg-disable-pdb", pgCluster, k4allv1alpha1.RemediationModeAuto)}}, Pods: []string{"db/app-pg-1"}}
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {f}}).approve(k4allv1alpha1.NodeRolloutApproval{
+		Remediation: "cnpg-disable-pdb", Target: pgCluster, Decision: k4allv1alpha1.ApprovalAccept, Node: w0, SettingsHash: hash}).decide()
+	for _, a := range w.r.Actions {
+		if a.Kind == ApplyRemediation {
+			t.Errorf("k4all applied %s on a finding that was accepted", a.Remediation.Remediation)
+		}
+	}
+	if len(w.r.Actions) == 0 || w.r.Actions[0].Kind != Start {
+		t.Errorf("actions %+v, want the start of the step", w.r.Actions)
+	}
+}
