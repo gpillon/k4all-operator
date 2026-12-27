@@ -228,8 +228,10 @@ type nodeNNCP struct {
 	// is nncpProgressing meanwhile, and message is nmstate's between two
 	// tries, "" during one.
 	retries bool
-	hash    string
-	made    []string
+	// tries is how many tries failed, as nmstate counts them.
+	tries int64
+	hash  string
+	made  []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
 	// mtus are the MTUs the NICs had, as the NNCP remembers them; nil when it
@@ -743,7 +745,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			since[node.Name], rn.portlessLong = first, now.Sub(first) > networkReportTimeout
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
-			rn.nncpState, rn.nncpHash, rn.message, rn.retries = nncp.state, nncp.hash, nncp.message, nncp.retries
+			rn.nncpState, rn.nncpHash, rn.message, rn.retries, rn.tries = nncp.state, nncp.hash, nncp.message, nncp.retries, nncp.tries
 			rn.betweenTries = nncp.retries && nncp.message != "" && nncp.vip == nil && !p.takes && !p.gives
 			rn.undoes = nncp.undoes(p, w.states[node.Name]) || nncp.followsUp(p)
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > applyTimeout(nncp.retries))
@@ -994,6 +996,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				}
 			}
 			nncp.state, nncp.message, nncp.retries = enactmentState(policy, enactments, node.Name)
+			nncp.tries = failedTries(policy, enactments, node.Name)
 			if _, parked, _ := unstructured.NestedString(policy.Object, "spec", "nodeSelector", networkParkedKey); parked {
 				nncp.state, nncp.message, nncp.retries = nncpParked, "", false
 			}
@@ -1099,8 +1102,7 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 				return nncpFailing, nmstateFailure(str(cond, "message")), false
 			}
 		}
-		failed, _, _ := unstructured.NestedInt64(e.Object, "status", "retryCount", strconv.FormatInt(policy.GetGeneration(), 10))
-		return nncpProgressing, "", tries && failed > 0
+		return nncpProgressing, "", tries && failedTries(policy, enactments, node) > 0
 	}
 	// No enactment: nmstate found no node for the policy, or has not seen
 	// it yet.
@@ -1112,6 +1114,17 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 		}
 	}
 	return nncpProgressing, "", false
+}
+
+// failedTries is how many tries of the NNCP as it is now failed on the node.
+func failedTries(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) int64 {
+	for i := range enactments {
+		if enactments[i].GetName() == node+"."+policy.GetName() {
+			failed, _, _ := unstructured.NestedInt64(enactments[i].Object, "status", "retryCount", strconv.FormatInt(policy.GetGeneration(), 10))
+			return failed
+		}
+	}
+	return 0
 }
 
 // addFinalizers gives every bridge and network that is not being deleted

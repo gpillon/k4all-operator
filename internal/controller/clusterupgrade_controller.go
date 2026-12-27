@@ -515,7 +515,7 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 			Confirmation: confirmation(b.Status.Confirmation),
 			Behind:       b.Status.Phase == "" || b.Status.ObservedGeneration < b.Generation}
 		for _, n := range b.Status.Nodes {
-			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
+			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason, Message: n.Message})
 		}
 		out = append(out, o)
 	}
@@ -525,7 +525,7 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 			Confirmation: confirmation(c.Status.Confirmation),
 			Behind:       c.Status.Phase == "" || c.Status.ObservedGeneration < c.Generation}
 		for _, n := range c.Status.Nodes {
-			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
+			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason, Message: n.Message})
 		}
 		out = append(out, o)
 	}

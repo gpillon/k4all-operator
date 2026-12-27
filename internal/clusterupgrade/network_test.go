@@ -38,6 +38,10 @@ func TestNetworkBusy(t *testing.T) {
 			{Kind: "ClusterNetwork", Name: "storage", Phase: k4allv1alpha1.NetworkPhaseRolledBack, Confirmation: "Reverted"}}},
 		"Applying": {objects: []NetworkObject{bridge(applying, "", nn("a", applying, k4allv1alpha1.NetworkReasonApplying), nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn))},
 			want: "the NetworkBridge br-vm is being applied to the nodes (phase Applying)"},
+		"Applying, and a node says what goes wrong": {
+			objects: []NetworkObject{bridge(applying, "", nn("a", pending, "WaitsForTurn"),
+				NetworkObjectNode{Name: "b", Phase: applying, Reason: "Applying", Message: "2 of 5 tries failed"})},
+			want: "the NetworkBridge br-vm is being applied to the nodes (phase Applying; node b: 2 of 5 tries failed): an upgrade waits"},
 		"Applying, also when the nodes left say NodesBusy": {objects: []NetworkObject{bridge(applying, "", nn("a", applying, ""), nn("b", pending, busy))},
 			want: "phase Applying"},
 		"the confirmation is Waiting": {objects: []NetworkObject{bridge(ready, "Waiting", nn("a", ready, ""))},

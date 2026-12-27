@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"cmp"
 	"fmt"
 	"sort"
 	"strings"
@@ -151,9 +150,11 @@ type rolloutNode struct {
 	// message is nmstate's, for an apply that failed; retries: nmstate goes
 	// on trying it (nodeNNCP.retries). betweenTries: it waits for its next
 	// try, and neither its NNCP nor the node's plan moves an address.
+	// tries: how many of its tries failed.
 	message      string
 	retries      bool
 	betweenTries bool
+	tries        int64
 	// revertOnly: all the node's change puts back what nobody confirmed. It
 	// goes past a failure on another node, one node at a time.
 	revertOnly bool
@@ -225,9 +226,6 @@ const (
 	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
 		"and goes on once nmstate answers"
-	// retriesMessage is said while nmstate tries again; between two tries the
-	// node says what nmstate says.
-	retriesMessage = "nmstate applies this node's configuration again, after a try that failed"
 )
 
 // A bridge without an uplink gets a port of its own name before anything
@@ -499,7 +497,7 @@ func (ro *rollout) progressing(n rolloutNode) rolloutStep {
 	}
 	step := rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
 	if n.retries {
-		step.message = cmp.Or(n.message, retriesMessage)
+		step.message = retriesMessage(n.tries)
 	}
 	return step
 }
@@ -634,41 +632,6 @@ func readySince(n *corev1.Node) time.Time {
 		}
 	}
 	return n.CreationTimestamp.Time
-}
-
-// nmstateMessageMax is how much of nmstate's failure text a status keeps:
-// nmstate reports its whole log.
-const nmstateMessageMax = 700
-
-// nmstateFailure is nmstate's message of a failed apply, cut to what tells
-// the cause: its first line, and the end, where the error is.
-func nmstateFailure(message string) string {
-	message = strings.TrimSpace(message)
-	if len(message) <= nmstateMessageMax {
-		return message
-	}
-	first, _, _ := strings.Cut(message, "\n")
-	if len(first) > 200 {
-		first = first[:200]
-	}
-	tail := message[len(message)-(nmstateMessageMax-len(first)-5):]
-	return first + " ... " + strings.TrimSpace(tail)
-}
-
-// rolledBack tells whether nmstate's failure says it rolled the node back
-// after its checks failed (the gateway, DNS, the API server, the node's
-// readiness): the change applied, and cut something off.
-func rolledBack(message string) bool {
-	lower := strings.ToLower(message)
-	return strings.Contains(lower, "rolling back") || strings.Contains(lower, "rollback")
-}
-
-// failedPhase is the phase of what failed on a node with nmstate's message.
-func failedPhase(message string) string {
-	if rolledBack(message) {
-		return k4allv1alpha1.NetworkPhaseRolledBack
-	}
-	return k4allv1alpha1.NetworkPhaseFailed
 }
 
 // networkPhaseOf is the phase of a bridge or of a network from its nodes':

@@ -252,7 +252,7 @@ func TestReconcile_AFeatureStaysWholeWhileOneOfItsComponentsRefuses(t *testing.T
 		t.Errorf("deleted %v while kubevirt refuses, want nothing", *deleted)
 	}
 	refused := "uninstall refused: kubevirt: 1 VirtualMachine (default/vm1) exists: " +
-		"delete it or set kubevirt Unmanaged first"
+		"delete it or set kubevirt Unmanaged first (spec.components.kubevirt.management in the ReleaseManifest)"
 	assertKept(t, c, refused, "kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 	if cdiCR.deleting(t, c) || kubeVirtCR.deleting(t, c) {
 		t.Error("the CDI or KubeVirt CR is being deleted")
@@ -296,8 +296,8 @@ func TestReconcile_AFeatureHeldByTwoComponentsNamesBoth(t *testing.T) {
 	reconcileProbe(t, r)
 
 	assertKept(t, c, "uninstall refused: "+
-		"kubevirt: 1 VirtualMachine (default/vm1) exists: delete it or set kubevirt Unmanaged first; "+
-		"cdi: 1 DataVolume (default/disk) exists: delete it or set cdi Unmanaged first",
+		"kubevirt: 1 VirtualMachine (default/vm1) exists: delete it or set kubevirt Unmanaged first (spec.components.kubevirt.management in the ReleaseManifest); "+
+		"cdi: 1 DataVolume (default/disk) exists: delete it or set cdi Unmanaged first (spec.components.cdi.management in the ReleaseManifest)",
 		"kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 }
 
@@ -421,7 +421,7 @@ func TestReconcile_AComponentWithItsOwnGateGoesOnlyWithIt(t *testing.T) {
 	virt := []string{"kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent"}
 	rook := []string{"cairn", "ceph-csi-drivers", "rook-ceph"}
 	vmRefusal := "uninstall refused: kubevirt: 1 VirtualMachine (default/vm1) exists: " +
-		"delete it or set kubevirt Unmanaged first"
+		"delete it or set kubevirt Unmanaged first (spec.components.kubevirt.management in the ReleaseManifest)"
 
 	t.Run("its own gate off", func(t *testing.T) {
 		virtWorkloadAPIs(t)
@@ -562,7 +562,7 @@ func TestReconcile_TheMetadataServiceGoesAfterTheVirtGroup(t *testing.T) {
 		t.Errorf("deleted %v while kubevirt refuses, want nothing", *deleted)
 	}
 	assertKept(t, c, "uninstall refused: kubevirt: 1 VirtualMachine (default/vm1) exists: "+
-		"delete it or set kubevirt Unmanaged first", "kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
+		"delete it or set kubevirt Unmanaged first (spec.components.kubevirt.management in the ReleaseManifest)", "kubevirt", "cdi", "virtctl", "hangar", "hangar-guest-bridge", "hangar-node-agent")
 	assertKept(t, c, "uninstall queued: waiting for hangar to be uninstalled first", "k4all-metadata")
 
 	if err := deleteNow(c, vm); err != nil {

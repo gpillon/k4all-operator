@@ -369,19 +369,6 @@ func TestDecideRollout_Reasons(t *testing.T) {
 	}
 }
 
-// nmstate reports its whole log: the status keeps the start and the end.
-func TestNmstateFailure(t *testing.T) {
-	long := "error reconciling NodeNetworkConfigurationPolicy\n" + strings.Repeat("log line\n", 500) + "NmstateError: the cause"
-	got := nmstateFailure(long)
-	if len(got) > nmstateMessageMax || !strings.HasPrefix(got, "error reconciling") || !strings.HasSuffix(got, "NmstateError: the cause") {
-		t.Errorf("cut message (%d): %q", len(got), got)
-	}
-	if failedPhase("failed runnig probes after network changes: rolling back") != k4allv1alpha1.NetworkPhaseRolledBack ||
-		failedPhase("invalid desired state") != k4allv1alpha1.NetworkPhaseFailed {
-		t.Error("the phase of a failure")
-	}
-}
-
 func TestDecideConfirmation(t *testing.T) {
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	at := func(d time.Duration) *metav1.Time { t := metav1.NewTime(now.Add(d)); return &t }

@@ -30,6 +30,8 @@ type NetworkObject struct {
 // NetworkObjectNode is one entry of status.nodes.
 type NetworkObjectNode struct {
 	Name, Phase, Reason string
+	// Message is what the node waits for, or what goes wrong on it.
+	Message string
 }
 
 // NetworkBusy names the first NetworkBridge or ClusterNetwork that is in the
@@ -77,12 +79,24 @@ func NetworkBusy(objects []NetworkObject) string {
 	return ""
 }
 
+// applyingNote is what the node that is being applied says, "" when it says
+// nothing: a change that nmstate goes on trying holds an upgrade for a
+// quarter of an hour, and nothing else tells why.
+func applyingNote(nodes []NetworkObjectNode) string {
+	for _, n := range nodes {
+		if n.Phase == k4allv1alpha1.NetworkPhaseApplying && n.Message != "" {
+			return "; node " + n.Name + ": " + cut(n.Message)
+		}
+	}
+	return ""
+}
+
 // networkHolds says why o holds an upgrade, "" when it does not, and the
 // nodes its rollout passed by, for the ways out.
 func networkHolds(o NetworkObject) (why string, away []string) {
 	switch {
 	case o.Phase == k4allv1alpha1.NetworkPhaseApplying:
-		return "is being applied to the nodes (phase Applying)", nil
+		return "is being applied to the nodes (phase Applying" + applyingNote(o.Nodes) + ")", nil
 	case o.Confirmation == confirmationWaiting:
 		return "waits for its change to be confirmed (confirmation Waiting)", nil
 	case o.Confirmation == confirmationReverting:
