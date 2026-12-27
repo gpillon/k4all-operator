@@ -883,7 +883,7 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 	actions := step(in, node, n, hop, rm)
 	status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
 	switch {
-	case n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.HostPhase != "":
+	case n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.HostPhase != "" && n.Reason != k4allv1alpha1.NodeReasonDrainTimeout:
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.HostPhase+": "+n.Message
 	case n.Phase == k4allv1alpha1.NodeUpgradeFailed:
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.Message
@@ -1116,8 +1116,11 @@ func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, 
 	n.DrainStartedAt = prev.DrainStartedAt
 	if !in.Retry {
 		// The node ran a hop and k4all-upgrade gave it up, or the drain failed.
+		// ABANDONED stays on the Node until its next hop: on a node that this
+		// request only drains it is of an earlier one, which a person gave up
+		// and then took back (#223).
 		switch {
-		case node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned:
+		case askedForHop(prev) && node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned:
 			n.Phase, n.Message = k4allv1alpha1.NodeUpgradeFailed, hostMessage(node, "the hop was abandoned on the node")
 			n.Reason = k4allv1alpha1.NodeReasonAbandoned
 			return nil
@@ -1159,6 +1162,14 @@ func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, 
 		n.Message = backMessagePrefix + drainpkg.Names(p.Back)
 	}
 	return []Action{{Kind: SetTarget, Node: n.Name, Release: hop}}
+}
+
+// askedForHop tells whether the node, by its last status, was asked for the
+// hop of this request: it was in the hop, or failed in it. A Finish, after a
+// Stop too, ends that.
+func askedForHop(prev k4allv1alpha1.NodeUpgradeStatus) bool {
+	return prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading ||
+		prev.Phase == k4allv1alpha1.NodeUpgradeFailed && prev.Reason != k4allv1alpha1.NodeReasonDrainTimeout
 }
 
 // elsewhere tells whether a node other than name is Ready and schedulable:

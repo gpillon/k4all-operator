@@ -440,6 +440,57 @@ func TestDecide_AbandonedHopStaysFailed(t *testing.T) {
 	}
 }
 
+// k4all-operator#223: the ABANDONED of a hop that a person gave up stays on
+// the Node. A Stop and a new request later, the node is drained and asked for
+// the hop again; it was cordoned, and Failed with the old message.
+func TestDecide_ANewRequestAfterAnAbandonedHop(t *testing.T) {
+	old := []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned,
+		k4allv1alpha1.NodeUpgradeMessageAnnotation, "hop v2.4.0->v2.5.0 abandoned"}
+	in := upgrading(t, "v2.5.0", old...)
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	in.Previous, _ = Decide(in)
+	if got := in.Previous.Nodes[0]; got.Reason != k4allv1alpha1.NodeReasonAbandoned {
+		t.Fatalf("cp-0 = %s/%s, want Abandoned before the Stop", got.Phase, got.Reason)
+	}
+
+	asked := in.Spec
+	in.Spec = target("")
+	stopped, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: Finish, Node: "cp-0"})
+
+	in.Previous, in.Spec = stopped, asked
+	in.Nodes = threeNodes("v2.4.0") // no node in flight
+	annotate(t, &in, "cp-0", old...)
+	in.Now = now.Add(time.Hour)
+	again, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: Cordon, Node: "cp-0"})
+
+	next := draining(t, in.Now, 2)
+	next.Now, next.Previous = in.Now, again
+	annotate(t, &next, "cp-0", old...)
+	status, actions := Decide(next)
+	expectActions(t, actions, Action{Kind: Evict, Node: "cp-0", Pods: []string{"default/app-0", "default/app-1"}})
+	if got := status.Nodes[0]; got.Phase != k4allv1alpha1.NodeUpgradeDraining || strings.Contains(status.Message, "abandoned") {
+		t.Errorf("cp-0 = %s (%s), want Draining with no word of the old hop", got.Phase, status.Message)
+	}
+
+	// A drain that times out says so, now and at the next look.
+	next.Previous, next.Now = status, in.Now.Add(31*time.Minute)
+	for range 2 {
+		status, _ = Decide(next)
+		if got := status.Nodes[0]; got.Reason != k4allv1alpha1.NodeReasonDrainTimeout ||
+			!strings.HasPrefix(status.Message, "cp-0: drain timed out") {
+			t.Errorf("cp-0 = %s/%s (%s), want DrainTimeout", got.Phase, got.Reason, status.Message)
+		}
+		next.Previous = status
+	}
+
+	next.Previous, next.Now = again, in.Now
+	next.Pods = nil
+	_, actions = Decide(next)
+	expectActions(t, actions, Action{Kind: SetTarget, Node: "cp-0", Release: firstHop})
+}
+
 func TestDecide_DrainTimeoutFailsTheNode(t *testing.T) {
 	status, actions := Decide(draining(t, now.Add(-31*time.Minute), 2))
 

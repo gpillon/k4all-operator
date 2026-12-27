@@ -451,8 +451,9 @@ func TestRemediation_TheNodeInFlightKeepsItsRecords(t *testing.T) {
 	if r := w.windowRecord(); r.Phase != k4allv1alpha1.RemediationApplied {
 		t.Errorf("drain timed out: %s", r.Phase)
 	}
-	// Abandoned on the node, then stopped: the operator finishes it, and
-	// puts its records back.
+	// Asked for the hop after a retry, abandoned on the node, then stopped:
+	// the operator finishes it, and puts its records back.
+	w.in.Previous.Nodes[0].Phase, w.in.Previous.Nodes[0].Reason = k4allv1alpha1.NodeUpgradeUpgrading, ""
 	cp0.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] = "ABANDONED"
 	w.decide()
 	w.expectNode(k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonAbandoned)
