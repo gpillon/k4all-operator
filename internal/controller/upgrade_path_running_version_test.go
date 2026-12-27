@@ -31,11 +31,14 @@ type runningProbe struct {
 	version string
 	ready   bool
 	err     error
+	target  string
 }
 
 func (p *runningProbe) RunningVersion(context.Context) (string, bool, error) {
 	return p.version, p.ready, p.err
 }
+
+func (p *runningProbe) TargetVersion(context.Context) (string, error) { return p.target, p.err }
 
 // The probe's release version and the upgradePath step before it.
 const (

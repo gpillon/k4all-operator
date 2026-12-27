@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -276,6 +277,51 @@ func TestReconcile_ALateStepWhoseWorkloadIsGoneDoesNotJumpItsPath(t *testing.T) 
 	st := expectAtStep(t, c, k4allv1alpha1.ComponentStateFailed, "a late step whose Deployment was deleted")
 	if !strings.Contains(st.Message, workloadsLatePrefix) {
 		t.Errorf("message %q, want the late rollout", st.Message)
+	}
+}
+
+// k4all-operator#201: KubeVirt was stuck at a step, a person moved it on by
+// hand, and then something made the operator apply it again: it put the step
+// back, below what ran. The path goes on from what runs now.
+func TestReconcile_AStepIsNotPutBackBelowWhatRuns(t *testing.T) {
+	const between, above = "v3.5.4", "v3.7.0"
+	for name, tc := range map[string]struct {
+		running runningProbe
+		image   string // in the cluster after two reconciles
+		state   k4allv1alpha1.ComponentState
+		message string
+	}{
+		"it runs a version after the step": {
+			running: runningProbe{version: between, ready: true}, image: webImageAt(webTo), state: k4allv1alpha1.ComponentStateInstalling},
+		"it runs the release's": {
+			running: runningProbe{version: webTo, ready: true}, image: webImageAt(webTo), state: k4allv1alpha1.ComponentStateInstalling},
+		"it still rolls it out": {
+			running: runningProbe{version: webFrom, target: between}, image: webImageAt(webStep), state: k4allv1alpha1.ComponentStatePending, message: "waiting for it to run"},
+		"it runs a newer one than the release's": {
+			running: runningProbe{version: above, ready: true}, image: webImageAt(webStep), state: k4allv1alpha1.ComponentStateFailed, message: "not downgrading it"},
+		"nothing can be read": {
+			running: runningProbe{err: errors.New("no answer")}, image: webImageAt(webStep), state: k4allv1alpha1.ComponentStateUpgrading},
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe := &runningProbe{version: webFrom, ready: true}
+			c, r := awaitedStepOnEnvtest(t, probe)
+			*probe = tc.running
+			rm := releaseOf(t, c)
+			rm.Annotations = map[string]string{ForceResyncAnnotation: "all"}
+			if err := c.Update(context.Background(), rm); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				reconcileRelease(t, r)
+			}
+			st := componentOf(t, c, "probe")
+			if got := webImage(t, c); got != tc.image {
+				t.Errorf("image %s, want %s", got, tc.image)
+			}
+			if st.State != tc.state || !strings.Contains(st.Message, tc.message) {
+				t.Errorf("probe is %s (%s), want %s with %q", st.State, st.Message, tc.state, tc.message)
+			}
+		})
 	}
 }
 

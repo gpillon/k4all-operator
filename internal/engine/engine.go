@@ -203,6 +203,13 @@ type VersionReporter interface {
 	RunningVersion(ctx context.Context) (version string, ready bool, err error)
 }
 
+// TargetReporter is a VersionReporter that also tells which version the
+// component rolls out, "" when nothing says so: until that runs everywhere,
+// RunningVersion is still the one before it.
+type TargetReporter interface {
+	TargetVersion(ctx context.Context) (string, error)
+}
+
 // helmReleaseReporter reports the chart version of a Helm component's release.
 type helmReleaseReporter struct {
 	helm            *HelmInstaller
