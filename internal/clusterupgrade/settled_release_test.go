@@ -35,7 +35,7 @@ func TestStatus_ACurrentReleaseIsSettled(t *testing.T) {
 		"no last status, and the node syncs":   {node: []string{phaseKey, hostSync}, want: imageRelease},
 		"a request for the next one":           {previous: last(imageRelease, syncedPatch), node: []string{targetKey, "v2.8.9"}, want: syncedPatch},
 		"the same, and no last status":         {node: []string{targetKey, "v2.8.9", phaseKey, hostSync}, want: syncedPatch},
-		"a hop that stopped, no last status":   {node: []string{targetKey, "v2.9.0", cordonedKey, "true", phaseKey, hostHold}, want: syncedPatch},
+		"a hop that stopped, no last status":   {node: []string{targetKey, newMinor, cordonedKey, "true", phaseKey, hostHold}, want: syncedPatch},
 		"done":                                 {previous: last(imageRelease, "v2.8.1"), want: syncedPatch},
 		"given up after the write":             {previous: last(imageRelease, imageRelease), node: []string{phaseKey, hostAbandoned}, unsettled: failed, want: syncedPatch},
 		"a component fails later":              {previous: last(imageRelease, syncedPatch), unsettled: failed, want: syncedPatch},

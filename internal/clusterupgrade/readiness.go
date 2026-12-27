@@ -26,9 +26,9 @@ type ReadinessPlan struct {
 	// Decide too: the cluster findings that block hold the request.
 	Sync string
 	// The report's release: targetRelease while the upgrade has a hop to
-	// run, else the newest of availableReleases; and the hops to it. The
-	// cluster step of a path to a cluster patch is no hop: no node is
-	// drained or rebooted for it.
+	// run, else the newest of availableReleases, "" when nothing is ahead;
+	// and the hops to it. The cluster step of a path to a cluster patch is
+	// no hop: no node is drained or rebooted for it.
 	Release string
 	Hops    int32
 	// ClusterOnly: all that is left to Release is a cluster patch alone, so
@@ -39,8 +39,8 @@ type ReadinessPlan struct {
 	// The nodes done with the first of those hops: not checked.
 	Done []string
 	// Periodic: checks run every CheckInterval (a release is available, or
-	// an upgrade runs); Due: one is due now (the report is that old, or
-	// there is none).
+	// an upgrade runs); Due: one is due now (the report is that old or for
+	// another release, or there is none).
 	Periodic, Due bool
 }
 
@@ -88,7 +88,9 @@ func PlanReadiness(in Input) ReadinessPlan {
 			first = newest.Path[0]
 		}
 	default:
-		p.Release = in.Spec.TargetRelease
+		if status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded {
+			p.Release = in.Spec.TargetRelease
+		}
 		return p
 	}
 	if first != "" && !p.ClusterOnly {
@@ -99,8 +101,19 @@ func PlanReadiness(in Input) ReadinessPlan {
 		}
 	}
 	p.Periodic = true
-	p.Due = in.Previous.Readiness == nil || !in.Now.Before(NextCheck(in.Previous.Readiness))
+	last := in.Previous.Readiness
+	p.Due = last == nil || last.Release != p.Release || !in.Now.Before(NextCheck(last))
 	return p
+}
+
+// reportIsOver tells whether the last report is about an upgrade that is over,
+// and no other is ahead: it says what a drain would do that nobody plans. One
+// that a person asks for then (check-readiness) names no release, and stays.
+func reportIsOver(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	last := in.Previous.Readiness
+	ended := status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded || status.Phase == k4allv1alpha1.ClusterUpgradeIdle
+	return last != nil && last.Release != "" && in.Graph != nil && ended && len(status.AvailableReleases) == 0 &&
+		status.CurrentRelease != "" && !after(last.Release, status.CurrentRelease)
 }
 
 // NextCheck is when the periodic check after report is due.
