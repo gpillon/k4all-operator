@@ -10,7 +10,6 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
-	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
 // k4all-operator#207: a refusal can last for months. The reason of Ready says
@@ -55,42 +54,100 @@ func TestSetReadySummary_ARefusalHidesNothingInWork(t *testing.T) {
 	}
 }
 
-// A force-resync of all applies the components of the release again. One that
-// is kept out of it stays as it is, with the reason.
-func TestForceResync_LeavesAKeptComponentAlone(t *testing.T) {
-	status := map[string]k4allv1alpha1.ComponentStatus{
-		"inside":  {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1", Message: engine.InstalledMessage},
-		"refused": {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1", Message: uninstallRefusedPrefix + "pools exist"},
-		"queued":  {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1", Message: uninstallQueuedPrefix + "refused"},
-		"held":    {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1", Message: cniHeldPrefix + "x"},
+// forceResync sets the annotation and lets one reconcile take it; the next
+// one applies.
+func (l *cniLab) forceResync(target string) {
+	l.t.Helper()
+	rm := releaseOf(l.t, l.c)
+	rm.Annotations = map[string]string{ForceResyncAnnotation: target}
+	if err := l.c.Update(context.Background(), rm); err != nil {
+		l.t.Fatal(err)
 	}
-	components := map[string]k4allv1alpha1.ComponentSpec{}
-	for name := range status {
-		components[name] = k4allv1alpha1.ComponentSpec{Type: "unsupported", Version: "1"}
+	l.reconcile()
+}
+
+// k4all-operator#207: a force-resync made a component that is kept out of the
+// release Skipped, and the ReleaseManifest Ready, with all of it still there.
+func TestForceResync_AKeptComponentStaysKept(t *testing.T) {
+	lab := newMetalLBLab(t, ciliumCNI, "192.0.2.10")
+	createAll(t, lab.c, adminsPool()...)
+	lab.setDedicatedIP("")
+	lab.reconcileHeld("the IP is cleared")
+	lab.wantMetalLBKept("the IP is cleared")
+
+	for _, target := range []string{"all", metallbComponent} {
+		lab.forceResync(target)
+		lab.reconcile()
+		lab.wantMetalLBKept("after the force-resync of " + target)
 	}
-	for _, target := range []string{"all", "refused"} {
-		cl := newCluster(t, components, status)
-		rm := cl.manifest()
-		rm.Annotations = map[string]string{ForceResyncAnnotation: target}
-		if err := cl.c.Update(context.Background(), rm); err != nil {
+
+	// The refusal ends: MetalLB goes, also when a force-resync comes first.
+	for _, obj := range adminsPool() {
+		if err := lab.c.Delete(context.Background(), obj); err != nil {
 			t.Fatal(err)
 		}
-		cl.reconcile() // takes the annotation, and applies nothing yet
-		after := cl.manifest()
-		if after.Annotations[ForceResyncAnnotation] != "" {
-			t.Errorf("%s: the annotation is still there", target)
-		}
-		for name, was := range status {
-			st := after.Status.Components[name]
-			if name == "inside" && target == "all" {
-				if st.State != k4allv1alpha1.ComponentStatePending {
-					t.Errorf("%s: %s is %s, want Pending", target, name, st.State)
-				}
-				continue
+	}
+	lab.forceResync("all")
+	lab.reconcile()
+	if lab.has(componentObject(metallbComponent)) {
+		t.Errorf("MetalLB is still there, its status is %+v", lab.status(metallbComponent))
+	}
+	if st := lab.status(metallbComponent); st.State != k4allv1alpha1.ComponentStateSkipped {
+		t.Errorf("metallb is %s (%s), want Skipped", st.State, st.Message)
+	}
+	lab.wantReady("MetalLB is gone")
+}
+
+// The way back that the docs name for a CNI that is half removed. The
+// annotation comes before a reconcile has seen that the removal is over, or
+// while it still runs.
+func TestForceResync_BringsAHeldCNIBackWithoutAReconcileBetween(t *testing.T) {
+	for name, whileHeld := range map[string]bool{"once the removal is over": false, "while it still runs": true} {
+		t.Run(name, func(t *testing.T) {
+			lab := newCNILab(t, calicoCNI)
+			lab.reconcile()
+			lab.holdInstallation(true)
+			if err := lab.c.Delete(context.Background(), lab.installation()); err != nil {
+				t.Fatal(err)
 			}
-			if st.State != was.State || st.Message != was.Message {
-				t.Errorf("%s: %s is %s (%s), want it as it was: %s (%s)", target, name, st.State, st.Message, was.State, was.Message)
+			lab.restart()
+			lab.reconcile()
+			if !strings.HasPrefix(lab.status(calicoCNI).Message, cniHeldPrefix) {
+				t.Fatalf("calico is not held: %+v", lab.status(calicoCNI))
 			}
-		}
+			if whileHeld {
+				lab.forceResync(calicoCNI)
+				lab.reconcile()
+			}
+			lab.holdInstallation(false)
+			if !whileHeld {
+				lab.forceResync(calicoCNI)
+			}
+			lab.reconcile()
+			if !lab.has(lab.installation()) {
+				t.Errorf("Calico's Installation is not written again, its status is %+v", lab.status(calicoCNI))
+			}
+			if got := lab.config().Status.ActiveCNI; got != calicoCNI {
+				t.Errorf("status.activeCNI = %q, want calico", got)
+			}
+		})
+	}
+}
+
+// A component that waits to be applied again and is then taken out: it was
+// Removed with its objects left in the cluster.
+func TestReconcileRemoved_UninstallsAPendingComponentThatRuns(t *testing.T) {
+	if pendingInstalled(k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStatePending}) {
+		t.Error("a component that was never applied counts as installed")
+	}
+	lab := newMetalLBLab(t, ciliumCNI, "192.0.2.10")
+	lab.forceResync(metallbComponent)
+	if st := lab.status(metallbComponent); st.State != k4allv1alpha1.ComponentStatePending {
+		t.Fatalf("metallb is %s, want Pending", st.State)
+	}
+	lab.editMetalLB(func(s *k4allv1alpha1.ComponentSpec) { s.Management = k4allv1alpha1.ComponentManagementRemoved })
+	lab.reconcile()
+	if lab.has(componentObject(metallbComponent)) {
+		t.Errorf("MetalLB is still there, its status is %+v", lab.status(metallbComponent))
 	}
 }

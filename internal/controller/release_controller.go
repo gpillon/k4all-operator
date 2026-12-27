@@ -383,11 +383,6 @@ func (r *ReleaseReconciler) handleForceResync(
 		if resyncTarget != "all" && name != resyncTarget {
 			continue
 		}
-		// Out of the release, and kept: there is nothing to apply. Without
-		// its state it would be Skipped, with all of it still there.
-		if keptOutOfRelease(st.Message) {
-			continue
-		}
 		if spec, exists := rm.Spec.Components[name]; exists &&
 			(spec.Management == k4allv1alpha1.ComponentManagementRemoved ||
 				spec.Management == k4allv1alpha1.ComponentManagementUnmanaged) {
@@ -485,7 +480,7 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 		// in the cluster.
 		installed[name] = prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
 			uninstallUnfinished(prevStatus) || strings.HasPrefix(prevStatus.Message, downgradeRefusedPrefix) ||
-			workloadsPending(prevStatus) || r.engine.IsInstalled(ctx, name, spec, &prevStatus)
+			workloadsPending(prevStatus) || pendingInstalled(prevStatus) || r.engine.IsInstalled(ctx, name, spec, &prevStatus)
 	}
 	plan := planRemoval(inactive)
 	refused := r.uninstallRefusals(ctx, log, rm, plan, installed)
@@ -1066,7 +1061,8 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 		}
 		if hasPrev && (prevStatus.State == k4allv1alpha1.ComponentStateInstalled ||
 			prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
-			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling || workloadsPending(prevStatus)) {
+			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling || workloadsPending(prevStatus) ||
+			pendingInstalled(prevStatus)) {
 			if !uninstallStarted(prevStatus) {
 				if reason := r.uninstallRefusal(ctx, name, spec); reason != "" {
 					log.Info("removal refused by the component's hook", "name", name, "reason", reason)
@@ -1240,6 +1236,14 @@ func refusedUninstall(prev k4allv1alpha1.ComponentStatus, reason string) k4allv1
 	st := keptInstalled(prev)
 	st.Message = uninstallRefusedPrefix + reason
 	return st
+}
+
+// pendingInstalled tells whether a component waits to be applied again where
+// it runs already: after a force-resync, or behind another component. Out of
+// the release it is uninstalled, or kept, as an Installed one: it was Skipped
+// or Removed, with all of it still in the cluster (k4all-operator#207).
+func pendingInstalled(st k4allv1alpha1.ComponentStatus) bool {
+	return st.State == k4allv1alpha1.ComponentStatePending && st.InstalledVersion != ""
 }
 
 // keptInstalled is prev, Installed: a component kept at the version it runs
