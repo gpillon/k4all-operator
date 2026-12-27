@@ -59,6 +59,12 @@ func parseStep(text string) Step {
 	return s
 }
 
+// CordonedByHand tells from a node's StepAnnotation ("" for none) whether the
+// admin had cordoned the node before the step.
+func CordonedByHand(step string) bool {
+	return step != "" && parseStep(step).Cordon == CordonAlready
+}
+
 // Values of NodeSettingsStatus.Phase.
 const (
 	// PhaseDone: the node has the settings.
