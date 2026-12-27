@@ -1,0 +1,262 @@
+package clusterupgrade
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// toGoOn ends the message of an upgrade whose step was given up on a node.
+const toGoOn = ". To ask the node again: kubectl annotate clusterupgrade k4all k4all.magesgate.com/retry=now --overwrite. " +
+	"To give the upgrade up, empty spec.targetRelease"
+
+// asking is an upgrade over several reconciles: pass runs Decide and does its
+// actions on the Nodes, as the controller does.
+type asking struct {
+	t    *testing.T
+	in   Input
+	node string // the node asked first
+	// manifest is what the ReleaseManifest names when the step is given up,
+	// and unsettled what is not right with it.
+	manifest, unsettled string
+	done                []ActionKind
+}
+
+func (u *asking) annotations() map[string]string {
+	for _, n := range u.in.Nodes {
+		if n.Name == u.node {
+			return n.Annotations
+		}
+	}
+	u.t.Fatalf("no node %s", u.node)
+	return nil
+}
+
+// decide is pass without the write of the status.
+func (u *asking) decide() k4allv1alpha1.ClusterUpgradeStatus {
+	u.t.Helper()
+	u.in.Now = u.in.Now.Add(time.Minute)
+	status, actions := Decide(u.in)
+	u.in.Retry = false
+	for _, a := range actions {
+		if a.Node != u.node {
+			u.t.Fatalf("action %+v on another node", a)
+		}
+		u.done = append(u.done, a.Kind)
+		on := u.annotations()
+		switch a.Kind {
+		case Cordon:
+			on[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
+		case Evict:
+			u.in.Pods = nil
+		case SetTarget:
+			on[k4allv1alpha1.NodeUpgradeTargetAnnotation] = a.Release
+			on[k4allv1alpha1.NodeUpgradeAskedAnnotation] = Asked(a.Release, u.in.Spec.TargetRelease)
+		case Finish, ClearRequest:
+			delete(on, k4allv1alpha1.NodeUpgradeCordonedAnnotation)
+			delete(on, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+			if !a.KeepAsked {
+				delete(on, k4allv1alpha1.NodeUpgradeAskedAnnotation)
+			}
+		case ForgetAsked:
+			delete(on, k4allv1alpha1.NodeUpgradeAskedAnnotation)
+		default:
+			u.t.Fatalf("action %+v", a)
+		}
+	}
+	return status
+}
+
+func (u *asking) pass() k4allv1alpha1.ClusterUpgradeStatus {
+	u.t.Helper()
+	u.in.Previous = u.decide()
+	return u.in.Previous
+}
+
+// giveUp is k4all-upgrade clear-hold --abandon on the node: one patch. The
+// mark stays, and the pods are on the node again.
+func (u *asking) giveUp() {
+	on := u.annotations()
+	delete(on, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	on[k4allv1alpha1.NodeUpgradePhaseAnnotation] = hostAbandoned
+	on[k4allv1alpha1.NodeUpgradeMessageAnnotation] = "abandoned with clear-hold"
+	u.in.Pods = map[string][]Pod{u.node: appPods(1, now)}
+	if u.manifest != "" {
+		u.in.ManifestRelease, u.in.ManifestUnsettled = u.manifest, u.unsettled
+	}
+	u.done = nil
+}
+
+// waits expects that no pass asks the node, or takes a pod off it, and that
+// the upgrade says how to go on.
+func (u *asking) waits() {
+	u.t.Helper()
+	for range 3 {
+		u.pass()
+	}
+	for _, kind := range []ActionKind{SetTarget, Evict} {
+		if slices.Contains(u.done, kind) {
+			u.t.Fatalf("a step that was given up goes on by itself: %v", u.done)
+		}
+	}
+	status := u.in.Previous
+	if n := nodeStatus(u.t, status, u.node); n.Phase != k4allv1alpha1.NodeUpgradeFailed || n.Reason != k4allv1alpha1.NodeReasonAbandoned ||
+		status.Phase != k4allv1alpha1.ClusterUpgradeFailed || !strings.Contains(status.Message, "abandoned with clear-hold"+toGoOn) {
+		u.t.Errorf("%s %q, %s is %s/%s, want Failed/Abandoned", status.Phase, status.Message, u.node, n.Phase, n.Reason)
+	}
+}
+
+// goesOn expects that the node is asked again, within a few passes.
+func (u *asking) goesOn() {
+	u.t.Helper()
+	for range 4 {
+		if u.pass(); u.annotations()[k4allv1alpha1.NodeUpgradeTargetAnnotation] != "" {
+			if status := u.pass(); strings.Contains(strings.ToLower(status.Message), "abandoned") && !strings.Contains(status.Message, "has not started") {
+				u.t.Errorf("%q, want no word of the step before", status.Message)
+			}
+			return
+		}
+	}
+	u.t.Errorf("the node is not asked: %v, %s %q", u.done, u.in.Previous.Phase, u.in.Previous.Message)
+}
+
+// A step that a person gave up on the node is not asked again by the same
+// request, whatever came between: only a retry or another request asks again
+// (#223). For a hop, which drains the node, and for a cluster patch.
+func TestDecide_AStepGivenUpIsAskedAgainByAPersonOnly(t *testing.T) {
+	broken := errors.New("GET upgrade-graph.json: 503")
+	for name, start := range map[string]func(t *testing.T) *asking{
+		"hop": func(t *testing.T) *asking {
+			return &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
+		},
+		"cluster patch": func(t *testing.T) *asking {
+			return &asking{t: t, node: opNode, in: clusterStepInput(t)}
+		},
+		"cluster patch after its apply": func(t *testing.T) *asking {
+			return &asking{t: t, node: opNode, in: clusterStepInput(t), manifest: wantedPatch, unsettled: "ComponentsFailed: metallb"}
+		},
+		"cluster patch, all of it applied": func(t *testing.T) *asking {
+			return &asking{t: t, node: opNode, in: clusterStepInput(t), manifest: wantedPatch}
+		},
+	} {
+		asked := func(t *testing.T) *asking {
+			t.Helper()
+			u := start(t)
+			for range 4 {
+				u.pass()
+			}
+			if u.annotations()[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" {
+				t.Fatalf("the node was not asked: %v, %q", u.done, u.in.Previous.Message)
+			}
+			return u
+		}
+		for what, then := range map[string]func(u *asking){
+			"and nothing else": func(*asking) {},
+			"the graph cannot be read for one pass": func(u *asking) {
+				u.pass()
+				readable := u.in.Graph
+				u.in.Graph, u.in.GraphErr = nil, broken
+				u.pass()
+				u.in.Graph, u.in.GraphErr = readable, nil
+			},
+			"while the graph cannot be read": func(u *asking) {
+				readable := u.in.Graph
+				u.in.Graph, u.in.GraphErr = nil, broken
+				u.pass()
+				u.pass()
+				u.in.Graph, u.in.GraphErr = readable, nil
+			},
+			"a node joins and has not reported yet": func(u *asking) {
+				u.pass()
+				all := u.in.Nodes
+				joined := node("w-9", "worker", "")
+				joined.Annotations = map[string]string{}
+				u.in.Nodes = append(slices.Clone(all), joined)
+				u.pass()
+				u.pass()
+				u.in.Nodes = all
+			},
+			"no status is left": func(u *asking) { u.in.Previous = k4allv1alpha1.ClusterUpgradeStatus{} },
+		} {
+			t.Run(name+", "+what, func(t *testing.T) {
+				u := asked(t)
+				u.giveUp()
+				then(u)
+				u.waits()
+				u.in.Retry = true
+				u.goesOn()
+			})
+		}
+		t.Run(name+", the status after the request was lost", func(t *testing.T) {
+			u := start(t)
+			for range 4 {
+				before := u.in.Previous
+				u.pass()
+				if u.annotations()[k4allv1alpha1.NodeUpgradeTargetAnnotation] != "" {
+					u.in.Previous = before
+					break
+				}
+			}
+			u.giveUp()
+			u.waits()
+		})
+		t.Run(name+", a Stop and the same request", func(t *testing.T) {
+			u := asked(t)
+			u.giveUp()
+			u.waits()
+			same := u.in.Spec
+			u.in.Spec = target("")
+			u.pass()
+			if left := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; left != "" {
+				t.Errorf("upgrade-asked is %q after the Stop", left)
+			}
+			u.in.Spec = same
+			if u.manifest != "" && u.unsettled == "" {
+				if status := u.pass(); status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded {
+					t.Errorf("%s %q, want Succeeded: the cluster is at the target", status.Phase, status.Message)
+				}
+				return
+			}
+			u.goesOn()
+		})
+	}
+}
+
+// Another target is another request, also with no Stop between.
+func TestDecide_AnotherTargetAsksAgain(t *testing.T) {
+	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
+	for range 4 {
+		u.pass()
+	}
+	u.giveUp()
+	u.waits()
+	u.in.Spec = target(firstHop)
+	u.goesOn()
+	if asked := u.annotations()[k4allv1alpha1.NodeUpgradeAskedAnnotation]; asked != "v2.6.0 for v2.6.0" {
+		t.Errorf("upgrade-asked is %q", asked)
+	}
+}
+
+// An older operator asked the node, and wrote no upgrade-asked: the last
+// status tells that the step was given up, also over a graph that cannot be
+// read.
+func TestDecide_AStepGivenUpUnderAnOlderOperator(t *testing.T) {
+	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}}
+	for range 4 {
+		u.pass()
+	}
+	delete(u.annotations(), k4allv1alpha1.NodeUpgradeAskedAnnotation)
+	u.giveUp()
+	u.waits()
+	readable := u.in.Graph
+	u.in.Graph, u.in.GraphErr = nil, errors.New("GET upgrade-graph.json: 503")
+	u.pass()
+	u.in.Graph, u.in.GraphErr = readable, nil
+	u.waits()
+	u.in.Retry = true
+	u.goesOn()
+}

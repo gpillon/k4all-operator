@@ -875,7 +875,7 @@ func TestClusterStep_ARequestRemovedStopsTheUpgrade(t *testing.T) {
 	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync)
 	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
 	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradePhaseAnnotation)
-	want := "cp-0: upgrade-target was removed before the sync of v2.8.2 was done"
+	want := "cp-0: upgrade-target was removed before the sync of v2.8.2 was done" + toGoOn
 
 	for i := 0; i < 2; i++ {
 		status, actions := Decide(in)
@@ -1277,7 +1277,7 @@ func TestClusterStep_ASyncAbandonedOnTheNode(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				status, actions := Decide(in)
 				expectActions(t, actions)
-				expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "cp-0: "+gaveUp)
+				expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "cp-0: "+gaveUp+toGoOn)
 				if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeFailed || n.Reason != k4allv1alpha1.NodeReasonAbandoned {
 					t.Errorf("pass %d: cp-0 = %s/%s, want Failed/Abandoned", i, n.Phase, n.Reason)
 				}
@@ -1341,7 +1341,7 @@ func TestClusterStep_AnAbandonSeenHalfWay(t *testing.T) {
 			t.Helper()
 			status, actions := Decide(in)
 			expectActions(t, actions)
-			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, want)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, want+toGoOn)
 			if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeFailed || n.Reason != k4allv1alpha1.NodeReasonAbandoned {
 				t.Errorf("cp-0 = %s/%s, want Failed/Abandoned", n.Phase, n.Reason)
 			}

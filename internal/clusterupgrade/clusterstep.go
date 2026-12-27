@@ -2,6 +2,7 @@ package clusterupgrade
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -146,7 +147,7 @@ func startClusterStep(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgra
 			// k4all-upgrade gave the sync up on the node, and says so.
 			n.Message = cut(hostMessage(nodes[i], "the sync of "+release+" was abandoned on the node"))
 		}
-		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.Message
+		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.Message+wayOn(*n)
 		return nil, false
 	}
 	if in.Spec.Paused {
@@ -389,7 +390,13 @@ func approved(in Input, f readiness.Finding, node string, blocks bool) bool {
 // does, until the retry annotation asks again; a new targetRelease starts
 // over too. -1 when there is none.
 func abandonedSync(in Input, nodes []Node, release string) int {
-	if in.Retry || in.Previous.CurrentHop != release {
+	if in.Retry {
+		return -1
+	}
+	if i := askedAndGone(in, nodes, release); i >= 0 {
+		return i
+	}
+	if in.Previous.CurrentHop != release {
 		return -1
 	}
 	for i, n := range nodes {
@@ -405,6 +412,16 @@ func abandonedSync(in Input, nodes []Node, release string) int {
 	return -1
 }
 
+// askedAndGone is the node that this request asked for the cluster patch
+// release and that has no upgrade-target any more, -1 when there is none
+// (askedNow). The operator takes both off in one patch.
+func askedAndGone(in Input, nodes []Node, release string) int {
+	return slices.IndexFunc(nodes, func(n Node) bool {
+		asked, _ := askedFor(n)
+		return askedNow(in, n) && same(asked, release) && n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == ""
+	})
+}
+
 // abandonedAfterApply tells whether the cluster step to release was open on
 // a node in the last status (asked, or failed there), its request is gone,
 // and that node says ABANDONED or HOLD: the sync was given up after its
@@ -417,6 +434,9 @@ func abandonedSync(in Input, nodes []Node, release string) int {
 // since a node that answered upgrade-done is in no HOLD. The retry
 // annotation asks again from here, as after any abandon.
 func abandonedAfterApply(in Input, nodes []Node, release string) bool {
+	if askedAndGone(in, nodes, release) >= 0 {
+		return true
+	}
 	if in.Previous.CurrentHop != release {
 		return false
 	}
