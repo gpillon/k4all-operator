@@ -416,6 +416,25 @@ func TestNetwork_AnMTUThatTheUplinkOfAnAdoptedBridgeDoesNotHave(t *testing.T) {
 	is("the spec is corrected", 1450, 1450, false)
 }
 
+// Several nodes have too little: the bridge's message is about the one with the
+// least, so that one change of spec.mtu is right on all.
+func TestNetwork_TheLeastMTUOfTheNodesIsTheOneToSet(t *testing.T) {
+	const main = "ovs-bridge"
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false), labNode("net-w3", false))
+	b := testBridge(main, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	b.Spec.MTU = ptr.To(int32(9000))
+	lab.create(&b)
+	for node, mtu := range map[string]int64{"net-w1": 1500, "net-w2": 1450, "net-w3": 9000} {
+		lab.reports(node, adoptedState(mtu))
+	}
+	lab.reconcile()
+	lab.reconcile()
+	message := lab.bridge(main).Status.Message
+	if !strings.Contains(message, "; node net-w2: ") || !strings.HasSuffix(message, "Set spec.mtu to 1450") || strings.Contains(message, "net-w1") {
+		t.Errorf("message %q, want the MTU of net-w2", message)
+	}
+}
+
 // The network and its bridge deleted together, as kubectl delete -f does,
 // under a running pod: both stay, the bridge held by the network and by the
 // pod. Before, the network went at once with its attachment, and the bridge

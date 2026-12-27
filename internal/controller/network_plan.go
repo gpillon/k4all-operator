@@ -163,8 +163,10 @@ type bridgeOnNode struct {
 	// kept: its plan failed, and the node keeps the bridge as it has it.
 	kept bool
 	// warning is what a person has to correct though the bridge is Ready: the
-	// bridge's own message says it too.
-	warning string
+	// bridge's own message says it too, for the node with the least uplinkMTU
+	// (the MTU of the uplink that the warning is about).
+	warning   string
+	uplinkMTU int32
 }
 
 // networkOnNode is a ClusterNetwork on one node.
@@ -671,25 +673,24 @@ func ovsInternals(desiredState map[string]interface{}) []string {
 
 // unappliedMTU says what becomes of the MTU asked for a bridge that the node had
 // before k4all managed it, "" when the bridge has that MTU: k4all gives it to the
-// networks on the bridge that name none. tooBig: the uplink has less. Said and
+// networks on the bridge that name none. tooBig: the uplink has less (has). Said and
 // not corrected: an MTU that followed nmstate's report would have the node's NNCP
 // written again for a report that leaves the uplink out for a moment, and
 // without the uplink among the bridge's ports.
-func (r *nodeRender) unappliedMTU(uplink []string, asked int32) (note string, tooBig bool) {
-	var has int32
+func (r *nodeRender) unappliedMTU(uplink []string, asked int32) (note string, has int32, tooBig bool) {
 	if len(uplink) > 0 {
 		has = r.overlayMTU(uplink)
 	}
 	switch {
 	case has == asked:
-		return "", false
+		return "", has, false
 	case has == 0:
-		return fmt.Sprintf("spec.mtu %d is only for the networks on it that name none, not for the bridge", asked), false
+		return fmt.Sprintf("spec.mtu %d is only for the networks on it that name none, not for the bridge", asked), has, false
 	case has < asked:
 		return fmt.Sprintf("spec.mtu %d is more than its uplink has (%d), and k4all does not change this uplink: the networks on the bridge "+
-			"that name no MTU have %d, and what they send in larger packets than %d is lost. Set spec.mtu to %d", asked, has, asked, has, has), true
+			"that name no MTU have %d, and what they send in larger packets than %d is lost. Set spec.mtu to %d", asked, has, asked, has, has), has, true
 	}
-	return fmt.Sprintf("spec.mtu %d is only for the networks on it that name none, not for the bridge: its uplink has the MTU %d", asked, has), false
+	return fmt.Sprintf("spec.mtu %d is only for the networks on it that name none, not for the bridge: its uplink has the MTU %d", asked, has), has, false
 }
 
 // adopt is a bridge the node had before k4all managed it: k4all leaves it
@@ -700,10 +701,10 @@ func (r *nodeRender) adopt(b *k4allv1alpha1.NetworkBridge, existing map[string]i
 		carries: addressed(r.state.iface(name, nmstateOVSInterface)),
 		message: "the node had this OVS bridge before k4all managed it: k4all leaves it as it is, and networks can use it"}
 	if b.Spec.MTU != nil {
-		if note, tooBig := r.unappliedMTU(on.uplink, *b.Spec.MTU); note != "" {
+		if note, has, tooBig := r.unappliedMTU(on.uplink, *b.Spec.MTU); note != "" {
 			on.message += ". " + note
 			if tooBig {
-				on.warning = note
+				on.warning, on.uplinkMTU = note, has
 			}
 		}
 	}
