@@ -408,6 +408,12 @@ type NetworkConfirmation struct {
 	// before, the time until the deadline counts from here.
 	// +optional
 	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
+	// The nodes that have had the change since it was made, in the order of
+	// their names: one that has it again is no further node. Kept while the
+	// change waits.
+	// +optional
+	// +listType=set
+	DoneNodes []string `json:"doneNodes,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

@@ -75,7 +75,7 @@ func (l *networkLab) retries(node string, failed int64) string {
 	l.t.Helper()
 	message := fmt.Sprintf(nmstateRetrying, node, failed+1)
 	l.enactsAs(node, failed, "Retrying", message, "Failing", "Progressing")
-	return message
+	return retriesMessage(failed)
 }
 
 func (l *networkLab) tries(node string, failed int64) {
@@ -129,7 +129,7 @@ func TestEnactmentState(t *testing.T) {
 		"its handler started again":      {is: enactment(nncp, node, 0, "ConfigurationPending", "interrupted", "Pending"), state: nncpProgressing},
 		"it gave up":                     {is: enactment(nncp, node, 5, "FailedToConfigure", gaveUp, "Failing"), state: nncpFailing, message: gaveUp},
 		"it gave up, in the retry words": {is: enactment(nncp, node, 5, "FailedToConfigure", fmt.Sprintf(nmstateRetrying, node, 5), "Failing"), state: nncpFailing, message: fmt.Sprintf(nmstateRetrying, node, 5)},
-		"it cannot make the state":       {is: enactment(nncp, node, 0, "FailedToConfigure", "failure generating desiredState and capturedStates: x", "Failing"), state: nncpFailing, message: "failure generating desiredState and capturedStates: x"},
+		"it cannot make the state":       {is: enactment(nncp, node, 0, "FailedToConfigure", "failure generating desiredState and capturedStates: x", "Failing"), state: nncpFailing, message: "failure generating desiredState and capturedStates: x. " + noChange},
 		"aborted":                        {is: enactment(nncp, node, 0, "ConfigurationAborted", "another node failed", "Aborted"), state: nncpFailing, message: "another node failed"},
 		"applied after a try failed":     {is: enactment(nncp, node, 2, "SuccessfullyConfigured", "successfully reconciled", "Available"), state: nncpAvailable},
 		"it retries the NNCP of before":  {is: enactment(older, node, 1, "Retrying", retrying, "Failing", "Progressing"), state: nncpProgressing},
@@ -155,7 +155,6 @@ func TestEnactmentState(t *testing.T) {
 // A node whose apply nmstate tries again is at work: nobody else is written.
 // Its own NNCP is, when it has another spec and it is the node's turn.
 func TestDecideRollout_NmstateTriesAgain(t *testing.T) {
-	const nmstateSays = "Retrying 2/5"
 	node := func(name, kind, nncpHash, nncpState string, edits ...func(n *rolloutNode)) rolloutNode {
 		n := rolloutNode{name: name, kind: kind, ready: true, wantHash: "h2", wanted: true, nncpHash: nncpHash, nncpState: nncpState}
 		for _, edit := range edits {
@@ -163,7 +162,7 @@ func TestDecideRollout_NmstateTriesAgain(t *testing.T) {
 		}
 		return n
 	}
-	between := func(n *rolloutNode) { n.message, n.retries, n.betweenTries = nmstateSays, true, true }
+	between := func(n *rolloutNode) { n.message, n.retries, n.betweenTries, n.tries = "Retrying 3/5", true, true, 2 }
 	during := func(n *rolloutNode) { n.retries = true }
 	away := func(n *rolloutNode) { n.ready = false }
 	late := func(n *rolloutNode) { n.overdue = true }
@@ -176,12 +175,12 @@ func TestDecideRollout_NmstateTriesAgain(t *testing.T) {
 		want map[string]string
 		says string
 	}{
-		"between two tries it holds the others, with nmstate's words": {
+		"between two tries it holds the others": {
 			nodes: []rolloutNode{node("w1", nodeTypeWorker, "h2", nncpProgressing, between), node("cp", nodeTypeControl, "h1", nncpAvailable)},
-			want:  map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: nmstateSays},
+			want:  map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: retriesMessage(2)},
 		"during a later try too": {
 			nodes: []rolloutNode{node("w1", nodeTypeWorker, "h2", nncpProgressing, during), node("cp", nodeTypeControl, "h1", nncpAvailable)},
-			want:  map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: retriesMessage},
+			want:  map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: retriesMessage(0)},
 		"the time limit ends it": {
 			nodes: []rolloutNode{node("w1", nodeTypeWorker, "h2", nncpProgressing, between, late), node("cp", nodeTypeControl, "h1", nncpAvailable)},
 			want:  map[string]string{"w1": rolloutFailed + k4allv1alpha1.NetworkReasonTimeout, "cp": rolloutPending + stopped}, says: "nmstate has not finished applying this node's configuration in 30m0s"},
@@ -193,7 +192,7 @@ func TestDecideRollout_NmstateTriesAgain(t *testing.T) {
 			apply: "w1", want: map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}},
 		"and not during one": {
 			nodes: []rolloutNode{node("w1", nodeTypeWorker, "h1", nncpProgressing, during), node("cp", nodeTypeControl, "h1", nncpAvailable)},
-			want:  map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: retriesMessage},
+			want:  map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: retriesMessage(0)},
 		"nor before its turn": {
 			nodes: []rolloutNode{node("cp", nodeTypeControl, "h1", nncpProgressing, between), node("w1", nodeTypeWorker, "h1", nncpAvailable)},
 			want:  map[string]string{"w1": rolloutPending + turn, "cp": rolloutApplying + applying}, says: "waits for node cp"},
@@ -202,10 +201,10 @@ func TestDecideRollout_NmstateTriesAgain(t *testing.T) {
 			want:  map[string]string{"w1": rolloutFailed + k4allv1alpha1.NetworkReasonApplyFailed, "cp": rolloutApplying + applying}},
 		"nor while something else changes a node": {
 			nodes: []rolloutNode{node("w1", nodeTypeWorker, "h1", nncpProgressing, between), node("cp", nodeTypeControl, "h1", nncpAvailable)},
-			busy:  "node cp runs a hop", want: map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: nmstateSays},
+			busy:  "node cp runs a hop", want: map[string]string{"w1": rolloutApplying + applying, "cp": rolloutPending + turn}, says: retriesMessage(2)},
 		"nothing is left to make: not removed under nmstate": {
 			nodes: []rolloutNode{node("w1", nodeTypeWorker, "h1", nncpProgressing, between, func(n *rolloutNode) { n.wanted = false })},
-			want:  map[string]string{"w1": rolloutApplying + applying}, says: nmstateSays},
+			want:  map[string]string{"w1": rolloutApplying + applying}, says: retriesMessage(2)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := decideRollout(c.nodes, c.busy)
@@ -313,7 +312,7 @@ func TestNetwork_AChangeThatNmstateTriesAgainIsInProgress(t *testing.T) {
 		b.Spec.MTU = ptr.To(int32(9000))
 		lab.update(b)
 		lab.tries("net-w1", 1)
-		lab.inProgress("corrected during a try", retriesMessage)
+		lab.inProgress("corrected during a try", retriesMessage(1))
 		lab.untouched("during a try", before)
 		lab.retries("net-w1", 2)
 		lab.reconcile()
@@ -340,7 +339,7 @@ func TestNetwork_HowLongNmstateMayTryAgain(t *testing.T) {
 		for i, end := range ends {
 			lab.tries("net-w1", int64(i))
 			if i == 3 {
-				lab.inProgress(at(networkApplyTimeout+20*time.Second), retriesMessage)
+				lab.inProgress(at(networkApplyTimeout+20*time.Second), retriesMessage(3))
 			}
 			lab.inProgress(at(end-10*time.Second), "")
 			if i < 4 {

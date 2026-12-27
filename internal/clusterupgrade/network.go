@@ -23,13 +23,18 @@ type NetworkObject struct {
 	Kind, Name   string
 	Phase        string
 	Confirmation string
-	Behind       bool
-	Nodes        []NetworkObjectNode
+	// ConfirmationMessage is what the confirmation says: what keeps a change
+	// from being taken back.
+	ConfirmationMessage string
+	Behind              bool
+	Nodes               []NetworkObjectNode
 }
 
 // NetworkObjectNode is one entry of status.nodes.
 type NetworkObjectNode struct {
 	Name, Phase, Reason string
+	// Message is what the node waits for, or what goes wrong on it.
+	Message string
 }
 
 // NetworkBusy names the first NetworkBridge or ClusterNetwork that is in the
@@ -58,6 +63,43 @@ type NetworkObjectNode struct {
 // the answer is read only before a node starts, never for the node in
 // flight, which is not Ready while it reboots.
 func NetworkBusy(objects []NetworkObject) string {
+	return networkInWork(objects, "an upgrade waits")
+}
+
+// NetworkBusyForSettings is NetworkBusy for the node settings, with one
+// difference: a rollout that stopped at a node where another object failed
+// (StoppedByFailure) holds nothing. Nothing is in work there until a person
+// repairs that object, which holds nothing either once it is Failed.
+func NetworkBusyForSettings(objects []NetworkObject) string {
+	moving := make([]NetworkObject, 0, len(objects))
+	for _, o := range objects {
+		if !stoppedByAnother(o) {
+			moving = append(moving, o)
+		}
+	}
+	return networkInWork(moving, "the node settings wait")
+}
+
+// stoppedByAnother tells whether o is Pending for another object's failure
+// alone. Its change can still be waiting for a confirmation, or be behind.
+func stoppedByAnother(o NetworkObject) bool {
+	stopped := false
+	for _, n := range o.Nodes {
+		if n.Phase != k4allv1alpha1.NetworkPhasePending {
+			continue
+		}
+		if n.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure {
+			return false
+		}
+		stopped = true
+	}
+	return stopped && o.Phase == k4allv1alpha1.NetworkPhasePending && !o.Behind &&
+		o.Confirmation != confirmationWaiting && o.Confirmation != confirmationReverting
+}
+
+// networkInWork names the first object that holds whoever takes nodes: waits
+// is who does, as the message says it ("an upgrade waits").
+func networkInWork(objects []NetworkObject, waits string) string {
 	sorted := append([]NetworkObject(nil), objects...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].Kind != sorted[j].Kind {
@@ -67,11 +109,29 @@ func NetworkBusy(objects []NetworkObject) string {
 	})
 	for _, o := range sorted {
 		if why, away := networkHolds(o); why != "" {
-			msg := fmt.Sprintf("the %s %s %s: an upgrade waits until the network change is over", o.Kind, o.Name, why)
+			msg := fmt.Sprintf("the %s %s %s: %s until the network change is over", o.Kind, o.Name, why, waits)
 			if len(away) > 0 {
 				msg += fmt.Sprintf("; bring %s back, or remove its Node object if it is gone for good", strings.Join(away, ", "))
 			}
+			if o.Confirmation == confirmationReverting && o.ConfirmationMessage != "" {
+				// A pod that still uses the bridge keeps it for ever.
+				msg += ". It says: " + o.ConfirmationMessage
+			}
 			return msg
+		}
+	}
+	return ""
+}
+
+// applyingNote is what the node that is being applied says, "" when it says
+// nothing: a change that nmstate goes on trying holds an upgrade for a
+// quarter of an hour, and nothing else tells why. The first sentence only:
+// the message of a node of the upgrade has little room (cut).
+func applyingNote(nodes []NetworkObjectNode) string {
+	for _, n := range nodes {
+		if n.Phase == k4allv1alpha1.NetworkPhaseApplying && n.Message != "" {
+			first, _, _ := strings.Cut(n.Message, ". ")
+			return "; node " + n.Name + ": " + cut(first)
 		}
 	}
 	return ""
@@ -82,7 +142,7 @@ func NetworkBusy(objects []NetworkObject) string {
 func networkHolds(o NetworkObject) (why string, away []string) {
 	switch {
 	case o.Phase == k4allv1alpha1.NetworkPhaseApplying:
-		return "is being applied to the nodes (phase Applying)", nil
+		return "is being applied to the nodes (phase Applying" + applyingNote(o.Nodes) + ")", nil
 	case o.Confirmation == confirmationWaiting:
 		return "waits for its change to be confirmed (confirmation Waiting)", nil
 	case o.Confirmation == confirmationReverting:

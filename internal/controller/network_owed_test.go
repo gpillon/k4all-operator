@@ -9,11 +9,14 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 )
 
 // owedLab is a cluster of three control planes, the bootstrap node last in
@@ -170,7 +173,8 @@ func (l *owedLab) owesOn(step, node, phase, reason string, holds bool) {
 	l.t.Helper()
 	for name, got := range l.on(node) {
 		want := phase + "/" + reason
-		if name == "wu" && phase != k4allv1alpha1.NetworkPhaseFailed && reason != k4allv1alpha1.NetworkReasonNodesBusy {
+		if name == "wu" && phase != k4allv1alpha1.NetworkPhaseFailed && reason != k4allv1alpha1.NetworkReasonNodesBusy &&
+			reason != k4allv1alpha1.NetworkReasonStoppedByFailure {
 			want = k4allv1alpha1.NetworkPhasePending + "/" + k4allv1alpha1.NetworkReasonWaitsForBridge
 		}
 		if got != want {
@@ -1031,5 +1035,58 @@ func TestNetwork_ARemovalThatEndsBadlyWithTheReportAheadLetsTheObjectGo(t *testi
 				}
 			})
 		}
+	}
+}
+
+// k4all-operator#211: a rollout stops at the node where one bridge failed, and
+// a second bridge does not get to its last node, nor the network on it. That
+// lasts until a person repairs the first bridge: an upgrade waits, and the
+// node settings do not, whether or not the second bridge has a network.
+func TestNetworkBusyForSettings_ANetworkBehindAnothersFailure(t *testing.T) {
+	const second, on, two = "br2", "n2", "two"
+	l := newOwedLab(t, false)
+	for _, name := range []string{owedFirst, owedLast} {
+		node := &corev1.Node{}
+		if err := l.c.Get(t.Context(), client.ObjectKey{Name: name}, node); err != nil {
+			t.Fatal(err)
+		}
+		node.Labels[two] = two
+		if err := l.c.Update(t.Context(), node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := testBridge(second, nics("ens20"))
+	b.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{two: two}}
+	l.create(&b)
+	n := testNetwork(on, second, 9, nil)
+	l.create(&n)
+	first := l.bridge(owedBridge)
+	first.Spec.MTU = ptr.To(int32(9000))
+	if err := l.c.Update(t.Context(), first); err != nil {
+		t.Fatal(err)
+	}
+	l.reconcile()
+	l.applied(owedFirst)
+	l.reconcile()
+	l.enacts(owedSecond, "Failing", "the NIC takes no such MTU")
+	for range 3 {
+		l.reconcile()
+	}
+	if got := networkNode(l.network(on), owedLast); got.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure || !strings.Contains(got.Message, owedSecond) {
+		t.Fatalf("%s on %s: %s/%s (%s), want it stopped by the failure on %s", on, owedLast, got.Phase, got.Reason, got.Message, owedSecond)
+	}
+	byName, nets := l.objects()
+	bridges, networks := make([]k4allv1alpha1.NetworkBridge, 0, len(byName)), make([]k4allv1alpha1.ClusterNetwork, 0, len(nets))
+	for _, b := range byName {
+		bridges = append(bridges, *b)
+	}
+	for _, n := range nets {
+		networks = append(networks, *n)
+	}
+	if why := clusterupgrade.NetworkBusyForSettings(networkObjects(bridges, networks)); why != "" {
+		t.Errorf("the node settings wait for as long as the failure stands: %s", why)
+	}
+	if why := l.upgradeWaits(); !strings.Contains(why, second) {
+		t.Errorf("an upgrade waits for %q, want %s", why, second)
 	}
 }

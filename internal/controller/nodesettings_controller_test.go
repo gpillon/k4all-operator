@@ -592,3 +592,99 @@ func TestNodeSettings_AMaxPodsThatTheNodeHasIsNotRefused(t *testing.T) {
 		t.Errorf("rollout = %+v, want the node asked for the settings", cc.Status.Nodes.Rollout)
 	}
 }
+
+// k4all-operator#211: a drain began while nmstate wrote a node's network. The
+// settings wait for the change, also for one that begins between the first
+// look at the network and the cordon, and go on after it. The network rollout
+// waits for the node in its step, and for no node before.
+func TestNodeSettings_WaitForANetworkChange(t *testing.T) {
+	b := newSettingsTestbed(t, settingsNode("nn-cp", "bootstrap"), settingsNode("nn-w", "worker"))
+	ctx := context.Background()
+	bridge := testBridge("nnbr", nics("eth1"))
+	if err := b.c.Create(ctx, &bridge); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), &bridge) })
+	is := func(phase string) {
+		t.Helper()
+		bridge.Status.Phase, bridge.Status.ObservedGeneration = phase, bridge.Generation
+		if err := b.c.Status().Update(ctx, &bridge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
+	holdsNetwork := func() string {
+		t.Helper()
+		busy, _, err := network.nodesBusy(ctx, []corev1.Node{*b.node("nn-cp"), *b.node("nn-w")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return busy
+	}
+	waits := func(when string) {
+		t.Helper()
+		cc := b.reconcile()
+		w := b.node("nn-w")
+		if _, step := w.Annotations[nodesettings.StepAnnotation]; step || w.Spec.Unschedulable {
+			t.Fatalf("%s: nn-w is taken", when)
+		}
+		if _, written := b.kubeletConfig().Annotations[nodesettings.ConfigMapAnnotation]; written {
+			t.Errorf("%s: kubelet-config is written", when)
+		}
+		cond := meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
+		if cond == nil || cond.Reason != nodesettings.ReasonNetworkChangeInWork ||
+			!strings.HasPrefix(cond.Message, "the NetworkBridge nnbr is being applied") ||
+			!strings.HasSuffix(cond.Message, ": the node settings wait until the network change is over") {
+			t.Errorf("%s: condition %+v", when, cond)
+		}
+		if busy := holdsNetwork(); busy != "" {
+			t.Errorf("%s: the network waits too (%s): neither moves", when, busy)
+		}
+	}
+	b.setNodes(&k4allv1alpha1.NodesConfig{Hugepages: map[string]int32{"1Gi": 2}})
+
+	is(k4allv1alpha1.NetworkPhaseApplying)
+	waits("the bridge is being applied")
+
+	is(k4allv1alpha1.NetworkPhaseReady)
+	reads := 0
+	b.r.APIReader = hookedReader{Reader: b.c, do: func() {
+		if reads++; reads == 1 {
+			is(k4allv1alpha1.NetworkPhaseApplying)
+		}
+	}}
+	waits("the change began after the first look")
+	if reads < 2 {
+		t.Errorf("the network was read %d times, want once more before the step", reads)
+	}
+
+	// The second look finds nothing, the change begins at the write of
+	// kubelet-config, and the look at the start itself finds it.
+	is(k4allv1alpha1.NetworkPhaseReady)
+	reads = 0
+	b.r.APIReader = hookedReader{Reader: b.c, do: func() {
+		if reads++; reads == 2 {
+			is(k4allv1alpha1.NetworkPhaseApplying)
+		}
+	}}
+	b.reconcile()
+	if w := b.node("nn-w"); w.Annotations[nodesettings.StepAnnotation] != "" || w.Spec.Unschedulable {
+		t.Error("the change began at the write of kubelet-config: nn-w is taken")
+	}
+	if busy := holdsNetwork(); busy != "" {
+		t.Errorf("the network waits too (%s): neither moves", busy)
+	}
+	if cond := meta.FindStatusCondition(b.reconcile().Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout); cond == nil ||
+		cond.Reason != nodesettings.ReasonNetworkChangeInWork {
+		t.Errorf("condition %+v, want the network's", cond)
+	}
+
+	is(k4allv1alpha1.NetworkPhaseReady)
+	b.reconcile()
+	if w := b.node("nn-w"); w.Annotations[nodesettings.StepAnnotation] == "" || !w.Spec.Unschedulable {
+		t.Error("the settings do not go on once the network is done")
+	}
+	if busy := holdsNetwork(); !strings.Contains(busy, "nn-w is taking new node settings") {
+		t.Errorf("the network waits for %q, want the node in its step", busy)
+	}
+}

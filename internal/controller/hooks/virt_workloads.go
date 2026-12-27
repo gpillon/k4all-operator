@@ -130,7 +130,8 @@ const refusalExamples = 3
 // refusal is why the component name may not be uninstalled while the
 // objects found exist, naming how many of each kind and the first few:
 // "2 VirtualMachines (default/a, default/b) exist: delete them or set
-// kubevirt Unmanaged first". Empty when none exists.
+// kubevirt Unmanaged first (its field in the ReleaseManifest)". Empty when
+// none exists.
 func refusal(name string, found []workloadsFound) string {
 	parts := make([]string, 0, len(found))
 	total := 0
@@ -154,7 +155,12 @@ func refusal(name string, found []workloadsFound) string {
 		return ""
 	}
 	if total == 1 {
-		return fmt.Sprintf("%s exists: delete it or set %s Unmanaged first", parts[0], name)
+		return fmt.Sprintf("%s exists: delete it or %s", parts[0], unmanagedFirst(name))
 	}
-	return fmt.Sprintf("%s exist: delete them or set %s Unmanaged first", strings.Join(parts, " and "), name)
+	return fmt.Sprintf("%s exist: delete them or %s", strings.Join(parts, " and "), unmanagedFirst(name))
+}
+
+// unmanagedFirst is the way to keep the component name, with its field.
+func unmanagedFirst(name string) string {
+	return fmt.Sprintf("set %s Unmanaged first (spec.components.%s.management in the ReleaseManifest)", name, name)
 }

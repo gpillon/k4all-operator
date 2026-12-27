@@ -294,7 +294,7 @@ func TestReconcile_KubeVirtRefusalCountsTheVMsAndNamesAFew(t *testing.T) {
 
 	assertUninstallRefused(t, c, "kubevirt", objects, "uninstall refused: kubevirt: "+
 		"4 VirtualMachines (default/db, default/web-1, default/web-2, …) and "+
-		"2 VirtualMachineInstances (default/db, default/web-1) exist: delete them or set kubevirt Unmanaged first")
+		"2 VirtualMachineInstances (default/db, default/web-1) exist: delete them or set kubevirt Unmanaged first (spec.components.kubevirt.management in the ReleaseManifest)")
 }
 
 // While an uninstall is refused, the reconcile comes back within a minute,
