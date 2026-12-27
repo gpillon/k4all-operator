@@ -185,9 +185,8 @@ const (
 // it asks for the bridge's ovs-cni resource (the pod of a VM does not):
 // nothing in the cluster says which bridge it is on. The delete of a
 // ClusterNetwork does not delete its attachments under a pod (the network's
-// own condition InUse). An edit of spec.workloadAccess on a network that is
-// not being deleted still does, and an attachment written by hand can be
-// deleted by hand.
+// own condition InUse), and neither does an edit of its spec.workloadAccess.
+// An attachment written by hand can be deleted by hand.
 //
 // A pod or a VM whose bridge, or whose attachment, was removed under it does
 // not get its interface back when they return: it keeps running, with a dead
@@ -211,9 +210,10 @@ const (
 // finds no such pod: a VM that is restarted meanwhile lets the delete go on
 // in the gap between its two pods.
 //
-// A network that is not being deleted has no such condition, and an edit
-// that takes a namespace out of its spec.workloadAccess, or turns it off, is
-// not held: those attachments are deleted under the pods there.
+// A network that is not being deleted has no such condition. An edit that takes
+// a namespace out of its spec.workloadAccess, or turns it off, deletes the
+// attachment there once no pod and no VirtualMachine uses it; until then the
+// network's message and an Event AttachmentInUse name them.
 const (
 	ClusterNetworkConditionInUse = "InUse"
 	// ClusterNetworkInUseReason is the reason of the condition, and of the
@@ -277,6 +277,9 @@ type NetworkBridgeSpec struct {
 	// addresses, nothing of the bridge itself takes it: it is then only the
 	// MTU of the bridge's ClusterNetworks that name none, on their node
 	// interfaces and attachments.
+	// A bridge that the node had before k4all managed it (Adopted) keeps its
+	// own MTU: this one is then only for those ClusterNetworks, and the
+	// status says when it is more than the bridge's uplink has.
 	// +optional
 	// +kubebuilder:validation:Minimum=576
 	// +kubebuilder:validation:Maximum=9216

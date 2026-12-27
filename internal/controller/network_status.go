@@ -429,6 +429,19 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	}
 	status.Phase = networkPhaseOf(phases)
 	status.Message = summary(status.Phase, names, phases, messages)
+	if status.Phase == k4allv1alpha1.NetworkPhaseReady {
+		// Of the nodes to say it for, the one with the least: what it asks for
+		// is right on every node, in one change.
+		worst, on := "", bridgeOnNode{}
+		for _, name := range names {
+			if plan := v.plan.nodes[name].bridges[b.Name]; plan.warning != "" && (worst == "" || plan.uplinkMTU < on.uplinkMTU) {
+				worst, on = name, plan
+			}
+		}
+		if worst != "" {
+			status.Message += "; node " + worst + ": " + on.warning
+		}
+	}
 	kept := func(p *nodePlan) bool { return p.bridges[b.Name].kept }
 	switch {
 	case held != "":
@@ -503,17 +516,19 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 			}
 		default:
 			status.Attachments = attachments.refs
-			if attachments.waiting == "" {
-				break
-			}
-			// The nodes' side still works; VMs and pods wait. That may take
-			// an admin (a namespace that does not exist), and nothing of it
-			// changes a node: as Pending, with every node Ready, it would
+			// Waiting: the nodes' side still works; VMs and pods wait. That
+			// may take an admin (a namespace that does not exist), and nothing
+			// of it changes a node: as Pending, with every node Ready, it would
 			// hold an upgrade as a network in the middle of its rollout does.
-			if status.Phase == k4allv1alpha1.NetworkPhaseReady {
+			switch {
+			case attachments.waiting == "":
+			case status.Phase == k4allv1alpha1.NetworkPhaseReady:
 				status.Phase, status.Message = k4allv1alpha1.NetworkPhaseFailed, attachments.waiting
-			} else {
+			default:
 				status.Message += "; " + attachments.waiting
+			}
+			if attachments.held != "" {
+				status.Message += "; " + attachments.held
 			}
 		}
 	}
@@ -845,6 +860,8 @@ type networkObject[S any] struct {
 	// when nothing does; wasInUse is what its status said before, and
 	// inUseReason the reason of the Event.
 	inUse, wasInUse, inUseReason string
+	// held is attachmentsOf.held.
+	held string
 	// write puts the new status, with its confirmation, into obj and tells
 	// whether it differs from the one before.
 	write func(*k4allv1alpha1.NetworkConfirmation) bool
@@ -882,7 +899,7 @@ func (v networkView) networkObject(n *k4allv1alpha1.ClusterNetwork) networkObjec
 		nodes: nodePhases(status.Nodes, networkNodePhase), wasNodes: nodePhases(before.Nodes, networkNodePhase),
 		settled: settled, gone: gone, holds: !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0,
 		busy: v.decision.busy != "", unanswered: v.world.undoPasses, inUse: inUseOf(status.Conditions),
-		wasInUse: inUseOf(before.Conditions), inUseReason: networkInUseReason,
+		wasInUse: inUseOf(before.Conditions), inUseReason: networkInUseReason, held: v.attachments[n.Name].held,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
 			n.Status = status
@@ -947,13 +964,16 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 		// Once, and again when what uses the bridge or the network changes.
 		r.event(o.obj, true, o.inUseReason, o.inUse)
 	}
+	if o.held != "" && !strings.Contains(o.wasMessage, o.held) {
+		r.event(o.obj, true, attachmentInUseReason, o.held)
+	}
 	r.invalidTimeoutEvent(o.obj, o.wasMessage, o.message)
 	r.event(o.obj, d.reason == confirmationReverted || d.reason == rolloutStoppedReason, d.reason, d.note)
 	acted, err := follow(ctx, r, o, d, last)
 	if acted && (d.requeue <= 0 || d.requeue > time.Second) {
 		return time.Second, err
 	}
-	if o.inUse != "" {
+	if o.inUse != "" || o.held != "" {
 		// Nothing tells when a pod or a VirtualMachine lets go of it.
 		return sooner(d.requeue, bridgeInUsePoll), err
 	}

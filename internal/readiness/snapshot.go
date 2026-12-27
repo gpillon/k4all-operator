@@ -25,6 +25,9 @@ var (
 	KubeVirtGVK               = schema.GroupVersionKind{Group: "kubevirt.io", Version: "v1", Kind: "KubeVirt"}
 	CephClusterGVK            = schema.GroupVersionKind{Group: "ceph.rook.io", Version: "v1", Kind: "CephCluster"}
 	CephBlockPoolGVK          = schema.GroupVersionKind{Group: "ceph.rook.io", Version: "v1", Kind: "CephBlockPool"}
+	CephFilesystemGVK         = schema.GroupVersionKind{Group: "ceph.rook.io", Version: "v1", Kind: "CephFilesystem"}
+	CephObjectStoreGVK        = schema.GroupVersionKind{Group: "ceph.rook.io", Version: "v1", Kind: "CephObjectStore"}
+	CephObjectZoneGVK         = schema.GroupVersionKind{Group: "ceph.rook.io", Version: "v1", Kind: "CephObjectZone"}
 	CNPGClusterGVK            = schema.GroupVersionKind{Group: "postgresql.cnpg.io", Version: "v1", Kind: "Cluster"}
 )
 
@@ -51,6 +54,9 @@ type Snapshot struct {
 	KubeVirts      []unstructured.Unstructured
 	CephClusters   []unstructured.Unstructured
 	CephBlockPools []unstructured.Unstructured
+	// CephPoolOwners are the other Rook objects that make pools:
+	// CephFilesystems, CephObjectStores and CephObjectZones.
+	CephPoolOwners []unstructured.Unstructured
 	CNPGClusters   []unstructured.Unstructured
 
 	// The Rook hook's seed record; nil when there is none.
@@ -130,6 +136,9 @@ func (s *Snapshot) Add(u *unstructured.Unstructured) error {
 		return nil
 	case CephBlockPoolGVK.GroupKind():
 		s.CephBlockPools = append(s.CephBlockPools, *u)
+		return nil
+	case CephFilesystemGVK.GroupKind(), CephObjectStoreGVK.GroupKind(), CephObjectZoneGVK.GroupKind():
+		s.CephPoolOwners = append(s.CephPoolOwners, *u)
 		return nil
 	case CNPGClusterGVK.GroupKind():
 		s.CNPGClusters = append(s.CNPGClusters, *u)

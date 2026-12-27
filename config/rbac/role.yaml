@@ -187,6 +187,9 @@ rules:
   resources:
   - cephblockpools
   - cephclusters
+  - cephfilesystems
+  - cephobjectstores
+  - cephobjectzones
   verbs:
   - get
   - list

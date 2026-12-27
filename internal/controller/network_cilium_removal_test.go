@@ -222,6 +222,58 @@ func TestNetwork_CiliumAgentsRestartAfterTheBridgeLeft(t *testing.T) {
 	}
 }
 
+// The last bridge is gone, and k4all restarts the agents one by one: no
+// NetworkBridge says that something is in work any more, and neither an upgrade
+// nor the node settings take a node while an agent is away (#255).
+func TestNetwork_AnAgentsRestartHoldsWhoeverTakesNodes(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false))
+	lab.now = time.Now() // the upgrade and the node settings look at the clock
+	gone := lab.now.Add(-time.Minute)
+	lab.managedCilium("", map[string]time.Time{"bridge-devices": gone, "bridge-devices-gone": gone})
+	agents := map[string]*corev1.Pod{}
+	for _, node := range []string{"net-w1", "net-w2"} {
+		agents[node] = lab.agent(node, "cilium-"+node, gone.Add(-time.Hour))
+		lab.reports(node, plainNode())
+	}
+	upgrade := &ClusterUpgradeReconciler{Client: lab.c, APIReader: lab.c}
+	settings := &NodeSettingsReconciler{Client: lab.c, APIReader: lab.c}
+	holds := func(when, node string) {
+		t.Helper()
+		for who, busy := range map[string]func(context.Context) (string, error){"an upgrade waits": upgrade.networkBusy, "the node settings wait": func(ctx context.Context) (string, error) {
+			busy, restart, err := settings.networkBusy(ctx)
+			if busy != "" {
+				t.Errorf("%s: the node settings take it for a change of the network: %q", when, busy)
+			}
+			return restart, err
+		}} {
+			want := ""
+			if node != "" {
+				want = "k4all restarts the Cilium agent of node " + node + " after a change of the network: " + who + " until it is ready"
+			}
+			if got, err := busy(context.Background()); err != nil || got != want {
+				t.Errorf("%s: %q, %v; want %q", when, got, err, want)
+			}
+		}
+	}
+	holds("before the restarts", "")
+	for turn := range 2 {
+		lab.reconcile()
+		away := ""
+		for node, pod := range agents {
+			if lab.agentGone(pod) {
+				away = node
+			}
+		}
+		if away == "" {
+			t.Fatalf("turn %d: no agent was restarted", turn+1)
+		}
+		holds("the agent of "+away+" is away", away)
+		delete(agents, away)
+		lab.agent(away, "cilium-new-"+away, lab.now)
+		holds("the agent of "+away+" is back", "")
+	}
+}
+
 // Agents that have not read that a bridge came, and none left, are not
 // restarted on their own: a node gets its restart when a bridge takes its
 // address, and the others need none.

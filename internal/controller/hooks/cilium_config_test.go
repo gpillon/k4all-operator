@@ -80,7 +80,7 @@ func setData(t *testing.T, c client.Client, data map[string]string) {
 	}
 }
 
-func drain(rec *events.FakeRecorder) []string {
+func recorded(rec *events.FakeRecorder) []string {
 	var got []string
 	for {
 		select {
@@ -142,7 +142,7 @@ func TestCiliumHook_AChangeOfCiliumConfigIsRecordedOnce(t *testing.T) {
 		t.Errorf("annotations = %v, want %v", cm.Annotations, want)
 	}
 	wantEvents := []string{"Normal CiliumConfigChanged kube-system/cilium-config changed: " + staleTwoOfTwo}
-	if got := drain(rec); !reflect.DeepEqual(got, wantEvents) {
+	if got := recorded(rec); !reflect.DeepEqual(got, wantEvents) {
 		t.Errorf("Events %q, want %q", got, wantEvents)
 	}
 
@@ -153,7 +153,7 @@ func TestCiliumHook_AChangeOfCiliumConfigIsRecordedOnce(t *testing.T) {
 	if got := readCiliumConfig(t, c).Annotations; !reflect.DeepEqual(got, want) {
 		t.Errorf("annotations after the same apply = %v, want %v", got, want)
 	}
-	if got := drain(rec); len(got) != 0 {
+	if got := recorded(rec); len(got) != 0 {
 		t.Errorf("Events %q after an apply that changed nothing", got)
 	}
 }
@@ -190,7 +190,7 @@ func TestCiliumHook_TheFirstApplyComparesWithTheConfigBeforeIt(t *testing.T) {
 			if changedAt != tc.changed {
 				t.Errorf("changed-at recorded: %v, want %v", changedAt, tc.changed)
 			}
-			if got := drain(rec); len(got) != map[bool]int{false: 0, true: 1}[tc.changed] {
+			if got := recorded(rec); len(got) != map[bool]int{false: 0, true: 1}[tc.changed] {
 				t.Errorf("Events %q", got)
 			}
 		})
@@ -369,7 +369,7 @@ func TestCiliumHook_AnEventLongerThanANoteIsCut(t *testing.T) {
 	}
 
 	whole := namespace + "/cilium-config changed: " + staleAgentsMessage(2, 2, configChange, namespace, true)
-	got := drain(rec)
+	got := recorded(rec)
 	if len(got) != 1 {
 		t.Fatalf("Events %q", got)
 	}
@@ -560,7 +560,7 @@ func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffNamesMultus(t *testing.T) {
 	if keys["cni-exclusive"] != "2026-11-28T10:30:00Z" {
 		t.Errorf("recorded keys %v, want cni-exclusive at the change", keys)
 	}
-	got := drain(rec)
+	got := recorded(rec)
 	if len(got) != 1 || !strings.Contains(got[0], "(`"+restartThenMultus+"`)") || !strings.HasSuffix(got[0], multusNote+". "+retryNote) {
 		t.Errorf("Events %q", got)
 	}

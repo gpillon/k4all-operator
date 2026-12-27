@@ -844,7 +844,7 @@ func TestDecide_ADowngradeRequestIsStillRefused(t *testing.T) {
 }
 
 func TestDecide_ReportsATargetTheGraphCannotReach(t *testing.T) {
-	status, _ := Decide(Input{Spec: target("v2.9.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
+	status, _ := Decide(Input{Spec: target(newMinor), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
 
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed,
 		"no upgrade path: release v2.9.0 is not in the upgrade graph or is blocked")

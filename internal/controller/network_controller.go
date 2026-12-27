@@ -1017,8 +1017,12 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 // readClusterConfig is the cluster's ClusterConfig (the first by name, as
 // the ReleaseReconciler takes it); nil when it has none.
 func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
+	return liveClusterConfig(ctx, r.reader())
+}
+
+func liveClusterConfig(ctx context.Context, live client.Reader) (*k4allv1alpha1.ClusterConfig, error) {
 	configs := &k4allv1alpha1.ClusterConfigList{}
-	if err := r.reader().List(ctx, configs); err != nil {
+	if err := live.List(ctx, configs); err != nil {
 		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
 	}
 	if len(configs.Items) == 0 {
@@ -1032,11 +1036,15 @@ func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alph
 // cluster runs (runningCNI: a switch that is refused does not count); nil
 // otherwise.
 func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (*hooks.CiliumAgents, error) {
+	return liveCilium(ctx, r.reader(), config, r.now())
+}
+
+func liveCilium(ctx context.Context, live client.Reader, config *k4allv1alpha1.ClusterConfig, now time.Time) (*hooks.CiliumAgents, error) {
 	if config == nil || runningCNI(config) != ciliumCNI {
 		return nil, nil
 	}
 	releases := &k4allv1alpha1.ReleaseManifestList{}
-	if err := r.reader().List(ctx, releases); err != nil {
+	if err := live.List(ctx, releases); err != nil {
 		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
 	}
 	namespace, managed := "", false
@@ -1047,13 +1055,34 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	agents, err := hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	agents, err := hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
 	if err != nil {
 		return nil, err
 	}
 	// Multus is there with the feature on, and while its removal is refused
 	// (status.features.ovsCniReady, as the release reconcile writes it).
 	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
+}
+
+// agentRestartHolds says that k4all restarts the Cilium agent of a node, ""
+// when it does not: the network rollout does that after the last bridge is gone
+// too, when no NetworkBridge says any more that something is in work (#255). No
+// other node is taken meanwhile. It ends with the agent, or with the time that
+// one may take. waits is who waits, as clusterupgrade.NetworkBusy says it.
+func agentRestartHolds(ctx context.Context, live client.Reader, waits string) (string, error) {
+	config, err := liveClusterConfig(ctx, live)
+	if err != nil {
+		return "", err
+	}
+	agents, err := liveCilium(ctx, live, config, time.Now())
+	if err != nil {
+		return "", err
+	}
+	node := agents.Restarting()
+	if node == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("k4all restarts the Cilium agent of node %s after a change of the network: %s until it is ready", node, waits), nil
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
@@ -1485,6 +1514,9 @@ type attachmentsOf struct {
 	waiting string
 	// left: attachments of the network that are still being removed.
 	left int
+	// held says which attachments the network's spec no longer asks for, and
+	// what keeps them (attachmentsHeldMessage).
+	held string
 }
 
 // reconcileAttachments makes the NetworkAttachmentDefinitions of the
@@ -1505,6 +1537,12 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	mtus := map[string]*int32{}
 	for _, b := range w.bridges {
 		mtus[b.Name] = b.Spec.MTU
+	}
+	mtuOf := func(n *k4allv1alpha1.ClusterNetwork) *int32 {
+		if n.Spec.MTU != nil {
+			return n.Spec.MTU
+		}
+		return mtus[n.Spec.Bridge]
 	}
 	wanted := map[string]bool{}
 	// A network that fails as a whole keeps its attachments as they are: a
@@ -1537,14 +1575,10 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		if len(namespaces) == 0 {
 			namespaces = []string{metav1.NamespaceDefault}
 		}
-		mtu := n.Spec.MTU
-		if mtu == nil {
-			mtu = mtus[n.Spec.Bridge]
-		}
 		var problems []string
 		for _, ns := range namespaces {
 			wanted[ns+"/"+n.Name] = true
-			why, err := r.ensureAttachment(ctx, n, ns, mtu)
+			why, err := r.ensureAttachment(ctx, n, ns, mtuOf(n))
 			switch {
 			case err != nil:
 				return nil, err
@@ -1556,6 +1590,9 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		}
 		res.waiting = strings.Join(problems, "; ")
 		out[n.Name] = res
+	}
+	if err := r.heldAttachments(ctx, w, existing.Items, wanted, failed, mtuOf, out); err != nil {
+		return nil, err
 	}
 	for i := range existing.Items {
 		nad := &existing.Items[i]
@@ -1577,6 +1614,66 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		}
 	}
 	return out, nil
+}
+
+// heldAttachments keeps the attachments that a network stays without by its
+// spec (a namespace taken out of workloadAccess, or that turned off) while a
+// pod or a VirtualMachine uses them: without one nothing says that it is on
+// the network, which could then be deleted under it, and it would not start
+// again (k4all-operator#187). They follow the network's spec meanwhile. They
+// are added to wanted and to out. What uses them is read only when there is
+// such an attachment.
+func (r *NetworkReconciler) heldAttachments(
+	ctx context.Context, w *networkWorld, nads []unstructured.Unstructured, wanted, failed map[string]bool,
+	mtuOf func(*k4allv1alpha1.ClusterNetwork) *int32, out map[string]attachmentsOf,
+) error {
+	stays := map[string]*k4allv1alpha1.ClusterNetwork{}
+	for i := range w.networks {
+		if n := &w.networks[i]; !failed[n.Name] && !w.networkGoes(n) {
+			stays[n.Name] = n
+		}
+	}
+	var unasked []k4allv1alpha1.NetworkAttachmentRef
+	for i := range nads {
+		// k4all gives an attachment the name of its network.
+		if name := nads[i].GetName(); stays[name] != nil && nads[i].GetLabels()[networkNameLabel] == name && !wanted[nads[i].GetNamespace()+"/"+name] {
+			unasked = append(unasked, k4allv1alpha1.NetworkAttachmentRef{Namespace: nads[i].GetNamespace(), Name: name})
+		}
+	}
+	if len(unasked) == 0 {
+		return nil
+	}
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.UnsafeDisableDeepCopy); err != nil {
+		return fmt.Errorf("list Pods: %w", err)
+	}
+	vms, err := r.listKind(ctx, vmGVK, vmCRDName)
+	if err != nil {
+		return err
+	}
+	users := attachmentUsers(pods.Items, vms)
+	held := map[string]map[string][]string{}
+	for _, ref := range unasked {
+		key := ref.Namespace + "/" + ref.Name
+		if len(users[key]) == 0 {
+			continue
+		}
+		n := stays[ref.Name]
+		// One that cannot be written stays as it is: it is on its way out.
+		if _, err := r.ensureAttachment(ctx, n, ref.Namespace, mtuOf(n)); err != nil {
+			return err
+		}
+		if held[n.Name] == nil {
+			held[n.Name] = map[string][]string{}
+		}
+		held[n.Name][ref.Namespace] = users[key]
+		wanted[key] = true
+		res := out[n.Name]
+		res.refs = append(res.refs, ref)
+		res.held = attachmentsHeldMessage(held[n.Name])
+		out[n.Name] = res
+	}
+	return nil
 }
 
 // attachmentConfig is the CNI configuration of a network's attachment.

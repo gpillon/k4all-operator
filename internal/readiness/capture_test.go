@@ -438,7 +438,7 @@ func snapshotObjects(s *Snapshot) ([]*unstructured.Unstructured, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, list := range [][]unstructured.Unstructured{s.VMIs, s.VMs, s.KubeVirts, s.CephClusters, s.CephBlockPools, s.CNPGClusters} {
+	for _, list := range [][]unstructured.Unstructured{s.VMIs, s.VMs, s.KubeVirts, s.CephClusters, s.CephBlockPools, s.CephPoolOwners, s.CNPGClusters} {
 		for i := range list {
 			out = append(out, list[i].DeepCopy())
 		}

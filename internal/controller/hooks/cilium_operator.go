@@ -64,12 +64,18 @@ func runsCiliumOperator(node *corev1.Node) bool {
 			continue
 		}
 		switch {
-		case strings.HasPrefix(taint.Key, "node.kubernetes.io/"):
+		case passingTaint(taint.Key):
 		case taint.Key == "node-role.kubernetes.io/control-plane", taint.Key == "node-role.kubernetes.io/master":
-		case taint.Key == "node.cloudprovider.kubernetes.io/uninitialized", taint.Key == ciliumAgentNotReadyTaint:
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+// passingTaint tells a taint that comes and goes with the state of a node, and
+// says nothing of what the node is for.
+func passingTaint(key string) bool {
+	return strings.HasPrefix(key, "node.kubernetes.io/") ||
+		key == "node.cloudprovider.kubernetes.io/uninitialized" || key == ciliumAgentNotReadyTaint
 }

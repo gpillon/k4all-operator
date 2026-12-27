@@ -284,6 +284,8 @@ type LoadBalancerConfig struct {
 	// planes only, no LoadBalancer address (a dedicated ingress IP included)
 	// answers from the network. Left out, k4all decides from the nodes: on
 	// when no node outside the control plane can run pods, off when one can.
+	// A node that k4all drains, or that restarts, still counts; one that is
+	// cordoned by hand, or not Ready for 15 minutes, does not.
 	// The node label is not changed. MetalLB only: Cilium's L2 announcements
 	// are not concerned.
 	// +optional

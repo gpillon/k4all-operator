@@ -816,6 +816,20 @@ func TestRemediation_CephAcceptForOneNode(t *testing.T) {
 	w.expectKinds()
 }
 
+// So does the Accept of an etcd member that is away: it is for one reboot (#260).
+func TestRemediation_EtcdAcceptForOneNode(t *testing.T) {
+	etcd := found(k4allv1alpha1.FindingBlocks, readiness.KindEtcdMemberAway,
+		k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "kube-system", Name: "etcd-cp-1"}, "etcd is not Ready on cp-1")
+	etcd.Remediations = []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, etcd.Object, k4allv1alpha1.RemediationModeAsk)}
+	for node, goesOn := range map[string]bool{"": false, "cp-2": false, "cp-0": true} {
+		w := newWorld(t, map[string][]readiness.Finding{"cp-0": {etcd}}, approve(readiness.AcknowledgeID, etcd.Object, k4allv1alpha1.ApprovalAccept, node))
+		w.decide()
+		if on := len(w.actions) == 1 && w.actions[0].Kind == Cordon; on != goesOn {
+			t.Errorf("accepted for node %q: %v, want it to go on: %v", node, w.kinds(), goesOn)
+		}
+	}
+}
+
 // A single node is only cordoned: the VMs approved for vm-stop-start stop
 // before upgrade-target, and start once the node is done.
 func TestRemediation_SingleNodeStopsTheVMsAroundTheHop(t *testing.T) {

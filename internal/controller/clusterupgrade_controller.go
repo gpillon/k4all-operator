@@ -222,7 +222,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if report != nil {
-		in.Readiness = report.res
+		in.Readiness, in.CheckAsked = report.res, wantCheck
 	}
 	if err := m.observe(ctx, in.Records, report); err != nil {
 		return ctrl.Result{}, err
@@ -483,10 +483,17 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 }
 
 // networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
-// change (clusterupgrade.NetworkBusy), "" when none is.
+// change (clusterupgrade.NetworkBusy), or the node whose Cilium agent k4all
+// restarts for one, "" when there is none.
 func (r *ClusterUpgradeReconciler) networkBusy(ctx context.Context) (string, error) {
 	objects, err := liveNetworkObjects(ctx, r.liveReader())
-	return clusterupgrade.NetworkBusy(objects), err
+	if err != nil {
+		return "", err
+	}
+	if busy := clusterupgrade.NetworkBusy(objects); busy != "" {
+		return busy, nil
+	}
+	return agentRestartHolds(ctx, r.liveReader(), "an upgrade waits")
 }
 
 // liveNetworkObjects are the bridges and networks of the cluster
