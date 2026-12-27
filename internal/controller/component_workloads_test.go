@@ -53,7 +53,7 @@ const (
 // and the ClusterUpgrade (clusterupgrade.ManifestUnsettled) know it as "the
 // reconcile ended, components still change", and take a reason they do not
 // know as no answer. Written out here: a rename must fail these tests.
-const stillChanging = "ComponentsUpgrading"
+const stillChanging = componentsUpgradingReason
 
 var webKey = types.NamespacedName{Namespace: webNamespace, Name: webName}
 
@@ -411,7 +411,7 @@ func TestReconcile_AnImageThatDoesNotExistIsNotInstalledAndHealsByItself(t *test
 	if st.Rollout == nil || st.InstalledVersion != "v1.0.0" {
 		t.Errorf("rollout %+v, version %q: a late rollout is still looked at", st.Rollout, st.InstalledVersion)
 	}
-	if ready := readyOf(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != "ComponentsFailed" {
+	if ready := readyOf(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != componentsFailedReason {
 		t.Errorf("Ready = %s %s, want False, ComponentsFailed", ready.Status, ready.Reason)
 	}
 	if res.RequeueAfter <= 0 || res.RequeueAfter > resyncInterval {
