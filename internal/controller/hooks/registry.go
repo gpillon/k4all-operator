@@ -83,6 +83,20 @@ type RolloutSkipper interface {
 	SkipsRollout(spec k4allv1alpha1.ComponentSpec, workload k4allv1alpha1.WorkloadReference) bool
 }
 
+// RolloutReporter is implemented by a hook whose component is an operator
+// that makes the real workloads itself, after the apply (KubeVirt, CDI). The
+// workloads of the apply say only that this operator runs. Once they are
+// rolled out, the reconciler asks RolloutWaits at every look: what the
+// rollout of version still waits for, "" when it is over, and gone when what
+// the operator reads is no longer in the cluster, so that only an apply
+// brings it back. The component is Failed when that takes longer than
+// RolloutLimit after the apply; the component's own workloads keep the limit
+// they always had.
+type RolloutReporter interface {
+	RolloutWaits(ctx context.Context, version string) (waits string, gone bool)
+	RolloutLimit() time.Duration
+}
+
 // UpgradeGuard is implemented by a hook whose component must not go to a
 // version while something in the cluster is not ready for it (KubeVirt: a
 // feature gate that must be off before 1.10). The reconciler asks before every
@@ -345,5 +359,8 @@ func (r *Registry) Register(componentName string, h Hook) {
 
 // Get returns the hook for a component, or nil if none exists.
 func (r *Registry) Get(componentName string) Hook {
+	if r == nil {
+		return nil
+	}
 	return r.hooks[componentName]
 }

@@ -2,10 +2,11 @@ package hooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/gpillon/k4all-operator/internal/engine"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,6 +36,39 @@ func operatorCRVersion(
 	return observed, ready, nil
 }
 
+// operatorCRWaits says what a KubeVirt-style operator still has to do before
+// version runs everywhere, "" when nothing: the version it runs is older, it
+// is still rolling something out (ready of operatorCRVersion), or it has not
+// finished with the CR as it is now. KubeVirt writes observedGeneration once
+// all is ready; CDI has no such field. gone: the CR is not there.
+func operatorCRWaits(
+	ctx context.Context, c client.Client, apiVersion, kind string, key types.NamespacedName, observedField, targetField, version string,
+) (waits string, gone bool) {
+	running, ready, err := operatorCRVersion(ctx, c, apiVersion, kind, key, observedField, targetField)
+	switch {
+	case errors.Is(err, engine.ErrNoVersionYet):
+		return fmt.Sprintf("%s is being installed: its operator has not reported a version yet", kind), false
+	case err != nil:
+		return err.Error(), false
+	case running == "":
+		return fmt.Sprintf("the %s resource %s is not in the cluster", kind, key.Name), true
+	}
+	if order, ok := engine.CompareVersions(running, version); ok && order < 0 {
+		return fmt.Sprintf("%s runs %s, and its operator is rolling out %s", kind, running, version), false
+	}
+	if !ready {
+		return fmt.Sprintf("the operator of %s is still rolling out its workloads", kind), false
+	}
+	cr, found, err := getOperatorCR(ctx, c, apiVersion, kind, key)
+	if err != nil || !found {
+		return fmt.Sprintf("the %s resource %s cannot be read", kind, key.Name), false
+	}
+	if seen, has, _ := unstructured.NestedInt64(cr.Object, "status", "observedGeneration"); has && seen != cr.GetGeneration() {
+		return fmt.Sprintf("the operator of %s has not finished with the last change of its resource", kind), false
+	}
+	return "", false
+}
+
 // getOperatorCR reads an operator's CR; found is false when neither the CR
 // nor its CRD exists yet.
 func getOperatorCR(
@@ -44,7 +78,7 @@ func getOperatorCR(
 	cr.SetAPIVersion(apiVersion)
 	cr.SetKind(kind)
 	if err := c.Get(ctx, key, cr); err != nil {
-		if errors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("get %s %s: %w", kind, key, err)

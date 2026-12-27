@@ -177,20 +177,20 @@ func TestLookOnce_RestartsThatCannotBeReadEndNoRollout(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	if seen := r.lookOnce(ctx, st, now); !seen.settling || seen.rolledOut || st.Rollout.RolledOutSince == nil {
+	if seen := r.lookOnce(ctx, "web", st, now); !seen.settling || seen.rolledOut || st.Rollout.RolledOutSince == nil {
 		t.Fatalf("the first look: %+v, rollout %+v, want settling", seen, st.Rollout)
 	}
 	forbidden = true
-	seen := r.lookOnce(ctx, st, now.Add(workloadsSettle))
+	seen := r.lookOnce(ctx, "web", st, now.Add(workloadsSettle))
 	if seen.rolledOut || seen.settling || !strings.HasPrefix(seen.waits, "the restarts of its pods cannot be read: ") ||
 		st.Rollout.RolledOutSince != nil {
 		t.Fatalf("the pods cannot be read: %+v, rollout %+v, want waiting, and the row of looks over", seen, st.Rollout)
 	}
 	forbidden = false
-	if seen := r.lookOnce(ctx, st, now.Add(2*workloadsSettle)); !seen.settling {
+	if seen := r.lookOnce(ctx, "web", st, now.Add(2*workloadsSettle)); !seen.settling {
 		t.Fatalf("the pods can be read again: %+v, want the first look of a new row", seen)
 	}
-	if seen := r.lookOnce(ctx, st, now.Add(3*workloadsSettle)); !seen.rolledOut {
+	if seen := r.lookOnce(ctx, "web", st, now.Add(3*workloadsSettle)); !seen.rolledOut {
 		t.Fatalf("ten seconds later: %+v, want rolled out", seen)
 	}
 }
@@ -546,6 +546,77 @@ func TestReconcile_TheTimeLimitDoesNotRunWhileANodeUpgradePausesTheOperator(t *t
 	reconcileRelease(t, r)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateFailed || !st.Rollout.Since.Equal(&late) {
 		t.Fatalf("late, then a pause: %s (%s), rollout since %s, want Failed since %s", st.State, st.Message, st.Rollout.Since, late)
+	}
+}
+
+// operatorHook is the hook of a component whose operator makes the real
+// workloads: waits is what they still wait for.
+type operatorHook struct {
+	hooks.BaseHook
+	waits string
+	asked []string
+}
+
+func (h *operatorHook) RolloutWaits(_ context.Context, version string) (string, bool) {
+	h.asked = append(h.asked, version)
+	return h.waits, false
+}
+
+func (*operatorHook) RolloutLimit() time.Duration { return 30 * time.Minute }
+
+// A component that is an operator (KubeVirt, CDI) is not Installed when that
+// operator runs, but when what it rolls out runs too (hooks.RolloutReporter,
+// #195), and it has a longer limit for that.
+func TestReconcile_AnOperatorIsInstalledWhenWhatItRollsOutRuns(t *testing.T) {
+	const waits = "KubeVirt runs v1.9.4, and its operator is rolling out v1.10.0"
+	spec := webSpec("registry.example/web:v1")
+	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": spec})
+	hook := &operatorHook{waits: waits}
+	r.hookReg = hooks.NewRegistry(c, logr.Discard())
+	r.hookReg.Register("probe", hook)
+
+	reconcileRelease(t, r)
+	if len(hook.asked) != 0 {
+		t.Fatalf("asked for %v while the operator itself does not run", hook.asked)
+	}
+	rollOut(t, c, webKey)
+	reconcileRelease(t, r)
+	aLookAgo(t, c, workloadsSettle)
+	reconcileRelease(t, r)
+	st := componentOf(t, c, "probe")
+	if st.State != k4allv1alpha1.ComponentStateInstalling || st.Rollout == nil || st.Message != workloadsWaitingPrefix+waits {
+		t.Fatalf("the operator runs, its workloads do not: %s (%s), want Installing", st.State, st.Message)
+	}
+	if len(hook.asked) == 0 || hook.asked[0] != spec.Version {
+		t.Fatalf("asked for %v, want the applied version %s", hook.asked, spec.Version)
+	}
+
+	// Past the limit of the component's own workloads it goes on waiting,
+	// past its own limit it is Failed.
+	for _, late := range []struct {
+		after time.Duration
+		state k4allv1alpha1.ComponentState
+	}{{workloadsWait + time.Minute, k4allv1alpha1.ComponentStateInstalling}, {31 * time.Minute, k4allv1alpha1.ComponentStateFailed}} {
+		rm := releaseOf(t, c)
+		st := rm.Status.Components["probe"]
+		st.Rollout.Since = metav1.NewTime(time.Now().Add(-late.after))
+		rm.Status.Components["probe"] = st
+		if err := c.Status().Update(context.Background(), rm); err != nil {
+			t.Fatal(err)
+		}
+		reconcileRelease(t, r)
+		if st := componentOf(t, c, "probe"); st.State != late.state || !strings.HasSuffix(st.Message, waits) {
+			t.Fatalf("%s after the apply: %s (%s), want %s", late.after, st.State, st.Message, late.state)
+		}
+	}
+	if st := componentOf(t, c, "probe"); !strings.HasPrefix(st.Message, "rollout not complete after 30 minutes: ") {
+		t.Fatalf("late: %q", st.Message)
+	}
+
+	hook.waits = ""
+	seenTwice(t, c, r)
+	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.Rollout != nil {
+		t.Fatalf("all runs: %s (%s), want Installed", st.State, st.Message)
 	}
 }
 

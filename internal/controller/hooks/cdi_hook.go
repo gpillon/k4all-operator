@@ -17,6 +17,10 @@ import (
 // the proxy's Service shortly after the component is applied.
 const cdiWaitRequeue = 30 * time.Second
 
+const cdiAPIVersion, cdiKind = "cdi.kubevirt.io/v1beta1", "CDI"
+
+var cdiKey = types.NamespacedName{Name: "cdi"}
+
 // CDIHook lets the reconciler follow CDI's upgradePath: CDI, like KubeVirt,
 // upgrades one minor version at a time. It also publishes CDI's upload proxy
 // through k4all's ingress (syncUploadRoute).
@@ -37,9 +41,17 @@ func (h *CDIHook) ValuesRevision() string { return virtApplyRevision }
 // RunningVersion reads the CDI CR, where cdi-operator reports the version it
 // runs and the one it is rolling out.
 func (h *CDIHook) RunningVersion(ctx context.Context) (string, bool, error) {
-	return operatorCRVersion(ctx, h.client, "cdi.kubevirt.io/v1beta1", "CDI",
-		types.NamespacedName{Name: "cdi"}, "observedVersion", "targetVersion")
+	return operatorCRVersion(ctx, h.client, cdiAPIVersion, cdiKind, cdiKey, "observedVersion", "targetVersion")
 }
+
+// RolloutWaits and RolloutLimit implement RolloutReporter: cdi-operator
+// replaces the apiserver, the controller and the upload proxy once it runs
+// itself.
+func (h *CDIHook) RolloutWaits(ctx context.Context, version string) (string, bool) {
+	return operatorCRWaits(ctx, h.client, cdiAPIVersion, cdiKind, cdiKey, "observedVersion", "targetVersion", version)
+}
+
+func (h *CDIHook) RolloutLimit() time.Duration { return 15 * time.Minute }
 
 // Sync implements Syncer: at every reconcile of the installed CDI it keeps
 // the upload proxy published (syncUploadRoute), so a cluster where CDI was

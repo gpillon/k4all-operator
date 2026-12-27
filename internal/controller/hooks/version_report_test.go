@@ -146,3 +146,58 @@ func TestCDIHook_ACRWithoutAnObservedVersionCannotTell(t *testing.T) {
 		t.Fatalf("error %v does not wrap engine.ErrNoVersionYet", err)
 	}
 }
+
+// What RolloutWaits says of the KubeVirt CR in each state of an update to
+// v1.10.0. The first one is the moment after the apply: virt-operator has
+// not seen the new version, and the CR still says that all is well.
+func TestVirtHook_RolloutWaits(t *testing.T) {
+	ready := map[string]string{"Available": "True", "Progressing": "False", "Degraded": "False"}
+	moving := map[string]string{"Available": "True", "Progressing": "True", "Degraded": "False"}
+	generations := func(o client.Object, generation, observed int64) client.Object {
+		o.SetGeneration(generation)
+		_ = unstructured.SetNestedField(o.(*unstructured.Unstructured).Object, observed, "status", "observedGeneration")
+		return o
+	}
+	for name, c := range map[string]struct {
+		cr    client.Object
+		waits string
+		gone  bool
+	}{
+		"right after the apply":     {kubeVirtCR("v1.9.4", "v1.9.4", ready), "KubeVirt runs v1.9.4, and its operator is rolling out v1.10.0", false},
+		"while it rolls out":        {kubeVirtCR("v1.9.4", "v1.10.0", moving), "KubeVirt runs v1.9.4, and its operator is rolling out v1.10.0", false},
+		"the version runs, not all": {kubeVirtCR("v1.10.0", "v1.10.0", moving), "the operator of KubeVirt is still rolling out its workloads", false},
+		"a change of the CR":        {generations(kubeVirtCR("v1.10.0", "v1.10.0", ready), 4, 3), "the operator of KubeVirt has not finished with the last change of its resource", false},
+		"over":                      {generations(kubeVirtCR("v1.10.0", "v1.10.0", ready), 4, 4), "", false},
+		"over, no generation":       {kubeVirtCR("v1.10.0", "v1.10.0", ready), "", false},
+		"a newer version":           {kubeVirtCR("v1.10.1", "v1.10.1", ready), "", false},
+		"a new install":             {kubeVirtCR("", "v1.10.0", nil), "KubeVirt is being installed: its operator has not reported a version yet", false},
+		"no CR":                     {nil, "the KubeVirt resource kubevirt is not in the cluster", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := fake.NewClientBuilder()
+			if c.cr != nil {
+				b = b.WithObjects(c.cr)
+			}
+			waits, gone := NewVirtHook(b.Build(), logr.Discard()).RolloutWaits(context.Background(), "v1.10.0")
+			if waits != c.waits || gone != c.gone {
+				t.Errorf("got (%q, %t), want (%q, %t)", waits, gone, c.waits, c.gone)
+			}
+		})
+	}
+}
+
+// CDI has the same fields under other names, and no observedGeneration.
+func TestCDIHook_RolloutWaits(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "CDI", "metadata": map[string]interface{}{"name": "cdi"},
+		"status": map[string]interface{}{"observedVersion": "v1.64.0", "targetVersion": "v1.65.0", "conditions": []interface{}{
+			map[string]interface{}{"type": "Available", "status": "True"}}},
+	}}
+	h := NewCDIHook(fake.NewClientBuilder().WithObjects(cr).Build(), logr.Discard())
+	if waits, _ := h.RolloutWaits(context.Background(), "v1.65.0"); waits != "CDI runs v1.64.0, and its operator is rolling out v1.65.0" {
+		t.Errorf("while it rolls out: %q", waits)
+	}
+	if waits, _ := h.RolloutWaits(context.Background(), "v1.64.0"); waits != "the operator of CDI is still rolling out its workloads" {
+		t.Errorf("target and observed differ: %q", waits)
+	}
+}

@@ -45,7 +45,8 @@ import (
 
 // workloadsWait is how long the workloads of an apply may take to roll out
 // before their component is Failed: the time Helm waits for the resources of
-// an upgradePath step.
+// an upgradePath step. What the component's own operator rolls out after that
+// (KubeVirt, CDI) has a longer limit (hooks.RolloutReporter).
 const workloadsWait = 10 * time.Minute
 
 // workloadsSettle is how long the workloads must stay rolled out, with no
@@ -193,6 +194,9 @@ type workloadsLook struct {
 	settling bool
 	// gone: a workload is no longer in the cluster.
 	gone bool
+	// limit is how long after the apply this may go on before the component
+	// is Failed; 0: workloadsWait.
+	limit time.Duration
 }
 
 // lookOnce looks at the workloads st waits for. It reads the API server:
@@ -204,7 +208,13 @@ type workloadsLook struct {
 // container of their pods restarted: st carries the first of them
 // (rolledOutSince, restarts). That proves that the pods ran for that long
 // without a restart, not that they will go on.
-func (r *ReleaseReconciler) lookOnce(ctx context.Context, st *k4allv1alpha1.ComponentStatus, now time.Time) workloadsLook {
+//
+// What the component's own operator still rolls out counts as a workload does
+// (hooks.RolloutReporter), and it is asked only when the workloads run: an
+// operator that does not run says nothing new.
+func (r *ReleaseReconciler) lookOnce(
+	ctx context.Context, name string, st *k4allv1alpha1.ComponentStatus, now time.Time,
+) workloadsLook {
 	if st.Rollout == nil {
 		return workloadsLook{rolledOut: true}
 	}
@@ -216,6 +226,11 @@ func (r *ReleaseReconciler) lookOnce(ctx context.Context, st *k4allv1alpha1.Comp
 	done, what, gone := engine.RolloutStatus(ctx, r.reader(), rollout.Workloads)
 	if !done {
 		return workloadsLook{waits: what, gone: gone}
+	}
+	if reporter, ok := r.hookReg.Get(name).(hooks.RolloutReporter); ok {
+		if waits, gone := reporter.RolloutWaits(ctx, st.InstalledVersion); waits != "" {
+			return workloadsLook{waits: waits, gone: gone, limit: reporter.RolloutLimit()}
+		}
 	}
 	count, err := engine.ContainerRestarts(ctx, r.reader(), rollout.Workloads)
 	if err != nil {
@@ -317,7 +332,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 		return false, nil
 	}
 	wasLate := st.State == k4allv1alpha1.ComponentStateFailed
-	seen := r.lookOnce(ctx, st, now)
+	seen := r.lookOnce(ctx, name, st, now)
 	if seen.rolledOut {
 		log.Info("the component's workloads are rolled out", "name", name, "version", st.InstalledVersion)
 		if wasLate {
@@ -375,7 +390,7 @@ func (r *ReleaseReconciler) afterApply(
 		rollout.Since, rollout.AppliedAgain = again.since, ptr.To(metav1.NewTime(now))
 		st.Rollout = &rollout
 	}
-	seen := r.lookOnce(ctx, st, now)
+	seen := r.lookOnce(ctx, name, st, now)
 	switch {
 	case intermediate && seen.rolledOut:
 		st.State = k4allv1alpha1.ComponentStateUpgrading
@@ -416,17 +431,21 @@ func workloadsBase(message string) string {
 
 // workloadsWaiting records in st what its rollout waits for (seen). The
 // message st has when it is called (a hook that failed or waits, an upgrade
-// step, or nothing) stays in front. Past workloadsWait since the apply the
-// component is Failed, which is what it returns: the release is then not
+// step, or nothing) stays in front. Past the limit of what it waits for
+// (workloadsWait, or seen.limit) since the apply the component is Failed, which is what it returns: the release is then not
 // Ready for a failure, not for a change still under way. A rollout that is
 // complete and only waits for its second look does not become late; one
 // that was late stays so until that look.
 func workloadsWaiting(st *k4allv1alpha1.ComponentStatus, seen workloadsLook, now time.Time) (late bool) {
 	part := workloadsWaitingPrefix + seen.waits
+	limit := workloadsWait
+	if seen.limit > 0 {
+		limit = seen.limit
+	}
 	late = st.State == k4allv1alpha1.ComponentStateFailed ||
-		(!seen.settling && now.Sub(st.Rollout.Since.Time) > workloadsWait)
+		(!seen.settling && now.Sub(st.Rollout.Since.Time) > limit)
 	if late {
-		part = fmt.Sprintf("%s%d minutes: %s", workloadsLatePrefix, int(workloadsWait.Minutes()), seen.waits)
+		part = fmt.Sprintf("%s%d minutes: %s", workloadsLatePrefix, int(limit.Minutes()), seen.waits)
 		if st.State != k4allv1alpha1.ComponentStateFailed {
 			st.State = k4allv1alpha1.ComponentStateFailed
 			st.LastTransitionTime = metav1.NewTime(now)

@@ -58,3 +58,13 @@ func (h *VirtHook) RunningVersion(ctx context.Context) (string, bool, error) {
 	return operatorCRVersion(ctx, h.client, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey,
 		"observedKubeVirtVersion", "targetKubeVirtVersion")
 }
+
+// RolloutWaits and RolloutLimit implement RolloutReporter: virt-operator
+// replaces virt-api, virt-controller and then virt-handler, one node after
+// the other, once it runs itself.
+func (h *VirtHook) RolloutWaits(ctx context.Context, version string) (string, bool) {
+	return operatorCRWaits(ctx, h.client, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey,
+		"observedKubeVirtVersion", "targetKubeVirtVersion", version)
+}
+
+func (h *VirtHook) RolloutLimit() time.Duration { return 30 * time.Minute }
