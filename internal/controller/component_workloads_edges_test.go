@@ -349,7 +349,7 @@ func TestReconcile_ALateRolloutIsLookedAtOnceAMinute(t *testing.T) {
 		t.Errorf("RequeueAfter %s for a rollout that is late, want the next look within %s, and not within %s",
 			res.RequeueAfter, workloadsLateLook, upgradeStepInterval)
 	}
-	if ready := readyOf(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != "ComponentsFailed" {
+	if ready := readyOf(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != componentsFailedReason {
 		t.Errorf("Ready = %s %s, want False, ComponentsFailed", ready.Status, ready.Reason)
 	}
 
