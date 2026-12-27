@@ -32,7 +32,8 @@ var (
 	nmstateCommand = regexp.MustCompile(`(?s)\s*:\s*failed to execute nmstatectl.*$`)
 )
 
-// probeFailures says what a failed probe of nmstate means.
+// probeFailures says what it means that a probe of nmstate got no good answer
+// in its time.
 var probeFailures = map[string]string{
 	"ping":           "the node did not reach its default gateway",
 	"dns":            "the node could not resolve names (DNS)",
@@ -45,6 +46,8 @@ var probeFailures = map[string]string{
 const (
 	oldNetwork     = "nmstate rolled the node back to the network it had"
 	noOldNetwork   = "nmstate could not roll the node back: look at the node's network"
+	mayBeOld       = "nmstate began to roll the node back, and did not see the end of it: look at the node's network"
+	noChange       = "Nothing was changed on the node"
 	probeAfterThat = "A probe failed after that too: look at the node's network"
 )
 
@@ -52,24 +55,36 @@ const (
 // whether the node has its old network again.
 func nmstateFailure(message string) string {
 	message = strings.TrimSpace(message)
+	// What comes after this is of the probes that ran once more.
+	message, _, again := strings.Cut(message, "failed running probes after rollback")
 	// nmstate rolls back by itself when an apply fails, and
 	// kubernetes-nmstate asks for it when a probe fails: each says when that
 	// gave an error, next to the words of one that was tried.
 	lower := strings.ToLower(message)
 	end := ""
 	switch {
+	case strings.Contains(lower, "failure generating desiredstate"):
+		// Before any apply. The error of that step has the words of a
+		// rollback that failed (nmstatectl.Policy).
+		end = ". " + noChange
 	case strings.Contains(lower, "failed calling nmstatectl rollback"), strings.Contains(lower, "checkpoint_rollback() failed"):
 		end = ". " + noOldNetwork
+	case strings.Contains(lower, "timeout on waiting rollback"):
+		end = ". " + mayBeOld
 	case strings.Contains(lower, "rolling back"), strings.Contains(lower, "rollback"):
 		end = ". " + oldNetwork
 	}
-	if strings.Contains(lower, "failed running probes after rollback") {
+	if again {
 		end += ". " + probeAfterThat
 	}
 	if probe := nmstateProbe.FindStringSubmatch(message); probe != nil {
 		why, known := probeFailures[probe[1]]
 		if !known {
 			why = "a check of the node failed"
+		}
+		if strings.Contains(lower, "failed retrieving ") {
+			// The probe got an error on its way, and ended at once.
+			why = "a check of the node could not be made"
 		}
 		return fmt.Sprintf("after the change %s (nmstate's probe %q)", why, probe[1]) + end
 	}
@@ -85,7 +100,10 @@ func nmstateFailure(message string) string {
 		return fmt.Sprintf("the node did not take %s: it should be %s, and it is %s", v[1], cutValue(v[2]), cutValue(v[3])) + end
 	}
 	doing := "apply"
-	if strings.Contains(message, "failed to execute nmstatectl commit") {
+	switch {
+	case strings.HasSuffix(end, noChange):
+		doing = "use"
+	case strings.Contains(message, "failed to execute nmstatectl commit"):
 		doing = "keep"
 	}
 	return "nmstate could not " + doing + " the change: " + cutMiddle(cause) + end
