@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -83,8 +84,8 @@ type confirmInput struct {
 	// settled: the rollout of the spec as it is has ended, on the nodes or
 	// with a failure.
 	settled bool
-	// reach is how far the change has come on the nodes; further: one more has
-	// it than when last looked.
+	// reach is how far the change has come on the nodes; further: one has it
+	// that never had it before (furtherNode).
 	reach   changeReach
 	further bool
 	// waits: the change is not on the nodes, none is at work for it, and none
@@ -186,6 +187,12 @@ func (d confirmDecision) follow(in confirmInput, timeout time.Duration) confirmD
 	if c.StoppedAt != nil && in.further {
 		c.StoppedAt, c.Deadline = nil, nil
 	}
+	for _, name := range in.reach.on {
+		if !slices.Contains(c.DoneNodes, name) {
+			c.DoneNodes = append(c.DoneNodes, name)
+		}
+	}
+	slices.Sort(c.DoneNodes)
 	switch {
 	case c.Deadline != nil && c.StoppedAt == nil:
 		// It was on every node: the time to confirm it runs.
@@ -229,6 +236,23 @@ func (d confirmDecision) follow(in confirmInput, timeout time.Duration) confirmD
 		return d
 	}
 	return d.countDown(in, timeout)
+}
+
+// furtherNode tells whether a node has the change of c now that never had it
+// before. A node that has the change says Applying again, and then Ready,
+// when something else of its network is written, such as the removal of
+// another network: that is no step forward, and gives the repair no more time
+// (k4all-operator#200). c of an operator before that has no DoneNodes: the
+// nodes that had the change in the last status (was) are taken for them.
+func furtherNode(c *k4allv1alpha1.NetworkConfirmation, now, was changeReach) bool {
+	if c == nil {
+		return false
+	}
+	had := c.DoneNodes
+	if len(had) == 0 {
+		had = was.on
+	}
+	return slices.ContainsFunc(now.on, func(name string) bool { return !slices.Contains(had, name) })
 }
 
 // repairTime is how long a rollout that stopped is left.

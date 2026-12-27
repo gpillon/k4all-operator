@@ -736,6 +736,8 @@ func onEveryNode(nodes map[string]nodePhase) bool {
 // have it.
 type changeReach struct {
 	has, of int
+	// on are the nodes that have it.
+	on []string
 	// there: every node has it, but the ones the rollout passes by (away).
 	there bool
 	away  []string
@@ -767,6 +769,7 @@ func reachOf(nodes map[string]nodePhase, phase string) changeReach {
 		switch n.phase {
 		case k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkPhaseAdopted:
 			r.has++
+			r.on = append(r.on, name)
 		case k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkPhaseRolledBack:
 			failed = append(failed, name)
 		default:
@@ -918,7 +921,7 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 		reach := reachOf(o.nodes, o.phase)
 		d = decideConfirmation(confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(),
 			everConfirmed: last != "", sameAsConfirmed: sameSpec(last, o.spec), status: o.confirmation,
-			settled: o.settled, reach: reach, further: reach.has > reachOf(o.wasNodes, "").has, onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now(),
+			settled: o.settled, reach: reach, further: furtherNode(o.confirmation, reach, reachOf(o.wasNodes, "")), onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now(),
 			waits: o.busy && o.phase != k4allv1alpha1.NetworkPhaseApplying && (!o.settled || !reach.there)})
 		if confirmAnnotations(o.obj, d, *o.spec) {
 			if err := r.Update(ctx, o.obj); err != nil {
