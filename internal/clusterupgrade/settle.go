@@ -24,13 +24,20 @@ import (
 const componentWait = 10 * time.Minute
 
 // agentWait is how long after a node finished the next one waits for its
-// DaemonSet pods, and for the first look at the components.
+// DaemonSet pods.
 const agentWait = 5 * time.Minute
+
+// lookWait is how long after a node finished the next one waits for the
+// release controller's first look at the components: it applies each chart
+// that changed before it writes their states.
+const lookWait = 10 * time.Minute
 
 // cephWait is how long after Rook last replaced a Ceph daemon the next node
 // waits for the others: a big cluster gets the time it needs, and one where
-// Rook never finishes does not hold the upgrade. cephWaitMax is the end of
-// that also when Rook goes on making pods, as for a mon that never joins.
+// Rook never finishes does not hold the upgrade. cephWaitMax, after the last
+// node's hop, is the end of that in every case: for a Rook that goes on making
+// pods, as for a mon that never joins, or a CephCluster that two tools change
+// in turn.
 const (
 	cephWait    = 10 * time.Minute
 	cephWaitMax = time.Hour
@@ -43,7 +50,8 @@ const (
 const ManifestPausedReason = "UpgradeInProgress"
 
 // Component is a component of the cluster's ReleaseManifest that is not
-// Installed: one that rolls out (Installing, Upgrading), or that is Failed.
+// Installed: one that rolls out or is about to (Pending, Installing,
+// Upgrading), or that is Failed.
 type Component struct {
 	Name  string
 	State k4allv1alpha1.ComponentState
@@ -57,9 +65,10 @@ func Components(status map[string]k4allv1alpha1.ComponentStatus) []Component {
 	var out []Component
 	for name, c := range status {
 		switch c.State {
-		case k4allv1alpha1.ComponentStateInstalling, k4allv1alpha1.ComponentStateUpgrading, k4allv1alpha1.ComponentStateFailed:
+		case k4allv1alpha1.ComponentStatePending, k4allv1alpha1.ComponentStateInstalling,
+			k4allv1alpha1.ComponentStateUpgrading, k4allv1alpha1.ComponentStateFailed:
 			since := c.LastTransitionTime.Time
-			if c.Rollout != nil {
+			if c.Rollout != nil && c.State != k4allv1alpha1.ComponentStatePending {
 				since = c.Rollout.Since.Time
 			}
 			out = append(out, Component{Name: name, State: c.State, Since: since})
@@ -142,23 +151,33 @@ func ReadsCeph(in Input) bool {
 // cordoned.
 //
 // Its time begins when Rook got something to do: at a change of it or of the
-// CephCluster, or at the end of the last node's hop, which held Rook up.
+// CephCluster, or at the end of the last node's hop, which held Rook up. Its
+// end counts only from what the upgrade itself did: that hop, or the start of
+// the hop to this release.
 func waitForCeph(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 	c := in.Ceph
 	if c == nil || len(in.Nodes) <= 1 || !c.Progressing && len(c.Old) == 0 {
 		return ""
 	}
-	start := c.Changed
-	for _, n := range status.Nodes {
-		if n.CompletedAt != nil && n.CompletedAt.After(start) {
-			start = n.CompletedAt.Time
-		}
-	}
-	last := start
+	last := c.Changed
 	if c.Replaced.After(last) {
 		last = c.Replaced
 	}
-	if in.Now.Sub(last) >= cephWait || in.Now.Sub(start) >= cephWaitMax {
+	var hop time.Time
+	for _, n := range status.Nodes {
+		if n.CompletedAt != nil && n.CompletedAt.After(hop) {
+			hop = n.CompletedAt.Time
+		}
+	}
+	if hop.After(last) {
+		last = hop
+	}
+	for _, h := range status.Path {
+		if h.Phase == k4allv1alpha1.HopInProgress && h.StartedAt != nil && h.StartedAt.After(hop) {
+			hop = h.StartedAt.Time
+		}
+	}
+	if in.Now.Sub(last) >= cephWait || in.Now.Sub(hop) >= cephWaitMax {
 		return ""
 	}
 	what := "to finish its work on Ceph"
@@ -168,7 +187,7 @@ func waitForCeph(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 			what += fmt.Sprintf(" and %d more", len(c.Old)-1)
 		}
 	}
-	return fmt.Sprintf("waiting for Rook %s: until %d minutes after the last Ceph daemon it replaced, and for %d minutes at most",
+	return fmt.Sprintf("waiting for Rook %s: until %d minutes after the last Ceph daemon it replaced, and for %d minutes at most after the last node",
 		what, int(cephWait.Minutes()), int(cephWaitMax.Minutes()))
 }
 
@@ -183,17 +202,17 @@ type AgentPod struct {
 // wait for its DaemonSet pods: Input.Agents are those of this node. "" when
 // that time is over, or no node has finished.
 func LastDone(status k4allv1alpha1.ClusterUpgradeStatus, now time.Time) string {
-	if n := lastDone(status, now); n != nil {
+	if n := lastDone(status, now, agentWait); n != nil {
 		return n.Name
 	}
 	return ""
 }
 
-func lastDone(status k4allv1alpha1.ClusterUpgradeStatus, now time.Time) *k4allv1alpha1.NodeUpgradeStatus {
+func lastDone(status k4allv1alpha1.ClusterUpgradeStatus, now time.Time, wait time.Duration) *k4allv1alpha1.NodeUpgradeStatus {
 	var last *k4allv1alpha1.NodeUpgradeStatus
 	for i := range status.Nodes {
 		n := &status.Nodes[i]
-		if n.CompletedAt != nil && now.Sub(n.CompletedAt.Time) < agentWait &&
+		if n.CompletedAt != nil && now.Sub(n.CompletedAt.Time) < wait &&
 			(last == nil || n.CompletedAt.After(last.CompletedAt.Time)) {
 			last = n
 		}
@@ -201,11 +220,11 @@ func lastDone(status k4allv1alpha1.ClusterUpgradeStatus, now time.Time) *k4allv1
 	return last
 }
 
-// justDone is the node whose hop has just ended, nil when there is none, on
-// a single node, or when that node is the one to be drained next: its drain
-// was stopped, and starts again.
-func justDone(in Input, status k4allv1alpha1.ClusterUpgradeStatus) *k4allv1alpha1.NodeUpgradeStatus {
-	node := lastDone(status, in.Now)
+// justDone is the node whose hop ended less than wait ago, nil when there is
+// none, on a single node, or when that node is the one to be drained next:
+// its drain was stopped, and starts again.
+func justDone(in Input, status k4allv1alpha1.ClusterUpgradeStatus, wait time.Duration) *k4allv1alpha1.NodeUpgradeStatus {
+	node := lastDone(status, in.Now, wait)
 	if i := nextPending(status); node == nil || len(in.Nodes) <= 1 || i >= 0 && status.Nodes[i].Name == node.Name {
 		return nil
 	}
@@ -215,7 +234,7 @@ func justDone(in Input, status k4allv1alpha1.ClusterUpgradeStatus) *k4allv1alpha
 // waitForLook says that the release controller has not looked at the
 // components since the last node's hop: their states are from before it.
 func waitForLook(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
-	node := justDone(in, status)
+	node := justDone(in, status, lookWait)
 	if node == nil || !in.ManifestPaused {
 		return ""
 	}
@@ -231,7 +250,7 @@ func waitForLook(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 // operator that stopped before it wrote that status leaves the node to this
 // pass (completedAt): its pods are read at the next one.
 func waitForAgents(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
-	node := justDone(in, status)
+	node := justDone(in, status, agentWait)
 	if node == nil {
 		return ""
 	}
