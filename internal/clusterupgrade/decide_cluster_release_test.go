@@ -40,7 +40,7 @@ const reasonNoPath = "NoPath"
 // streamOf is stream28, with v2.8.3 blocked or not.
 func streamOf(t *testing.T, blocked283 bool, clusterPatches ...map[string]interface{}) *upgradegraph.Graph {
 	t.Helper()
-	return streamUpTo(t, "v2.9.0", blocked283, clusterPatches...)
+	return streamUpTo(t, newMinor, blocked283, clusterPatches...)
 }
 
 // streamUpTo is streamOf without the releases after last: the graph of the
@@ -56,7 +56,7 @@ func streamUpTo(t *testing.T, last string, blocked283 bool, clusterPatches ...ma
 		rel("v2.7.8", "patch", "v2.7.0", "1.36.6"),
 		rel("v2.8.0", "minor", "v2.7.8", "1.36.6"),
 		rel(nodePatch, "patch", "v2.8.0", "1.36.7"),
-		rel("v2.9.0", "minor", "v2.8.0", "1.37.2"),
+		rel(newMinor, "minor", "v2.8.0", "1.37.2"),
 	} {
 		if !after(r["version"].(string), last) {
 			releases = append(releases, r)
@@ -174,7 +174,7 @@ func TestStatus_CurrentReleaseNamesOnlyAClusterPatchOfTheNodesRelease(t *testing
 	}
 
 	// No node release after the nodes': any later version is the cluster's.
-	last, _ := Decide(Input{Nodes: threeNodes("v2.9.0"), ManifestRelease: "v2.9.2", Graph: onlyOne, Now: now})
+	last, _ := Decide(Input{Nodes: threeNodes(newMinor), ManifestRelease: "v2.9.2", Graph: onlyOne, Now: now})
 	if last.CurrentRelease != "v2.9.2" {
 		t.Errorf("currentRelease = %q on the last node release, want v2.9.2", last.CurrentRelease)
 	}
@@ -598,10 +598,10 @@ func TestPlanReadiness_TheClusterStepIsNoHop(t *testing.T) {
 	// No target: the newest release available is the cluster patch v2.8.4.
 	g := stream28(t, cp(newestPatch, nodePatch, false))
 	p = PlanReadiness(Input{Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: g, Now: now})
-	if p.Release != "v2.9.0" || p.Hops != 2 {
+	if p.Release != newMinor || p.Hops != 2 {
 		t.Errorf("plan = release %s, %d hops; want v2.9.0, 2 hops", p.Release, p.Hops)
 	}
-	onlyPatches := stream28(t, cp("v2.9.1", "v2.9.0", false))
+	onlyPatches := stream28(t, cp("v2.9.1", newMinor, false))
 	p = PlanReadiness(Input{Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: onlyPatches, Now: now})
 	if p.Release != "v2.9.1" || p.Hops != 1 {
 		t.Errorf("plan = release %s, %d hops; want v2.9.1, 1 hop (v2.9.0) before the cluster step", p.Release, p.Hops)

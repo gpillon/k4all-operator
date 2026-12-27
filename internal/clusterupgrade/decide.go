@@ -358,6 +358,10 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		status.Phase = k4allv1alpha1.ClusterUpgradePaused
 		return nil, ""
 	}
+	if why := refusesHop(nodes, hop); why != "" {
+		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, why
+		return nil, "NotSynced"
+	}
 	if wait, i := waitFor(nodes); wait != "" {
 		status.Message = hop + ": " + wait
 		if i >= 0 && !nodes[i].Ready {
@@ -871,6 +875,19 @@ func notSynced(in Input, release string) string {
 				why += " (" + in.ManifestUnsettled + ")"
 			}
 			return why + ". To finish it, run there: sudo k4all-upgrade sync-manifest"
+		}
+	}
+	return ""
+}
+
+// refusesHop says that a node which has hop ahead takes none, because the sync
+// of its last one was given up (syncPending); "" when none is. It would be
+// drained for nothing: k4all-upgrade refuses only then.
+func refusesHop(nodes []Node, hop string) string {
+	for _, n := range nodes {
+		if at := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; syncPending(n) && older(at, hop) {
+			return fmt.Sprintf("%s does not start the hop to %s: the hop to %s was abandoned there before the update of the cluster's "+
+				"components had ended. To finish it, run there: sudo k4all-upgrade sync-manifest", n.Name, hop, at)
 		}
 	}
 	return ""

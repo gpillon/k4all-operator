@@ -34,6 +34,8 @@ const (
 	nodePatch = "v2.8.3"
 	// newestPatch is the cluster patch on it.
 	newestPatch = "v2.8.4"
+	// newMinor is the minor after them.
+	newMinor = "v2.9.0"
 )
 
 // syncNodeFixture is one Node set of the list the operator and k4all-upgrade

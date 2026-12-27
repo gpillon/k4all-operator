@@ -392,7 +392,7 @@ func TestDecide_WritesTheReportAndRulesInvalid(t *testing.T) {
 // upgrade", and none is ahead (#257).
 func TestDecide_TheReportGoesWithItsUpgrade(t *testing.T) {
 	newest := graph28(t)
-	newest.Releases = slices.DeleteFunc(newest.Releases, func(r upgradegraph.Release) bool { return r.Version == "v2.9.0" })
+	newest.Releases = slices.DeleteFunc(newest.Releases, func(r upgradegraph.Release) bool { return r.Version == newMinor })
 	patched := Input{Spec: target(newestPatch), Nodes: threeNodes(nodePatch), ManifestRelease: newestPatch, Graph: newest, Now: now}
 	byHand := patched
 	byHand.Spec = target("")
@@ -415,7 +415,7 @@ func TestDecide_TheReportGoesWithItsUpgrade(t *testing.T) {
 		"the graph cannot be read":                 {in: unread, of: newestPatch, stays: true},
 		"the upgrade goes on":                      {in: running, of: newestPatch, stays: true},
 		"another release is ahead":                 {in: older, of: "v2.8.0", stays: true},
-		"for a release that the graph lost, ahead": {in: byHand, of: "v2.9.0", stays: true},
+		"for a release that the graph lost, ahead": {in: byHand, of: newMinor, stays: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tc.in.Previous.Readiness = &k4allv1alpha1.ReadinessReport{Release: tc.of, Hops: 1, CheckedAt: metav1.NewTime(now.Add(-time.Minute))}

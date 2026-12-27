@@ -557,3 +557,30 @@ func TestDecide_TheNodeSaysThatItsSyncIsMissing(t *testing.T) {
 		})
 	}
 }
+
+// The target is raised while the sync of the last hop is missing: the node, which
+// takes no hop, is not cordoned and drained for nothing. A node that has the hop
+// behind it holds nobody, and the hop starts once the sync is made up for.
+func TestDecide_NoHopForANodeThatWaitsForItsSync(t *testing.T) {
+	g := streamUpTo(t, newMinor, false)
+	in := Input{Spec: target(newMinor), Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: g, Now: now}
+	i := slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Annotations[k4allv1alpha1.NodeTypeAnnotation] == "bootstrap" })
+	boot := in.Nodes[i].Annotations
+	boot[k4allv1alpha1.NodeUpgradeMessageAnnotation] = syncIsPending
+	status, actions := Decide(in)
+	c := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionFailed)
+	if len(actions) != 0 || status.Phase != k4allv1alpha1.ClusterUpgradeFailed || c == nil || c.Reason != "NotSynced" ||
+		!strings.HasPrefix(status.Message, in.Nodes[i].Name+" does not start the hop to v2.9.0: the hop to "+nodePatch+" was abandoned there") ||
+		!strings.HasSuffix(status.Message, "run there: sudo k4all-upgrade sync-manifest") {
+		t.Errorf("%s %q, %v, %+v", status.Phase, status.Message, actions, c)
+	}
+	delete(boot, k4allv1alpha1.NodeUpgradeMessageAnnotation)
+	in.Previous = status
+	if status, actions = Decide(in); len(actions) != 1 || actions[0].Kind != Cordon || status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
+		t.Errorf("the sync is made up for: %s %q, %v", status.Phase, status.Message, actions)
+	}
+	boot[k4allv1alpha1.NodeReleaseAnnotation], boot[k4allv1alpha1.NodeUpgradeMessageAnnotation] = newMinor, syncIsPending
+	if status, actions = Decide(in); len(actions) != 1 || actions[0].Kind != Cordon {
+		t.Errorf("the others go on: %s %q, %v", status.Phase, status.Message, actions)
+	}
+}
