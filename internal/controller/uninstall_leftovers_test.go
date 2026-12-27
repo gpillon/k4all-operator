@@ -29,7 +29,7 @@ func TestReconcile_AnUninstallWithoutItsManifestsIsNotDone(t *testing.T) {
 	down := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if down {
-			w.WriteHeader(http.StatusBadGateway)
+			w.WriteHeader(http.StatusForbidden) // the engine waits and asks again after a 5xx
 			return
 		}
 		_, _ = w.Write([]byte(unmanagedObject))
@@ -63,7 +63,7 @@ func TestReconcile_AnUninstallWithoutItsManifestsIsNotDone(t *testing.T) {
 				cl.reconcile()
 				st := cl.manifest().Status.Components["probe"]
 				if st.State != k4allv1alpha1.ComponentStateInstalled || !strings.HasPrefix(st.Message, uninstallRefusedPrefix) ||
-					!strings.Contains(st.Message, "HTTP 502") || !strings.Contains(st.Message, "set probe Unmanaged") || st.InstalledVersion != version {
+					!strings.Contains(st.Message, "HTTP 403") || !strings.Contains(st.Message, "set probe Unmanaged") || st.InstalledVersion != version {
 					t.Fatalf("%s at %q (%s), want it Installed, with what does not answer and the way out", st.State, st.InstalledVersion, st.Message)
 				}
 				ready := meta.FindStatusCondition(cl.manifest().Status.Conditions, "Ready")

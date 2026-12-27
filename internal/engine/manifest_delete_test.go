@@ -73,6 +73,7 @@ func newDeleteBed(t *testing.T) *deleteBed {
 		},
 	}).Build()
 	b.m = NewManifestApplier(b.c, logr.Discard())
+	b.m.retries = retries{} // the source that is down is asked once
 	b.spec = k4allv1alpha1.ComponentSpec{
 		Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1", Namespace: "probe-system",
 		Sources:         []string{srv.URL + "/first.yaml", srv.URL + "/second.yaml"},

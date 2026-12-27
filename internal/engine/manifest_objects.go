@@ -3,11 +3,10 @@ package engine
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"runtime"
 	"strings"
-	"time"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -22,7 +21,7 @@ import (
 // the whole list (ErrManifestsUnread): a partial one must not pass for what
 // the component has.
 func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
-	objects, err := (&ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}).objectsOf(ctx, spec, nil)
+	objects, err := NewManifestApplier(nil, logr.Discard()).objectsOf(ctx, spec, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrManifestsUnread, err)
 	}

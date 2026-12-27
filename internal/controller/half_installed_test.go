@@ -96,7 +96,7 @@ func TestReconcile_WhatStaysIsLookedAtAgain(t *testing.T) {
 	answers := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if !answers {
-			w.WriteHeader(http.StatusBadGateway)
+			w.WriteHeader(http.StatusForbidden) // the engine waits and asks again after a 5xx
 			return
 		}
 		_, _ = w.Write([]byte(unmanagedObject))
@@ -145,7 +145,7 @@ func TestReconcile_WhatStaysIsLookedAtAgain(t *testing.T) {
 // Whatever cannot be read, a component that never was installed can be turned
 // off: it is Skipped at once, and says that it does not know.
 func TestReconcile_AComponentThatNeverCameIsSkipped(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
 	t.Cleanup(srv.Close)
 	there := goneSource(t) + "/there.yaml"
 	for name, tc := range map[string]struct {
@@ -153,7 +153,7 @@ func TestReconcile_AComponentThatNeverCameIsSkipped(t *testing.T) {
 		get    error
 		says   string
 	}{
-		"a source does not come":      {source: srv.URL + "/probe.yaml", says: "HTTP 502"},
+		"a source does not come":      {source: srv.URL + "/probe.yaml", says: "HTTP 403"},
 		"the cluster does not answer": {source: there, get: errors.New("no answer"), says: "no answer"},
 	} {
 		t.Run(name, func(t *testing.T) {

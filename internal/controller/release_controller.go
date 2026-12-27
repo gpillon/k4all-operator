@@ -396,6 +396,7 @@ func (r *ReleaseReconciler) handleForceResync(
 	} else {
 		delete(r.tries, resyncTarget) // a Failed one is tried at once
 	}
+	r.engine.ForgetDownloads()
 	resetCount := 0
 	for name, st := range rm.Status.Components {
 		// A component whose rollout does not end is applied again too: only

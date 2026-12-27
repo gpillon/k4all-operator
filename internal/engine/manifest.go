@@ -26,6 +26,8 @@ type ManifestApplier struct {
 	client     client.Client
 	log        logr.Logger
 	httpClient *http.Client
+	retries    retries
+	kept       keptSources
 }
 
 func NewManifestApplier(c client.Client, log logr.Logger) *ManifestApplier {
@@ -33,6 +35,7 @@ func NewManifestApplier(c client.Client, log logr.Logger) *ManifestApplier {
 		client:     c,
 		log:        log,
 		httpClient: &http.Client{Timeout: 2 * time.Minute},
+		retries:    downloadRetries,
 	}
 }
 
@@ -97,7 +100,14 @@ func (m *ManifestApplier) applyObjects(
 	// Apply URL-sourced manifests first
 	for _, url := range urls {
 		m.log.Info("applying manifest", "component", name, "url", url)
-		objects, err := m.fetchAndDecode(ctx, url)
+		body, kept := m.kept.get(name, spec, url)
+		if !kept {
+			var err error
+			if body, err = m.fetch(ctx, url); err != nil {
+				return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
+			}
+		}
+		objects, err := decodeMultiDoc(body)
 		if err != nil {
 			return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
 		}
@@ -114,6 +124,9 @@ func (m *ManifestApplier) applyObjects(
 				applied = append(applied, obj)
 			}
 		}
+		// Not before: a source whose objects are refused may be what is
+		// wrong, and the next try reads it again.
+		m.kept.add(name, spec, url, body)
 	}
 
 	// Apply inline manifests (with retry, since CRDs from URL manifests may need time to register)
@@ -138,6 +151,7 @@ func (m *ManifestApplier) applyObjects(
 		}
 	}
 
+	m.kept.forget(name)
 	return patches.unfolded(), workloadsOf(applied, spec.Namespace), nil
 }
 
@@ -194,6 +208,7 @@ func (m *ManifestApplier) Delete(ctx context.Context, name string, spec k4allv1a
 			return gone
 		}
 	}
+	m.kept.forget(name)
 	objects, err := m.objectsOf(ctx, spec, skip)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrManifestsUnread, err)
@@ -210,6 +225,23 @@ func (m *ManifestApplier) Delete(ctx context.Context, name string, spec k4allv1a
 }
 
 func (m *ManifestApplier) fetchAndDecode(ctx context.Context, url string) ([]unstructured.Unstructured, error) {
+	body, err := m.fetch(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMultiDoc(body)
+}
+
+// fetch reads what is at url, with the applier's retries.
+func (m *ManifestApplier) fetch(ctx context.Context, url string) (body []byte, err error) {
+	err = m.retries.do(ctx, func() error {
+		body, err = m.fetchOnce(ctx, url)
+		return err
+	})
+	return body, err
+}
+
+func (m *ManifestApplier) fetchOnce(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -223,18 +255,12 @@ func (m *ManifestApplier) fetchAndDecode(ctx context.Context, url string) ([]uns
 
 	switch resp.StatusCode {
 	case http.StatusOK:
+		return io.ReadAll(io.LimitReader(resp.Body, 50<<20))
 	case http.StatusNotFound, http.StatusGone:
 		return nil, fmt.Errorf("HTTP %d from %s: %w", resp.StatusCode, url, errSourceGone)
 	default:
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		return nil, newAnswerError(resp, url)
 	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 50<<20))
-	if err != nil {
-		return nil, err
-	}
-
-	return decodeMultiDoc(body)
 }
 
 func decodeMultiDoc(data []byte) ([]unstructured.Unstructured, error) {

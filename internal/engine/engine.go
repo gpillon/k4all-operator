@@ -153,6 +153,13 @@ func (e *Engine) ReconcileComponent(
 	return st, nil
 }
 
+// ForgetDownloads makes the next try of every component read its manifests
+// anew, also those that its last, failed try could read (keptSources): what a
+// force-resync asks for.
+func (e *Engine) ForgetDownloads() {
+	e.manifest.kept.forgetAll()
+}
+
 // InstalledMessage is the message of a component that is installed: applied
 // without errors, and its workloads rolled out.
 const InstalledMessage = "installed successfully"
