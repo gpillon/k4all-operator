@@ -366,8 +366,8 @@ func TestDecide_AHopGivenUpAndDoneByHand(t *testing.T) {
 // The last hop before a cluster patch is given up after the reboot: its node
 // runs the release, and the cluster patch is not asked for all the same.
 func TestDecide_NoClusterPatchAfterAHopGivenUp(t *testing.T) {
-	const last = "v2.8.3"
-	u := &asking{t: t, node: "cp-0", in: Input{Spec: target("v2.8.4"), Nodes: []Node{node("cp-0", "bootstrap", imageRelease)},
+	const last = nodePatch
+	u := &asking{t: t, node: "cp-0", in: Input{Spec: target(newestPatch), Nodes: []Node{node("cp-0", "bootstrap", imageRelease)},
 		ManifestRelease: imageRelease, Graph: graph28(t), Now: now}}
 	u.pass()
 	u.annotations()[k4allv1alpha1.NodeUpgradePhaseAnnotation] = hostSync
@@ -390,7 +390,7 @@ func TestDecide_NoClusterPatchAfterAHopGivenUp(t *testing.T) {
 // target and the cluster does not. The upgrade says so, and what to do, until the
 // manifest is there; a retry has no hop to ask for (#256).
 func TestDecide_TheLastHopGivenUpBeforeItsSync(t *testing.T) {
-	const last = "v2.8.3"
+	const last = nodePatch
 	for name, tc := range map[string]struct {
 		manifest string // before the hop
 		noSync   bool   // the release syncs no manifest

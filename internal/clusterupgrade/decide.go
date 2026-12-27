@@ -218,11 +218,13 @@ var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
 // node is cordoned.
 func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 	status, actions, why := decide(in)
-	// The last report stays until a new check.
+	// The last report stays until a new check, or until its upgrade is over.
 	status.Readiness = in.Previous.Readiness
 	if in.Readiness != nil {
 		report := in.Readiness.Report
 		status.Readiness = &report
+	} else if reportIsOver(in, status) {
+		status.Readiness = nil
 	}
 	setConditions(in, &status, why)
 	return status, actions

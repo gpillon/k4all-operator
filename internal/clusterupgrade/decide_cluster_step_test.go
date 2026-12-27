@@ -32,6 +32,8 @@ const (
 	olderPatch  = "v2.8.1"
 	// The node patch after imageRelease.
 	nodePatch = "v2.8.3"
+	// newestPatch is the cluster patch on it.
+	newestPatch = "v2.8.4"
 )
 
 // syncNodeFixture is one Node set of the list the operator and k4all-upgrade
@@ -1017,7 +1019,7 @@ func TestPlanReadiness_AClusterPatchAlone(t *testing.T) {
 
 	// A path with a hop before the cluster step: the nodes are checked.
 	in = clusterStepInput(t)
-	in.Spec.TargetRelease = "v2.8.4"
+	in.Spec.TargetRelease = newestPatch
 	if p = PlanReadiness(in); p.Hops != 1 || p.ClusterOnly || p.Sync != "" || p.Next != opNode {
 		t.Errorf("plan = %+v; want 1 hop, the nodes checked, the cordon of cp-0 next", p)
 	}

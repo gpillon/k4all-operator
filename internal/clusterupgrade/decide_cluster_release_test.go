@@ -55,7 +55,7 @@ func streamUpTo(t *testing.T, last string, blocked283 bool, clusterPatches ...ma
 	for _, r := range []map[string]interface{}{
 		rel("v2.7.8", "patch", "v2.7.0", "1.36.6"),
 		rel("v2.8.0", "minor", "v2.7.8", "1.36.6"),
-		rel("v2.8.3", "patch", "v2.8.0", "1.36.7"),
+		rel(nodePatch, "patch", "v2.8.0", "1.36.7"),
 		rel("v2.9.0", "minor", "v2.8.0", "1.37.2"),
 	} {
 		if !after(r["version"].(string), last) {
@@ -81,7 +81,7 @@ func blocked283(t *testing.T, clusterPatches ...map[string]interface{}) *upgrade
 
 // graph28 has two cluster patches of v2.8.0 and one of v2.8.3.
 func graph28(t *testing.T) *upgradegraph.Graph {
-	return stream28(t, cp("v2.8.1", "v2.8.0", false), cp("v2.8.2", "v2.8.0", false), cp("v2.8.4", "v2.8.3", false))
+	return stream28(t, cp("v2.8.1", "v2.8.0", false), cp("v2.8.2", "v2.8.0", false), cp(newestPatch, nodePatch, false))
 }
 
 // nodesAt are a bootstrap node, a control plane and a worker at those
@@ -120,16 +120,16 @@ func TestStatus_NodeReleaseAndCurrentReleaseInARolloutWithMixedNodes(t *testing.
 		currentIsClusterPatch bool
 	}{
 		{"before the hop", nodesAt("v2.8.0", "v2.8.0", "v2.8.0"), "v2.8.2", "v2.8.0", "v2.8.2", true},
-		{"the bootstrap node rebooted, its sync has not run", nodesAt("v2.8.3", "v2.8.0", "v2.8.0"), "v2.8.2", "v2.8.0", "v2.8.2", true},
+		{"the bootstrap node rebooted, its sync has not run", nodesAt(nodePatch, "v2.8.0", "v2.8.0"), "v2.8.2", "v2.8.0", "v2.8.2", true},
 		// The manifest is the node patch's now. That is no cluster patch
 		// of v2.8.0, which two nodes still run.
-		{"the bootstrap node synced the node patch", nodesAt("v2.8.3", "v2.8.0", "v2.8.0"), "v2.8.3", "v2.8.0", "v2.8.0", false},
-		{"one node left", nodesAt("v2.8.3", "v2.8.3", "v2.8.0"), "v2.8.3", "v2.8.0", "v2.8.0", false},
-		{"every node hopped", nodesAt("v2.8.3", "v2.8.3", "v2.8.3"), "v2.8.3", "v2.8.3", "v2.8.3", false},
-		{"the cluster patch of the node patch is synced", nodesAt("v2.8.3", "v2.8.3", "v2.8.3"), "v2.8.4", "v2.8.3", "v2.8.4", true},
+		{"the bootstrap node synced the node patch", nodesAt(nodePatch, "v2.8.0", "v2.8.0"), nodePatch, "v2.8.0", "v2.8.0", false},
+		{"one node left", nodesAt(nodePatch, nodePatch, "v2.8.0"), nodePatch, "v2.8.0", "v2.8.0", false},
+		{"every node hopped", nodesAt(nodePatch, nodePatch, nodePatch), nodePatch, nodePatch, nodePatch, false},
+		{"the cluster patch of the node patch is synced", nodesAt(nodePatch, nodePatch, nodePatch), newestPatch, nodePatch, newestPatch, true},
 		// A node from an older ISO joins: it is behind, and v2.8.4 is no
 		// cluster patch of its release.
-		{"a node joins from the ISO of v2.8.0", nodesAt("v2.8.3", "v2.8.3", "v2.8.0"), "v2.8.4", "v2.8.0", "v2.8.0", false},
+		{"a node joins from the ISO of v2.8.0", nodesAt(nodePatch, nodePatch, "v2.8.0"), newestPatch, "v2.8.0", "v2.8.0", false},
 		{"the manifest is behind the nodes", nodesAt("v2.8.0", "v2.8.0", "v2.8.0"), "v2.7.8", "v2.8.0", "v2.8.0", false},
 		{"the manifest is the nodes' release", nodesAt("v2.8.0", "v2.8.0", "v2.8.0"), "v2.8.0", "v2.8.0", "v2.8.0", false},
 		{"the manifest names no release", nodesAt("v2.8.0", "v2.8.0", "v2.8.0"), "", "v2.8.0", "v2.8.0", false},
@@ -161,8 +161,8 @@ func TestStatus_CurrentReleaseNamesOnlyAClusterPatchOfTheNodesRelease(t *testing
 		{"not listed, before the next node release", onlyOne, "v2.8.2", "v2.8.2"},
 		{"not listed, the next node release or after", onlyOne, "v2.8.5", "v2.8.0"},
 		{"not listed, in the next stream", onlyOne, "v2.9.1", "v2.8.0"},
-		{"a node release", onlyOne, "v2.8.3", "v2.8.0"},
-		{"a cluster patch of another image release", stream28(t, cp("v2.8.4", "v2.8.3", false)), "v2.8.4", "v2.8.0"},
+		{"a node release", onlyOne, nodePatch, "v2.8.0"},
+		{"a cluster patch of another image release", stream28(t, cp(newestPatch, nodePatch, false)), newestPatch, "v2.8.0"},
 		{"the tag without its v", graph28(t), "2.8.2", "v2.8.2"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -195,9 +195,9 @@ func TestStatus_CurrentReleaseWithoutAGraph(t *testing.T) {
 	}{
 		{"it was the cluster's release and nothing moved", prev("v2.8.0", "v2.8.2"), "v2.8.2", "v2.8.2"},
 		{"no status yet", k4allv1alpha1.ClusterUpgradeStatus{}, "v2.8.2", "v2.8.0"},
-		{"the manifest moved", prev("v2.8.0", "v2.8.2"), "v2.8.3", "v2.8.0"},
+		{"the manifest moved", prev("v2.8.0", "v2.8.2"), nodePatch, "v2.8.0"},
 		{"the nodes moved", prev("v2.7.8", "v2.8.2"), "v2.8.2", "v2.8.0"},
-		{"it was not the cluster's release", prev("v2.8.0", "v2.8.0"), "v2.8.3", "v2.8.0"},
+		{"it was not the cluster's release", prev("v2.8.0", "v2.8.0"), nodePatch, "v2.8.0"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			status, _ := Decide(Input{Nodes: threeNodes("v2.8.0"), ManifestRelease: c.manifest, Previous: c.previous, GraphErr: noGraph, Now: now})
@@ -240,7 +240,7 @@ func TestStatus_AvailableReleasesListTheClusterPatchesWithTheirPath(t *testing.T
 			"v2.8.2* patch [v2.8.2]", "v2.8.3 patch [v2.8.3]", "v2.8.4* patch [v2.8.3 v2.8.4]", "v2.9.0 minor [v2.8.3 v2.9.0]"}},
 		// R-9.
 		{"a blocked one is skipped and the next takes over",
-			stream28(t, cp("v2.8.1", "v2.8.0", false), cp("v2.8.2", "v2.8.0", true), cp("v2.8.4", "v2.8.3", false)),
+			stream28(t, cp("v2.8.1", "v2.8.0", false), cp("v2.8.2", "v2.8.0", true), cp(newestPatch, nodePatch, false)),
 			threeNodes("v2.8.0"), "v2.8.0", []string{
 				"v2.8.1* patch [v2.8.1]", "v2.8.3 patch [v2.8.3]", "v2.8.4* patch [v2.8.3 v2.8.4]", "v2.9.0 minor [v2.8.3 v2.9.0]"}},
 		{"a cluster on a blocked one is offered the next",
@@ -248,7 +248,7 @@ func TestStatus_AvailableReleasesListTheClusterPatchesWithTheirPath(t *testing.T
 			threeNodes("v2.8.0"), "v2.8.1", []string{"v2.8.2* patch [v2.8.2]", "v2.8.3 patch [v2.8.3]", "v2.9.0 minor [v2.8.3 v2.9.0]"}},
 		// In the middle of the hop to v2.8.3 the manifest is past the
 		// cluster patches of v2.8.0: no sync moves it back.
-		{"in a hop, the manifest is past the older cluster patches", graph28(t), nodesAt("v2.8.3", "v2.8.0", "v2.8.0"), "v2.8.3", []string{
+		{"in a hop, the manifest is past the older cluster patches", graph28(t), nodesAt(nodePatch, "v2.8.0", "v2.8.0"), nodePatch, []string{
 			"v2.8.3 patch [v2.8.3]", "v2.8.4* patch [v2.8.3 v2.8.4]", "v2.9.0 minor [v2.8.3 v2.9.0]"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -351,7 +351,7 @@ func TestDecide_AClusterPatchThatWasReachedIsNotFailedWhenItIsBlockedOrGone(t *t
 		"gone, the cluster is before it": {stream28(t, cp("v2.8.1", imageRelease, false)), "v2.8.1", threeNodes(imageRelease), syncedPatch},
 		// A node release is reached by the nodes, not by the manifest.
 		"a blocked node release, the manifest is past it on an older image": {
-			blocked283(t, cp("v2.8.4", imageRelease, false)), "v2.8.4", threeNodes(imageRelease), "v2.8.3"},
+			blocked283(t, cp(newestPatch, imageRelease, false)), newestPatch, threeNodes(imageRelease), nodePatch},
 	} {
 		t.Run(name, func(t *testing.T) {
 			status, actions := Decide(Input{Spec: target(c.target), Nodes: c.nodes, ManifestRelease: c.manifest, Graph: c.graph, Now: now})
@@ -363,7 +363,7 @@ func TestDecide_AClusterPatchThatWasReachedIsNotFailedWhenItIsBlockedOrGone(t *t
 	}
 
 	// A node release that every node runs and is then blocked: the same.
-	status, actions = Decide(Input{Spec: target("v2.8.3"), Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: blocked283(t), Now: now})
+	status, actions = Decide(Input{Spec: target(nodePatch), Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: blocked283(t), Now: now})
 	expectActions(t, actions)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
 }
@@ -463,13 +463,13 @@ func pathOf(status k4allv1alpha1.ClusterUpgradeStatus) []string {
 
 // The hops before a cluster step run as today, from the nodes' release.
 func TestDecide_ThePathToAClusterPatchEndsWithTheClusterStep(t *testing.T) {
-	status, actions := Decide(Input{Spec: target("v2.8.4"), Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.2", Graph: graph28(t), Now: now})
+	status, actions := Decide(Input{Spec: target(newestPatch), Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.2", Graph: graph28(t), Now: now})
 
 	expectActions(t, actions, Action{Kind: Cordon, Node: "cp-0"})
 	if want := []string{"v2.8.3 patch InProgress", "v2.8.4* patch Pending"}; !reflect.DeepEqual(pathOf(status), want) {
 		t.Errorf("path = %v, want %v", pathOf(status), want)
 	}
-	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || status.CurrentHop != "v2.8.3" {
+	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || status.CurrentHop != nodePatch {
 		t.Errorf("phase %s, currentHop %s; want Progressing at the hop v2.8.3", status.Phase, status.CurrentHop)
 	}
 	if status.NodeRelease != imageRelease || status.CurrentRelease != syncedPatch {
@@ -516,8 +516,8 @@ func TestDecide_AClusterPatchIsReachedWhenTheManifestIsAtItOrAfter(t *testing.T)
 		}
 	}
 	// Not while a node is behind the image release: its hop comes first.
-	status, actions := Decide(Input{Spec: target("v2.8.4"), Nodes: nodesAt("v2.8.3", "v2.8.3", "v2.8.0"), ManifestRelease: "v2.8.4", Graph: graph28(t), Now: now})
-	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || status.CurrentHop != "v2.8.3" {
+	status, actions := Decide(Input{Spec: target(newestPatch), Nodes: nodesAt(nodePatch, nodePatch, "v2.8.0"), ManifestRelease: newestPatch, Graph: graph28(t), Now: now})
+	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || status.CurrentHop != nodePatch {
 		t.Errorf("phase %s at %q, want Progressing at the hop v2.8.3 of the node that is behind", status.Phase, status.CurrentHop)
 	}
 	if want := []string{"v2.8.3 patch InProgress", "v2.8.4* patch Done"}; !reflect.DeepEqual(pathOf(status), want) {
@@ -528,7 +528,7 @@ func TestDecide_AClusterPatchIsReachedWhenTheManifestIsAtItOrAfter(t *testing.T)
 
 func TestDecide_AClusterPatchThatDoesNotComeToTheNodes(t *testing.T) {
 	// Older than the nodes' release: a downgrade, as for a node release.
-	status, actions := Decide(Input{Spec: target("v2.8.2"), Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: graph28(t), Now: now})
+	status, actions := Decide(Input{Spec: target("v2.8.2"), Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: graph28(t), Now: now})
 	expectActions(t, actions)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed, "targetRelease v2.8.2 is older than the cluster's release v2.8.3")
 	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != reasonDowngrade {
@@ -542,14 +542,14 @@ func TestDecide_AClusterPatchThatDoesNotComeToTheNodes(t *testing.T) {
 			"kubernetes": "1.36.6", "crio": "1.36", "fedora": 45, "blocked": blocked}
 	}
 	doc, _ := json.Marshal(map[string]interface{}{
-		"releases":       []interface{}{rel("v2.8.0", "minor", "v2.7.8", false), rel("v2.8.3", "patch", "v2.8.0", true)},
-		"clusterPatches": []interface{}{cp("v2.8.4", "v2.8.0", false)},
+		"releases":       []interface{}{rel("v2.8.0", "minor", "v2.7.8", false), rel(nodePatch, "patch", "v2.8.0", true)},
+		"clusterPatches": []interface{}{cp(newestPatch, "v2.8.0", false)},
 	})
 	g, err := upgradegraph.Parse(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, actions = Decide(Input{Spec: target("v2.8.4"), Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: g, Now: now})
+	status, actions = Decide(Input{Spec: target(newestPatch), Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: g, Now: now})
 	expectActions(t, actions)
 	if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != reasonNoPath || !strings.Contains(status.Message, "keeps the OS image of v2.8.0") {
 		t.Errorf("phase %s %q, Failed condition %+v; want Failed with NoPath, naming the image release", status.Phase, status.Message, c)
@@ -591,18 +591,18 @@ func TestDecide_ANodeCordonedForAHopIsLetGoBeforeTheClusterStep(t *testing.T) {
 
 // The readiness report counts the hops, and the cluster step is none.
 func TestPlanReadiness_TheClusterStepIsNoHop(t *testing.T) {
-	p := PlanReadiness(Input{Spec: target("v2.8.4"), Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: graph28(t), Now: now})
-	if p.Release != "v2.8.4" || p.Hops != 1 || p.Next != opNode {
+	p := PlanReadiness(Input{Spec: target(newestPatch), Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: graph28(t), Now: now})
+	if p.Release != newestPatch || p.Hops != 1 || p.Next != opNode {
 		t.Errorf("plan = release %s, %d hops, next %q; want v2.8.4, 1 hop (v2.8.3), next cp-0", p.Release, p.Hops, p.Next)
 	}
 	// No target: the newest release available is the cluster patch v2.8.4.
-	g := stream28(t, cp("v2.8.4", "v2.8.3", false))
+	g := stream28(t, cp(newestPatch, nodePatch, false))
 	p = PlanReadiness(Input{Nodes: threeNodes("v2.8.0"), ManifestRelease: "v2.8.0", Graph: g, Now: now})
 	if p.Release != "v2.9.0" || p.Hops != 2 {
 		t.Errorf("plan = release %s, %d hops; want v2.9.0, 2 hops", p.Release, p.Hops)
 	}
 	onlyPatches := stream28(t, cp("v2.9.1", "v2.9.0", false))
-	p = PlanReadiness(Input{Nodes: threeNodes("v2.8.3"), ManifestRelease: "v2.8.3", Graph: onlyPatches, Now: now})
+	p = PlanReadiness(Input{Nodes: threeNodes(nodePatch), ManifestRelease: nodePatch, Graph: onlyPatches, Now: now})
 	if p.Release != "v2.9.1" || p.Hops != 1 {
 		t.Errorf("plan = release %s, %d hops; want v2.9.1, 1 hop (v2.9.0) before the cluster step", p.Release, p.Hops)
 	}

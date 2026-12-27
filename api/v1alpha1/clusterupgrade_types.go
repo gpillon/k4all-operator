@@ -417,6 +417,7 @@ type ReadinessReport struct {
 	// When the check ran.
 	CheckedAt metav1.Time `json:"checkedAt"`
 	// The release checked: targetRelease, else the newest of availableReleases.
+	// Empty for a check that was asked for while no release is ahead.
 	Release string `json:"release"`
 	// Hops of the path to release. Every hop drains and reboots every node.
 	Hops int32 `json:"hops"`
@@ -630,7 +631,7 @@ type ClusterUpgradeStatus struct {
 	// Progressing, Succeeded, Failed, True in the phase of the same name.
 	// Their reason is machine-readable: the phase, a NodeUpgradeReason, or
 	// for Failed without a node NoPath, Downgrade, OlderKubernetes,
-	// NodeNotReported.
+	// NodeNotReported, NotSynced.
 	// Blocked: True while the next node waits on a blocker or an answer.
 	// RulesInvalid: True while a readiness rule does not compile or fails.
 	// +optional

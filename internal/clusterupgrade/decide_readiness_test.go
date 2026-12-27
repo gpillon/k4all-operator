@@ -1,7 +1,9 @@
 package clusterupgrade
 
 import (
+	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
+	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -385,6 +388,54 @@ func TestDecide_WritesTheReportAndRulesInvalid(t *testing.T) {
 	}
 }
 
+// The report of an upgrade that is over goes: it says "nothing will stop the
+// upgrade", and none is ahead (#257).
+func TestDecide_TheReportGoesWithItsUpgrade(t *testing.T) {
+	newest := graph28(t)
+	newest.Releases = slices.DeleteFunc(newest.Releases, func(r upgradegraph.Release) bool { return r.Version == "v2.9.0" })
+	patched := Input{Spec: target(newestPatch), Nodes: threeNodes(nodePatch), ManifestRelease: newestPatch, Graph: newest, Now: now}
+	byHand := patched
+	byHand.Spec = target("")
+	unread := patched
+	unread.Graph, unread.GraphErr = nil, errors.New("503")
+	running := patched
+	running.ManifestRelease = nodePatch
+	older := patched
+	older.Spec, older.Nodes, older.ManifestRelease = target(""), threeNodes("v2.8.0"), "v2.8.0"
+	for name, tc := range map[string]struct {
+		in    Input
+		of    string // the release of the last report
+		stays bool
+	}{
+		"the cluster patch is synced":              {in: patched, of: newestPatch},
+		"the report is of a hop before it":         {in: patched, of: nodePatch},
+		"synced by hand":                           {in: byHand, of: nodePatch},
+		"asked for since, with a target":           {in: patched, stays: true},
+		"asked for since":                          {in: byHand, stays: true},
+		"the graph cannot be read":                 {in: unread, of: newestPatch, stays: true},
+		"the upgrade goes on":                      {in: running, of: newestPatch, stays: true},
+		"another release is ahead":                 {in: older, of: "v2.8.0", stays: true},
+		"for a release that the graph lost, ahead": {in: byHand, of: "v2.9.0", stays: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.in.Previous.Readiness = &k4allv1alpha1.ReadinessReport{Release: tc.of, Hops: 1, CheckedAt: metav1.NewTime(now.Add(-time.Minute))}
+			status, _ := Decide(tc.in)
+			if stays := status.Readiness != nil; stays != tc.stays {
+				t.Errorf("%s %q: the report stays: %v, want %v", status.Phase, status.Message, stays, tc.stays)
+			}
+		})
+	}
+	// What a person asks for now is about no release, so that it stays.
+	for name, in := range map[string]Input{"with a target": patched, "without": byHand} {
+		if p := PlanReadiness(in); p.Release != "" || p.Periodic {
+			t.Errorf("%s: plan = %+v, want a check for no release", name, p)
+		}
+	}
+	if p := PlanReadiness(unread); p.Release != newestPatch {
+		t.Errorf("the graph cannot be read: plan = %+v, want the target", p)
+	}
+}
+
 func TestPlanReadiness(t *testing.T) {
 	in := Input{Spec: target(lastRelease), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}
 
@@ -398,7 +449,7 @@ func TestPlanReadiness(t *testing.T) {
 		nodes[2].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = firstHop // cp-0 is done
 		nodes[1].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = "true"
 		p := PlanReadiness(Input{Spec: target(lastRelease), Nodes: nodes, Graph: graph(t), Now: now,
-			Previous: k4allv1alpha1.ClusterUpgradeStatus{Readiness: &k4allv1alpha1.ReadinessReport{CheckedAt: metav1.NewTime(now.Add(-10 * time.Minute))}}})
+			Previous: k4allv1alpha1.ClusterUpgradeStatus{Readiness: &k4allv1alpha1.ReadinessReport{Release: lastRelease, CheckedAt: metav1.NewTime(now.Add(-10 * time.Minute))}}})
 		if p.Next != "" || !reflect.DeepEqual(p.Done, []string{"cp-0"}) || p.Due || !p.Periodic {
 			t.Errorf("plan = %+v", p)
 		}
@@ -406,7 +457,7 @@ func TestPlanReadiness(t *testing.T) {
 
 	t.Run("without a target: the newest release, every CheckInterval", func(t *testing.T) {
 		in := Input{Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now,
-			Previous: k4allv1alpha1.ClusterUpgradeStatus{Readiness: &k4allv1alpha1.ReadinessReport{CheckedAt: metav1.NewTime(now.Add(-CheckInterval))}}}
+			Previous: k4allv1alpha1.ClusterUpgradeStatus{Readiness: &k4allv1alpha1.ReadinessReport{Release: lastRelease, CheckedAt: metav1.NewTime(now.Add(-CheckInterval))}}}
 		p := PlanReadiness(in)
 		if p.Next != "" || p.Release != lastRelease || p.Hops != 3 || !p.Due {
 			t.Errorf("plan = %+v", p)
@@ -414,6 +465,10 @@ func TestPlanReadiness(t *testing.T) {
 		in.Now = now.Add(-time.Second)
 		if p := PlanReadiness(in); p.Due {
 			t.Errorf("due %v before CheckInterval", p)
+		}
+		in.Previous.Readiness.Release = firstHop
+		if p := PlanReadiness(in); !p.Due {
+			t.Errorf("not due %v, and the report is for another release", p)
 		}
 	})
 
