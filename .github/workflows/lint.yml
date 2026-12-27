@@ -43,3 +43,6 @@ jobs:
         uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+
+      - name: The image of the helper pods is there for both platforms
+        run: hack/check-tools-image.sh
