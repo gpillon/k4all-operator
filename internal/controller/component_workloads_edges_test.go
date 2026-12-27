@@ -557,7 +557,7 @@ type operatorHook struct {
 	asked []string
 }
 
-func (h *operatorHook) RolloutWaits(_ context.Context, version string) (string, bool) {
+func (h *operatorHook) RolloutWaits(_ context.Context, _ client.Reader, version string) (string, bool) {
 	h.asked = append(h.asked, version)
 	return h.waits, false
 }

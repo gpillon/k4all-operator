@@ -47,8 +47,8 @@ func (h *CDIHook) RunningVersion(ctx context.Context) (string, bool, error) {
 // RolloutWaits and RolloutLimit implement RolloutReporter: cdi-operator
 // replaces the apiserver, the controller and the upload proxy once it runs
 // itself.
-func (h *CDIHook) RolloutWaits(ctx context.Context, version string) (string, bool) {
-	return operatorCRWaits(ctx, h.client, cdiAPIVersion, cdiKind, cdiKey, "observedVersion", "targetVersion", version)
+func (h *CDIHook) RolloutWaits(ctx context.Context, c client.Reader, version string) (string, bool) {
+	return operatorCRWaits(ctx, c, cdiAPIVersion, cdiKind, cdiKey, "observedVersion", "targetVersion", version)
 }
 
 func (h *CDIHook) RolloutLimit() time.Duration { return 15 * time.Minute }

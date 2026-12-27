@@ -45,8 +45,7 @@ import (
 
 // workloadsWait is how long the workloads of an apply may take to roll out
 // before their component is Failed: the time Helm waits for the resources of
-// an upgradePath step. What the component's own operator rolls out after that
-// (KubeVirt, CDI) has a longer limit (hooks.RolloutReporter).
+// an upgradePath step. KubeVirt and CDI have a longer limit (rolloutLimit).
 const workloadsWait = 10 * time.Minute
 
 // workloadsSettle is how long the workloads must stay rolled out, with no
@@ -194,9 +193,16 @@ type workloadsLook struct {
 	settling bool
 	// gone: a workload is no longer in the cluster.
 	gone bool
-	// limit is how long after the apply this may go on before the component
-	// is Failed; 0: workloadsWait.
-	limit time.Duration
+}
+
+// rolloutLimit is how long after its apply the component may take to roll
+// out before it is Failed: workloadsWait, or what its hook says
+// (hooks.RolloutReporter).
+func (r *ReleaseReconciler) rolloutLimit(name string) time.Duration {
+	if reporter, ok := r.hookReg.Get(name).(hooks.RolloutReporter); ok {
+		return reporter.RolloutLimit()
+	}
+	return workloadsWait
 }
 
 // lookOnce looks at the workloads st waits for. It reads the API server:
@@ -228,8 +234,8 @@ func (r *ReleaseReconciler) lookOnce(
 		return workloadsLook{waits: what, gone: gone}
 	}
 	if reporter, ok := r.hookReg.Get(name).(hooks.RolloutReporter); ok {
-		if waits, gone := reporter.RolloutWaits(ctx, st.InstalledVersion); waits != "" {
-			return workloadsLook{waits: waits, gone: gone, limit: reporter.RolloutLimit()}
+		if waits, gone := reporter.RolloutWaits(ctx, r.reader(), st.InstalledVersion); waits != "" {
+			return workloadsLook{waits: waits, gone: gone}
 		}
 	}
 	count, err := engine.ContainerRestarts(ctx, r.reader(), rollout.Workloads)
@@ -354,7 +360,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	st.Message = base
 	flags.hookRequeue = sooner(flags.hookRequeue, r.runHooks(ctx, log, name, spec, config, st, postInstall))
 	// One Event when the rollout goes late, not one at every look after.
-	if workloadsWaiting(st, seen, now) && !wasLate {
+	if workloadsWaiting(st, seen, now, r.rolloutLimit(name)) && !wasLate {
 		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
 	}
 	if st.State == k4allv1alpha1.ComponentStateFailed && !seen.settling {
@@ -411,7 +417,7 @@ func (r *ReleaseReconciler) afterApply(
 		return after, true
 	}
 	log.Info("the component is applied, its workloads are not rolled out yet", "name", name, "waits", seen.waits)
-	if workloadsWaiting(st, seen, now) && (again == nil || !again.late) {
+	if workloadsWaiting(st, seen, now, r.rolloutLimit(name)) && (again == nil || !again.late) {
 		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
 	}
 	return after, false
@@ -431,17 +437,13 @@ func workloadsBase(message string) string {
 
 // workloadsWaiting records in st what its rollout waits for (seen). The
 // message st has when it is called (a hook that failed or waits, an upgrade
-// step, or nothing) stays in front. Past the limit of what it waits for
-// (workloadsWait, or seen.limit) since the apply the component is Failed, which is what it returns: the release is then not
+// step, or nothing) stays in front. Past limit since the apply
+// (rolloutLimit) the component is Failed, which is what it returns: the release is then not
 // Ready for a failure, not for a change still under way. A rollout that is
 // complete and only waits for its second look does not become late; one
 // that was late stays so until that look.
-func workloadsWaiting(st *k4allv1alpha1.ComponentStatus, seen workloadsLook, now time.Time) (late bool) {
+func workloadsWaiting(st *k4allv1alpha1.ComponentStatus, seen workloadsLook, now time.Time, limit time.Duration) (late bool) {
 	part := workloadsWaitingPrefix + seen.waits
-	limit := workloadsWait
-	if seen.limit > 0 {
-		limit = seen.limit
-	}
 	late = st.State == k4allv1alpha1.ComponentStateFailed ||
 		(!seen.settling && now.Sub(st.Rollout.Since.Time) > limit)
 	if late {

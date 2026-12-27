@@ -2,10 +2,15 @@ package hooks
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/engine"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -61,10 +66,56 @@ func (h *VirtHook) RunningVersion(ctx context.Context) (string, bool, error) {
 
 // RolloutWaits and RolloutLimit implement RolloutReporter: virt-operator
 // replaces virt-api, virt-controller and then virt-handler, one node after
-// the other, once it runs itself.
-func (h *VirtHook) RolloutWaits(ctx context.Context, version string) (string, bool) {
-	return operatorCRWaits(ctx, h.client, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey,
+// the other, once it runs itself. It counts the virt-handler of a node that
+// is down as missing, and calls nothing ready until that node is back. As for
+// any DaemonSet (engine.RolloutStatus), the nodes that are up are enough here.
+func (h *VirtHook) RolloutWaits(ctx context.Context, c client.Reader, version string) (string, bool) {
+	waits, gone := operatorCRWaits(ctx, c, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey,
 		"observedKubeVirtVersion", "targetKubeVirtVersion", version)
+	if waits == "" || gone {
+		return waits, gone
+	}
+	if down, err := engine.SomeNodeDown(ctx, c); err == nil && down && kubeVirtRunsOnNodesUp(ctx, c, version) {
+		return "", false
+	}
+	return waits, false
+}
+
+// kubeVirtWorkloads are the workloads every KubeVirt has.
+var kubeVirtWorkloads = []k4allv1alpha1.WorkloadReference{
+	{Kind: "Deployment", Namespace: kubeVirtKey.Namespace, Name: "virt-api"},
+	{Kind: "Deployment", Namespace: kubeVirtKey.Namespace, Name: "virt-controller"},
+	{Kind: "DaemonSet", Namespace: kubeVirtKey.Namespace, Name: "virt-handler"},
+}
+
+// The annotations virt-operator writes on each workload: the version it is
+// of, and the generation of the KubeVirt CR it was made from.
+const (
+	kubeVirtVersionAnnotation    = "kubevirt.io/install-strategy-version"
+	kubeVirtGenerationAnnotation = "kubevirt.io/generation"
+)
+
+// kubeVirtRunsOnNodesUp tells whether virt-operator has written version and
+// the CR as it is now to KubeVirt's workloads, and they are rolled out on
+// the nodes that are up.
+func kubeVirtRunsOnNodesUp(ctx context.Context, c client.Reader, version string) bool {
+	cr, found, err := getOperatorCR(ctx, c, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey)
+	if err != nil || !found {
+		return false
+	}
+	for _, w := range kubeVirtWorkloads {
+		o := &metav1.PartialObjectMetadata{}
+		o.SetGroupVersionKind(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: w.Kind})
+		if err := c.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: w.Name}, o); err != nil {
+			return false
+		}
+		if order, ok := engine.CompareVersions(o.Annotations[kubeVirtVersionAnnotation], version); !ok || order != 0 ||
+			o.Annotations[kubeVirtGenerationAnnotation] != strconv.FormatInt(cr.GetGeneration(), 10) {
+			return false
+		}
+	}
+	done, _, _ := engine.RolloutStatus(ctx, c, kubeVirtWorkloads)
+	return done
 }
 
 func (h *VirtHook) RolloutLimit() time.Duration { return 30 * time.Minute }

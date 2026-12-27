@@ -89,11 +89,11 @@ type RolloutSkipper interface {
 // rolled out, the reconciler asks RolloutWaits at every look: what the
 // rollout of version still waits for, "" when it is over, and gone when what
 // the operator reads is no longer in the cluster, so that only an apply
-// brings it back. The component is Failed when that takes longer than
-// RolloutLimit after the apply; the component's own workloads keep the limit
-// they always had.
+// brings it back. c reads the API server, not a cache. RolloutLimit is how
+// long after the apply the whole rollout may take before the component is
+// Failed, its own workloads included.
 type RolloutReporter interface {
-	RolloutWaits(ctx context.Context, version string) (waits string, gone bool)
+	RolloutWaits(ctx context.Context, c client.Reader, version string) (waits string, gone bool)
 	RolloutLimit() time.Duration
 }
 
