@@ -49,6 +49,13 @@ const (
 	// k4all-upgrade must sync, with no drain and no reboot.
 	NodeUpgradeTargetAnnotation   = "k4all.magesgate.com/upgrade-target"   // release of the hop the node must run
 	NodeUpgradeCordonedAnnotation = "k4all.magesgate.com/upgrade-cordoned" // the node is in its hop; values below
+	// Written with upgrade-target, in one patch: "<release> for
+	// <targetRelease>". It stays when k4all-upgrade or a person removes
+	// upgrade-target before the step is done, so that a step which was given
+	// up is never asked again by the same request, whatever the status says,
+	// and no other node is. Gone with the step, with a retry, and with the
+	// request; a request that is changed while the step goes on takes it over.
+	NodeUpgradeAskedAnnotation = "k4all.magesgate.com/upgrade-asked"
 	// The node's part of the readiness report (DrainReadiness, JSON), for
 	// k4all-upgrade on that node.
 	NodeDrainReadinessAnnotation = "k4all.magesgate.com/drain-readiness"
@@ -586,8 +593,9 @@ type ClusterUpgradeStatus struct {
 	// clusterPatches with that image release, blocked or not; or, when the
 	// graph does not list it, a version after nodeRelease and before the
 	// next node release), else nodeRelease. So it never names a cluster
-	// patch the cluster did not sync. Before v0.8.0 it was the oldest
-	// release among the nodes, which is nodeRelease now.
+	// patch the cluster did not sync, and while a node syncs one it still
+	// names the release before it. Before v0.8.0 it was the oldest release
+	// among the nodes, which is nodeRelease now.
 	// +optional
 	CurrentRelease string `json:"currentRelease,omitempty"`
 	// The oldest release among the nodes: the OS image the whole cluster

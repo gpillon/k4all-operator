@@ -176,6 +176,9 @@ func restartRolloutsAfterPause(rm *k4allv1alpha1.ReleaseManifest, now time.Time)
 		rollout := *st.Rollout
 		rollout.Since = metav1.NewTime(now)
 		st.Rollout = &rollout
+		if strings.HasPrefix(st.Message, pastStepPrefix) {
+			st.LastTransitionTime = metav1.NewTime(now) // what waitPastStep counts from
+		}
 		rm.Status.Components[name] = st
 	}
 }
