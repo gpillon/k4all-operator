@@ -53,10 +53,8 @@ const workloadsWait = 10 * time.Minute
 // two looks.
 const workloadsSettle = upgradeStepInterval
 
-// workloadsLateLook is how often a rollout that is late is looked at. Not
-// every ten seconds as one that waits: every reconcile also tries every
-// component that failed for another reason, and the backoff of those must
-// hold while a rollout is late for hours.
+// workloadsLateLook is how often a rollout that is late is looked at: not
+// every ten seconds as one that waits, it can be late for hours.
 const workloadsLateLook = time.Minute
 
 // workloadsSettling is what a rollout waits for when its workloads are
@@ -295,8 +293,8 @@ type goneRollout struct {
 
 // applyAgainDue tells whether a component whose workload is gone is applied
 // again at this look. The first time 30 s after the apply, then after twice
-// the time the try before took, and every five minutes in the end: the
-// backoff of a failed component (retryBackoff). A workload that something
+// the time the try before took, and every five minutes in the end, as a
+// failed component (retryBackoffCap). A workload that something
 // deletes again and again, or that the apply never creates, is so not
 // applied at every look.
 func applyAgainDue(rollout *k4allv1alpha1.ComponentRollout, now time.Time) bool {

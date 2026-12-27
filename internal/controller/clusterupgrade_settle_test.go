@@ -72,7 +72,7 @@ func TestClusterUpgrade_TheNextNodeWaitsForTheDaemonSetPods(t *testing.T) {
 		t.Fatalf("%q, cu-w cordoned %t: want the wait for the release controller", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)
 	}
 
-	paused(metav1.ConditionFalse, "ComponentsFailed")
+	paused(metav1.ConditionFalse, componentsFailedReason)
 	cu = b.reconcile()
 	if !b.node("cu-w").Spec.Unschedulable || !strings.HasSuffix(cu.Status.Message, "components that are not Installed: velero (Failed)") {
 		t.Fatalf("%q, cu-w cordoned %t: want its drain, and velero named", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)

@@ -49,6 +49,14 @@ func timePasses(t *testing.T, c client.Client, d time.Duration) {
 	}
 }
 
+// triesPass makes the failed tries that r remembers d older.
+func triesPass(r *ReleaseReconciler, d time.Duration) {
+	for name, try := range r.tries {
+		try.at = try.at.Add(-d)
+		r.tries[name] = try
+	}
+}
+
 // brokenChartRepo serves a chart that the API server refuses: every install
 // and upgrade of it fails, after Helm has written the revision. downloads
 // counts the requests to the repository.
@@ -85,19 +93,14 @@ data:
 	return srv.URL, downloads
 }
 
-// A component that failed is tried again at every reconcile: its backoff
-// only sets how soon the reconcile comes back. So a late rollout must not
-// bring the reconcile back every ten seconds for as long as it is late: the
-// component next to it that failed for another reason would be tried every
-// ten seconds too, each time with the downloads of its chart and a new Helm
-// revision. A registry that is down gives exactly these two.
+// The looks at a late rollout do not try the component next to it that
+// failed for another reason: each try has the downloads of its chart and a
+// new Helm revision. A registry that is down gives exactly these two.
 //
 // The test counts the tries of a broken chart over five minutes of looks at
-// a late rollout. Looked at every ten seconds, that was 33 tries. Its own
-// backoff allows three. A look once a minute gives six to eight: the
-// reconcile also comes back for the backoff of each of the two failed
-// components, three times each in five minutes, and those fall on a look
-// or next to it.
+// a late rollout. It was 33 when they came every ten seconds and each one
+// tried it (k4all-operator#197). Its own backoff has five to six slots in
+// that time, after the retry that comes at once.
 func TestReconcile_ALateRolloutKeepsTheBackoffOfAFailedComponent(t *testing.T) {
 	const brokenChart = "workloads-broken"
 	url, downloads := brokenChartRepo(t, brokenChart)
@@ -147,13 +150,14 @@ func TestReconcile_ALateRolloutKeepsTheBackoffOfAFailedComponent(t *testing.T) {
 		asked += res.RequeueAfter
 		looks++
 		timePasses(t, c, res.RequeueAfter)
+		triesPass(r, res.RequeueAfter)
 	}
 	tries := revision() - revisionBefore
 	t.Logf("%d reconciles in %s: the failed helm component was tried %d times, with %d downloads from its chart repository",
 		looks, asked, tries, downloads.Load()-downloadsBefore)
-	if most := int(watched/workloadsLateLook) + 2*3; tries > most {
-		t.Errorf("the failed component was tried %d times in %s of looks at another component's late rollout, want %d at most",
-			tries, asked, most)
+	if tries < 5 || tries > 7 {
+		t.Errorf("the failed component was tried %d times in %s of looks at another component's late rollout, want 5 to 7",
+			tries, asked)
 	}
 }
 
