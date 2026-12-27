@@ -13,11 +13,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	resourcehelper "k8s.io/component-helpers/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
 
 // drainer reads and evicts the pods of a node the operator drains: for a
@@ -63,20 +65,73 @@ func (d drainer) self(ctx context.Context) *drain.Self {
 // ones, not the operator itself. Terminating pods count, as they are still
 // there.
 func (d drainer) podsToEvict(ctx context.Context, nodeName string) ([]corev1.Pod, error) {
+	pods, err := d.podsOn(ctx, nodeName)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]corev1.Pod, 0, len(pods))
+	for _, p := range pods {
+		if drainMoves(p, d.Self) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// podsOn lists every pod bound to nodeName.
+func (d drainer) podsOn(ctx context.Context, nodeName string) ([]corev1.Pod, error) {
 	pods := &corev1.PodList{}
 	if err := d.APIReader.List(ctx, pods, client.MatchingFields{"spec.nodeName": nodeName}); err != nil {
 		return nil, fmt.Errorf("list pods on %s: %w", nodeName, err)
 	}
 	out := make([]corev1.Pod, 0, len(pods.Items))
 	for _, p := range pods.Items {
-		if p.Spec.NodeName != nodeName { // the fake client ignores field selectors
-			continue
-		}
-		if drainMoves(p, d.Self) {
+		if p.Spec.NodeName == nodeName { // the fake client ignores field selectors
 			out = append(out, p)
 		}
 	}
 	return out, nil
+}
+
+// load is what the pods of nodeName take of it: all but the finished ones,
+// as kubelet counts them when it starts, the static ones too.
+func (d drainer) load(ctx context.Context, nodeName string) (nodesettings.Load, error) {
+	load := nodesettings.Load{Hugepages: map[string]int64{}}
+	pods, err := d.podsOn(ctx, nodeName)
+	if err != nil {
+		return load, err
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		requests := resourcehelper.PodRequests(p, resourcehelper.PodResourcesOptions{})
+		load.Pods++
+		load.CPU += requests.Cpu().MilliValue()
+		load.Memory += requests.Memory().Value()
+		for size, bytes := range hugepagesOf(requests) {
+			load.Hugepages[size] += bytes
+		}
+	}
+	return load, nil
+}
+
+// roomOf is what n has for its pods now.
+func roomOf(n *corev1.Node) nodesettings.Room {
+	a := n.Status.Allocatable
+	return nodesettings.Room{Pods: a.Pods().Value(), CPU: a.Cpu().MilliValue(), Memory: a.Memory().Value(), Hugepages: hugepagesOf(a)}
+}
+
+// hugepagesOf is the hugepages in list (bytes) by page size.
+func hugepagesOf(list corev1.ResourceList) map[string]int64 {
+	out := map[string]int64{}
+	for name, q := range list {
+		if size, ok := strings.CutPrefix(string(name), corev1.ResourceHugePagesPrefix); ok {
+			out[size] = q.Value()
+		}
+	}
+	return out
 }
 
 // drainMoves tells whether the drain moves p off its node: not a finished,

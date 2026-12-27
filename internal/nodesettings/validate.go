@@ -19,6 +19,10 @@ type Node struct {
 	Memory int64
 	// PodCIDR is spec.podCIDR, the node's pod CIDR when the IPAM uses it.
 	PodCIDR string
+	// Room is what the node has for pods, Load what its pods take. Load is
+	// read only for a node that lacks the settings (Pending).
+	Room Room
+	Load Load
 }
 
 // PodNetwork is how the nodes get their pod addresses, for the maxPods check.

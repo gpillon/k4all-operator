@@ -334,13 +334,23 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 		return in, nil, fmt.Errorf("list nodes: %w", err)
 	}
 	d := r.drainer()
+	desired := nodesettings.FromSpec(config.Spec.Nodes)
 	inStep := ""
 	for i := range nodeList.Items {
 		n := &nodeList.Items[i]
-		in.Nodes = append(in.Nodes, nodesettings.Node{
+		node := nodesettings.Node{
 			Name: n.Name, Annotations: n.Annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
 			CPUs: n.Status.Capacity.Cpu().Value(), Memory: n.Status.Capacity.Memory().Value(), PodCIDR: n.Spec.PodCIDR,
-		})
+			Room: roomOf(n),
+		}
+		if nodesettings.Pending(node, desired) {
+			load, err := d.load(ctx, n.Name)
+			if err != nil {
+				return in, nil, err
+			}
+			node.Load = load
+		}
+		in.Nodes = append(in.Nodes, node)
 		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {
 			inStep = n.Name
 			pods, err := d.pods(ctx, n.Name)
