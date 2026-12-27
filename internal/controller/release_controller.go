@@ -1239,7 +1239,10 @@ func (r *ReleaseReconciler) uninstallRefusal(
 func (r *ReleaseReconciler) manifestsUnread(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, prev k4allv1alpha1.ComponentStatus,
 ) string {
-	if _, own := r.hookReg.Get(name).(hooks.Remover); own || !inCluster(prev) || uninstallUnfinished(prev) ||
+	hook := r.hookReg.Get(name)
+	_, own := hook.(hooks.Remover)
+	_, reads := hook.(hooks.ManifestRemover)
+	if own && !reads || !inCluster(prev) || uninstallUnfinished(prev) ||
 		strings.HasPrefix(prev.Message, removalFailedPrefix) {
 		return ""
 	}

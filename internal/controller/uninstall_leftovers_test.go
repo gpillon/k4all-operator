@@ -280,3 +280,25 @@ func TestReconcile_AForeignStaticPodIsUnmanaged(t *testing.T) {
 		t.Errorf("%s after %d jobs, want a second one that wrote the manifest", cl.state("vip"), jobs)
 	}
 }
+
+// A component whose hook deletes it by its manifests is kept as any other
+// when they are gone, and says why. It was Failed at every try, and held a
+// cluster patch.
+func TestReconcile_ARemoverWithoutItsManifestsKeepsItsComponent(t *testing.T) {
+	for _, name := range []string{"cloister", "hangar-node-agent", "hangar-guest-bridge"} {
+		t.Run(name, func(t *testing.T) {
+			cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{name: {
+				Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1", Source: goneSource(t) + "/gone.yaml",
+				Management: k4allv1alpha1.ComponentManagementRemoved,
+			}}, map[string]k4allv1alpha1.ComponentStatus{name: {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "v1"}})
+			for range 2 {
+				cl.reconcile()
+			}
+			st := cl.manifest().Status.Components[name]
+			if st.State != k4allv1alpha1.ComponentStateInstalled || !strings.HasPrefix(st.Message, uninstallRefusedPrefix) ||
+				!strings.Contains(st.Message, "HTTP 404") || !strings.Contains(st.Message, "set "+name+" Unmanaged") {
+				t.Errorf("%s (%s), want it Installed, with the reason and the way out", st.State, st.Message)
+			}
+		})
+	}
+}

@@ -165,6 +165,15 @@ type Remover interface {
 	Remove(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) error
 }
 
+// ManifestRemover is a Remover that reads the component's manifests to know
+// what to delete (engine.ManifestObjects). The reconciler asks first whether
+// they can be read, as it does before the engine deletes: without them the
+// component is kept, and says why.
+type ManifestRemover interface {
+	Remover
+	RemovesByManifests()
+}
+
 // RemovedSweeper is implemented by a Remover whose removal an earlier
 // operator could not finish: kubevirt-manager's empty image catalog CRD,
 // which operators up to v0.6.0 left (#45). The reconciler calls

@@ -18,10 +18,15 @@ import (
 // or Source) at its version, then those of its inline manifests, each
 // namespaced object without a namespace in the component's namespace. For a
 // hook that removes its component itself and deletes only some of them (a
-// Remover). Any source or inline manifest that cannot be read fails the
-// whole list: a partial one must not pass for what the component has.
+// ManifestRemover). Any source or inline manifest that cannot be read fails
+// the whole list (ErrManifestsUnread): a partial one must not pass for what
+// the component has.
 func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
-	return (&ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}).objectsOf(ctx, spec, nil)
+	objects, err := (&ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}).objectsOf(ctx, spec, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrManifestsUnread, err)
+	}
+	return objects, nil
 }
 
 // objectsOf is ManifestObjects with the applier's client. A spec whose URLs
