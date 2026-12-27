@@ -60,6 +60,12 @@ type NetworkObjectNode struct {
 // the answer is read only before a node starts, never for the node in
 // flight, which is not Ready while it reboots.
 func NetworkBusy(objects []NetworkObject) string {
+	return NetworkInWork(objects, "an upgrade waits")
+}
+
+// NetworkInWork is NetworkBusy for whoever takes nodes: waits is who does,
+// as the message says it ("an upgrade waits").
+func NetworkInWork(objects []NetworkObject, waits string) string {
 	sorted := append([]NetworkObject(nil), objects...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].Kind != sorted[j].Kind {
@@ -69,7 +75,7 @@ func NetworkBusy(objects []NetworkObject) string {
 	})
 	for _, o := range sorted {
 		if why, away := networkHolds(o); why != "" {
-			msg := fmt.Sprintf("the %s %s %s: an upgrade waits until the network change is over", o.Kind, o.Name, why)
+			msg := fmt.Sprintf("the %s %s %s: %s until the network change is over", o.Kind, o.Name, why, waits)
 			if len(away) > 0 {
 				msg += fmt.Sprintf("; bring %s back, or remove its Node object if it is gone for good", strings.Join(away, ", "))
 			}

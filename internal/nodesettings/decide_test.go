@@ -344,6 +344,44 @@ func TestDecide_StepInProgressFinishesDuringAClusterUpgrade(t *testing.T) {
 	expectKinds(t, Decide(in).Actions, "Finish w-0", "WriteConfig ")
 }
 
+// k4all-operator#211: no node is taken while a network change is in work, and
+// kubelet-config is not written. A pause and settings that do not fit say so
+// first; a node that is not Ready comes after it, as the change can be why.
+func TestDecide_WaitsForANetworkChange(t *testing.T) {
+	const busy = "the NetworkBridge br-vm is being applied to the nodes (phase Applying): the node settings wait until the network change is over"
+	for name, spec := range map[string]*k4allv1alpha1.NodesConfig{
+		"the step drains": hugepagesSpec(4), "the step restarts kubelet": maxPodsSpec(200),
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := input(spec, cluster()...)
+			if len(Decide(in).Actions) == 0 {
+				t.Fatal("no step without a network change: the test shows nothing")
+			}
+			in.NetworkBusy = busy
+			in.Nodes[1].Ready = false
+			r := Decide(in)
+			expectKinds(t, r.Actions)
+			expectRollout(t, r, k4allv1alpha1.NodeRolloutBlocked, "NetworkChangeInWork")
+			if r.Status.Rollout.Message != busy || r.Condition.Message != busy {
+				t.Errorf("message %q, condition %q, want the network's", r.Status.Rollout.Message, r.Condition.Message)
+			}
+			if next := PlanReadiness(in).Next; next != "" {
+				t.Errorf("the readiness check asks about %s, which does not start", next)
+			}
+			in.Spec.Rollout = &k4allv1alpha1.NodeRollout{Paused: true}
+			expectRollout(t, Decide(in), k4allv1alpha1.NodeRolloutPaused, "Paused")
+		})
+	}
+}
+
+// A node in its step goes on: the network rollout waits for it.
+func TestDecide_StepInProgressFinishesDuringANetworkChange(t *testing.T) {
+	spec := hugepagesSpec(4)
+	in := applying(spec, FromSpec(spec).Hash(), "")
+	in.NetworkBusy = "the NetworkBridge br-vm has a change that k4all has not looked at yet"
+	expectKinds(t, Decide(in).Actions, "Finish w-0", "WriteConfig ")
+}
+
 func TestDecide_PausedStopsBetweenNodes(t *testing.T) {
 	spec := hugepagesSpec(4)
 	spec.Rollout = &k4allv1alpha1.NodeRollout{Paused: true}

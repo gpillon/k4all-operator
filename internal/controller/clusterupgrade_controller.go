@@ -482,20 +482,25 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 	return err
 }
 
-// networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
-// change (clusterupgrade.NetworkBusy), "" when none is. Read past the cache,
-// as the Nodes: no node starts on a status the network rollout has moved on
-// from.
+// networkBusy is networkInWork for an upgrade.
 func (r *ClusterUpgradeReconciler) networkBusy(ctx context.Context) (string, error) {
+	return networkInWork(ctx, r.liveReader(), "an upgrade waits")
+}
+
+// networkInWork names the NetworkBridge or ClusterNetwork in the middle of a
+// change (clusterupgrade.NetworkInWork), "" when none is; waits is who waits
+// for it. live reads past the cache, as for the Nodes: no node starts on a
+// status the network rollout has moved on from.
+func networkInWork(ctx context.Context, live client.Reader, waits string) (string, error) {
 	bridges := &k4allv1alpha1.NetworkBridgeList{}
-	if err := r.liveReader().List(ctx, bridges); err != nil {
+	if err := live.List(ctx, bridges); err != nil {
 		return "", fmt.Errorf("list NetworkBridges: %w", err)
 	}
 	networks := &k4allv1alpha1.ClusterNetworkList{}
-	if err := r.liveReader().List(ctx, networks); err != nil {
+	if err := live.List(ctx, networks); err != nil {
 		return "", fmt.Errorf("list ClusterNetworks: %w", err)
 	}
-	return clusterupgrade.NetworkBusy(networkObjects(bridges.Items, networks.Items)), nil
+	return clusterupgrade.NetworkInWork(networkObjects(bridges.Items, networks.Items), waits), nil
 }
 
 // networkObjects are the bridges and networks as an upgrade reads them:
