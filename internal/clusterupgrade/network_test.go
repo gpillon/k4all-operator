@@ -40,7 +40,7 @@ func TestNetworkBusy(t *testing.T) {
 			want: "the NetworkBridge br-vm is being applied to the nodes (phase Applying)"},
 		"Applying, and a node says what goes wrong": {
 			objects: []NetworkObject{bridge(applying, "", nn("a", pending, "WaitsForTurn"),
-				NetworkObjectNode{Name: "b", Phase: applying, Reason: "Applying", Message: "2 of 5 tries failed"})},
+				NetworkObjectNode{Name: "b", Phase: applying, Reason: "Applying", Message: "2 of 5 tries failed. After the last one"})},
 			want: "the NetworkBridge br-vm is being applied to the nodes (phase Applying; node b: 2 of 5 tries failed): an upgrade waits"},
 		"Applying, also when the nodes left say NodesBusy": {objects: []NetworkObject{bridge(applying, "", nn("a", applying, ""), nn("b", pending, busy))},
 			want: "phase Applying"},
