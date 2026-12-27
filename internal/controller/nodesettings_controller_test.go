@@ -478,7 +478,7 @@ func TestNodeSettings_RefusesSettingsThatLeaveRunningPodsNoRoom(t *testing.T) {
 		t.Helper()
 		cc := b.reconcile()
 		cond := meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
-		if cond == nil || cond.Reason != "Invalid" || !strings.Contains(cond.Message, want) {
+		if cond == nil || cond.Reason != invalidReason || !strings.Contains(cond.Message, want) {
 			t.Errorf("condition = %+v\nwant Invalid with %q", cond, want)
 		}
 		if n := b.node("ns-one"); n.Annotations[nodesettings.TargetAnnotation] != "" || n.Spec.Unschedulable {
@@ -489,7 +489,7 @@ func TestNodeSettings_RefusesSettingsThatLeaveRunningPodsNoRoom(t *testing.T) {
 		}
 	}
 	b.setNodes(&k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{MaxPods: ptrTo(int32(14))}})
-	refused("maxPods 14: node ns-one has 5 pods.")
+	refused("maxPods 14: the pods of node ns-one are 5.")
 	static := &k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{CPUManagerPolicy: "static", ReservedSystemCPUs: "0-1"}}
 	b.setNodes(static)
 	refused("reservedSystemCPUs 0-1 leaves 6 CPUs to the pods of node ns-one, and they request 7500m.")
@@ -500,6 +500,39 @@ func TestNodeSettings_RefusesSettingsThatLeaveRunningPodsNoRoom(t *testing.T) {
 	b.reconcile()
 	if got := b.node("ns-one").Annotations[nodesettings.TargetAnnotation]; got != nodesettings.FromSpec(static).Hash() {
 		t.Errorf("target = %q, want the settings asked for once the pods fit", got)
+	}
+}
+
+const invalidReason = "Invalid"
+
+// On a node that is drained only what stays there counts: the DaemonSet pod
+// (1500m), and not the other one (7).
+func TestNodeSettings_ADrainedNodeIsCheckedForThePodsThatStay(t *testing.T) {
+	worker := settingsNode("ns-w", "worker")
+	b := newSettingsTestbed(t, settingsNode("ns-cp", "bootstrap"), worker)
+	yes := true
+	for name, cpu := range map[string]string{"stays": "1500m", "moves": "7"} {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: "apps/v1", Kind: map[string]string{"stays": "DaemonSet", "moves": "ReplicaSet"}[name], Name: name, UID: "u", Controller: &yes}}},
+			Spec: corev1.PodSpec{NodeName: "ns-w", Containers: []corev1.Container{{Name: "c", Image: "busybox",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}}}}},
+		}
+		if err := b.c.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.c.Delete(context.Background(), p, client.GracePeriodSeconds(0)) })
+	}
+	reserve := func(cpus string) *metav1.Condition {
+		b.setNodes(&k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{CPUManagerPolicy: "static", ReservedSystemCPUs: cpus}})
+		return meta.FindStatusCondition(b.reconcile().Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
+	}
+	want := "reservedSystemCPUs 0-6 leaves 1 CPUs to the static and DaemonSet pods of node ns-w, and they request 1500m."
+	if cond := reserve("0-6"); cond == nil || cond.Reason != invalidReason || !strings.Contains(cond.Message, want) {
+		t.Errorf("condition = %+v\nwant Invalid with %q", cond, want)
+	}
+	if cond := reserve("0-1"); cond == nil || cond.Reason == invalidReason {
+		t.Errorf("condition = %+v, want the rollout to start: the drain moves the pod of 7 CPUs", cond)
 	}
 }
 

@@ -73,18 +73,18 @@ func (d *decision) noRoom() string {
 		if !Pending(n, d.desired) {
 			continue
 		}
-		load, verb := n.Load, "has"
+		load, pods := n.Load, "the pods of node "+n.Name
 		if len(d.nodes) > 1 && d.classOf(n).Drains() {
-			load, verb = n.Stays, "keeps"
+			load, pods = n.Stays, "the static and DaemonSet pods of node "+n.Name
 		}
 		if (n.Room.Pods == 0 || kubelet.MaxPods < n.Room.Pods) && load.Pods+spareSlots > kubelet.MaxPods && load.Pods > most {
 			most = load.Pods
-			slots = fmt.Sprintf("maxPods %d%s: node %s %s %d pods. kubelet stops those above the limit, and an update starts "+
+			slots = fmt.Sprintf("maxPods %d%s: %s are %d. kubelet stops those above the limit, and an update starts "+
 				"new pods beside the old ones: set at least %d, or run fewer pods there",
-				kubelet.MaxPods, d.whose(), n.Name, verb, load.Pods, load.Pods+spareSlots)
+				kubelet.MaxPods, d.whose(), pods, load.Pods, load.Pods+spareSlots)
 		}
 		if requests == "" {
-			requests = strings.Join(append(checkCPUs(kubelet.ReservedSystemCPUs, n, load), d.checkMemory(n, load)...), "; ")
+			requests = strings.Join(append(checkCPUs(kubelet.ReservedSystemCPUs, n, load, pods), d.checkMemory(n, load, pods)...), "; ")
 		}
 	}
 	return strings.Join(slices.DeleteFunc([]string{slots, requests}, func(s string) bool { return s == "" }), "; ")
@@ -99,7 +99,7 @@ func (d *decision) whose() string {
 	return " (the value without spec.nodes.kubelet.maxPods)"
 }
 
-func checkCPUs(reserved string, n Node, load Load) []string {
+func checkCPUs(reserved string, n Node, load Load, pods string) []string {
 	set, err := ParseCPUSet(reserved)
 	if err != nil || n.CPUs <= 0 {
 		return nil // none reserved, or not reported yet
@@ -112,31 +112,31 @@ func checkCPUs(reserved string, n Node, load Load) []string {
 	if most := n.CPUs - (load.CPU+999)/1000; most > 0 {
 		wayOut = fmt.Sprintf("reserve at most %d, or %s", most, wayOut)
 	}
-	return []string{fmt.Sprintf("reservedSystemCPUs %s leaves %d CPUs to the pods of node %s, and they request %dm. kubelet stops those that do not fit: %s",
-		reserved, left, n.Name, load.CPU, wayOut)}
+	return []string{fmt.Sprintf("reservedSystemCPUs %s leaves %d CPUs to %s, and they request %dm. kubelet stops those that do not fit: %s",
+		reserved, left, pods, load.CPU, wayOut)}
 }
 
 // checkMemory checks the hugepages of the page sizes that k4all has or gets:
 // one set by hand is not k4all's, and stays.
-func (d *decision) checkMemory(n Node, load Load) []string {
+func (d *decision) checkMemory(n Node, load Load, pods string) []string {
 	var problems []string
 	var more, have int64
 	had := d.known[applied(n)].Hugepages
 	for _, size := range []string{"1Gi", "2Mi"} {
-		if d.desired.Hugepages[size] == 0 && had[size] == 0 {
-			continue
+		if d.desired.Hugepages[size] == had[size] {
+			continue // the kernel may have reserved fewer than asked for: that stays too
 		}
 		want, now := pageBytes[size]*int64(d.desired.Hugepages[size]), n.Room.Hugepages[size]
 		more, have = more+want-now, have+now
 		if used := load.Hugepages[size]; want < now && used > want {
-			problems = append(problems, fmt.Sprintf("hugepages %s: the pods of node %s request %d, more than %d. kubelet stops those that do not fit: "+
-				"set at least %d, or run fewer pods there", size, n.Name, used/pageBytes[size], d.desired.Hugepages[size], used/pageBytes[size]))
+			problems = append(problems, fmt.Sprintf("hugepages %s: %s request %d, more than %d. kubelet stops those that do not fit: "+
+				"set at least %d, or run fewer pods there", size, pods, used/pageBytes[size], d.desired.Hugepages[size], used/pageBytes[size]))
 		}
 	}
 	if left := n.Room.Memory - more; more > 0 && n.Room.Memory > 0 && load.Memory > left {
-		problems = append(problems, fmt.Sprintf("the hugepages leave %dMi of memory to the pods of node %s, and they request %dMi. "+
+		problems = append(problems, fmt.Sprintf("the hugepages leave %dMi of memory to %s, and they request %dMi. "+
 			"kubelet stops those that do not fit: set at most %dMi of hugepages, or run fewer pods there",
-			max(left, 0)>>20, n.Name, load.Memory>>20, max(have+n.Room.Memory-load.Memory, 0)>>20))
+			max(left, 0)>>20, pods, load.Memory>>20, max(have+n.Room.Memory-load.Memory, 0)>>20))
 	}
 	return problems
 }
