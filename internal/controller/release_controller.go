@@ -125,6 +125,17 @@ const upgradeStepInterval = 10 * time.Second
 // upgradePollInterval is how often a paused reconcile checks whether the hop is over.
 const upgradePollInterval = 30 * time.Second
 
+// componentsFailedReason is the Ready condition's reason while a component
+// is Failed, or could not be reconciled.
+const componentsFailedReason = "ComponentsFailed"
+
+// The Ready condition's reasons while components are on their upgrade path or
+// roll out, and while they are being uninstalled.
+const (
+	componentsUpgradingReason    = "ComponentsUpgrading"
+	componentsUninstallingReason = "ComponentsUninstalling"
+)
+
 // pausedReason is the reason of the ReleaseManifest's Ready condition while
 // a node upgrade pauses the reconcile.
 const pausedReason = "UpgradeInProgress"
@@ -370,6 +381,11 @@ func (r *ReleaseReconciler) handleForceResync(
 			continue
 		}
 		if resyncTarget != "all" && name != resyncTarget {
+			continue
+		}
+		// Out of the release, and kept: there is nothing to apply. Without
+		// its state it would be Skipped, with all of it still there.
+		if keptOutOfRelease(st.Message) {
 			continue
 		}
 		if spec, exists := rm.Spec.Components[name]; exists &&
@@ -1360,7 +1376,7 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 		return
 	}
 	installed, failed := 0, false
-	var waiting, rollingOut, uninstalling, refused []string
+	var waiting, rollingOut, uninstalling, queued, refused []string
 	for name, st := range rm.Status.Components {
 		if st.State == k4allv1alpha1.ComponentStateInstalled {
 			installed++
@@ -1370,8 +1386,10 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 			refused = append(refused, name)
 		case st.State == k4allv1alpha1.ComponentStateFailed:
 			failed = true
-		case st.State == k4allv1alpha1.ComponentStateUninstalling, strings.HasPrefix(st.Message, uninstallQueuedPrefix):
+		case st.State == k4allv1alpha1.ComponentStateUninstalling:
 			uninstalling = append(uninstalling, name)
+		case strings.HasPrefix(st.Message, uninstallQueuedPrefix):
+			queued = append(queued, name)
 		case st.State == k4allv1alpha1.ComponentStateInstalling:
 			rollingOut = append(rollingOut, name)
 		case st.State == k4allv1alpha1.ComponentStateUpgrading, st.State == k4allv1alpha1.ComponentStatePending:
@@ -1379,6 +1397,10 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 		}
 	}
 	sort.Strings(refused)
+	if len(uninstalling) > 0 || len(refused) == 0 {
+		// Behind a refusal alone, nothing is in work.
+		uninstalling = append(uninstalling, queued...)
+	}
 	sort.Strings(uninstalling)
 	sort.Strings(waiting)
 	sort.Strings(rollingOut)
@@ -1390,18 +1412,23 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 		changing = append(changing, "components applied, their workloads not rolled out yet (see their status): "+
 			strings.Join(rollingOut, ", "))
 	}
+	var kept []string
+	if len(refused) > 0 {
+		kept = append(kept, "components kept installed, their uninstall refused (see their status): "+strings.Join(refused, ", "))
+	}
+	// What is in work comes before a refusal, which can last for months and
+	// holds no upgrade.
 	switch {
 	case !allOK && (failed || len(refused) == 0):
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsFailed",
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsFailedReason,
 			"one or more components failed to reconcile")
-	case len(refused) > 0:
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, uninstallRefusedReason,
-			"components kept installed, their uninstall refused (see their status): "+strings.Join(refused, ", "))
 	case len(uninstalling) > 0:
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsUninstalling",
-			"components being uninstalled (see their status): "+strings.Join(uninstalling, ", "))
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsUninstallingReason, strings.Join(append([]string{
+			"components being uninstalled (see their status): " + strings.Join(uninstalling, ", ")}, kept...), "; "))
 	case len(changing) > 0:
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsUpgrading", strings.Join(changing, "; "))
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsUpgradingReason, strings.Join(append(changing, kept...), "; "))
+	case len(refused) > 0:
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, uninstallRefusedReason, kept[0])
 	default:
 		engine.SetReadyCondition(rm, metav1.ConditionTrue, "AllComponentsReconciled",
 			fmt.Sprintf("%d/%d components installed", installed, activeCount))
