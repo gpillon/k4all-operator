@@ -111,6 +111,7 @@ func (c *checker) node(name string) NodeResult {
 		}
 	}
 	found = append(found, c.budgetFindings(budgets, name)...)
+	found = append(found, c.etcdAway(name)...)
 	drained := c.drain(name, moving, plans, &res)
 	found = append(found, drained...)
 	if len(stays) > 0 && !c.o.NoReboot {

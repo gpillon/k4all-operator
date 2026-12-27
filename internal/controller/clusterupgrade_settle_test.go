@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // setReady gives p the condition Ready with that status, since then.
@@ -87,5 +88,62 @@ func TestClusterUpgrade_TheNextNodeWaitsForTheDaemonSetPods(t *testing.T) {
 	}
 	if told != 1 {
 		t.Errorf("the Event about velero was recorded %d times, want once", told)
+	}
+}
+
+// The next control plane is not drained while the etcd member of the last one is
+// away (#260): first as for its DaemonSet pods, and past that time by the finding,
+// until a person answers it or the member is back.
+func TestClusterUpgrade_TheNextControlPlaneWaitsForEtcd(t *testing.T) {
+	const last, next = "cu-a", "cu-b"
+	control := func(name, role, release string, annotations ...string) *corev1.Node {
+		n := upgradeNode(name, role, release, annotations...)
+		n.Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
+		return n
+	}
+	b := newUpgradeTestbed(t, control(last, "bootstrap", nextRelease,
+		k4allv1alpha1.NodeUpgradeCordonedAnnotation, "true",
+		k4allv1alpha1.NodeUpgradeTargetAnnotation, nextRelease,
+		k4allv1alpha1.NodeUpgradeDoneAnnotation, nextRelease),
+		control(next, "control", "v2.5.0"), control("cu-c", "control", "v2.5.0"))
+	members := map[string]*corev1.Pod{}
+	for _, node := range []string{last, next, "cu-c"} {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceSystem, Name: "etcd-" + node,
+			Labels:      map[string]string{"component": "etcd", "tier": "control-plane"},
+			Annotations: map[string]string{corev1.MirrorPodAnnotationKey: "x"}},
+			Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "etcd", Image: "etcd"}}}}
+		if err := b.c.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.c.Delete(context.Background(), p, client.GracePeriodSeconds(0)) })
+		b.setReady(p, corev1.ConditionTrue, time.Now())
+		members[node] = p
+	}
+	b.setReady(members[last], corev1.ConditionFalse, time.Now())
+	b.reconcile()
+	b.targetNextRelease()
+	b.reconcile() // cu-a is done
+	waits := func(want string) {
+		t.Helper()
+		if cu := b.reconcile(); b.node(next).Spec.Unschedulable || !strings.Contains(cu.Status.Message, want) {
+			t.Fatalf("%q, %s cordoned %t: want %q", cu.Status.Message, next, b.node(next).Spec.Unschedulable, want)
+		}
+	}
+	waits("waiting for pod kube-system/etcd-cu-a on cu-a to be Ready")
+
+	cu := b.reconcile()
+	for i := range cu.Status.Nodes {
+		if n := &cu.Status.Nodes[i]; n.Name == last {
+			n.CompletedAt = ptrTo(metav1.NewTime(time.Now().Add(-10 * time.Minute)))
+		}
+	}
+	if err := b.c.Status().Update(context.Background(), &cu); err != nil {
+		t.Fatal(err)
+	}
+	waits(next + " is held: EtcdMemberAway kube-system/etcd-cu-a: etcd on cu-a is not Ready: the reboot of cu-b would leave 1 of 3 members")
+
+	b.setReady(members[last], corev1.ConditionTrue, time.Now())
+	if cu := b.reconcile(); !b.node(next).Spec.Unschedulable {
+		t.Errorf("the member is back: %s is not cordoned, %q", next, cu.Status.Message)
 	}
 }

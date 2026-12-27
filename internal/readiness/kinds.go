@@ -42,6 +42,9 @@ const (
 	KindSingleNodeShortStop = "SingleNodeShortStop"
 	// Info: the operator's own pod; it drains this node last.
 	KindOperatorHere = "OperatorHere"
+	// Blocks: a member of etcd is away on another control plane, and without
+	// this node etcd has no quorum.
+	KindEtcdMemberAway = "EtcdMemberAway"
 	// Blocks (cluster): Ceph is not healthy, beyond the allowlist.
 	KindCephNotHealthy = "CephNotHealthy"
 	// Info (cluster): HEALTH_OK, or only allowlisted checks.
@@ -72,7 +75,7 @@ var builtinKinds = map[string]bool{
 	KindPinnedToNode: true, KindNoRoomElsewhere: true, KindBarePod: true,
 	KindCapacity: true, KindAllReplicasHere: true, KindEmptyDir: true,
 	KindStopsAtReboot: true, KindSingleNodeShortStop: true, KindOperatorHere: true,
-	KindCephNotHealthy: true, KindCephHealthy: true, KindCephBelowMinSize: true,
+	KindEtcdMemberAway: true, KindCephNotHealthy: true, KindCephHealthy: true, KindCephBelowMinSize: true,
 	KindCephNoRedundancy: true, KindRookUpdateStalls: true, KindNodeNotReady: true, KindPDBShort: true,
 	KindEvictionRefused: true, KindRemediationFailed: true,
 }

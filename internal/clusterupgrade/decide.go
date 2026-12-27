@@ -190,8 +190,10 @@ type Input struct {
 	// Rook's, and while it does not matter (ReadsCeph): the next node waits
 	// for it, for a time (waitForCeph).
 	Ceph *CephRollout
-	// Agents are the DaemonSet pods that are not Ready on the node that
-	// finished last (LastDone): the next node waits for them, for a time.
+	// Agents are the DaemonSet pods, and on a control plane the etcd member,
+	// that are not Ready on the node that finished last (LastDone): the next node
+	// waits for them, for a time. After that a member still away holds a control
+	// plane by its finding (readiness.KindEtcdMemberAway).
 	Agents []AgentPod
 }
 
