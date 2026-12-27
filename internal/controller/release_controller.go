@@ -78,6 +78,8 @@ type ReleaseReconciler struct {
 	swept map[string]bool
 	// tries are the last tries of the Failed components (retryNotDue).
 	tries map[string]failedTry
+	// texts is when the text of a failure last changed (keepFailureTexts).
+	texts map[string]time.Time
 	// veleroLocations are the storage locations VeleroReady was last
 	// computed from while it waits on them; nil when it does not.
 	veleroLocations atomic.Pointer[veleroLocationsSeen]
@@ -325,8 +327,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	dropUnreadRollouts(rm, active)
+	r.keepFailureTexts(before, rm)
 	r.noteFailedTries(rm)
-	keepFailedSince(before, rm)
+	keepFailedSince(before, rm, r.tries)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
 	setReadySummary(rm, inactiveOK && activeOK && removedOK, len(active))
@@ -515,9 +518,8 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 			uninstallErrs := r.uninstallWithCleanup(ctx, log, name, spec, prevStatus.InstalledVersion, config)
 			if len(uninstallErrs) > 0 {
 				rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
-					State: k4allv1alpha1.ComponentStateFailed,
-					Message: fmt.Sprintf("uninstall failed (feature gate disabled): %s",
-						strings.Join(uninstallErrs, "; ")),
+					State:              k4allv1alpha1.ComponentStateFailed,
+					Message:            uninstallFailedPrefix + " (feature gate disabled): " + strings.Join(uninstallErrs, "; "),
 					InstalledVersion:   prevStatus.InstalledVersion,
 					LastTransitionTime: metav1.Now(),
 				}
@@ -1093,7 +1095,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			if len(uninstallErrs) > 0 {
 				rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 					State:              k4allv1alpha1.ComponentStateFailed,
-					Message:            fmt.Sprintf("removal failed: %s", strings.Join(uninstallErrs, "; ")),
+					Message:            removalFailedPrefix + strings.Join(uninstallErrs, "; "),
 					InstalledVersion:   prevStatus.InstalledVersion,
 					LastTransitionTime: metav1.Now(),
 				}

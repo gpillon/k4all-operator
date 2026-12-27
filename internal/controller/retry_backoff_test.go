@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,8 +21,8 @@ import (
 	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
-// A Failed component is tried again 30 s after it failed, then 1, 2 and 4
-// minutes after that, then every 5 minutes: the next try counted from when it
+// A Failed component is tried again 30 s after it failed, then every minute
+// until 9m30, then every 5 minutes: the next try counted from when it
 // went Failed, so nothing but its status says where it is.
 func TestRetryAfter_BacksOffFromTheFailure(t *testing.T) {
 	for _, tc := range []struct{ failedFor, want time.Duration }{
@@ -29,13 +30,13 @@ func TestRetryAfter_BacksOffFromTheFailure(t *testing.T) {
 		{10 * time.Second, 20 * time.Second},
 		{30 * time.Second, time.Minute},           // tried at 30 s: next at 1m30
 		{89 * time.Second, time.Second},           // the 1m30 try is due
-		{90 * time.Second, 2 * time.Minute},       // tried at 1m30: next at 3m30
-		{210 * time.Second, 4 * time.Minute},      // tried at 3m30: next at 7m30
-		{450 * time.Second, 5 * time.Minute},      // tried at 7m30: every 5 minutes from there
-		{451 * time.Second, 299 * time.Second},    // still 12m30
-		{time.Hour, 150 * time.Second},            // 1h: tried at 57m30, next at 1h2m30
+		{90 * time.Second, time.Minute},           // tried at 1m30: next at 2m30
+		{510 * time.Second, time.Minute},          // tried at 8m30: next at 9m30
+		{570 * time.Second, 5 * time.Minute},      // tried at 9m30: every 5 minutes from there
+		{571 * time.Second, 299 * time.Second},    // still 14m30
+		{time.Hour, 270 * time.Second},            // 1h: tried at 59m30, next at 1h4m30
 		{-10 * time.Second, 30 * time.Second},     // a clock behind the stored time
-		{365 * 24 * time.Hour, 150 * time.Second}, // never more than 5 minutes
+		{365 * 24 * time.Hour, 270 * time.Second}, // never more than 5 minutes
 	} {
 		if got := retryAfter(tc.failedFor); got != tc.want {
 			t.Errorf("Failed for %v: retry in %v, want %v", tc.failedFor, got, tc.want)
@@ -83,8 +84,8 @@ func TestReconcile_AFailedComponentIsRetriedWithBackoff(t *testing.T) {
 
 	for _, tc := range []struct{ failedFor, want time.Duration }{
 		{40 * time.Second, 50 * time.Second},
-		{100 * time.Second, 110 * time.Second},
-		{time.Hour, 150 * time.Second},
+		{100 * time.Second, 50 * time.Second},
+		{time.Hour, 270 * time.Second},
 	} {
 		since := cl.setTransition("probe", tc.failedFor)
 		res := cl.reconcile()
@@ -202,8 +203,15 @@ type failingApply struct {
 func newFailingApply(t *testing.T) *failingApply {
 	t.Helper()
 	f := &failingApply{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, fmt.Sprintf("try %d", f.tries.Add(1)), http.StatusNotFound)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/try-") {
+			// No answer: the error names this address.
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		http.Redirect(w, req, fmt.Sprintf("/try-%d.yaml", f.tries.Add(1)), http.StatusFound)
 	}))
 	t.Cleanup(srv.Close)
 	f.url = srv.URL + "/{{ version }}.yaml"
@@ -221,80 +229,179 @@ func (f *failingApply) expect(t *testing.T, step string, want int32) {
 	}
 }
 
-// k4all-operator#197: a reconcile that comes for another reason does not try
-// a Failed component before its slot, and the slots stay where they are.
+// older makes the failure of name d older, as if that time had passed.
+func (cl *cluster) older(name string, d time.Duration) {
+	cl.t.Helper()
+	rm := cl.manifest()
+	cl.setTransition(name, time.Since(rm.Status.Components[name].LastTransitionTime.Time)+d)
+	triesPass(cl.r, d)
+}
+
+// k4all-operator#197: after the retry that comes at once, a reconcile that
+// comes for another reason does not try a Failed component before its slot,
+// and the slots stay where they are.
 func TestReconcile_AFailedComponentWaitsForItsSlot(t *testing.T) {
 	probe := newFailingApply(t)
 	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"probe": probe.spec("1")}, nil)
 	cl.reconcile()
 	probe.expect(t, "the first reconcile", 1)
 	first := cl.manifest().Status.Components["probe"]
-	if first.State != k4allv1alpha1.ComponentStateFailed {
-		t.Fatalf("%s (%s), want Failed", first.State, first.Message)
+	cl.reconcile()
+	probe.expect(t, "the retry at once", 2)
+	held := cl.manifest().Status.Components["probe"]
+	if held.Message == first.Message {
+		t.Fatalf("both tries failed with %q, want a text of its own for each", held.Message)
+	}
+	if held.State != k4allv1alpha1.ComponentStateFailed || !held.LastTransitionTime.Equal(&first.LastTransitionTime) {
+		t.Fatalf("%+v, want Failed since the first failure (%s)", held, first.LastTransitionTime)
 	}
 	for range 3 {
 		requeueNear(t, "looked at too early", cl.reconcile().RequeueAfter, 30*time.Second)
 	}
-	probe.expect(t, "three reconciles at once", 1)
-	if st := cl.manifest().Status.Components["probe"]; !reflect.DeepEqual(st, first) {
-		t.Errorf("status %+v, want it as the failure left it: %+v", st, first)
+	probe.expect(t, "three reconciles before the slot", 2)
+	if st := cl.manifest().Status.Components["probe"]; !reflect.DeepEqual(st, held) {
+		t.Errorf("status %+v, want it as the failure left it: %+v", st, held)
 	}
 	if cond := meta.FindStatusCondition(cl.manifest().Status.Conditions, "Ready"); cond == nil || cond.Reason != componentsFailedReason {
-		t.Errorf("Ready = %+v, want ComponentsFailed while the component waits", cond)
+		t.Errorf("Ready = %+v, want %s while the component waits", cond, componentsFailedReason)
 	}
 
-	// 40 s after the failure the 30 s slot is due, once.
-	past := func(d time.Duration) {
-		cl.setTransition("probe", d)
-		try := cl.r.tries["probe"]
-		try.at = time.Now().Add(-d)
-		cl.r.tries["probe"] = try
-	}
-	past(40 * time.Second)
+	cl.older("probe", 32*time.Second)
 	cl.reconcile()
-	cl.reconcile()
-	probe.expect(t, "40 s after the failure", 2)
-	requeueNear(t, "the slot after it", cl.reconcile().RequeueAfter, 50*time.Second)
-	probe.expect(t, "before the slot at 1m30", 2)
+	requeueNear(t, "the slot at 1m30", cl.reconcile().RequeueAfter, 58*time.Second)
+	probe.expect(t, "32 s after the failure", 3)
 }
 
-// What can help a Failed component starts its try at once: other inputs, a
-// component that got Installed, a force-resync, a new operator.
-func TestReconcile_AFailedComponentIsTriedAtOnceWhenSomethingChanged(t *testing.T) {
+// What can help a Failed component starts its try at once, and a backoff
+// from there.
+func TestReconcile_AFailedComponentStartsOverWhenSomethingChanged(t *testing.T) {
 	probe := newFailingApply(t)
 	other := k4allv1alpha1.ComponentSpec{Type: "unsupported", Version: "1"}
 	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"probe": probe.spec("1"), "other": other}, nil)
-	cl.reconcile()
-	cl.reconcile()
-	probe.expect(t, "nothing changed", 1)
+	tries := int32(0)
+	// Two tries, the second at once, and then none before the slot.
+	startsOver := func(step string) {
+		t.Helper()
+		for range 4 {
+			cl.reconcile()
+		}
+		tries += 2
+		probe.expect(t, step, tries)
+		if ago := time.Since(cl.manifest().Status.Components["probe"].LastTransitionTime.Time); ago > 10*time.Second {
+			t.Errorf("%s: Failed for %s, want it to count from the change", step, ago)
+		}
+		cl.older("probe", 100*time.Second)
+		cl.reconcile()
+		tries++
+		probe.expect(t, step+", 100 s later", tries)
+	}
+	startsOver("the first failure")
 
 	cl.updateSpec("probe", func(s *k4allv1alpha1.ComponentSpec) { s.Version = "2" })
-	cl.reconcile()
-	cl.reconcile()
-	probe.expect(t, "another version", 2)
+	startsOver("another version")
 
-	rm := cl.manifest()
-	rm.Status.Components["other"] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1",
-		Message: engine.InstalledMessage}
-	if err := cl.c.Status().Update(context.Background(), rm); err != nil {
-		t.Fatal(err)
+	installed := func(hash string) {
+		t.Helper()
+		rm := cl.manifest()
+		rm.Status.Components["other"] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled,
+			InstalledVersion: "1", AppliedHash: hash, Message: engine.InstalledMessage}
+		if err := cl.c.Status().Update(context.Background(), rm); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cl.reconcile()
-	cl.reconcile()
-	probe.expect(t, "another component got Installed", 3)
+	installed("")
+	startsOver("another component got Installed")
 
-	rm = cl.manifest()
-	rm.Annotations = map[string]string{ForceResyncAnnotation: "probe"}
-	if err := cl.c.Update(context.Background(), rm); err != nil {
-		t.Fatal(err)
+	for _, target := range []string{"probe", forceResyncAll} {
+		rm := cl.manifest()
+		rm.Annotations = map[string]string{ForceResyncAnnotation: target}
+		if err := cl.c.Update(context.Background(), rm); err != nil {
+			t.Fatal(err)
+		}
+		cl.reconcile() // takes the annotation
+		if len(cl.r.tries) != 0 {
+			t.Errorf("force-resync %s: %v is remembered", target, cl.r.tries)
+		}
+		for range 3 {
+			cl.reconcile()
+		}
+		tries += 2
+		probe.expect(t, "force-resync "+target, tries)
 	}
-	cl.reconcile() // takes the annotation
-	cl.reconcile()
-	cl.reconcile()
-	probe.expect(t, "a force-resync", 4)
 
 	cl.r = &ReleaseReconciler{Client: cl.c, Scheme: cl.r.Scheme, Log: logr.Discard()}
 	cl.reconcile()
-	cl.reconcile()
-	probe.expect(t, "a new operator", 5)
+	tries++
+	probe.expect(t, "a new operator", tries)
+}
+
+// What got Installed is compared with what was when the try began: a
+// component that follows in the same reconcile counts, and one that was
+// applied anew.
+func TestGotInstalled(t *testing.T) {
+	before := map[string]string{"cni": "a", "dns": "b"}
+	for name, tc := range map[string]struct {
+		now  map[string]string
+		want bool
+	}{
+		"nothing":       {map[string]string{"cni": "a", "dns": "b"}, false},
+		"one less":      {map[string]string{"cni": "a"}, false},
+		"one more":      {map[string]string{"cni": "a", "dns": "b", "crds": ""}, true},
+		"applied again": {map[string]string{"cni": "a", "dns": "c"}, true},
+	} {
+		if got := gotInstalled(before, tc.now); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// A refusal takes the place of the failure in the status: when it is over,
+// the component does not wait for the slot of the try before.
+func TestRetryNotDue_OnlyWhileTheStatusHasThatFailure(t *testing.T) {
+	rm := &k4allv1alpha1.ReleaseManifest{}
+	st := k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateFailed, Message: "no such chart", LastTransitionTime: metav1.Now()}
+	r := &ReleaseReconciler{tries: map[string]failedTry{"probe": {hash: "h", count: 2, at: time.Now(), message: st.Message}}}
+	allOK := true
+	if !r.retryNotDue(rm, "probe", "h", st, false, &allOK) || allOK {
+		t.Errorf("not held (allOK %v) right after the failure", allOK)
+	}
+	st.Message = "not upgrading to 1: a VM runs"
+	if r.retryNotDue(rm, "probe", "h", st, false, &allOK) {
+		t.Error("held for a failure that the status does not have any more")
+	}
+}
+
+// A failed hook or uninstall is tried at every reconcile. A text that
+// differs by its numbers must not be the reason for the next one.
+func TestKeepFailureTexts_NumbersAloneDoNotStartTheNextTry(t *testing.T) {
+	status := func(state k4allv1alpha1.ComponentState, message string) k4allv1alpha1.ComponentStatus {
+		return k4allv1alpha1.ComponentStatus{State: state, Message: message}
+	}
+	const dns = "removal failed: read udp 10.0.0.1:%d->10.96.0.10:53: i/o timeout"
+	hook := func(n int) string { return hookFailedPrefix + fmt.Sprintf("try %d", n) }
+	r := &ReleaseReconciler{}
+	pass := func(before, after k4allv1alpha1.ComponentStatus) string {
+		rm := &k4allv1alpha1.ReleaseManifest{}
+		rm.Status.Components = map[string]k4allv1alpha1.ComponentStatus{"probe": after}
+		r.keepFailureTexts(map[string]k4allv1alpha1.ComponentStatus{"probe": before}, rm)
+		return rm.Status.Components["probe"].Message
+	}
+	failed, installed := k4allv1alpha1.ComponentStateFailed, k4allv1alpha1.ComponentStateInstalled
+	for _, tc := range []struct {
+		step, want    string
+		before, after k4allv1alpha1.ComponentStatus
+	}{
+		{"the first new number", hook(2), status(installed, hook(1)), status(installed, hook(2))},
+		{"the next one, too early", hook(2), status(installed, hook(2)), status(installed, hook(3))},
+		{"an uninstall", fmt.Sprintf(dns, 1), status(failed, fmt.Sprintf(dns, 1)), status(failed, fmt.Sprintf(dns, 2))},
+		{"another text", "removal failed: forbidden", status(failed, fmt.Sprintf(dns, 1)), status(failed, "removal failed: forbidden")},
+		{"a failure that is over", engine.InstalledMessage, status(installed, hook(3)), status(installed, engine.InstalledMessage)},
+	} {
+		if got := pass(tc.before, tc.after); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.step, got, tc.want)
+		}
+	}
+	if got := pass(status(failed, "1 of 3 pods are ready"), status(failed, "2 of 3 pods are ready")); got != "2 of 3 pods are ready" {
+		t.Errorf("a late rollout says %q, want how far it is now", got)
+	}
 }
