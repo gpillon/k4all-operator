@@ -612,7 +612,10 @@ func (v networkView) networkOn(n *k4allv1alpha1.ClusterNetwork, node string) (en
 			entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkReasonWaitsForBridge
 			entry.Message = fmt.Sprintf("waits for the bridge %s on this node", n.Spec.Bridge)
 			switch {
-			case bridge.Phase == k4allv1alpha1.NetworkPhasePending && bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy:
+			case bridge.Phase == k4allv1alpha1.NetworkPhasePending &&
+				(bridge.Reason == k4allv1alpha1.NetworkReasonNodesBusy || bridge.Reason == k4allv1alpha1.NetworkReasonStoppedByFailure):
+				// Whoever takes nodes reads the reason: who waits for the
+				// other, and whether anything is in work.
 				entry.Reason, entry.Message = bridge.Reason, waitsForBridgeMessage(n.Spec.Bridge, bridge.Message)
 			case bridge.Phase == k4allv1alpha1.NetworkPhaseFailed || bridge.Phase == k4allv1alpha1.NetworkPhaseRolledBack:
 				// The bridge failed there: the network waits for nothing
