@@ -5,6 +5,7 @@ package clusterupgrade
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -51,9 +52,17 @@ const (
 	// and remove the draining label.
 	Uncordon ActionKind = "Uncordon"
 	// Uncordon the node if the operator cordoned it, clear the
-	// upgrade-target, upgrade-done and upgrade-cordoned annotations and
-	// remove the draining label.
+	// upgrade-target, upgrade-done and upgrade-cordoned annotations, and
+	// upgrade-asked but with KeepAsked, and remove the draining label.
 	Finish ActionKind = "Finish"
+	// NoteAsked writes upgrade-asked for the step Release that the node was
+	// asked for already: by an older operator, or before spec.targetRelease
+	// was changed while the step goes on.
+	NoteAsked ActionKind = "NoteAsked"
+	// ForgetAsked removes upgrade-asked from a node whose step was given up:
+	// the request that asked for it is over, or a person retries; or the step
+	// is done after all.
+	ForgetAsked ActionKind = "ForgetAsked"
 	// EvictSelf evicts the operator's own pod (Pods) from the node it
 	// drained, so the leader moves before the node's reboot (k4all#97).
 	EvictSelf ActionKind = "EvictSelf"
@@ -73,8 +82,11 @@ const (
 type Action struct {
 	Kind    ActionKind
 	Node    string
-	Release string   // SetTarget only
+	Release string   // SetTarget and NoteAsked only
 	Pods    []string // Evict and EvictSelf only: namespace/name
+	// KeepAsked, for a Finish: the node is let go, and the request that it
+	// gave up still stands.
+	KeepAsked bool
 	// ApplyRemediation and RestoreRemediation only: the record, as the
 	// status has it after this Decide.
 	Record *k4allv1alpha1.RemediationRecordStatus
@@ -254,7 +266,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, append(rm.actions(), actions...), why
+	return status, slices.Concat(askedNotes(in, nodes, status, actions), rm.actions(), actions), why
 }
 
 // outcome is what the conditions need besides the status: for a Failed
@@ -286,6 +298,16 @@ type flight struct{ hop, sync int }
 // the node actions and what the conditions need.
 func advance(in Input, nodes []Node, at flight, next nextStep, status *k4allv1alpha1.ClusterUpgradeStatus,
 	rm *remediations) ([]Action, outcome) {
+	if at.hop < 0 && at.sync < 0 && (next.hop != "" || next.clusterPatch != "") {
+		// A step that was given up stops the upgrade, not its node alone:
+		// nothing starts on any node, and no change is made for one. The
+		// cluster step tells its own.
+		if i := gaveUpBefore(in, nodes, next.clusterPatch); i >= 0 && !in.Retry {
+			stopped(in, nodes[i], &status.Nodes[i])
+			status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(status.Nodes[i])
+			return nil, outcome{}
+		}
+	}
 	if at.hop < 0 && at.sync < 0 && next.clusterPatch != "" {
 		actions, waits := startClusterStep(in, nodes, status, next.clusterPatch, rm)
 		return actions, outcome{stepWaits: waits}
@@ -867,26 +889,46 @@ func missingAnnotation(nodes []Node) string {
 // unreadable, the message says so (#124). A node let go gets its
 // completedAt: its drain moved pods, so the next drain waits the settle time
 // after it too.
+//
+// A hop that was given up, and then done another way (k4all-upgrade run by
+// hand), is over too: the operator's marks come off, and nothing is drained.
 func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatus, i int, hop string, rm *remediations) []Action {
 	n := &status.Nodes[i]
+	if release, _ := askedFor(node); node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" &&
+		askedNow(in, node) && stepDone(in, node, release) {
+		n.Phase = k4allv1alpha1.NodeUpgradeDone
+		completed := metav1.NewTime(in.Now)
+		n.CompletedAt = &completed
+		if hop != "" {
+			status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
+		}
+		return []Action{{Kind: Finish, Node: n.Name}}
+	}
 	if hop == "" && node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" {
 		if graphUnreadable(in) {
-			n.Phase = k4allv1alpha1.NodeUpgradeDraining
+			if in.Retry || !stopped(in, node, n) {
+				n.Phase = k4allv1alpha1.NodeUpgradeDraining
+			}
 			return nil
 		}
 		n.Phase = k4allv1alpha1.NodeUpgradeDone
 		completed := metav1.NewTime(in.Now)
 		n.CompletedAt = &completed
-		return []Action{{Kind: Finish, Node: n.Name}}
+		keep := !in.Retry && gaveUp(in, node) && status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded
+		if keep && status.Phase == k4allv1alpha1.ClusterUpgradeProgressing {
+			// Its hop was the last one before the cluster step, which does
+			// not start either.
+			stopped(in, node, n)
+			status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(*n)
+		}
+		return []Action{{Kind: Finish, Node: n.Name, KeepAsked: keep}}
 	}
 
 	actions := step(in, node, n, hop, rm)
 	status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
 	switch {
-	case n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.HostPhase != "":
-		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.HostPhase+": "+n.Message
 	case n.Phase == k4allv1alpha1.NodeUpgradeFailed:
-		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, n.Name+": "+n.Message
+		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(*n)
 	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone && graphUnreadable(in):
 		status.Message = fmt.Sprintf("%s: %s is upgrading %s (cannot read the upgrade graph: %v; "+
 			"what comes next is decided once it can be read)", askedHop(node, hop), n.Name, n.HostPhase, in.GraphErr)
@@ -894,6 +936,9 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		status.Message = "stopping after " + n.Name + " finishes its hop"
 	case n.Phase == k4allv1alpha1.NodeUpgradeDraining:
 		status.Message = fmt.Sprintf("%s: draining %s, %s", hop, n.Name, n.Message)
+	case n.Phase == k4allv1alpha1.NodeUpgradeUpgrading && n.HostPhase == hostAbandoned:
+		// The mark of an earlier hop, until k4all-upgrade reads the target.
+		status.Message = fmt.Sprintf("%s: waiting for %s to start the hop", askedHop(node, hop), n.Name)
 	case n.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
 		status.Message = fmt.Sprintf("%s: %s is upgrading %s", askedHop(node, hop), n.Name, n.HostPhase)
 		// What k4all-upgrade says next to a phase that is no HOLD: why the
@@ -907,6 +952,14 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		}
 	}
 	return actions
+}
+
+// failedMessage is the message of an upgrade that stops for the Failed node n.
+func failedMessage(n k4allv1alpha1.NodeUpgradeStatus) string {
+	if n.HostPhase != "" && n.Reason != k4allv1alpha1.NodeReasonDrainTimeout {
+		return n.Name + ": " + n.HostPhase + ": " + n.Message + wayOn(n)
+	}
+	return n.Name + ": " + n.Message + wayOn(n)
 }
 
 // graphUnreadable tells that the upgrade has no hop to run only because the
@@ -1114,23 +1167,11 @@ func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, rm *remediations) []Action {
 	prev := previous(in, n.Name)
 	n.DrainStartedAt = prev.DrainStartedAt
-	if !in.Retry {
-		// The node ran a hop and k4all-upgrade gave it up, or the drain failed.
-		switch {
-		case node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned:
-			n.Phase, n.Message = k4allv1alpha1.NodeUpgradeFailed, hostMessage(node, "the hop was abandoned on the node")
-			n.Reason = k4allv1alpha1.NodeReasonAbandoned
-			return nil
-		case prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
-			n.Phase, n.Message = k4allv1alpha1.NodeUpgradeFailed, "upgrade-target was removed before the hop was done"
-			n.Reason = k4allv1alpha1.NodeReasonAbandoned
-			return nil
-		case prev.Phase == k4allv1alpha1.NodeUpgradeFailed:
-			n.Phase, n.Message, n.Reason = k4allv1alpha1.NodeUpgradeFailed, prev.Message, prev.Reason
-			return nil
-		}
-	} else {
+	switch {
+	case in.Retry, askedBefore(in, node):
 		n.DrainStartedAt = nil
+	case stopped(in, node, n):
+		return nil
 	}
 	if n.DrainStartedAt == nil {
 		started := metav1.NewTime(in.Now)
@@ -1159,6 +1200,172 @@ func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, 
 		n.Message = backMessagePrefix + drainpkg.Names(p.Back)
 	}
 	return []Action{{Kind: SetTarget, Node: n.Name, Release: hop}}
+}
+
+// stopped tells whether the node, with no upgrade-target, stopped in this
+// request: its hop was given up, or its drain failed. It says so in n. Such a
+// node is not asked again until a person retries, or makes another request.
+//
+// ABANDONED stays on the Node until its next hop: on a node that this request
+// only drains it is of an earlier one, which a person gave up and then took
+// back (#223). What this request asked for is on the Node (gaveUp): the last
+// status can be of a pass that could not read the graph, or let the node go,
+// or be lost. The status tells it for a node that an older operator asked,
+// which did not write that, and only next to ABANDONED: after a write that was
+// lost the status is still of the hop before.
+func stopped(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus) bool {
+	prev := previous(in, n.Name)
+	abandoned := node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned
+	switch {
+	case abandoned && (gaveUp(in, node) || askedInStatus(prev)):
+		n.Message, n.Reason = hostMessage(node, "the hop was abandoned on the node"), k4allv1alpha1.NodeReasonAbandoned
+	case gaveUp(in, node):
+		n.Message, n.Reason = "upgrade-target was removed before the hop was done", k4allv1alpha1.NodeReasonAbandoned
+	case prev.Phase == k4allv1alpha1.NodeUpgradeFailed:
+		n.Message, n.Reason = prev.Message, prev.Reason
+	default:
+		return false
+	}
+	n.Phase = k4allv1alpha1.NodeUpgradeFailed
+	return true
+}
+
+// askedInStatus tells whether the last status has the node past its drain:
+// asked for its hop, or stopped in it.
+func askedInStatus(prev k4allv1alpha1.NodeUpgradeStatus) bool {
+	return prev.Phase == k4allv1alpha1.NodeUpgradeUpgrading ||
+		prev.Phase == k4allv1alpha1.NodeUpgradeFailed && prev.Reason != k4allv1alpha1.NodeReasonDrainTimeout
+}
+
+// Asked is the value of upgrade-asked for the request of release on the way to
+// target (spec.targetRelease).
+func Asked(release, target string) string { return release + askedSeparator + target }
+
+const askedSeparator = " for "
+
+// askedFor is what a request asked the node for, and that request's target;
+// both "" when nothing was, or the step is done.
+func askedFor(node Node) (release, target string) {
+	release, target, _ = strings.Cut(node.Annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation], askedSeparator)
+	return release, target
+}
+
+// askedNow tells whether the request that stands asked the node for a step,
+// and askedBefore whether one that is over did, which spec.targetRelease was
+// changed from.
+//
+// The last pass saw the step go on, and since then the target was changed and
+// the step given up: nothing tells in which order. It counts as given up in
+// the request that stands: a node that is asked again though a person has just
+// given its hop up drains and reboots, and one that is not says how to go on.
+func askedNow(in Input, node Node) bool {
+	release, target := askedFor(node)
+	if release == "" || target == in.Spec.TargetRelease {
+		return release != ""
+	}
+	prev := previous(in, node.Name)
+	return in.Spec.TargetRelease != "" && node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" &&
+		node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostAbandoned &&
+		askedInStatus(prev) && prev.Reason != k4allv1alpha1.NodeReasonAbandoned
+}
+
+func askedBefore(in Input, node Node) bool {
+	release, _ := askedFor(node)
+	return release != "" && !askedNow(in, node)
+}
+
+// gaveUp tells whether the request that stands asked the node for a step, and
+// upgrade-target is gone although the step is not done: k4all-upgrade
+// clear-hold --abandon, or a person, took it off. The operator takes both off
+// in one patch. The retry annotation asks for the step again.
+func gaveUp(in Input, node Node) bool {
+	release, _ := askedFor(node)
+	return askedNow(in, node) && node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" && !stepDone(in, node, release)
+}
+
+// gaveUpBefore is the node that gave up a step of this request which comes
+// before clusterPatch, -1 when there is none.
+func gaveUpBefore(in Input, nodes []Node, clusterPatch string) int {
+	return slices.IndexFunc(nodes, func(n Node) bool {
+		release, _ := askedFor(n)
+		return gaveUp(in, n) && !same(release, clusterPatch)
+	})
+}
+
+// stepDone tells whether the step to release that the node was asked for came
+// to its end, on the operator's request or another way (k4all-upgrade run by
+// hand, or its timer): the node, or for a cluster patch the cluster's
+// manifest, is at release, and the node says nothing of a hop. It says
+// ABANDONED or HOLD after the reboot of a hop that did not end, too.
+func stepDone(in Input, node Node, release string) bool {
+	at := node.Annotations[k4allv1alpha1.NodeReleaseAnnotation]
+	patch := previousHop(in, release).ClusterPatch
+	if in.Graph != nil {
+		if r, ok := in.Graph.Find(release); ok {
+			patch = r.ClusterPatch
+		}
+	}
+	if patch {
+		at = syncedRelease(in, at)
+	}
+	return node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == "" && !older(at, release)
+}
+
+// askedNotes keeps upgrade-asked true on the nodes that no action writes it
+// on. A step that goes on belongs to the request that stands, whoever asked
+// for it, so that giving it up is known later (NoteAsked). What a node gave
+// up is forgotten (ForgetAsked) once it no longer counts: a person retries,
+// the step or the upgrade is done, or the request is another one, which
+// Decide has read when it could read the graph.
+func askedNotes(in Input, nodes []Node, status k4allv1alpha1.ClusterUpgradeStatus, actions []Action) []Action {
+	var out []Action
+	for _, n := range nodes {
+		release, _ := askedFor(n)
+		over := in.Retry || status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded || askedBefore(in, n) && !graphUnreadable(in) ||
+			stepDone(in, n, release)
+		going := n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]
+		switch asked := askedOf(in, n); {
+		case slices.ContainsFunc(actions, func(a Action) bool {
+			return a.Node == n.Name && (a.Kind == Finish && !a.KeepAsked || a.Kind == ClearRequest)
+		}):
+		case asked != "" && in.Spec.TargetRelease != "" && n.Annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] != Asked(asked, in.Spec.TargetRelease):
+			out = append(out, Action{Kind: NoteAsked, Node: n.Name, Release: asked})
+		case release != "" && going == "" && over:
+			out = append(out, Action{Kind: ForgetAsked, Node: n.Name})
+		}
+	}
+	return out
+}
+
+// askedOf is the step the node is asked for now, or gave up in the request
+// that stands (gaveUp); also under an older operator, which the last status
+// alone tells. "" when none.
+func askedOf(in Input, node Node) string {
+	if going := node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; going != "" || in.Retry {
+		return going
+	}
+	if release, _ := askedFor(node); release != "" {
+		if gaveUp(in, node) {
+			return release
+		}
+		return ""
+	}
+	path := in.Previous.Path
+	if len(path) == 0 || !same(path[len(path)-1].Release, in.Spec.TargetRelease) ||
+		node.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] != hostAbandoned || !askedInStatus(previous(in, node.Name)) {
+		return ""
+	}
+	return in.Previous.CurrentHop
+}
+
+// wayOn is what the upgrade's message adds for a node that gave its step up:
+// nothing asks it again but a person.
+func wayOn(n k4allv1alpha1.NodeUpgradeStatus) string {
+	if n.Reason != k4allv1alpha1.NodeReasonAbandoned {
+		return ""
+	}
+	return ". To ask the node again: kubectl annotate clusterupgrade " + k4allv1alpha1.ClusterUpgradeName + " " +
+		k4allv1alpha1.ClusterUpgradeRetryAnnotation + "=now --overwrite. To give the upgrade up, empty spec.targetRelease"
 }
 
 // elsewhere tells whether a node other than name is Ready and schedulable:

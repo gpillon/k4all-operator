@@ -333,7 +333,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 				r.Lock.leave()
 			}
 		default:
-			if err := r.run(ctx, a); err != nil {
+			if err := r.run(ctx, a, in.Spec.TargetRelease); err != nil {
 				return checks, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}
 		}
@@ -754,8 +754,9 @@ func nodeReady(n *corev1.Node) bool {
 	return false
 }
 
-// run applies one action of Decide to its Node.
-func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action) error {
+// run applies one action of Decide to its Node. target is the request it was
+// decided for, spec.targetRelease.
+func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action, target string) error {
 	switch a.Kind {
 	case clusterupgrade.Cordon:
 		node := &corev1.Node{}
@@ -790,6 +791,7 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 		return r.patchNode(ctx, a.Node, map[string]interface{}{
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
 				k4allv1alpha1.NodeUpgradeTargetAnnotation: a.Release,
+				k4allv1alpha1.NodeUpgradeAskedAnnotation:  clusterupgrade.Asked(a.Release, target),
 			}},
 		})
 	case clusterupgrade.Finish:
@@ -797,13 +799,17 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 		if err := r.Get(ctx, types.NamespacedName{Name: a.Node}, node); err != nil {
 			return err
 		}
+		annotations := map[string]interface{}{
+			k4allv1alpha1.NodeUpgradeCordonedAnnotation: nil,
+			k4allv1alpha1.NodeUpgradeTargetAnnotation:   nil,
+			k4allv1alpha1.NodeUpgradeDoneAnnotation:     nil,
+		}
+		if !a.KeepAsked {
+			annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = nil
+		}
 		patch := map[string]interface{}{
 			"metadata": map[string]interface{}{
-				"annotations": map[string]interface{}{
-					k4allv1alpha1.NodeUpgradeCordonedAnnotation: nil,
-					k4allv1alpha1.NodeUpgradeTargetAnnotation:   nil,
-					k4allv1alpha1.NodeUpgradeDoneAnnotation:     nil,
-				},
+				"annotations": annotations,
 				// Also from a cordon that stays (the admin's): the drain is over.
 				"labels": map[string]interface{}{clusterupgrade.DrainingLabel: nil},
 			},
@@ -819,7 +825,18 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
 				k4allv1alpha1.NodeUpgradeTargetAnnotation: nil,
 				k4allv1alpha1.NodeUpgradeDoneAnnotation:   nil,
+				k4allv1alpha1.NodeUpgradeAskedAnnotation:  nil,
 			}},
+		})
+	case clusterupgrade.NoteAsked:
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+				k4allv1alpha1.NodeUpgradeAskedAnnotation: clusterupgrade.Asked(a.Release, target),
+			}},
+		})
+	case clusterupgrade.ForgetAsked:
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{k4allv1alpha1.NodeUpgradeAskedAnnotation: nil}},
 		})
 	}
 	return fmt.Errorf("unknown action %q", a.Kind)

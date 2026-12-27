@@ -49,6 +49,13 @@ const (
 	// k4all-upgrade must sync, with no drain and no reboot.
 	NodeUpgradeTargetAnnotation   = "k4all.magesgate.com/upgrade-target"   // release of the hop the node must run
 	NodeUpgradeCordonedAnnotation = "k4all.magesgate.com/upgrade-cordoned" // the node is in its hop; values below
+	// Written with upgrade-target, in one patch: "<release> for
+	// <targetRelease>". It stays when k4all-upgrade or a person removes
+	// upgrade-target before the step is done, so that a step which was given
+	// up is never asked again by the same request, whatever the status says,
+	// and no other node is. Gone with the step, with a retry, and with the
+	// request; a request that is changed while the step goes on takes it over.
+	NodeUpgradeAskedAnnotation = "k4all.magesgate.com/upgrade-asked"
 	// The node's part of the readiness report (DrainReadiness, JSON), for
 	// k4all-upgrade on that node.
 	NodeDrainReadinessAnnotation = "k4all.magesgate.com/drain-readiness"
