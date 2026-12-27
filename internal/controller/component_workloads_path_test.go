@@ -15,6 +15,7 @@ import (
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/engine"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -359,8 +360,27 @@ func TestReconcile_AVersionByHandThatNeverRunsIsFailed(t *testing.T) {
 	for range 2 {
 		reconcileRelease(t, r)
 	}
+	waiting := componentOf(t, c, "probe")
+	if waiting.State != k4allv1alpha1.ComponentStatePending {
+		t.Fatalf("probe is %s (%s), want Pending", waiting.State, waiting.Message)
+	}
+	// One answer that does not come: the step is not put back.
+	probe.err = errors.New("etcdserver: request timed out")
+	reconcileRelease(t, r)
+	probe.err = nil
+	if st := componentOf(t, c, "probe"); st.State != waiting.State || st.Message != waiting.Message {
+		t.Errorf("after a read that failed probe is %s (%s), want it as it was", st.State, st.Message)
+	}
+	// Nobody looked while a node was upgraded: it has its whole time again.
+	timePasses(t, c, workloadsWait+time.Minute)
+	rm := releaseOf(t, c)
+	engine.SetReadyCondition(rm, metav1.ConditionFalse, pausedReason, "a node is upgraded")
+	if err := c.Status().Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	reconcileRelease(t, r)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStatePending {
-		t.Fatalf("probe is %s (%s), want Pending", st.State, st.Message)
+		t.Errorf("after the pause probe is %s (%s), want Pending", st.State, st.Message)
 	}
 	recordedEvents(rec)
 	timePasses(t, c, workloadsWait+time.Minute)
@@ -382,6 +402,58 @@ func TestReconcile_AVersionByHandThatNeverRunsIsFailed(t *testing.T) {
 	reconcileRelease(t, r)
 	if got := webImage(t, c); got != webImageAt(webTo) {
 		t.Errorf("image %s once it runs, want the release's", got)
+	}
+	recordedEvents(rec)
+	rollOut(t, c, webKey)
+	seenTwice(t, c, r)
+	if got := recordedEvents(rec); len(got) != 1 || !strings.HasPrefix(got[0], "Normal RolloutComplete probe: ") {
+		t.Errorf("Events %q, want the one that answers RolloutLate", got)
+	}
+}
+
+// Between two steps of its path a component is in the cluster, whatever it
+// failed at: out of the release its hook is asked. Its status had no version
+// any more, and it was Skipped with all of it running.
+func TestReconcile_WhatFailsBetweenTwoStepsIsStillInstalled(t *testing.T) {
+	for name, tc := range map[string]struct {
+		running runningProbe // once the step's workloads run
+		message string
+	}{
+		"it runs a newer version than the release's": {
+			running: runningProbe{version: "v3.7.0", ready: true}, message: "newer than the release's"},
+		"its values cannot be prepared": {
+			running: runningProbe{version: webStep, ready: true, values: errors.New("no answer")}, message: "preparing values failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe := &guardedRunning{runningProbe: runningProbe{version: webFrom, ready: true}}
+			c, r := awaitedStepOnEnvtest(t, &probe.runningProbe)
+			r.hookReg.Register("probe", probe)
+			probe.runningProbe = tc.running
+			rollOut(t, c, webKey)
+			seenTwice(t, c, r)
+			reconcileRelease(t, r)
+			st := componentOf(t, c, "probe")
+			if st.State != k4allv1alpha1.ComponentStateFailed || !strings.Contains(st.Message, tc.message) || st.InstalledVersion != webStep {
+				t.Fatalf("probe is %s at %q (%s), want Failed at the step, with %q", st.State, st.InstalledVersion, st.Message, tc.message)
+			}
+			probeFeature(t, c, false)
+			reconcileRelease(t, r)
+			if st := componentOf(t, c, "probe"); probe.asked == 0 || !strings.HasPrefix(st.Message, uninstallRefusedPrefix) {
+				t.Errorf("asked %d times, probe is %s (%s), want the refusal", probe.asked, st.State, st.Message)
+			}
+			// Back, and what runs is not at the step: it is waited for.
+			probe.runningProbe = runningProbe{version: webFrom, ready: true}
+			probeFeature(t, c, true)
+			reconcileRelease(t, r)
+			if got := webImage(t, c); got != webImageAt(webStep) {
+				t.Errorf("image %s while %s runs, want the step's", got, webFrom)
+			}
+			probe.version = webStep
+			reconcileRelease(t, r)
+			if got := webImage(t, c); got != webImageAt(webTo) {
+				t.Errorf("image %s once the step runs, want the release's", got)
+			}
+		})
 	}
 }
 

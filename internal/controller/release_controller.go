@@ -682,7 +682,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 		if valuesErr != nil {
 			log.Error(valuesErr, "preparing component values failed", "name", name)
-			rm.Status.Components[name] = r.valuesFailed(name, spec, currentStatus, valuesErr)
+			rm.Status.Components[name] = valuesFailed(currentStatus, valuesErr)
 			allOK = false
 			continue
 		}
@@ -1785,11 +1785,9 @@ func (r *ReleaseReconciler) appliedHashWithInputs(
 // valuesFailed is the status of a component whose values cannot be prepared.
 // Nothing was applied: it runs what it ran, at the step it was. Between two
 // steps what runs is read again before the next one (upgradePathStart).
-func (r *ReleaseReconciler) valuesFailed(
-	name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus, err error,
-) k4allv1alpha1.ComponentStatus {
-	if st.State == k4allv1alpha1.ComponentStateUpgrading && st.Rollout == nil && r.versionReporter(name, spec) != nil {
-		st.InstalledVersion = ""
+func valuesFailed(st k4allv1alpha1.ComponentStatus, err error) k4allv1alpha1.ComponentStatus {
+	if betweenSteps(st) {
+		st.AppliedHash = nextStepHash
 	}
 	st.State = k4allv1alpha1.ComponentStateFailed
 	st.Message = fmt.Sprintf("preparing values failed: %v", err)

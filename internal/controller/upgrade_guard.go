@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -31,8 +30,20 @@ func (r *ReleaseReconciler) nextStep(
 	current k4allv1alpha1.ComponentStatus, allOK, stepsLeft *bool,
 ) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool) {
 	if step, atStep := awaitedStep(spec, current); atStep {
-		if later := r.laterThanStep(ctx, name, step); later != "" {
+		later, err := r.laterThanStep(ctx, name, step)
+		if later != "" {
 			return r.pastStep(ctx, log, rm, name, spec, config, current, later, allOK, stepsLeft)
+		}
+		if err != nil && strings.HasPrefix(current.Message, pastStepPrefix) {
+			// It had gone past the step at the last look: one answer that does
+			// not come is no reason to put it back.
+			log.Error(err, "reading what the component runs failed", "name", name)
+			if current.State == k4allv1alpha1.ComponentStateFailed {
+				*allOK = false
+			} else {
+				*stepsLeft = true
+			}
+			return toApply, false, false
 		}
 		refused := r.upgradeRefused(ctx, log, rm, name, step, current.InstalledVersion, config, current, allOK, stepsLeft)
 		return step, true, !refused
@@ -53,12 +64,16 @@ func (r *ReleaseReconciler) nextStep(
 	case err != nil:
 		log.Error(err, "the upgrade path cannot start", "name", name)
 		*allOK = false
-		// No installedVersion: the next reconcile reads what runs again.
-		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
+		// The next reconcile reads what runs again.
+		failed := k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStateFailed,
 			Message:            err.Error(),
 			LastTransitionTime: metav1.Now(),
 		}
+		if current.InstalledVersion != "" {
+			failed.InstalledVersion, failed.AppliedHash = current.InstalledVersion, nextStepHash
+		}
+		rm.Status.Components[name] = failed
 		return toApply, false, false
 	}
 	toApply, intermediate = engine.UpgradeStep(spec, start)
@@ -68,22 +83,26 @@ func (r *ReleaseReconciler) nextStep(
 
 // laterThanStep is the version that the component reports to run, or to roll
 // out, when it is later than the step's; "" when it is not, when nothing says
-// so, or when the answer cannot be read: the step is what is to be applied
-// then.
-func (r *ReleaseReconciler) laterThanStep(ctx context.Context, name string, step k4allv1alpha1.ComponentSpec) string {
+// so, or when the answer cannot be read (the error).
+func (r *ReleaseReconciler) laterThanStep(
+	ctx context.Context, name string, step k4allv1alpha1.ComponentSpec,
+) (later string, unread error) {
 	reporter := r.versionReporter(name, step)
 	if reporter == nil {
-		return ""
+		return "", nil
 	}
 	if targets, ok := reporter.(engine.TargetReporter); ok {
-		if target, err := targets.TargetVersion(ctx); err == nil && newerVersion(target, step.Version) {
-			return target
+		target, err := targets.TargetVersion(ctx)
+		if err == nil && newerVersion(target, step.Version) {
+			return target, nil
 		}
+		unread = err
 	}
-	if running, _, err := reporter.RunningVersion(ctx); err == nil && newerVersion(running, step.Version) {
-		return running
+	running, _, err := reporter.RunningVersion(ctx)
+	if err == nil && newerVersion(running, step.Version) {
+		return running, nil
 	}
-	return ""
+	return "", goerrors.Join(unread, err)
 }
 
 // pastStepPrefix starts the message of a component that waits for a version
@@ -139,7 +158,7 @@ func (r *ReleaseReconciler) waitPastStep(
 		*allOK = false
 		message := fmt.Sprintf("%sit does not run after %d minutes. The upgrade to %s goes on when it does", what, int(limit.Minutes()), release)
 		if current.State != k4allv1alpha1.ComponentStateFailed {
-			r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+message)
+			r.rolloutLate(rm, name, message)
 		}
 		r.notNow(rm, name, current, k4allv1alpha1.ComponentStateFailed, message)
 		return
