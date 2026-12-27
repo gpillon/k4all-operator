@@ -314,7 +314,7 @@ func TestReconcile_AStepIsNotPutBackBelowWhatRuns(t *testing.T) {
 			probe := &runningProbe{version: webFrom, ready: true}
 			c, r := awaitedStepOnEnvtest(t, probe)
 			*probe = tc.running
-			forceResyncAll(t, c)
+			askForceResync(t, c)
 			for range 2 {
 				reconcileRelease(t, r)
 			}
@@ -333,7 +333,7 @@ func TestReconcile_AStepIsNotPutBackBelowWhatRuns(t *testing.T) {
 	}
 }
 
-func forceResyncAll(t *testing.T, c client.Client) {
+func askForceResync(t *testing.T, c client.Client) {
 	t.Helper()
 	rm := releaseOf(t, c)
 	rm.Annotations = map[string]string{ForceResyncAnnotation: "all"}
@@ -353,7 +353,7 @@ func TestReconcile_AVersionByHandThatNeverRunsIsFailed(t *testing.T) {
 	r.Recorder = rec
 	longAgo(t, c) // the step itself was late: its time is not the one of what a person did
 	*probe = runningProbe{version: webFrom, target: byHand}
-	forceResyncAll(t, c)
+	askForceResync(t, c)
 	reconcileRelease(t, r)
 	timePasses(t, c, workloadsWait+time.Minute) // Pending for another reason, for a long time
 	for range 2 {
@@ -391,7 +391,7 @@ func TestReconcile_AStepSurvivesValuesThatCannotBePrepared(t *testing.T) {
 	probe := &runningProbe{version: webFrom, ready: true}
 	c, r := awaitedStepOnEnvtest(t, probe)
 	probe.values = errors.New("no answer")
-	forceResyncAll(t, c)
+	askForceResync(t, c)
 	for range 2 {
 		reconcileRelease(t, r)
 	}
