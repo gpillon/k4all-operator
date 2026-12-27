@@ -473,7 +473,7 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 	if in.Agents, err = d.agentsNotReady(ctx, clusterupgrade.LastDone(in.Previous, in.Now)); err != nil {
 		return err
 	}
-	if len(in.Nodes) > 1 {
+	if clusterupgrade.ReadsCeph(*in) {
 		if in.Ceph, err = cephRollout(ctx, r.liveReader()); err != nil {
 			return err
 		}
@@ -643,7 +643,7 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 func (r *ClusterUpgradeReconciler) announceNotInstalled(
 	in clusterupgrade.Input, cu *k4allv1alpha1.ClusterUpgrade, previous k4allv1alpha1.ClusterUpgradeStatus,
 ) {
-	note := clusterupgrade.NotInstalled(in)
+	note := clusterupgrade.NotInstalled(in, cu.Status)
 	if r.Recorder == nil || note == "" {
 		return
 	}

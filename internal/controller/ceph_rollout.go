@@ -6,12 +6,15 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
@@ -26,6 +29,7 @@ const (
 	// v1.21.5 and 20.2.6-0.
 	rookVersionLabel = "rook-version"
 	cephVersionLabel = "ceph-version"
+	monCanaryLabel   = "mon_canary"
 	// cephProgressing is the CephCluster's status.phase from the mons to the
 	// end of the OSDs, and while Rook tries again after a fault.
 	cephProgressing = "Progressing"
@@ -71,9 +75,11 @@ func addCephCluster(ctx context.Context, c client.Reader, cluster *unstructured.
 	}
 	cephImage, _, _ := unstructured.NestedString(cluster.Object, "spec", "cephVersion", "image")
 	ceph, rook := imageVersion(cephImage), ""
-	for _, d := range deployments.Items {
-		if d.Name == rookOperatorApp && len(d.Spec.Template.Spec.Containers) > 0 {
+	out.Changed = latest(out.Changed, changedAt(cluster))
+	for i := range deployments.Items {
+		if d := &deployments.Items[i]; d.Name == rookOperatorApp && len(d.Spec.Template.Spec.Containers) > 0 {
 			rook = imageVersion(d.Spec.Template.Spec.Containers[0].Image)
+			out.Changed = latest(out.Changed, changedAt(d))
 		}
 	}
 	for _, d := range deployments.Items {
@@ -83,23 +89,41 @@ func addCephCluster(ctx context.Context, c client.Reader, cluster *unstructured.
 		}
 	}
 
-	// Rook has not begun yet when only the CephCluster was changed (another
-	// Ceph image): its status is no change of ours.
-	for _, f := range cluster.GetManagedFields() {
-		if f.Subresource == "" && f.Time != nil && f.Time.After(out.Since) {
-			out.Since = f.Time.Time
-		}
+	apps, err := labels.NewRequirement("app", selection.In, append([]string{rookOperatorApp}, cephDaemonApps...))
+	if err != nil {
+		return err
 	}
 	pods := &corev1.PodList{}
-	if err := c.List(ctx, pods, client.InNamespace(namespace)); err != nil {
-		return fmt.Errorf("list the pods in %s: %w", namespace, err)
+	if err := c.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*apps)}); err != nil {
+		return fmt.Errorf("list the pods of Ceph in %s: %w", namespace, err)
 	}
 	for _, p := range pods.Items {
-		if app := p.Labels["app"]; (app == rookOperatorApp || slices.Contains(cephDaemonApps, app)) && p.CreationTimestamp.After(out.Since) {
-			out.Since = p.CreationTimestamp.Time
+		// A canary only tries where a mon could run: Rook makes one at each
+		// try.
+		if p.Labels[monCanaryLabel] == "" {
+			out.Replaced = latest(out.Replaced, p.CreationTimestamp.Time)
 		}
 	}
 	return nil
+}
+
+// changedAt is when somebody last changed o, not its status: Rook has work
+// then, and may not have begun it.
+func changedAt(o client.Object) time.Time {
+	at := o.GetCreationTimestamp().Time
+	for _, f := range o.GetManagedFields() {
+		if f.Subresource == "" && f.Time != nil {
+			at = latest(at, f.Time.Time)
+		}
+	}
+	return at
+}
+
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 var versionPattern = regexp.MustCompile(`^v?(\d+\.\d+\.\d+)(?:$|[-+_.])`)

@@ -53,13 +53,19 @@ func TestCephRollout_ReadsTheDaemonsThatRookHasNotReplaced(t *testing.T) {
 		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns,
 			Labels: map[string]string{"app": app, rookVersionLabel: rook, cephVersionLabel: ceph}}}
 	}
-	rook := func(image string) client.Object {
-		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: rookOperatorApp, Namespace: ns},
+	rook := func(image string, changed time.Time) client.Object {
+		written, status, fields := metav1.NewTime(changed), metav1.NewTime(at.Add(time.Hour)), metav1.NewFieldsV1("{}")
+		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: rookOperatorApp, Namespace: ns, ManagedFields: []metav1.ManagedFieldsEntry{
+			{Manager: "helm", Operation: metav1.ManagedFieldsOperationUpdate, APIVersion: "apps/v1", Time: &written, FieldsType: "FieldsV1", FieldsV1: fields},
+			{Manager: "kube-controller-manager", Operation: metav1.ManagedFieldsOperationUpdate, APIVersion: "apps/v1", Time: &status, FieldsType: "FieldsV1", FieldsV1: fields, Subresource: "status"},
+		}},
 			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Image: image}}}}}}
 	}
 	pod := func(name, app string, made time.Time) client.Object {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{"app": app}, CreationTimestamp: metav1.NewTime(made)}}
 	}
+	canary := pod("mon-d-canary", "rook-ceph-mon", at.Add(time.Minute))
+	canary.SetLabels(map[string]string{"app": "rook-ceph-mon", monCanaryLabel: "true"})
 	daemons := []client.Object{
 		deployment("rook-ceph-mon-a", "rook-ceph-mon", "v1.21.5", "20.2.6-0"),
 		deployment("rook-ceph-osd-1", "rook-ceph-osd", "v1.21.4", "20.2.5-0"),
@@ -67,21 +73,23 @@ func TestCephRollout_ReadsTheDaemonsThatRookHasNotReplaced(t *testing.T) {
 		deployment("rook-ceph-exporter-n1", "rook-ceph-exporter", "v1.21.4", "20.2.5-0"),
 		pod("mon-a", "rook-ceph-mon", at.Add(-time.Minute)), pod("osd-1", "rook-ceph-osd", at.Add(-time.Hour)),
 		pod("exporter", "rook-ceph-exporter", at.Add(time.Minute)),
+		canary,
 	}
+	old := []string{"rook-ceph-mon-b", "rook-ceph-osd-1"}
 	with := func(objs ...client.Object) []client.Object { return append(objs, daemons...) }
 	for name, c := range map[string]struct {
 		objs []client.Object
 		want *clusterupgrade.CephRollout
 	}{
 		"no CephCluster": {daemons, nil},
-		"between two daemons": {with(cluster("Progressing", at.Add(-time.Hour)), rook("docker.io/rook/ceph:v1.21.5")),
-			&clusterupgrade.CephRollout{Progressing: true, Old: []string{"rook-ceph-mon-b", "rook-ceph-osd-1"}, Since: at.Add(-time.Minute)}},
-		"Rook has just started": {with(cluster("Ready", at.Add(-time.Hour)), rook("docker.io/rook/ceph:v1.21.5"), pod("rook", rookOperatorApp, at)),
-			&clusterupgrade.CephRollout{Old: []string{"rook-ceph-mon-b", "rook-ceph-osd-1"}, Since: at}},
-		"only the CephCluster has changed": {with(cluster("Ready", at), rook("docker.io/rook/ceph:v1.21.5")),
-			&clusterupgrade.CephRollout{Old: []string{"rook-ceph-mon-b", "rook-ceph-osd-1"}, Since: at}},
-		"an image of Rook without a version": {with(cluster("Ready", at.Add(-time.Hour)), rook("registry.example.com/rook:master")),
-			&clusterupgrade.CephRollout{Old: []string{"rook-ceph-mon-b", "rook-ceph-osd-1"}, Since: at.Add(-time.Minute)}},
+		"between two daemons": {with(cluster("Progressing", at.Add(-2*time.Hour)), rook("docker.io/rook/ceph:v1.21.5", at.Add(-time.Hour))),
+			&clusterupgrade.CephRollout{Progressing: true, Old: old, Changed: at.Add(-time.Hour), Replaced: at.Add(-time.Minute)}},
+		"Rook has just started": {with(cluster("Ready", at.Add(-2*time.Hour)), rook("docker.io/rook/ceph:v1.21.5", at.Add(-time.Hour)), pod("rook", rookOperatorApp, at)),
+			&clusterupgrade.CephRollout{Old: old, Changed: at.Add(-time.Hour), Replaced: at}},
+		"only the CephCluster has changed": {with(cluster("Ready", at), rook("docker.io/rook/ceph:v1.21.5", at.Add(-time.Hour))),
+			&clusterupgrade.CephRollout{Old: old, Changed: at, Replaced: at.Add(-time.Minute)}},
+		"an image of Rook without a version": {with(cluster("Ready", at.Add(-time.Hour)), rook("registry.example.com/rook:master", at.Add(-time.Hour))),
+			&clusterupgrade.CephRollout{Old: old, Changed: at.Add(-time.Hour), Replaced: at.Add(-time.Minute)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := cephRollout(context.Background(), fake.NewClientBuilder().WithScheme(s).WithReturnManagedFields().WithObjects(c.objs...).Build())
@@ -89,7 +97,7 @@ func TestCephRollout_ReadsTheDaemonsThatRookHasNotReplaced(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got != nil {
-				got.Since = got.Since.UTC()
+				got.Changed, got.Replaced = got.Changed.UTC(), got.Replaced.UTC()
 			}
 			if !reflect.DeepEqual(got, c.want) {
 				t.Errorf("%+v, want %+v", got, c.want)

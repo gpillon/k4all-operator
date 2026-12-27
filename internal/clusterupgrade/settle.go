@@ -29,8 +29,12 @@ const agentWait = 5 * time.Minute
 
 // cephWait is how long after Rook last replaced a Ceph daemon the next node
 // waits for the others: a big cluster gets the time it needs, and one where
-// Rook never finishes does not hold the upgrade.
-const cephWait = 10 * time.Minute
+// Rook never finishes does not hold the upgrade. cephWaitMax is the end of
+// that also when Rook goes on making pods, as for a mon that never joins.
+const (
+	cephWait    = 10 * time.Minute
+	cephWaitMax = time.Hour
+)
 
 // ManifestPausedReason is the reason of a ReleaseManifest's Ready condition,
 // False, while the release controller stands still for a hop (its
@@ -90,7 +94,7 @@ func waitForComponents(in Input) string {
 // are not Installed: the Failed ones, and those whose rollout it no longer
 // waits for; and the Ceph daemons that Rook has not replaced, once it no
 // longer waits for them. "" when there are none.
-func NotInstalled(in Input) string {
+func NotInstalled(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 	var names []string
 	for _, c := range in.Components {
 		if !c.rollsOut(in.Now) || len(in.Nodes) <= 1 {
@@ -101,7 +105,7 @@ func NotInstalled(in Input) string {
 	if len(names) > 0 {
 		notes = append(notes, "components that are not Installed: "+strings.Join(names, ", "))
 	}
-	if c := in.Ceph; c != nil && len(c.Old) > 0 && waitForCeph(in) == "" {
+	if c := in.Ceph; c != nil && len(c.Old) > 0 && waitForCeph(in, status) == "" {
 		notes = append(notes, "Ceph daemons that Rook has not replaced: "+strings.Join(c.Old, ", "))
 	}
 	return strings.Join(notes, "; ")
@@ -114,9 +118,21 @@ type CephRollout struct {
 	// Old are the daemons (mon, mgr, mds, OSD, rgw) that still have another
 	// Rook or Ceph than the cluster is to have, sorted.
 	Old []string
-	// Since is when the last pod of a daemon, or of Rook, was made, or the
-	// CephCluster was changed.
-	Since time.Time
+	// Changed is when Rook's Deployment or the CephCluster was last changed.
+	Changed time.Time
+	// Replaced is when the last pod of a daemon, or of Rook, was made.
+	Replaced time.Time
+}
+
+// ReadsCeph tells whether Input.Ceph matters now: a node may be next. In
+// the middle of a hop, or with nothing to do, nobody waits for Rook.
+func ReadsCeph(in Input) bool {
+	if in.Spec.TargetRelease == "" || len(in.Nodes) <= 1 {
+		return false
+	}
+	return !slices.ContainsFunc(in.Nodes, func(n Node) bool {
+		return n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != ""
+	})
 }
 
 // waitForCeph says that the next node waits for Rook, which replaces Ceph's
@@ -124,9 +140,25 @@ type CephRollout struct {
 // them, but a drain takes a mon away next to the one that Rook replaces, and
 // the volumes stand still; and Rook leaves out the OSD of a node that is
 // cordoned.
-func waitForCeph(in Input) string {
+//
+// Its time begins when Rook got something to do: at a change of it or of the
+// CephCluster, or at the end of the last node's hop, which held Rook up.
+func waitForCeph(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 	c := in.Ceph
-	if c == nil || len(in.Nodes) <= 1 || !c.Progressing && len(c.Old) == 0 || in.Now.Sub(c.Since) >= cephWait {
+	if c == nil || len(in.Nodes) <= 1 || !c.Progressing && len(c.Old) == 0 {
+		return ""
+	}
+	start := c.Changed
+	for _, n := range status.Nodes {
+		if n.CompletedAt != nil && n.CompletedAt.After(start) {
+			start = n.CompletedAt.Time
+		}
+	}
+	last := start
+	if c.Replaced.After(last) {
+		last = c.Replaced
+	}
+	if in.Now.Sub(last) >= cephWait || in.Now.Sub(start) >= cephWaitMax {
 		return ""
 	}
 	what := "to finish its work on Ceph"
@@ -136,7 +168,8 @@ func waitForCeph(in Input) string {
 			what += fmt.Sprintf(" and %d more", len(c.Old)-1)
 		}
 	}
-	return fmt.Sprintf("waiting for Rook %s, until %d minutes after the last Ceph daemon it replaced", what, int(cephWait.Minutes()))
+	return fmt.Sprintf("waiting for Rook %s: until %d minutes after the last Ceph daemon it replaced, and for %d minutes at most",
+		what, int(cephWait.Minutes()), int(cephWaitMax.Minutes()))
 }
 
 // AgentPod is the pod of a DaemonSet that is not Ready.
