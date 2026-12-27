@@ -167,6 +167,9 @@ type Input struct {
 	// not looked again since (ManifestPausedReason): Components are from
 	// before that hop.
 	ManifestPaused bool
+	// Ceph is what Rook does with Ceph's daemons, nil without a Ceph of
+	// Rook's: the next node waits for it, for a time (waitForCeph).
+	Ceph *CephRollout
 	// Agents are the DaemonSet pods that are not Ready on the node that
 	// finished last (LastDone): the next node waits for them, for a time.
 	Agents []AgentPod
@@ -349,7 +352,7 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		status.Message = hop + ": " + in.NetworkBusy
 		return nil, ""
 	}
-	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in)} {
+	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in), waitForCeph(in)} {
 		if wait != "" {
 			status.Message = hop + ": " + wait
 			return nil, ""

@@ -13,8 +13,9 @@ import (
 // still busy with, and each wait has an end: the budgets (waitForPDBs), the
 // pods of the DaemonSets on the node that finished last (waitForAgents), the
 // release controller's first look at the components after that node's hop
-// (waitForLook), and the components that roll out (waitForComponents). What
-// is broken holds nothing: the upgrade may be what repairs it.
+// (waitForLook), the components that roll out (waitForComponents), and the
+// Ceph daemons that Rook replaces (waitForCeph). What is broken holds
+// nothing: the upgrade may be what repairs it.
 
 // componentWait is how long after the apply of a component the next node
 // waits for its rollout: the time after which most components are Failed.
@@ -25,6 +26,11 @@ const componentWait = 10 * time.Minute
 // agentWait is how long after a node finished the next one waits for its
 // DaemonSet pods, and for the first look at the components.
 const agentWait = 5 * time.Minute
+
+// cephWait is how long after Rook last replaced a Ceph daemon the next node
+// waits for the others: a big cluster gets the time it needs, and one where
+// Rook never finishes does not hold the upgrade.
+const cephWait = 10 * time.Minute
 
 // ManifestPausedReason is the reason of a ReleaseManifest's Ready condition,
 // False, while the release controller stands still for a hop (its
@@ -82,7 +88,8 @@ func waitForComponents(in Input) string {
 
 // NotInstalled names the components an upgrade goes on with although they
 // are not Installed: the Failed ones, and those whose rollout it no longer
-// waits for. "" when there are none.
+// waits for; and the Ceph daemons that Rook has not replaced, once it no
+// longer waits for them. "" when there are none.
 func NotInstalled(in Input) string {
 	var names []string
 	for _, c := range in.Components {
@@ -90,10 +97,46 @@ func NotInstalled(in Input) string {
 			names = append(names, fmt.Sprintf("%s (%s)", c.Name, c.State))
 		}
 	}
-	if len(names) == 0 {
+	var notes []string
+	if len(names) > 0 {
+		notes = append(notes, "components that are not Installed: "+strings.Join(names, ", "))
+	}
+	if c := in.Ceph; c != nil && len(c.Old) > 0 && waitForCeph(in) == "" {
+		notes = append(notes, "Ceph daemons that Rook has not replaced: "+strings.Join(c.Old, ", "))
+	}
+	return strings.Join(notes, "; ")
+}
+
+// CephRollout is what Rook does with the daemons of the cluster's Ceph.
+type CephRollout struct {
+	// Progressing: Rook works on the CephCluster, or tries again.
+	Progressing bool
+	// Old are the daemons (mon, mgr, mds, OSD, rgw) that still have another
+	// Rook or Ceph than the cluster is to have, sorted.
+	Old []string
+	// Since is when the last pod of a daemon, or of Rook, was made, or the
+	// CephCluster was changed.
+	Since time.Time
+}
+
+// waitForCeph says that the next node waits for Rook, which replaces Ceph's
+// daemons one by one (k4all-operator#241). Ceph is healthy between two of
+// them, but a drain takes a mon away next to the one that Rook replaces, and
+// the volumes stand still; and Rook leaves out the OSD of a node that is
+// cordoned.
+func waitForCeph(in Input) string {
+	c := in.Ceph
+	if c == nil || len(in.Nodes) <= 1 || !c.Progressing && len(c.Old) == 0 || in.Now.Sub(c.Since) >= cephWait {
 		return ""
 	}
-	return "components that are not Installed: " + strings.Join(names, ", ")
+	what := "to finish its work on Ceph"
+	if len(c.Old) > 0 {
+		what = "to replace " + c.Old[0]
+		if len(c.Old) > 1 {
+			what += fmt.Sprintf(" and %d more", len(c.Old)-1)
+		}
+	}
+	return fmt.Sprintf("waiting for Rook %s, until %d minutes after the last Ceph daemon it replaced", what, int(cephWait.Minutes()))
 }
 
 // AgentPod is the pod of a DaemonSet that is not Ready.
