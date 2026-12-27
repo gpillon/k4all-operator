@@ -23,8 +23,11 @@ type NetworkObject struct {
 	Kind, Name   string
 	Phase        string
 	Confirmation string
-	Behind       bool
-	Nodes        []NetworkObjectNode
+	// ConfirmationMessage is what the confirmation says: what keeps a change
+	// from being taken back.
+	ConfirmationMessage string
+	Behind              bool
+	Nodes               []NetworkObjectNode
 }
 
 // NetworkObjectNode is one entry of status.nodes.
@@ -60,12 +63,43 @@ type NetworkObjectNode struct {
 // the answer is read only before a node starts, never for the node in
 // flight, which is not Ready while it reboots.
 func NetworkBusy(objects []NetworkObject) string {
-	return NetworkInWork(objects, "an upgrade waits")
+	return networkInWork(objects, "an upgrade waits")
 }
 
-// NetworkInWork is NetworkBusy for whoever takes nodes: waits is who does,
-// as the message says it ("an upgrade waits").
-func NetworkInWork(objects []NetworkObject, waits string) string {
+// NetworkBusyForSettings is NetworkBusy for the node settings, with one
+// difference: a rollout that stopped at a node where another object failed
+// (StoppedByFailure) holds nothing. Nothing is in work there until a person
+// repairs that object, which holds nothing either once it is Failed.
+func NetworkBusyForSettings(objects []NetworkObject) string {
+	moving := make([]NetworkObject, 0, len(objects))
+	for _, o := range objects {
+		if !stoppedByAnother(o) {
+			moving = append(moving, o)
+		}
+	}
+	return networkInWork(moving, "the node settings wait")
+}
+
+// stoppedByAnother tells whether o is Pending for another object's failure
+// alone. Its change can still be waiting for a confirmation, or be behind.
+func stoppedByAnother(o NetworkObject) bool {
+	stopped := false
+	for _, n := range o.Nodes {
+		if n.Phase != k4allv1alpha1.NetworkPhasePending {
+			continue
+		}
+		if n.Reason != k4allv1alpha1.NetworkReasonStoppedByFailure {
+			return false
+		}
+		stopped = true
+	}
+	return stopped && o.Phase == k4allv1alpha1.NetworkPhasePending && !o.Behind &&
+		o.Confirmation != confirmationWaiting && o.Confirmation != confirmationReverting
+}
+
+// networkInWork names the first object that holds whoever takes nodes: waits
+// is who does, as the message says it ("an upgrade waits").
+func networkInWork(objects []NetworkObject, waits string) string {
 	sorted := append([]NetworkObject(nil), objects...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].Kind != sorted[j].Kind {
@@ -78,6 +112,10 @@ func NetworkInWork(objects []NetworkObject, waits string) string {
 			msg := fmt.Sprintf("the %s %s %s: %s until the network change is over", o.Kind, o.Name, why, waits)
 			if len(away) > 0 {
 				msg += fmt.Sprintf("; bring %s back, or remove its Node object if it is gone for good", strings.Join(away, ", "))
+			}
+			if o.Confirmation == confirmationReverting && o.ConfirmationMessage != "" {
+				// A pod that still uses the bridge keeps it for ever.
+				msg += ". It says: " + o.ConfirmationMessage
 			}
 			return msg
 		}

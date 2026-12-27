@@ -120,7 +120,7 @@ func (r *NodeSettingsReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if conflict { // kubeadm or someone wrote kubelet-config meanwhile
+	if conflict { // kubeadm or someone wrote kubelet-config meanwhile, or a network change began
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	if err := r.writeStatus(ctx, config.Name, result); err != nil {
@@ -179,6 +179,8 @@ func (r *NodeSettingsReconciler) readinessAndRecords(ctx context.Context, d drai
 //
 // Before it starts a node it reads the network once more, as an upgrade does
 // (ClusterUpgradeReconciler.runActions): the readiness check took its time.
+// And again at the start itself, when it wrote something before: a change that
+// began meanwhile has the next reconcile start over too.
 func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m remediator, cm *corev1.ConfigMap, in nodesettings.Input,
 	plan nodesettings.ReadinessPlan, check *readinessCheck, result *nodesettings.Result) ([]*readinessCheck, bool, error) {
 	log := logf.FromContext(ctx)
@@ -206,7 +208,12 @@ func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m re
 		}
 		return c, err
 	}
-	for _, a := range result.Actions {
+	for i, a := range result.Actions {
+		if a.Kind == nodesettings.Start && i > 0 {
+			if busy, err := r.networkBusy(ctx); err != nil || busy != "" {
+				return checks, err == nil, err
+			}
+		}
 		log.Info("node settings step", "action", a.Kind, "node", a.Node, "hash", a.Hash)
 		switch a.Kind {
 		case nodesettings.ApplyRemediation:
@@ -426,9 +433,11 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	return in, cm, nil
 }
 
-// networkBusy is networkInWork for the node settings.
+// networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
+// change (clusterupgrade.NetworkBusyForSettings), "" when none is.
 func (r *NodeSettingsReconciler) networkBusy(ctx context.Context) (string, error) {
-	return networkInWork(ctx, r.reader(), "the node settings wait")
+	objects, err := liveNetworkObjects(ctx, r.reader())
+	return clusterupgrade.NetworkBusyForSettings(objects), err
 }
 
 // upgradeBusy says what of an upgrade keeps a node-settings step from

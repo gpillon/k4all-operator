@@ -658,6 +658,27 @@ func TestNodeSettings_WaitForANetworkChange(t *testing.T) {
 		t.Errorf("the network was read %d times, want once more before the step", reads)
 	}
 
+	// The second look finds nothing, the change begins at the write of
+	// kubelet-config, and the look at the start itself finds it.
+	is(k4allv1alpha1.NetworkPhaseReady)
+	reads = 0
+	b.r.APIReader = hookedReader{Reader: b.c, do: func() {
+		if reads++; reads == 2 {
+			is(k4allv1alpha1.NetworkPhaseApplying)
+		}
+	}}
+	b.reconcile()
+	if w := b.node("nn-w"); w.Annotations[nodesettings.StepAnnotation] != "" || w.Spec.Unschedulable {
+		t.Error("the change began at the write of kubelet-config: nn-w is taken")
+	}
+	if busy := holdsNetwork(); busy != "" {
+		t.Errorf("the network waits too (%s): neither moves", busy)
+	}
+	if cond := meta.FindStatusCondition(b.reconcile().Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout); cond == nil ||
+		cond.Reason != nodesettings.ReasonNetworkChangeInWork {
+		t.Errorf("condition %+v, want the network's", cond)
+	}
+
 	is(k4allv1alpha1.NetworkPhaseReady)
 	b.reconcile()
 	if w := b.node("nn-w"); w.Annotations[nodesettings.StepAnnotation] == "" || !w.Spec.Unschedulable {

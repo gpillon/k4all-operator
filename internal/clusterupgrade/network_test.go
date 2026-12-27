@@ -7,6 +7,47 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
+// The node settings wait for what an upgrade waits for, but for a rollout that
+// another object's failure stopped: only a person ends that, and the object
+// that failed holds nothing (k4all-operator#211).
+func TestNetworkBusyForSettings(t *testing.T) {
+	const pending, ready, stopped = k4allv1alpha1.NetworkPhasePending, k4allv1alpha1.NetworkPhaseReady, k4allv1alpha1.NetworkReasonStoppedByFailure
+	behindAFailure := func() NetworkObject {
+		return NetworkObject{Kind: "NetworkBridge", Name: "br-two", Phase: pending, Nodes: []NetworkObjectNode{
+			{Name: "a", Phase: ready}, {Name: "c", Phase: pending, Reason: stopped, Message: "the rollout stopped at node b"}}}
+	}
+	for name, tc := range map[string]struct {
+		change func(o *NetworkObject)
+		want   string
+	}{
+		"behind another's failure": {change: func(*NetworkObject) {}},
+		"and a node waits for more than that": {want: "in the middle of its rollout", change: func(o *NetworkObject) {
+			o.Nodes = append(o.Nodes, NetworkObjectNode{Name: "d", Phase: pending, Reason: k4allv1alpha1.NetworkReasonWaitsForTurn})
+		}},
+		"and its own change is being taken back": {want: "is being taken back to its last confirmed configuration (confirmation Reverting): " +
+			"the node settings wait until the network change is over. It says: the pod default/vm is attached to it",
+			change: func(o *NetworkObject) {
+				o.Confirmation, o.ConfirmationMessage = confirmationReverting, "the pod default/vm is attached to it"
+			}},
+		"and its change waits to be confirmed": {want: "(confirmation Waiting)", change: func(o *NetworkObject) { o.Confirmation = confirmationWaiting }},
+		"and it was changed again":             {want: "has a change that k4all has not looked at yet", change: func(o *NetworkObject) { o.Behind = true }},
+		"it is being applied":                  {want: "phase Applying", change: func(o *NetworkObject) { o.Phase = k4allv1alpha1.NetworkPhaseApplying }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := behindAFailure()
+			tc.change(&o)
+			failed := NetworkObject{Kind: "NetworkBridge", Name: "br-one", Phase: k4allv1alpha1.NetworkPhaseFailed}
+			got := NetworkBusyForSettings([]NetworkObject{failed, o})
+			if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+				t.Errorf("NetworkBusyForSettings = %q, want %q", got, tc.want)
+			}
+			if NetworkBusy([]NetworkObject{failed, o}) == "" {
+				t.Error("an upgrade does not wait")
+			}
+		})
+	}
+}
+
 // Which network state holds a hop and the cluster step (k4all#300, "One
 // large thing at a time"): an object that is Applying, one whose
 // confirmation is Waiting or Reverting, and one that is Pending in the
