@@ -297,7 +297,7 @@ func (c *checker) clusterFindings() []Finding {
 		}
 	}
 	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist, c.cephOffers, c.o.ClusterOnly)...)
-	pools := append(cephPools(c.st.snap, c.osdHosts, c.o.ClusterOnly), rookStalls(c.st.snap)...)
+	pools := cephPools(c.st.snap, c.osdHosts, c.o.ClusterOnly)
 	if c.o.ClusterOnly {
 		// The answer the cluster step waits for with drain.confirmDisruptions.
 		// The catalog's summary speaks of what a drain deletes.
@@ -308,7 +308,7 @@ func (c *checker) clusterFindings() []Finding {
 			}
 		}
 	}
-	out = append(out, pools...)
+	out = append(append(out, pools...), rookStalls(c.st.snap)...)
 	sortFindings(out)
 	return out
 }

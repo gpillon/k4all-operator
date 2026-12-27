@@ -51,8 +51,8 @@ const (
 	KindCephBelowMinSize = "CephBelowMinSize"
 	// Disrupts (cluster): a pool keeps one copy.
 	KindCephNoRedundancy = "CephNoRedundancy"
-	// Disrupts (cluster): the next update of the OSDs by Rook does not end, for
-	// a pool of one copy.
+	// Info (cluster): the next update of the OSDs by Rook does not end, for a
+	// pool of one copy.
 	KindRookUpdateStalls = "RookUpdateStalls"
 	// Blocks (cluster): a node is not Ready.
 	KindNodeNotReady = "NodeNotReady"

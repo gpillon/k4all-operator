@@ -3,7 +3,6 @@ package readiness
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -62,12 +61,13 @@ func KeepsOneCopy(pool map[string]any) (one, isPool bool) {
 // pool keeps one copy, so that no OSD with data of it is ever ok-to-stop, and
 // nothing lets Rook go on. k4all lets it on a CephCluster it created whose pools
 // all keep one copy; beside pools of more copies, and on a CephCluster it found,
-// a person decides. Pools made with the ceph CLI are not seen.
+// a person decides. Info: no workload stops for it, and it holds nothing. Pools
+// made with the ceph CLI are not seen.
 func rookStalls(s *Snapshot) []Finding {
 	var out []Finding
 	for i := range s.CephClusters {
 		c := &s.CephClusters[i]
-		if on, _, _ := unstructured.NestedBool(c.Object, "spec", RookContinueField); on || osdsOf(s, c.GetNamespace()) < rookAsksFrom {
+		if rookGoesOn(c) || osdsOf(s, c.GetNamespace()) < rookAsksFrom {
 			continue
 		}
 		var single []string
@@ -82,19 +82,28 @@ func rookStalls(s *Snapshot) []Finding {
 			continue
 		}
 		sort.Strings(single)
-		msg := fmt.Sprintf("Rook cannot update the OSDs of this cluster: %s keeps one copy, so Ceph calls no OSD with data of it ok-to-stop, and "+
-			"Rook waits for that for ever", single[0])
+		who := single[0]
 		if more := len(single) - 1; more > 0 {
-			msg = strings.Replace(msg, " keeps one copy", fmt.Sprintf(" (and %d more) keeps one copy", more), 1)
+			who += fmt.Sprintf(" (and %d more)", more)
 		}
+		// The remedy comes first: a long message is cut at its end.
+		msg := fmt.Sprintf("Rook will not update the OSDs until spec.%s is true: %s keeps one copy, so no OSD is ok-to-stop (docs/rook.md)",
+			RookContinueField, who)
 		if phase, _, _ := unstructured.NestedString(c.Object, "status", "phase"); phase == "Progressing" {
-			msg += ". The CephCluster is Progressing now, which can be this"
+			msg += ". It is Progressing now, maybe for this"
 		}
-		msg += fmt.Sprintf(". To let Rook go on, set spec.%s to true (docs/rook.md, Pools of one copy)", RookContinueField)
-		out = append(out, finding(k4allv1alpha1.FindingDisrupts, KindRookUpdateStalls,
+		out = append(out, finding(k4allv1alpha1.FindingInfo, KindRookUpdateStalls,
 			k4allv1alpha1.ObjectRef{Group: CephClusterGVK.Group, Kind: CephClusterGVK.Kind, Namespace: c.GetNamespace(), Name: c.GetName()}, msg))
 	}
 	return out
+}
+
+// rookGoesOn tells whether the CephCluster lets Rook update an OSD that is not
+// ok-to-stop: it does not wait for the answer, or does not ask.
+func rookGoesOn(c *unstructured.Unstructured) bool {
+	goOn, _, _ := unstructured.NestedBool(c.Object, "spec", RookContinueField)
+	skip, _, _ := unstructured.NestedBool(c.Object, "spec", "skipUpgradeChecks")
+	return goOn || skip
 }
 
 func hasOneCopy(obj *unstructured.Unstructured) bool {

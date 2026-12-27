@@ -166,7 +166,7 @@ func TestBlueStoreSlowOpAlertIsInfo(t *testing.T) {
 }
 
 // Rook asks from 3 OSDs whether each is ok-to-stop, and with a pool of one copy
-// none ever is: the finding names the pool and the field (#130). It holds no node.
+// none ever is: the finding names the pool and the field (#130). It holds nothing.
 func TestRookStallsOnAPoolOfOneCopy(t *testing.T) {
 	object := func(kind, namespace, name string, spec map[string]any) unstructured.Unstructured {
 		return unstructured.Unstructured{Object: map[string]any{"apiVersion": "ceph.rook.io/v1", "kind": kind,
@@ -182,25 +182,26 @@ func TestRookStallsOnAPoolOfOneCopy(t *testing.T) {
 		osds   int
 		pools  []unstructured.Unstructured
 		owners []unstructured.Unstructured
-		goOn   bool
+		goOn   string // the spec field that lets Rook go on
 		phase  string
 		want   []string // "": no finding
 	}{
-		"beside a pool of 3 copies": {osds: 3, pools: mixed, want: []string{"CephBlockPool one keeps one copy", "set spec.continueUpgradeAfterChecksEvenIfNotHealthy to true"}},
+		"beside a pool of 3 copies": {osds: 3, pools: mixed, want: []string{"CephBlockPool one keeps one copy", "until spec.continueUpgradeAfterChecksEvenIfNotHealthy is true"}},
 		"beside an erasure-coded":   {osds: 3, pools: []unstructured.Unstructured{block("ec", coded), block("one", copies(1))}, want: []string{"CephBlockPool one"}},
 		"every pool, not set":       {osds: 4, pools: mixed[1:], want: []string{"CephBlockPool one"}},
-		"Rook is at it":             {osds: 3, pools: mixed, phase: "Progressing", want: []string{"Progressing now, which can be this"}},
+		"Rook is at it":             {osds: 3, pools: mixed, phase: "Progressing", want: []string{"until spec.continueUpgradeAfterChecksEvenIfNotHealthy is true", "keeps one copy, so no OSD is ok-to-stop (docs/rook.md). It is Progressing now, maybe for this"}},
 		"a filesystem's data pool":  {osds: 3, pools: mixed[:1], owners: []unstructured.Unstructured{object("CephFilesystem", rookNS, "fs", map[string]any{"metadataPool": copies(3), "dataPools": []any{copies(3), copies(1)}})}, want: []string{"CephFilesystem fs"}},
 		"an object store's":         {osds: 3, pools: mixed, owners: []unstructured.Unstructured{object("CephObjectStore", rookNS, "s3", map[string]any{"metadataPool": copies(1), "dataPool": copies(3)})}, want: []string{"CephBlockPool one (and 1 more) keeps one copy"}},
-		"Rook may go on":            {osds: 3, pools: mixed, goOn: true},
+		"Rook may go on":            {osds: 3, pools: mixed, goOn: RookContinueField},
+		"Rook does not ask":         {osds: 3, pools: mixed, goOn: "skipUpgradeChecks"},
 		"two OSDs: Rook asks none":  {osds: 2, pools: mixed},
 		"no pool of one copy":       {osds: 3, pools: mixed[:1]},
 		"another cluster's pool":    {osds: 3, pools: mixed[:1], owners: []unstructured.Unstructured{object("CephFilesystem", "other", "fs", map[string]any{"metadataPool": copies(1)})}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := cephCluster("HEALTH_OK")
-			if tc.goOn {
-				c.Object["spec"] = map[string]any{RookContinueField: true}
+			if tc.goOn != "" {
+				c.Object["spec"] = map[string]any{tc.goOn: true}
 			}
 			if tc.phase != "" {
 				_ = unstructured.SetNestedField(c.Object, tc.phase, "status", "phase")
@@ -215,7 +216,7 @@ func TestRookStallsOnAPoolOfOneCopy(t *testing.T) {
 				var got []string
 				for _, f := range evaluate(t, s, o).Cluster {
 					if f.Kind == KindRookUpdateStalls {
-						if f.Severity != k4allv1alpha1.FindingDisrupts || f.Object.Kind != "CephCluster" {
+						if f.Severity != k4allv1alpha1.FindingInfo || len(f.Remediations) > 0 || f.Object.Kind != "CephCluster" {
 							t.Errorf("%s on %+v", f.Severity, f.Object)
 						}
 						got = append(got, f.Message)
