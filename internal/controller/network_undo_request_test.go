@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,6 +205,78 @@ func TestNetwork_AnUndoGoesPastARequestNobodyAnswers(t *testing.T) {
 	}
 	if clusterupgrade.WaitsForNetwork(cu.Status) {
 		t.Error("the test's upgrade waits for the network: the undo would pass anyway")
+	}
+}
+
+// The change is on the first node when a cluster patch is asked of a node, and
+// that one does not answer. The rollout cannot go on, and the change that may
+// be why is undone after the repair time.
+func TestNetwork_AChangeHalfWayIsUndoneBehindARequest(t *testing.T) {
+	const first, second = "net-w1", "net-w2"
+	lab := newNetworkLab(t, true, labNode(first, false), labNode(second, false))
+	ctx := context.Background()
+	b := testBridge("brlab", nics("ens19"))
+	for _, node := range []string{first, second} {
+		lab.reports(node, plainNode())
+	}
+	lab.create(&b)
+	for _, node := range []string{first, second} {
+		lab.reconcile()
+		lab.enacts(node, "Available", "")
+	}
+	lab.reconcile()
+	changed := lab.bridge("brlab")
+	if changed.Status.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Fatalf("at rest: %s (%s)", changed.Status.Phase, changed.Status.Message)
+	}
+	mtu := int32(9000)
+	changed.Spec.MTU = &mtu
+	changed.Annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation] = "2m"
+	lab.update(changed)
+	lab.reconcile()
+
+	cu := askedUpgrade(first, lab.now)
+	cu.Name = k4allv1alpha1.ClusterUpgradeName
+	status := cu.Status
+	if err := lab.c.Create(ctx, cu); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lab.c.Delete(context.Background(), cu) })
+	cu.Status = status
+	if err := lab.c.Status().Update(ctx, cu); err != nil {
+		t.Fatal(err)
+	}
+	n := &corev1.Node{}
+	if err := lab.c.Get(ctx, types.NamespacedName{Name: first}, n); err != nil {
+		t.Fatal(err)
+	}
+	if n.Annotations == nil {
+		n.Annotations = map[string]string{}
+	}
+	n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] = clusterPatch
+	if err := lab.c.Update(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	lab.enacts(first, "Available", "")
+	lab.reconcile()
+	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.State != confirmationWaiting || c.Deadline != nil {
+		t.Fatalf("the node had no time to read the request: %+v, want no deadline", c)
+	}
+	lab.now = lab.now.Add(20 * time.Minute)
+	lab.reconcile()
+	c := lab.bridge("brlab").Status.Confirmation
+	if c == nil || c.State != confirmationWaiting || c.Deadline == nil || !strings.Contains(c.Message, "1 of 2 nodes") {
+		t.Fatalf("the node does not answer: %+v, want a deadline", c)
+	}
+	lab.now = lab.now.Add(networkRepairTimeout + time.Minute)
+	for range 3 {
+		lab.reconcile()
+	}
+	if c := lab.bridge("brlab").Status.Confirmation; c == nil || c.State != confirmationReverting {
+		t.Errorf("after the repair time: %+v, want the change undone", c)
+	}
+	if s := bridgeNode(lab.bridge("brlab"), first); s.Reason != k4allv1alpha1.NetworkReasonApplying {
+		t.Errorf("%s: %+v, want the undo on its way", first, s)
 	}
 }
 
