@@ -239,7 +239,13 @@ func TestNetwork_AnAgentsRestartHoldsWhoeverTakesNodes(t *testing.T) {
 	settings := &NodeSettingsReconciler{Client: lab.c, APIReader: lab.c}
 	holds := func(when, node string) {
 		t.Helper()
-		for who, busy := range map[string]func(context.Context) (string, error){"an upgrade waits": upgrade.networkBusy, "the node settings wait": settings.networkBusy} {
+		for who, busy := range map[string]func(context.Context) (string, error){"an upgrade waits": upgrade.networkBusy, "the node settings wait": func(ctx context.Context) (string, error) {
+			busy, restart, err := settings.networkBusy(ctx)
+			if busy != "" {
+				t.Errorf("%s: the node settings take it for a change of the network: %q", when, busy)
+			}
+			return restart, err
+		}} {
 			want := ""
 			if node != "" {
 				want = "k4all restarts the Cilium agent of node " + node + " after a change of the network: " + who + " until it is ready"

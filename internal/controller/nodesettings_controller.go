@@ -187,10 +187,10 @@ func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m re
 	checks := []*readinessCheck{check}
 	if slices.ContainsFunc(result.Actions, func(a nodesettings.Action) bool { return a.Kind == nodesettings.Start }) {
 		var err error
-		if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
+		if in.NetworkBusy, in.AgentRestart, err = r.networkBusy(ctx); err != nil {
 			return checks, false, err
 		}
-		if in.NetworkBusy != "" {
+		if in.NetworkBusy != "" || in.AgentRestart != "" {
 			*result = nodesettings.Decide(in)
 		}
 	}
@@ -210,7 +210,7 @@ func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m re
 	}
 	for i, a := range result.Actions {
 		if a.Kind == nodesettings.Start && i > 0 {
-			if busy, err := r.networkBusy(ctx); err != nil || busy != "" {
+			if busy, restart, err := r.networkBusy(ctx); err != nil || busy != "" || restart != "" {
 				return checks, err == nil, err
 			}
 		}
@@ -409,7 +409,7 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 		return in, nil, fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
 	}
 	in.UpgradeBusy = upgradeBusy(cu, nodeList.Items)
-	if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
+	if in.NetworkBusy, in.AgentRestart, err = r.networkBusy(ctx); err != nil {
 		return in, nil, err
 	}
 	in.Drain = clusterupgrade.DrainSettings(k4allv1alpha1.ClusterUpgradeSpec{})
@@ -434,17 +434,18 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 }
 
 // networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
-// change (clusterupgrade.NetworkBusyForSettings), or the node whose Cilium agent
-// k4all restarts for one, "" when there is none.
-func (r *NodeSettingsReconciler) networkBusy(ctx context.Context) (string, error) {
+// change (clusterupgrade.NetworkBusyForSettings), or else the node whose Cilium
+// agent k4all restarts for one (restart), "" when there is none.
+func (r *NodeSettingsReconciler) networkBusy(ctx context.Context) (busy, restart string, err error) {
 	objects, err := liveNetworkObjects(ctx, r.reader())
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if busy := clusterupgrade.NetworkBusyForSettings(objects); busy != "" {
-		return busy, nil
+	if busy = clusterupgrade.NetworkBusyForSettings(objects); busy != "" {
+		return busy, "", nil
 	}
-	return agentRestartHolds(ctx, r.reader(), "the node settings wait")
+	restart, err = agentRestartHolds(ctx, r.reader(), "the node settings wait")
+	return "", restart, err
 }
 
 // upgradeBusy says what of an upgrade keeps a node-settings step from
