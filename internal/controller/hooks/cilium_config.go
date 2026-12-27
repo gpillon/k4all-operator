@@ -175,7 +175,9 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 		annotations[ciliumConfigChangedAtAnnotation] = changedAt.Format(time.RFC3339)
 		keys, _ := json.Marshal(h.changedKeys(cm, before, changedAt))
 		annotations[ciliumConfigChangedKeysAnnotation] = string(keys)
-		annotations[ciliumBridgeDevicesAnnotation] = strings.Join(h.bridges, " ")
+		if h.bridgesRead {
+			annotations[ciliumBridgeDevicesAnnotation] = strings.Join(h.bridges, " ")
+		}
 	}
 	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": annotations}})
 	if err != nil {
@@ -203,8 +205,14 @@ func (h *CiliumHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compone
 }
 
 // recordBridges records the NetworkBridges the apply named among the devices,
-// on a cilium-config whose data it did not change.
+// on a cilium-config whose data it did not change. What an apply of an
+// earlier operator named stays (k4all-operator#225): with nothing there, a
+// bridge that leaves the devices later would count as a change of theirs, and
+// an admin would have to restart the agents.
 func (h *CiliumHook) recordBridges(ctx context.Context, cm *corev1.ConfigMap) error {
+	if !h.bridgesRead {
+		return nil
+	}
 	bridges := strings.Join(h.bridges, " ")
 	if cm.Annotations[ciliumBridgeDevicesAnnotation] == bridges {
 		return nil

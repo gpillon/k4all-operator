@@ -47,10 +47,16 @@ func newCiliumLab(t *testing.T, objs ...client.Object) *ciliumLab {
 // bridges being named by k4all; it does not record it.
 func (l *ciliumLab) writes(data map[string]string, bridges ...string) {
 	l.t.Helper()
-	l.h.bridges = bridges
+	l.h.bridges, l.h.bridgesRead = bridges, true
 	l.h.remember(readCiliumConfig(l.t, l.c), nil)
 	l.h.before.writtenAt = l.writtenAt
 	setData(l.t, l.c, data)
+}
+
+// restarts is a new operator: it has seen no apply.
+func (l *ciliumLab) restarts() {
+	l.h = NewCiliumHook(l.c, logr.Discard())
+	l.h.now = func() time.Time { return l.now }
 }
 
 func (l *ciliumLab) records() {
@@ -817,5 +823,40 @@ func TestCiliumAgents_TheCommandOfABridgeEndsWithMultusWhenCNIExclusiveIsToRead(
 	}
 	if got := (*CiliumAgents)(nil).WithMultus(true); got != nil {
 		t.Errorf("no agents read: %+v", got)
+	}
+}
+
+// PostInstall runs again after a "waiting" message, also in an operator that
+// has just started and has seen no apply: the bridges that the last one
+// recorded stay, and one that leaves the devices later is a bridge that is
+// gone (k4all-operator#225).
+func TestCiliumHook_ARestartKeepsTheRecordedBridges(t *testing.T) {
+	for name, edit := range map[string]map[string]string{
+		"cilium-config as it was":         onBridge,
+		"somebody changed it in the time": with(onBridge, "enable-hubble", "true"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newCiliumLab(t, recordedConfig(plainConfig))
+			l.writes(onBridge, "br0")
+			l.records()
+
+			l.restarts()
+			setData(t, l.c, edit)
+			l.records()
+
+			if got := readCiliumConfig(t, l.c).Annotations[ciliumBridgeDevicesAnnotation]; got != "br0" {
+				t.Fatalf("the recorded bridges are %q after a restart, want br0", got)
+			}
+			l.now = l.now.Add(time.Hour)
+			l.writes(with(edit, ciliumDevicesKey, "", ciliumForceDetectionKey, ""))
+			l.records()
+			cm := readCiliumConfig(t, l.c)
+			if keys := cm.Annotations[ciliumConfigChangedKeysAnnotation]; !strings.Contains(keys, ciliumBridgeGoneKey) {
+				t.Errorf("changed keys %s: want %s", keys, ciliumBridgeGoneKey)
+			}
+			if got := cm.Annotations[ciliumBridgeDevicesAnnotation]; got != "" {
+				t.Errorf("the recorded bridges are %q, want none", got)
+			}
+		})
 	}
 }
