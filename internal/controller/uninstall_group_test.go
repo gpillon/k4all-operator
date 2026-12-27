@@ -328,7 +328,7 @@ func TestReconcile_AFeatureGoesInReverseDependencyOrder(t *testing.T) {
 	if kubeVirtCR.deleting(t, c) {
 		t.Fatal("the KubeVirt CR is deleted while CDI is being uninstalled")
 	}
-	if ready := readyCondition(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != "ComponentsUninstalling" ||
+	if ready := readyCondition(t, c); ready.Status != metav1.ConditionFalse || ready.Reason != componentsUninstallingReason ||
 		!strings.HasSuffix(ready.Message, ": cdi, kubevirt") {
 		t.Errorf("Ready %s (%s: %s), want False, ComponentsUninstalling: cdi, kubevirt", ready.Status, ready.Reason, ready.Message)
 	}

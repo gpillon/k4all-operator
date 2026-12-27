@@ -53,7 +53,7 @@ const (
 // and the ClusterUpgrade (clusterupgrade.ManifestUnsettled) know it as "the
 // reconcile ended, components still change", and take a reason they do not
 // know as no answer. Written out here: a rename must fail these tests.
-const stillChanging = "ComponentsUpgrading"
+const stillChanging = componentsUpgradingReason
 
 var webKey = types.NamespacedName{Namespace: webNamespace, Name: webName}
 
