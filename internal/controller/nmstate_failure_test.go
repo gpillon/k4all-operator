@@ -56,7 +56,24 @@ func TestNmstateFailure(t *testing.T) {
 			want:    `after the change the node did not reach its default gateway (nmstate's probe "ping")` + notBack},
 		"the probe could not read the network": {
 			message: probes + "failed runnig probe 'ping'" + state + ": " + show, phase: k4allv1alpha1.NetworkPhaseRolledBack,
-			want: `after the change the node did not reach its default gateway (nmstate's probe "ping")` + back},
+			want: `after the change a check of the node could not be made (nmstate's probe "ping")` + back},
+		"the API server did not answer the probe that asks for the node": {
+			message: probes + "failed runnig probe 'node-readiness'" + state[:200] + ": failed retrieving pod's node b3: connection refused", phase: k4allv1alpha1.NetworkPhaseRolledBack,
+			want: `after the change a check of the node could not be made (nmstate's probe "node-readiness")` + back},
+		"no probe could run, and one fails after the rollback": {
+			message: probes + "failed to retrieve currentState at runProbes: " + show + ": failed running probes after rollback: failed runnig probe 'dns'" + state,
+			phase:   k4allv1alpha1.NetworkPhaseRolledBack,
+			want:    "after the change nmstate could not read the node's network" + back + ". A probe failed after that too: look at the node's network"},
+		"nothing was applied": {
+			message: "failure generating desiredState and capturedStates: failed calling nmstatectl rollback: , NmstateError: InvalidArgument: Invalid property : interfaces[0].mtu\n" +
+				": failed to execute nmstatectl policy --json /tmp/policy3: exit status 1",
+			phase: k4allv1alpha1.NetworkPhaseFailed,
+			want:  "nmstate could not use the change: InvalidArgument: Invalid property : interfaces[0].mtu. Nothing was changed on the node"},
+		"nmstate did not see the end of its rollback": {
+			message: log + "[2026-12-25T20:32:36Z WARN  nmstate::nm::checkpoint] Timeout: Timeout on waiting rollback\n" + restored + mismatch + "br.interface desire '1', current '2'" + command,
+			phase:   k4allv1alpha1.NetworkPhaseFailed,
+			want: "the node did not take br.interface: it should be 1, and it is 2. " +
+				"nmstate began to roll the node back, and did not see the end of it: look at the node's network"},
 		"no probe could run": {
 			message: probes + "failed to retrieve currentState at runProbes: " + show, phase: k4allv1alpha1.NetworkPhaseRolledBack,
 			want: "after the change nmstate could not read the node's network" + back},
