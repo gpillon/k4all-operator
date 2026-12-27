@@ -27,7 +27,7 @@ var (
 	// The first probe that failed after the change ("runnig" in nmstate).
 	nmstateProbe = regexp.MustCompile(`failed run\w+ probe '([^']+)'`)
 	// A value that the node does not have after the change.
-	nmstateVerification = regexp.MustCompile(`(?s)Verification failure: (\S+) desire '(.*?)', current '(.*?)'(?:\s|$)`)
+	nmstateVerification = regexp.MustCompile(`(?s)Verification failure: (\S+) desire '(.*?)', current '(.*)'`)
 	// The command and its exit code, after nmstate's last error.
 	nmstateCommand = regexp.MustCompile(`(?s)\s*:\s*failed to execute nmstatectl.*$`)
 )
@@ -40,37 +40,55 @@ var probeFailures = map[string]string{
 	"node-readiness": "the node did not get Ready",
 }
 
-// nmstateFailure says why nmstate's apply failed, from its message.
+// What nmstate did about the change that failed. A status whose message says
+// oldNetwork has the phase RolledBack, any other one Failed.
+const (
+	oldNetwork     = "nmstate rolled the node back to the network it had"
+	noOldNetwork   = "nmstate could not roll the node back: look at the node's network"
+	probeAfterThat = "A probe failed after that too: look at the node's network"
+)
+
+// nmstateFailure says why nmstate's apply failed, from its message, and
+// whether the node has its old network again.
 func nmstateFailure(message string) string {
 	message = strings.TrimSpace(message)
+	// nmstate rolls back by itself when an apply fails, and
+	// kubernetes-nmstate asks for it when a probe fails: each says when that
+	// gave an error, next to the words of one that was tried.
+	lower := strings.ToLower(message)
+	end := ""
+	switch {
+	case strings.Contains(lower, "failed calling nmstatectl rollback"), strings.Contains(lower, "checkpoint_rollback() failed"):
+		end = ". " + noOldNetwork
+	case strings.Contains(lower, "rolling back"), strings.Contains(lower, "rollback"):
+		end = ". " + oldNetwork
+	}
+	if strings.Contains(lower, "failed running probes after rollback") {
+		end += ". " + probeAfterThat
+	}
 	if probe := nmstateProbe.FindStringSubmatch(message); probe != nil {
 		why, known := probeFailures[probe[1]]
 		if !known {
 			why = "a check of the node failed"
 		}
-		text := fmt.Sprintf("after the change %s, so nmstate rolled the node back to the network it had (its probe %q)", why, probe[1])
-		switch {
-		case strings.Contains(message, "failed running probes after rollback"):
-			text += ". A probe failed after that too: look at the node's network"
-		case strings.Contains(message, "failed to execute nmstatectl"):
-			text += ". The rollback gave an error: look at the node's network"
-		}
-		return text
+		return fmt.Sprintf("after the change %s (nmstate's probe %q)", why, probe[1]) + end
+	}
+	if strings.Contains(lower, "failed to retrieve currentstate at runprobes") {
+		return "after the change nmstate could not read the node's network" + end
 	}
 	i := strings.LastIndex(message, "NmstateError: ")
 	if i < 0 {
-		return cutMiddle(message)
+		return cutMiddle(message) + end
 	}
 	cause := nmstateCommand.ReplaceAllString(message[i+len("NmstateError: "):], "")
 	if v := nmstateVerification.FindStringSubmatch(cause); v != nil {
-		cause = fmt.Sprintf("the node did not take %s: it should be %s, and it is %s", v[1], cutValue(v[2]), cutValue(v[3]))
-	} else {
-		cause = "nmstate could not apply the change: " + cutMiddle(cause)
+		return fmt.Sprintf("the node did not take %s: it should be %s, and it is %s", v[1], cutValue(v[2]), cutValue(v[3])) + end
 	}
-	if rolledBack(message[:i]) {
-		cause += ". nmstate rolled the node back to the network it had"
+	doing := "apply"
+	if strings.Contains(message, "failed to execute nmstatectl commit") {
+		doing = "keep"
 	}
-	return cause
+	return "nmstate could not " + doing + " the change: " + cutMiddle(cause) + end
 }
 
 // cutValue is a value in a message, "nothing" for an empty one.
@@ -99,23 +117,11 @@ func cutMiddle(message string) string {
 	return strings.ToValidUTF8(first+" ... "+strings.TrimSpace(tail), "")
 }
 
-// rolledBack tells whether nmstate's failure, or nmstateFailure's words for
-// it, say that the node was rolled back after the checks failed (the
-// gateway, DNS, the API server, the node's readiness): the change applied,
-// and cut something off.
-func rolledBack(message string) bool {
-	lower := strings.ToLower(message)
-	for _, words := range []string{"rolling back", "rollback", "rolled the node back"} {
-		if strings.Contains(lower, words) {
-			return true
-		}
-	}
-	return false
-}
-
-// failedPhase is the phase of what failed on a node with nmstate's message.
+// failedPhase is the phase of what failed on a node with nmstateFailure's
+// message: RolledBack when the change applied, or a part of it, and the node
+// has its old network again.
 func failedPhase(message string) string {
-	if rolledBack(message) {
+	if strings.Contains(message, oldNetwork) {
 		return k4allv1alpha1.NetworkPhaseRolledBack
 	}
 	return k4allv1alpha1.NetworkPhaseFailed
@@ -123,9 +129,9 @@ func failedPhase(message string) string {
 
 // retriesMessage is said while nmstate goes on trying: failed of its tries
 // failed (0: it does not say how many). nmstate gives the reason after the
-// last one only.
+// last one only. An upgrade that waits repeats the first sentence.
 func retriesMessage(failed int64) string {
-	return fmt.Sprintf("nmstate could not apply this node's configuration (%d of %d tries failed) and tries again by itself. "+
-		"After the last try it gives the reason, and the node keeps the network it had; that can take a quarter of an hour. "+
+	return fmt.Sprintf("%d of %d tries of nmstate failed, and it tries again by itself. "+
+		"After the last one it gives the reason, and the node keeps the network it had; that can take a quarter of an hour. "+
 		"To end it sooner, take the change back", max(failed, 1), nmstateTries)
 }

@@ -6,6 +6,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
+	"github.com/gpillon/k4all-operator/internal/readiness"
 )
 
 // The texts are nmstate's, as nodes in the lab reported them and as
@@ -24,32 +25,51 @@ func TestNmstateFailure(t *testing.T) {
 		strings.Repeat("      tx-udp-segmentation: true\n", 400) + ": context deadline exceeded"
 	noise := strings.Repeat("[2026-12-25T20:32:34Z INFO  nmstate::query_apply::net_state] Retrying on: VerificationError: "+
 		"Verification failure: other.interface desire '1', current '2'\n", 100)
-	const back = ", so nmstate rolled the node back to the network it had"
+	const (
+		back    = ". nmstate rolled the node back to the network it had"
+		notBack = ". nmstate could not roll the node back: look at the node's network"
+		show    = "failed retrieving current state: , : failed to execute nmstatectl show: exit status 1"
+	)
 
 	for name, c := range map[string]struct {
 		message, want string
 		phase         string
 	}{
 		"DNS": {message: probes + "failed runnig probe 'dns'" + state, phase: k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change the node could not resolve names (DNS)" + back + ` (its probe "dns")`},
+			want: "after the change the node could not resolve names (DNS) (nmstate's probe " + `"dns")` + back},
 		"the gateway": {message: probes + "failed runnig probe 'ping'" + state, phase: k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change the node did not reach its default gateway" + back + ` (its probe "ping")`},
+			want: "after the change the node did not reach its default gateway (nmstate's probe " + `"ping")` + back},
 		"the API server": {message: probes + "failed runnig probe 'api-server'" + state, phase: k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change the node did not reach the API server" + back + ` (its probe "api-server")`},
+			want: "after the change the node did not reach the API server (nmstate's probe " + `"api-server")` + back},
 		"the node": {message: probes + "failed runnig probe 'node-readiness'" + state, phase: k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change the node did not get Ready" + back + ` (its probe "node-readiness")`},
+			want: "after the change the node did not get Ready (nmstate's probe " + `"node-readiness")` + back},
 		"a probe of a later nmstate": {message: probes + "failed running probe 'mtu'" + state, phase: k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change a check of the node failed" + back + ` (its probe "mtu")`},
+			want: "after the change a check of the node failed (nmstate's probe " + `"mtu")` + back},
 		"a probe fails after the rollback too": {
 			message: probes + "failed runnig probe 'ping'" + state + ": failed running probes after rollback: failed runnig probe 'dns'" + state,
 			phase:   k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change the node did not reach its default gateway" + back + ` (its probe "ping"). ` +
-				"A probe failed after that too: look at the node's network"},
+			want: `after the change the node did not reach its default gateway (nmstate's probe "ping")` + back +
+				". A probe failed after that too: look at the node's network"},
 		"the rollback fails": {
-			message: probes + "failed runnig probe 'ping'" + state + ": failed to execute nmstatectl rollback: exit status 1",
-			phase:   k4allv1alpha1.NetworkPhaseRolledBack,
-			want: "after the change the node did not reach its default gateway" + back + ` (its probe "ping"). ` +
-				"The rollback gave an error: look at the node's network"},
+			message: probes + "failed runnig probe 'ping'" + state + ": failed calling nmstatectl rollback: , : failed to execute nmstatectl rollback: exit status 1",
+			phase:   k4allv1alpha1.NetworkPhaseFailed,
+			want:    `after the change the node did not reach its default gateway (nmstate's probe "ping")` + notBack},
+		"the probe could not read the network": {
+			message: probes + "failed runnig probe 'ping'" + state + ": " + show, phase: k4allv1alpha1.NetworkPhaseRolledBack,
+			want: `after the change the node did not reach its default gateway (nmstate's probe "ping")` + back},
+		"no probe could run": {
+			message: probes + "failed to retrieve currentState at runProbes: " + show, phase: k4allv1alpha1.NetworkPhaseRolledBack,
+			want: "after the change nmstate could not read the node's network" + back},
+		"nmstate's own rollback fails": {
+			message: log + "[2026-12-25T20:32:36Z ERROR nmstate::nm::checkpoint] nm_checkpoint_rollback() failed: NmstateError: Bug: no checkpoint\n" + restored +
+				mismatch + "br.interface desire '1', current '2'" + command,
+			phase: k4allv1alpha1.NetworkPhaseFailed, want: "the node did not take br.interface: it should be 1, and it is 2" + notBack},
+		"the change cannot be kept": {
+			message: head + ", NmstateError: PluginFailure: no checkpoint\n: failed to execute nmstatectl commit: exit status 1",
+			phase:   k4allv1alpha1.NetworkPhaseFailed, want: "nmstate could not keep the change: PluginFailure: no checkpoint"},
+		"a quote in a value": {
+			message: log + mismatch + `br.description desire '"it' s"', current '"it' s not"'` + command, phase: k4allv1alpha1.NetworkPhaseFailed,
+			want: `the node did not take br.description: it should be "it' s", and it is "it' s not"`},
 		"a value the node does not take": {
 			message: log + noise + restored + mismatch + `nbad.interface.ipv6.address desire '[{"ip":"ff02::193","prefix-length":64}]', current '[]'` + command,
 			phase:   k4allv1alpha1.NetworkPhaseRolledBack,
@@ -76,6 +96,11 @@ func TestNmstateFailure(t *testing.T) {
 		})
 	}
 
+	middle := "error reconciling\n" + strings.Repeat("log\n", 500) + "rolling back\n" + strings.Repeat("log\n", 500) + "the end"
+	if got := nmstateFailure(middle); failedPhase(got) != k4allv1alpha1.NetworkPhaseRolledBack || strings.Contains(got, "rolling back") {
+		t.Errorf("a rollback in the part that is cut out: %q", got)
+	}
+
 	long := "error reconciling\n" + strings.Repeat("log lìne\n", 500) + "the end"
 	if got := nmstateFailure(long); len(got) > nmstateMessageMax || !strings.HasPrefix(got, "error reconciling ... ") ||
 		!strings.HasSuffix(got, "the end") || strings.ToValidUTF8(got, "?") != got {
@@ -100,8 +125,8 @@ func TestNetworkObjects_ATryThatFailedReachesTheUpgrade(t *testing.T) {
 		networkObjects([]k4allv1alpha1.NetworkBridge{bridge}, nil), networkObjects(nil, []k4allv1alpha1.ClusterNetwork{network}),
 	} {
 		busy := clusterupgrade.NetworkBusy(objects)
-		if !strings.Contains(busy, "node w1: nmstate could not apply this node's configuration (2 of 5 tries failed) and tries again by itself") ||
-			!strings.HasSuffix(busy, "an upgrade waits until the network change is over") {
+		if !strings.Contains(busy, "node w1: 2 of 5 tries of nmstate failed, and it tries again by itself)") ||
+			!strings.HasSuffix(busy, "an upgrade waits until the network change is over") || len(busy) > readiness.MaxMessage-50 {
 			t.Errorf("the upgrade says %q", busy)
 		}
 	}

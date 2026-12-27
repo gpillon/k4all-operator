@@ -87,11 +87,13 @@ func NetworkInWork(objects []NetworkObject, waits string) string {
 
 // applyingNote is what the node that is being applied says, "" when it says
 // nothing: a change that nmstate goes on trying holds an upgrade for a
-// quarter of an hour, and nothing else tells why.
+// quarter of an hour, and nothing else tells why. The first sentence only:
+// the message of a node of the upgrade has little room (cut).
 func applyingNote(nodes []NetworkObjectNode) string {
 	for _, n := range nodes {
 		if n.Phase == k4allv1alpha1.NetworkPhaseApplying && n.Message != "" {
-			return "; node " + n.Name + ": " + cut(n.Message)
+			first, _, _ := strings.Cut(n.Message, ". ")
+			return "; node " + n.Name + ": " + cut(first)
 		}
 	}
 	return ""
