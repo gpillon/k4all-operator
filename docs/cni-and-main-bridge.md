@@ -167,6 +167,11 @@ kubectl patch installation default --type=merge \
   -p '{"spec":{"calicoNetwork":{"nodeAddressAutodetectionV4":{"firstFound":null,"kubernetes":"NodeInternalIP"}}}}'
 ```
 
+**When Calico has a wrong address and a node is cut off, repair that before an update of k4all.** Up to v0.8.2 the
+operator asks CoreDNS for the names of its downloads. When its pod runs on the cut-off node, it cannot download the
+new operator, and the update stands still with `lookup github.com: i/o timeout`. Later operators ask the DNS servers
+of the node.
+
 **A worker whose address comes from DHCP** needs a reboot when it gets another address. k4all gives the kubelet the
 node's address at boot only, so Kubernetes, and Calico with it, keep the old one: the node stays `Ready`, but its pods
 do not reach the pods of the other nodes, until you reboot it. A fixed lease in your DHCP server avoids that. It does

@@ -52,10 +52,12 @@ const (
 	operatorNamespace = "k4all-operator-system"
 	operatorName      = "k4all-operator-controller-manager"
 	testNamespace     = "k4all-e2e-upgrade"
-	graphURL          = "http://graph.k4all-e2e-upgrade.svc.cluster.local/upgrade-graph.json"
-	startRelease      = "v2.5.0"
-	targetRelease     = "v2.6.1"
-	pollInterval      = 5 * time.Second
+	// The clusterIP of the Service graph (testdata/graph.yaml).
+	graphServer   = "http://10.96.0.200"
+	graphURL      = graphServer + "/upgrade-graph.json"
+	startRelease  = "v2.5.0"
+	targetRelease = "v2.6.1"
+	pollInterval  = 5 * time.Second
 
 	// node-type values the fake agent reports.
 	roleBootstrap = "bootstrap"

@@ -41,7 +41,7 @@ import (
 // and the ReleaseManifest of v2.6.1 in the cluster.
 
 const (
-	clusterPatchGraphURL = "http://graph.k4all-e2e-upgrade.svc.cluster.local/upgrade-graph-cluster-patch.json"
+	clusterPatchGraphURL = graphServer + "/upgrade-graph-cluster-patch.json"
 	// The cluster patches of that graph, both on the image release v2.6.1:
 	// the first one is blocked.
 	blockedPatch = "v2.6.4"
