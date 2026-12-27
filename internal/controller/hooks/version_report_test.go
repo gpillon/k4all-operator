@@ -205,12 +205,12 @@ func TestVirtHook_RolloutWaitsForNoNodeThatIsDown(t *testing.T) {
 		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name},
 			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}}}
 	}
-	meta := func(name, version, generation string) metav1.ObjectMeta {
+	objectMeta := func(name, version, generation string) metav1.ObjectMeta {
 		return metav1.ObjectMeta{Namespace: "kubevirt", Name: name, UID: types.UID(name), Labels: map[string]string{"kubevirt.io": name},
 			Annotations: map[string]string{"kubevirt.io/install-strategy-version": version, "kubevirt.io/generation": generation}}
 	}
 	deployment := func(name, version, generation string) *appsv1.Deployment {
-		return &appsv1.Deployment{ObjectMeta: meta(name, version, generation), Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
+		return &appsv1.Deployment{ObjectMeta: objectMeta(name, version, generation), Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
 			Status: appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}}
 	}
 	for name, c := range map[string]struct {
@@ -227,10 +227,10 @@ func TestVirtHook_RolloutWaitsForNoNodeThatIsDown(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cr := kubeVirtCR("v1.9.4", "v1.10.0", map[string]string{"Available": "True", "Progressing": "True"})
 			cr.SetGeneration(4)
-			handler := &appsv1.DaemonSet{ObjectMeta: meta("virt-handler", c.version, c.generation),
+			handler := &appsv1.DaemonSet{ObjectMeta: objectMeta("virt-handler", c.version, c.generation),
 				Spec:   appsv1.DaemonSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubevirt.io": "virt-handler"}}},
 				Status: appsv1.DaemonSetStatus{DesiredNumberScheduled: 2, UpdatedNumberScheduled: 1, NumberReady: 1, NumberAvailable: 1}}
-			revision := &appsv1.ControllerRevision{ObjectMeta: meta("virt-handler-2", "", ""), Revision: 2}
+			revision := &appsv1.ControllerRevision{ObjectMeta: objectMeta("virt-handler-2", "", ""), Revision: 2}
 			revision.Labels = map[string]string{"kubevirt.io": "virt-handler", appsv1.DefaultDaemonSetUniqueLabelKey: "new"}
 			owner := []metav1.OwnerReference{*metav1.NewControllerRef(handler, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))}
 			revision.OwnerReferences = owner
