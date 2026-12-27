@@ -3,10 +3,16 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -184,4 +190,111 @@ func TestReconcile_AFailedPostInstallIsRetried(t *testing.T) {
 	if probe.calls != 2 {
 		t.Errorf("PostInstall called %d times, want no call once it succeeded", probe.calls)
 	}
+}
+
+// failingApply is a component whose apply fails at each try with another
+// text, as a DNS error does that names its source port. It counts the tries.
+type failingApply struct {
+	tries atomic.Int32
+	url   string
+}
+
+func newFailingApply(t *testing.T) *failingApply {
+	t.Helper()
+	f := &failingApply{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, fmt.Sprintf("try %d", f.tries.Add(1)), http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	f.url = srv.URL + "/{{ version }}.yaml"
+	return f
+}
+
+func (f *failingApply) spec(version string) k4allv1alpha1.ComponentSpec {
+	return k4allv1alpha1.ComponentSpec{Type: "manifest", Version: version, Source: f.url}
+}
+
+func (f *failingApply) expect(t *testing.T, step string, want int32) {
+	t.Helper()
+	if got := f.tries.Load(); got != want {
+		t.Errorf("%s: %d tries, want %d", step, got, want)
+	}
+}
+
+// k4all-operator#197: a reconcile that comes for another reason does not try
+// a Failed component before its slot, and the slots stay where they are.
+func TestReconcile_AFailedComponentWaitsForItsSlot(t *testing.T) {
+	probe := newFailingApply(t)
+	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"probe": probe.spec("1")}, nil)
+	cl.reconcile()
+	probe.expect(t, "the first reconcile", 1)
+	first := cl.manifest().Status.Components["probe"]
+	if first.State != k4allv1alpha1.ComponentStateFailed {
+		t.Fatalf("%s (%s), want Failed", first.State, first.Message)
+	}
+	for range 3 {
+		requeueNear(t, "looked at too early", cl.reconcile().RequeueAfter, 30*time.Second)
+	}
+	probe.expect(t, "three reconciles at once", 1)
+	if st := cl.manifest().Status.Components["probe"]; !reflect.DeepEqual(st, first) {
+		t.Errorf("status %+v, want it as the failure left it: %+v", st, first)
+	}
+	if cond := meta.FindStatusCondition(cl.manifest().Status.Conditions, "Ready"); cond == nil || cond.Reason != componentsFailedReason {
+		t.Errorf("Ready = %+v, want ComponentsFailed while the component waits", cond)
+	}
+
+	// 40 s after the failure the 30 s slot is due, once.
+	past := func(d time.Duration) {
+		cl.setTransition("probe", d)
+		try := cl.r.tries["probe"]
+		try.at = time.Now().Add(-d)
+		cl.r.tries["probe"] = try
+	}
+	past(40 * time.Second)
+	cl.reconcile()
+	cl.reconcile()
+	probe.expect(t, "40 s after the failure", 2)
+	requeueNear(t, "the slot after it", cl.reconcile().RequeueAfter, 50*time.Second)
+	probe.expect(t, "before the slot at 1m30", 2)
+}
+
+// What can help a Failed component starts its try at once: other inputs, a
+// component that got Installed, a force-resync, a new operator.
+func TestReconcile_AFailedComponentIsTriedAtOnceWhenSomethingChanged(t *testing.T) {
+	probe := newFailingApply(t)
+	other := k4allv1alpha1.ComponentSpec{Type: "unsupported", Version: "1"}
+	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"probe": probe.spec("1"), "other": other}, nil)
+	cl.reconcile()
+	cl.reconcile()
+	probe.expect(t, "nothing changed", 1)
+
+	cl.updateSpec("probe", func(s *k4allv1alpha1.ComponentSpec) { s.Version = "2" })
+	cl.reconcile()
+	cl.reconcile()
+	probe.expect(t, "another version", 2)
+
+	rm := cl.manifest()
+	rm.Status.Components["other"] = k4allv1alpha1.ComponentStatus{State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1",
+		Message: engine.InstalledMessage}
+	if err := cl.c.Status().Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	cl.reconcile()
+	cl.reconcile()
+	probe.expect(t, "another component got Installed", 3)
+
+	rm = cl.manifest()
+	rm.Annotations = map[string]string{ForceResyncAnnotation: "probe"}
+	if err := cl.c.Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	cl.reconcile() // takes the annotation
+	cl.reconcile()
+	cl.reconcile()
+	probe.expect(t, "a force-resync", 4)
+
+	cl.r = &ReleaseReconciler{Client: cl.c, Scheme: cl.r.Scheme, Log: logr.Discard()}
+	cl.reconcile()
+	cl.reconcile()
+	probe.expect(t, "a new operator", 5)
 }

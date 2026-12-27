@@ -76,6 +76,8 @@ type ReleaseReconciler struct {
 	// swept are the Removed components whose hook's SweepRemoved has run
 	// since the operator started (sweepRemoved).
 	swept map[string]bool
+	// tries are the last tries of the Failed components (retryNotDue).
+	tries map[string]failedTry
 	// veleroLocations are the storage locations VeleroReady was last
 	// computed from while it waits on them; nil when it does not.
 	veleroLocations atomic.Pointer[veleroLocationsSeen]
@@ -106,6 +108,9 @@ type ReleaseReconciler struct {
 
 const ForceResyncAnnotation = "k4all.magesgate.com/force-resync"
 
+// forceResyncAll is the value of ForceResyncAnnotation for every component.
+const forceResyncAll = "all"
+
 // AllowDowngradeAnnotation on the ReleaseManifest names the downgrades a
 // person allows, as "component=version" entries separated by commas.
 // Without one the operator never applies a version lower than the one a
@@ -124,6 +129,10 @@ const upgradeStepInterval = 10 * time.Second
 
 // upgradePollInterval is how often a paused reconcile checks whether the hop is over.
 const upgradePollInterval = 30 * time.Second
+
+// componentsFailedReason is the Ready condition's reason while a component
+// is Failed, or could not be reconciled.
+const componentsFailedReason = "ComponentsFailed"
 
 // pausedReason is the reason of the ReleaseManifest's Ready condition while
 // a node upgrade pauses the reconcile.
@@ -316,6 +325,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	dropUnreadRollouts(rm, active)
+	r.noteFailedTries(rm)
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
@@ -362,6 +372,11 @@ func (r *ReleaseReconciler) handleForceResync(
 		rm.Status.Components = make(map[string]k4allv1alpha1.ComponentStatus)
 	}
 
+	if resyncTarget == forceResyncAll {
+		clear(r.tries)
+	} else {
+		delete(r.tries, resyncTarget) // a Failed one is tried at once
+	}
 	resetCount := 0
 	for name, st := range rm.Status.Components {
 		// A component whose rollout does not end is applied again too: only
@@ -369,7 +384,7 @@ func (r *ReleaseReconciler) handleForceResync(
 		if st.State != k4allv1alpha1.ComponentStateInstalled && !workloadsPending(st) {
 			continue
 		}
-		if resyncTarget != "all" && name != resyncTarget {
+		if resyncTarget != forceResyncAll && name != resyncTarget {
 			continue
 		}
 		if spec, exists := rm.Spec.Components[name]; exists &&
@@ -394,7 +409,7 @@ func (r *ReleaseReconciler) handleForceResync(
 	if resetCount > 0 {
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ForceResync",
 			fmt.Sprintf("force resync in progress (%d components)", resetCount))
-	} else if resyncTarget != "all" {
+	} else if resyncTarget != forceResyncAll {
 		log.Info("force-resync target not found or not in Installed state", "target", resyncTarget)
 	}
 
@@ -645,7 +660,9 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 
 		toApply, intermediate, ok := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
-		if !ok {
+		// After nextStep: a step that a hook refuses is asked at every
+		// reconcile. A workload that is gone has a pause of its own (again).
+		if !ok || r.retryNotDue(rm, name, hash, currentStatus, again != nil, &allOK) {
 			continue
 		}
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
@@ -1392,7 +1409,7 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 	}
 	switch {
 	case !allOK && (failed || len(refused) == 0):
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, "ComponentsFailed",
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsFailedReason,
 			"one or more components failed to reconcile")
 	case len(refused) > 0:
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, uninstallRefusedReason,

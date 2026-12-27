@@ -405,7 +405,7 @@ func TestSetReadySummary_NotReadyWhileAComponentIsHalfRemoved(t *testing.T) {
 		}, true, metav1.ConditionFalse, "ComponentsUninstalling", "components being uninstalled (see their status): kubevirt"},
 		{"its uninstall is stuck", k4allv1alpha1.ComponentStatus{
 			State: k4allv1alpha1.ComponentStateFailed, Message: "uninstall stuck: waiting for virt-operator …",
-		}, false, metav1.ConditionFalse, "ComponentsFailed", "one or more components failed to reconcile"},
+		}, false, metav1.ConditionFalse, componentsFailedReason, "one or more components failed to reconcile"},
 		{"its uninstall is refused", k4allv1alpha1.ComponentStatus{
 			State: k4allv1alpha1.ComponentStateInstalled, Message: "uninstall refused: 1 VirtualMachine (default/vm1) exists: …",
 		}, false, metav1.ConditionFalse, "UninstallRefused",
