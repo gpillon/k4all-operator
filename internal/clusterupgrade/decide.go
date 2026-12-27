@@ -886,8 +886,8 @@ func notSynced(in Input, release string) string {
 func refusesHop(nodes []Node, hop string) string {
 	for _, n := range nodes {
 		if at := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; syncPending(n) && older(at, hop) {
-			return fmt.Sprintf("%s does not start the hop to %s: the hop to %s was abandoned there before the update of the cluster's "+
-				"components had ended. To finish it, run there: sudo k4all-upgrade sync-manifest", n.Name, hop, at)
+			return fmt.Sprintf("%s does not start the hop to %s: its last hop was abandoned before the update of the cluster's "+
+				"components had ended. To finish it, run there: sudo k4all-upgrade sync-manifest", n.Name, hop)
 		}
 	}
 	return ""
@@ -1034,6 +1034,13 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 			status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(*n)
 		}
 		return []Action{{Kind: Finish, Node: n.Name, KeepAsked: keep}}
+	}
+	if node.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] == "" && syncPending(node) {
+		// Asked again before the sync is made up for, by a retry or another
+		// target: it takes no hop (refusesHop), and is not drained for one.
+		n.Phase, n.Reason, n.Message = k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonAbandoned, hostMessage(node, "")
+		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(*n)
+		return nil
 	}
 
 	actions := step(in, node, n, hop, rm)
@@ -1284,6 +1291,12 @@ func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, 
 		n.DrainStartedAt = nil
 	case stopped(in, node, n):
 		return nil
+	}
+	if n.Release != "" && !older(n.Release, hop) {
+		// It made the reboot of this hop already, and gave up after it: there is
+		// nothing to drain for, k4all-upgrade answers upgrade-done.
+		n.Phase = k4allv1alpha1.NodeUpgradeUpgrading
+		return []Action{{Kind: SetTarget, Node: n.Name, Release: hop}}
 	}
 	if n.DrainStartedAt == nil {
 		started := metav1.NewTime(in.Now)

@@ -570,7 +570,7 @@ func TestDecide_NoHopForANodeThatWaitsForItsSync(t *testing.T) {
 	status, actions := Decide(in)
 	c := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionFailed)
 	if len(actions) != 0 || status.Phase != k4allv1alpha1.ClusterUpgradeFailed || c == nil || c.Reason != "NotSynced" ||
-		!strings.HasPrefix(status.Message, in.Nodes[i].Name+" does not start the hop to v2.9.0: the hop to "+nodePatch+" was abandoned there") ||
+		!strings.HasPrefix(status.Message, in.Nodes[i].Name+" does not start the hop to v2.9.0: its last hop was abandoned before") ||
 		!strings.HasSuffix(status.Message, "run there: sudo k4all-upgrade sync-manifest") {
 		t.Errorf("%s %q, %v, %+v", status.Phase, status.Message, actions, c)
 	}
@@ -582,5 +582,52 @@ func TestDecide_NoHopForANodeThatWaitsForItsSync(t *testing.T) {
 	boot[k4allv1alpha1.NodeReleaseAnnotation], boot[k4allv1alpha1.NodeUpgradeMessageAnnotation] = newMinor, syncIsPending
 	if status, actions = Decide(in); len(actions) != 1 || actions[0].Kind != Cordon {
 		t.Errorf("the others go on: %s %q, %v", status.Phase, status.Message, actions)
+	}
+}
+
+// The bootstrap node gives its hop up during the sync and is still the operator's
+// (not let go yet). A retry, or another target, does not drain it while its sync is
+// missing. Once that is made up for, a retry asks it at once: it runs the release.
+func TestDecide_ARetryDoesNotDrainANodeThatWaitsForItsSync(t *testing.T) {
+	for name, then := range map[string]func(in *Input){
+		"a retry":          func(in *Input) { in.Retry = true },
+		"a target further": func(in *Input) { in.Spec.TargetRelease = newMinor },
+		"nothing":          func(*Input) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := &asking{t: t, node: "cp-0", in: Input{Spec: target(nodePatch), Nodes: threeNodes(imageRelease),
+				ManifestRelease: imageRelease, Graph: streamUpTo(t, newMinor, false), Now: now}}
+			for range 4 {
+				u.pass()
+			}
+			on := u.annotations()
+			if on[k4allv1alpha1.NodeUpgradeTargetAnnotation] != nodePatch {
+				t.Fatalf("the node was not asked: %v, %q", u.done, u.in.Previous.Message)
+			}
+			on[k4allv1alpha1.NodeReleaseAnnotation] = nodePatch
+			on[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonReleased
+			u.giveUp()
+			on[k4allv1alpha1.NodeUpgradeMessageAnnotation] = syncIsPending
+			u.pass()
+			then(&u.in)
+			for range 4 {
+				status := u.pass()
+				if status.Phase != k4allv1alpha1.ClusterUpgradeFailed || !strings.Contains(status.Message, "sudo k4all-upgrade sync-manifest") {
+					t.Errorf("%s %q, want Failed with the command", status.Phase, status.Message)
+				}
+			}
+			for _, kind := range []ActionKind{Cordon, Evict, SetTarget} {
+				if slices.Contains(u.done, kind) {
+					t.Fatalf("done on a node that takes no hop: %v", u.done)
+				}
+			}
+			// sync-manifest ran on the node.
+			on[k4allv1alpha1.NodeUpgradeMessageAnnotation] = "hop abandoned"
+			u.in.ManifestRelease, u.in.Retry = nodePatch, true
+			u.pass()
+			if slices.Contains(u.done, Evict) || !slices.Contains(u.done, SetTarget) || on[k4allv1alpha1.NodeUpgradeTargetAnnotation] != nodePatch {
+				t.Errorf("after the sync: %v, asked for %q; %q", u.done, on[k4allv1alpha1.NodeUpgradeTargetAnnotation], u.in.Previous.Message)
+			}
+		})
 	}
 }
