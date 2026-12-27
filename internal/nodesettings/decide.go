@@ -154,6 +154,10 @@ type Input struct {
 	// UpgradeBusy says what of a ClusterUpgrade keeps a step from starting;
 	// "" when nothing does.
 	UpgradeBusy string
+	// NetworkBusy says which NetworkBridge or ClusterNetwork is in the
+	// middle of a change: no step starts then (#211). "" when none is. The
+	// network rollout waits for a node in its step.
+	NetworkBusy string
 	// PodNetwork is for the maxPods check.
 	PodNetwork PodNetwork
 	// Self is the operator's pod (nil: unknown); SelfEvictTried that the
@@ -362,6 +366,11 @@ func (d *decision) run() {
 	// Last, as the pods come and go: a pause or an upgrade says so first.
 	if msg := d.noRoom(); msg != "" {
 		d.block("Invalid", "the node settings do not fit: "+msg)
+		return
+	}
+	// Before the nodes: a network change can be why one is not Ready.
+	if d.in.NetworkBusy != "" {
+		d.block(ReasonNetworkChangeInWork, d.in.NetworkBusy)
 		return
 	}
 	for _, n := range d.nodes {

@@ -92,7 +92,7 @@ func TestMetalLBGuard_EveryKindAnAdminWrites(t *testing.T) {
 				}
 				return
 			}
-			if !strings.HasPrefix(reason, "1 "+kind+" (network/lan) exists: delete it or set metallb Unmanaged first") {
+			if !strings.HasPrefix(reason, "1 "+kind+" (network/lan) exists: delete it or set metallb Unmanaged first (spec.components.metallb.management in the ReleaseManifest)") {
 				t.Errorf("reason %q, want it to name the object and the ways on", reason)
 			}
 		})
@@ -137,7 +137,7 @@ func TestMetalLBGuard_TheReasonNamesTheObjectsAndTheWaysOn(t *testing.T) {
 		metalLBObject("IPAddressPool", "metallb-system", "vms"), metalLBObject("IPAddressPool", "metallb-system", "lan"),
 		metalLBObject("L2Advertisement", "metallb-system", "lan"))...)
 	want := "2 IPAddressPools (metallb-system/lan, metallb-system/vms) and 1 L2Advertisement (metallb-system/lan) exist: " +
-		"delete them or set metallb Unmanaged first. The uninstall deletes MetalLB's CRDs with every object of theirs, " +
+		"delete them or set metallb Unmanaged first (spec.components.metallb.management in the ReleaseManifest). The uninstall deletes MetalLB's CRDs with every object of theirs, " +
 		"also what k4all did not make. On Cilium, a dedicated IP on the ingress (spec.ingress.traefik.dedicatedIP) " +
 		"keeps MetalLB too"
 	if err != nil || reason != want {

@@ -324,6 +324,17 @@ func TestRollout_PausedPutsTheChangeBack(t *testing.T) {
 	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutPaused, "Paused")
 }
 
+// So it does when a network change begins before the step: that can take long.
+func TestRollout_ANetworkChangePutsTheChangeBack(t *testing.T) {
+	spec := hugepagesSpec(4)
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
+		approve(scaleUp(FromSpec(spec).Hash())).decide()
+	w.in.NetworkBusy = "the NetworkBridge br-vm is being applied to the nodes"
+	w.decide()
+	expectKinds(t, w.r.Actions, "RestoreRemediation w-0")
+	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonNetworkChangeInWork)
+}
+
 // A restore that fails holds the rollout, RestoreFailed, and is tried
 // again at the next Decide: the rollout has no retry annotation.
 func TestRollout_AFailedRestoreHoldsAndIsTriedAgain(t *testing.T) {
