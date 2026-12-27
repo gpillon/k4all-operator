@@ -332,7 +332,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// Removals first: a replacement can then take over what the removed
 	// component held (traefik: the node's ports and the "nginx" IngressClass).
 	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec)
-	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held)
+	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held,
+		func(name string) { r.veleroUninstallStarts(ctx, config, name) })
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
@@ -481,7 +482,7 @@ func markUnmanagedComponents(rm *k4allv1alpha1.ReleaseManifest) {
 func (r *ReleaseReconciler) reconcileInactiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
-	held map[string]heldComponent,
+	held map[string]heldComponent, uninstalling func(name string),
 ) bool {
 	inactive := make(map[string]k4allv1alpha1.ComponentSpec)
 	for name, spec := range rm.Spec.Components {
@@ -530,6 +531,7 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 				continue
 			}
 			log.Info("uninstalling component disabled by feature gate or CNI switch", "name", name)
+			uninstalling(name)
 			uninstallErrs := r.uninstallWithCleanup(ctx, log, name, spec, prevStatus.InstalledVersion, config)
 			if len(uninstallErrs) > 0 {
 				rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{

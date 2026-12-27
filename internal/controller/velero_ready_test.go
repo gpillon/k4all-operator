@@ -537,6 +537,61 @@ func TestReconcile_VeleroReadySaysInstallingBeforeHelmRuns(t *testing.T) {
 	}
 }
 
+// uninstallProbe is a hook that uninstalls its component, and notes the
+// VeleroReady of the ClusterConfig meanwhile.
+type uninstallProbe struct {
+	installProbe
+	fails error
+}
+
+func (p *uninstallProbe) Remove(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
+	p.ran = true
+	cc := &k4allv1alpha1.ClusterConfig{}
+	if err := p.c.Get(ctx, types.NamespacedName{Name: "k4all-cluster-config"}, cc); err != nil {
+		return err
+	}
+	p.seen = meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
+	return p.fails
+}
+
+// VeleroReady leaves Ready before Velero is uninstalled, and goes with it: it
+// said Ready until the end of the reconcile (#136).
+func TestReconcile_VeleroReadySaysUninstallingBeforeItGoes(t *testing.T) {
+	for name, fails := range map[string]error{"it goes": nil, "it fails": errors.New("no answer")} {
+		t.Run(name, func(t *testing.T) {
+			cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{
+				"velero": {Type: "unsupported", Version: "1", FeatureGate: "velero"},
+			}, map[string]k4allv1alpha1.ComponentStatus{"velero": {State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: "1"}})
+			ctx := context.Background()
+			cc := &k4allv1alpha1.ClusterConfig{}
+			if err := cl.c.Get(ctx, types.NamespacedName{Name: "k4all-cluster-config"}, cc); err != nil {
+				t.Fatal(err)
+			}
+			cc.Status.Conditions = []metav1.Condition{{Type: k4allv1alpha1.ConditionVeleroReady, Status: metav1.ConditionTrue,
+				Reason: k4allv1alpha1.ReasonVeleroReady, Message: "Server available", LastTransitionTime: metav1.Now()}}
+			if err := cl.c.Status().Update(ctx, cc); err != nil {
+				t.Fatal(err)
+			}
+			probe := &uninstallProbe{installProbe: installProbe{c: cl.c}, fails: fails}
+			cl.r.hookReg = hooks.NewRegistry(cl.c, logr.Discard())
+			cl.r.hookReg.Register("velero", probe)
+
+			cl.reconcile()
+
+			if !probe.ran || probe.seen == nil || probe.seen.Status != metav1.ConditionFalse || probe.seen.Reason != k4allv1alpha1.ReasonVeleroUninstalling {
+				t.Errorf("VeleroReady while velero is uninstalled: %+v, want VeleroUninstalling", probe.seen)
+			}
+			after := cl.condition(k4allv1alpha1.ConditionVeleroReady)
+			if fails == nil && after != nil {
+				t.Errorf("VeleroReady of a Velero that is gone: %+v", after)
+			}
+			if fails != nil && (after == nil || after.Reason != k4allv1alpha1.ReasonVeleroUninstalling || !strings.Contains(after.Message, "no answer")) {
+				t.Errorf("VeleroReady after the uninstall failed: %+v", after)
+			}
+		})
+	}
+}
+
 // setMinio changes the status of the BackupStorageLocation minio in ns.
 func setMinio(t *testing.T, c client.Client, ns, phase, message string) {
 	t.Helper()
