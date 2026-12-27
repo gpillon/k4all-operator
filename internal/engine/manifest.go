@@ -166,15 +166,37 @@ func (m *ManifestApplier) serverSideApplyWithRetry(
 	}
 }
 
+// ErrManifestsUnread is what an uninstall wraps that deleted nothing, because
+// the manifests that say what to delete cannot be read.
+var ErrManifestsUnread = goerrors.New("nothing deleted, as its manifests cannot be read")
+
+// errSourceGone is what a manifest URL that has nothing behind it any more
+// wraps: to ask again does not help.
+var errSourceGone = goerrors.New("it is gone")
+
 // Delete deletes what Apply wrote (objectsOf), last first. All manifests are
-// read before the first deletion: without one of them nothing is deleted, and
-// the next try finds the component whole. A deletion that fails does not stop
-// the others, and is in the error. An object that is gone, or whose kind is,
-// needs none.
-func (m *ManifestApplier) Delete(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) error {
-	objects, err := m.objectsOf(ctx, spec)
+// read before the first deletion: without one of them nothing is deleted
+// (ErrManifestsUnread), and the next try finds the component whole. A
+// deletion that fails does not stop the others, and is in the error. An
+// object that is gone, or whose kind is, needs none.
+//
+// neverWhole: no apply of the component ever came to its end. A source that
+// is gone is why, most often: what the others have is deleted without it.
+func (m *ManifestApplier) Delete(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, neverWhole bool) error {
+	var skip func(error) bool
+	if neverWhole {
+		skip = func(err error) bool {
+			gone := goerrors.Is(err, errSourceGone)
+			if gone {
+				m.log.Info("a source of a component that was never installed is gone: deleting what the others have",
+					"component", name, "error", err.Error())
+			}
+			return gone
+		}
+	}
+	objects, err := m.objectsOf(ctx, spec, skip)
 	if err != nil {
-		return fmt.Errorf("nothing deleted, as its manifests cannot be read: %w", err)
+		return fmt.Errorf("%w: %w", ErrManifestsUnread, err)
 	}
 	m.log.Info("deleting manifests", "component", name, "objects", len(objects))
 	var failed []error
@@ -199,7 +221,11 @@ func (m *ManifestApplier) fetchAndDecode(ctx context.Context, url string) ([]uns
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusGone:
+		return nil, fmt.Errorf("HTTP %d from %s: %w", resp.StatusCode, url, errSourceGone)
+	default:
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
 

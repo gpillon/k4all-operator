@@ -21,12 +21,15 @@ import (
 // Remover). Any source or inline manifest that cannot be read fails the
 // whole list: a partial one must not pass for what the component has.
 func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
-	return (&ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}).objectsOf(ctx, spec)
+	return (&ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}).objectsOf(ctx, spec, nil)
 }
 
 // objectsOf is ManifestObjects with the applier's client. A spec whose URLs
-// are templated already stays as it is.
-func (m *ManifestApplier) objectsOf(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
+// are templated already stays as it is. A source whose error skip accepts is
+// left out; nil accepts none.
+func (m *ManifestApplier) objectsOf(
+	ctx context.Context, spec k4allv1alpha1.ComponentSpec, skip func(error) bool,
+) ([]unstructured.Unstructured, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
 		urls = []string{spec.Source}
@@ -45,6 +48,9 @@ func (m *ManifestApplier) objectsOf(ctx context.Context, spec k4allv1alpha1.Comp
 	for _, url := range urls {
 		url = template.Replace(url)
 		objs, err := m.fetchAndDecode(ctx, url)
+		if err != nil && skip != nil && skip(err) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("fetch %s: %w", url, err)
 		}

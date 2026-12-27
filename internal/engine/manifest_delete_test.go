@@ -83,7 +83,7 @@ func newDeleteBed(t *testing.T) *deleteBed {
 
 func (b *deleteBed) delete() error {
 	b.deleted = nil
-	return b.m.Delete(context.Background(), "probe", b.spec)
+	return b.m.Delete(context.Background(), "probe", b.spec, false)
 }
 
 // left are the names of the component's ConfigMaps still in the cluster.
