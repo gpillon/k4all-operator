@@ -155,6 +155,26 @@ func (r *ReleaseReconciler) veleroInstallStarts(
 	r.patchClusterConfigStatus(ctx, config)
 }
 
+// veleroUninstallStarts writes VeleroReady VeleroUninstalling on the
+// ClusterConfig before the reconciler uninstalls velero, as
+// veleroInstallStarts does for an install: every other component is applied
+// again before the status is written, and it said Ready of a Velero that was
+// gone for about 30 seconds. The end of the reconcile removes the condition,
+// or says why the uninstall failed.
+func (r *ReleaseReconciler) veleroUninstallStarts(ctx context.Context, config *k4allv1alpha1.ClusterConfig, name string) {
+	if name != hooks.VeleroComponent || meta.FindStatusCondition(config.Status.Conditions, k4allv1alpha1.ConditionVeleroReady) == nil {
+		return
+	}
+	meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+		Type:               k4allv1alpha1.ConditionVeleroReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             k4allv1alpha1.ReasonVeleroUninstalling,
+		Message:            fmt.Sprintf("%s is being uninstalled", hooks.VeleroComponent),
+		ObservedGeneration: config.Generation,
+	})
+	r.patchClusterConfigStatus(ctx, config)
+}
+
 // veleroReadyCondition is the VeleroReady condition of the ClusterConfig:
 // the Velero of features.velero. false: Velero is off and not installed,
 // and the ClusterConfig has no VeleroReady.

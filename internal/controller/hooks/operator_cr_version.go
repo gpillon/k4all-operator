@@ -28,6 +28,19 @@ func operatorCRVersion(
 	return crVersion(cr, kind, key, observedField, targetField)
 }
 
+// operatorCRTarget reads the version a KubeVirt-style operator is rolling out,
+// or runs (targetField), "" without a CR.
+func operatorCRTarget(
+	ctx context.Context, c client.Client, apiVersion, kind string, key types.NamespacedName, targetField string,
+) (string, error) {
+	cr, found, err := getOperatorCR(ctx, c, apiVersion, kind, key)
+	if err != nil || !found {
+		return "", err
+	}
+	target, _, _ := unstructured.NestedString(cr.Object, "status", targetField)
+	return target, nil
+}
+
 // crVersion is operatorCRVersion of a CR that was read.
 func crVersion(
 	cr *unstructured.Unstructured, kind string, key types.NamespacedName, observedField, targetField string,

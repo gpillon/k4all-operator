@@ -99,8 +99,11 @@ jobs:
 
       # setup-go's built-in cache uses one key for every job, so lint/test/e2e
       # race to save it; a per-job key keeps each job's build cache relevant.
+      # v6 installs the version of go.mod's toolchain line. v5 installed that of
+      # the go line, and the toolchain which go then downloaded into ~/go/pkg/mod
+      # was in the way of the cache below.
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: false
@@ -161,7 +164,7 @@ jobs:
       # ── Cluster and tests ─────────────────────────────────────────────
       - name: Install kind
         run: |
-          curl --fail --location --retry 3 --silent --show-error -o "$RUNNER_TEMP/kind" \
+          curl --fail --location --retry 5 --retry-all-errors --silent --show-error -o "$RUNNER_TEMP/kind" \
             "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
           echo "${KIND_SHA256}  $RUNNER_TEMP/kind" | sha256sum --check
           sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind

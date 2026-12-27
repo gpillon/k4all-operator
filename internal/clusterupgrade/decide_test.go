@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,8 +52,12 @@ func node(name, role, release string) Node {
 // firstHop is the hop from v2.5.0, where most cases start.
 const firstHop = "v2.6.0"
 
+// expectActions compares the actions but for NoteAsked, which these tests get
+// for the requests they write on a Node without upgrade-asked, as an older
+// operator does (abandoned_test.go).
 func expectActions(t *testing.T, got []Action, want ...Action) {
 	t.Helper()
+	got = slices.DeleteFunc(slices.Clone(got), func(a Action) bool { return a.Kind == NoteAsked })
 	if len(got) == 0 && len(want) == 0 {
 		return
 	}
@@ -241,6 +246,7 @@ func upgrading(t *testing.T, release string, annotations ...string) Input {
 	cp0 := &in.Nodes[2]
 	cp0.Annotations[k4allv1alpha1.NodeReleaseAnnotation] = release
 	cp0.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] = firstHop
+	cp0.Annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = Asked(firstHop, in.Spec.TargetRelease)
 	for i := 0; i+1 < len(annotations); i += 2 {
 		cp0.Annotations[annotations[i]] = annotations[i+1]
 	}
@@ -438,6 +444,57 @@ func TestDecide_AbandonedHopStaysFailed(t *testing.T) {
 	if status, actions := Decide(in); status.Nodes[0].Phase != k4allv1alpha1.NodeUpgradeFailed || len(actions) > 0 {
 		t.Errorf("later cp-0 = %s with %v, want still Failed and no action", status.Nodes[0].Phase, actions)
 	}
+}
+
+// k4all-operator#223: the ABANDONED of a hop that a person gave up stays on
+// the Node. A Stop and a new request later, the node is drained and asked for
+// the hop again; it was cordoned, and Failed with the old message.
+func TestDecide_ANewRequestAfterAnAbandonedHop(t *testing.T) {
+	old := []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned,
+		k4allv1alpha1.NodeUpgradeMessageAnnotation, "hop v2.4.0->v2.5.0 abandoned"}
+	in := upgrading(t, "v2.5.0", old...)
+	delete(in.Nodes[2].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+	in.Previous, _ = Decide(in)
+	if got := in.Previous.Nodes[0]; got.Reason != k4allv1alpha1.NodeReasonAbandoned {
+		t.Fatalf("cp-0 = %s/%s, want Abandoned before the Stop", got.Phase, got.Reason)
+	}
+
+	asked := in.Spec
+	in.Spec = target("")
+	stopped, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: Finish, Node: "cp-0"})
+
+	in.Previous, in.Spec = stopped, asked
+	in.Nodes = threeNodes("v2.4.0") // no node in flight
+	annotate(t, &in, "cp-0", old...)
+	in.Now = now.Add(time.Hour)
+	again, actions := Decide(in)
+	expectActions(t, actions, Action{Kind: Cordon, Node: "cp-0"})
+
+	next := draining(t, in.Now, 2)
+	next.Now, next.Previous = in.Now, again
+	annotate(t, &next, "cp-0", old...)
+	status, actions := Decide(next)
+	expectActions(t, actions, Action{Kind: Evict, Node: "cp-0", Pods: []string{"default/app-0", "default/app-1"}})
+	if got := status.Nodes[0]; got.Phase != k4allv1alpha1.NodeUpgradeDraining || strings.Contains(status.Message, "abandoned") {
+		t.Errorf("cp-0 = %s (%s), want Draining with no word of the old hop", got.Phase, status.Message)
+	}
+
+	// A drain that times out says so, now and at the next look.
+	next.Previous, next.Now = status, in.Now.Add(31*time.Minute)
+	for range 2 {
+		status, _ = Decide(next)
+		if got := status.Nodes[0]; got.Reason != k4allv1alpha1.NodeReasonDrainTimeout ||
+			!strings.HasPrefix(status.Message, "cp-0: drain timed out") {
+			t.Errorf("cp-0 = %s/%s (%s), want DrainTimeout", got.Phase, got.Reason, status.Message)
+		}
+		next.Previous = status
+	}
+
+	next.Previous, next.Now = again, in.Now
+	next.Pods = nil
+	_, actions = Decide(next)
+	expectActions(t, actions, Action{Kind: SetTarget, Node: "cp-0", Release: firstHop})
 }
 
 func TestDecide_DrainTimeoutFailsTheNode(t *testing.T) {
@@ -787,7 +844,7 @@ func TestDecide_ADowngradeRequestIsStillRefused(t *testing.T) {
 }
 
 func TestDecide_ReportsATargetTheGraphCannotReach(t *testing.T) {
-	status, _ := Decide(Input{Spec: target("v2.9.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
+	status, _ := Decide(Input{Spec: target(newMinor), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now})
 
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed,
 		"no upgrade path: release v2.9.0 is not in the upgrade graph or is blocked")
@@ -931,7 +988,7 @@ func letGo(nodes []Node, name string) []Node {
 				annotations[k] = v
 			}
 			for _, key := range []string{k4allv1alpha1.NodeUpgradeCordonedAnnotation,
-				k4allv1alpha1.NodeUpgradeTargetAnnotation, k4allv1alpha1.NodeUpgradeDoneAnnotation} {
+				k4allv1alpha1.NodeUpgradeTargetAnnotation, k4allv1alpha1.NodeUpgradeDoneAnnotation, k4allv1alpha1.NodeUpgradeAskedAnnotation} {
 				delete(annotations, key)
 			}
 			n.Annotations, n.Unschedulable = annotations, false

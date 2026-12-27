@@ -222,7 +222,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if report != nil {
-		in.Readiness = report.res
+		in.Readiness, in.CheckAsked = report.res, wantCheck
 	}
 	if err := m.observe(ctx, in.Records, report); err != nil {
 		return ctrl.Result{}, err
@@ -333,7 +333,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 				r.Lock.leave()
 			}
 		default:
-			if err := r.run(ctx, a); err != nil {
+			if err := r.run(ctx, a, in.Spec.TargetRelease); err != nil {
 				return checks, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}
 		}
@@ -483,49 +483,61 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 }
 
 // networkBusy names the NetworkBridge or ClusterNetwork in the middle of a
-// change (clusterupgrade.NetworkBusy), "" when none is. Read past the cache,
-// as the Nodes: no node starts on a status the network rollout has moved on
-// from.
+// change (clusterupgrade.NetworkBusy), or the node whose Cilium agent k4all
+// restarts for one, "" when there is none.
 func (r *ClusterUpgradeReconciler) networkBusy(ctx context.Context) (string, error) {
+	objects, err := liveNetworkObjects(ctx, r.liveReader())
+	if err != nil {
+		return "", err
+	}
+	if busy := clusterupgrade.NetworkBusy(objects); busy != "" {
+		return busy, nil
+	}
+	return agentRestartHolds(ctx, r.liveReader(), "an upgrade waits")
+}
+
+// liveNetworkObjects are the bridges and networks of the cluster
+// (networkObjects). live reads past the cache, as for the Nodes: no node
+// starts on a status the network rollout has moved on from.
+func liveNetworkObjects(ctx context.Context, live client.Reader) ([]clusterupgrade.NetworkObject, error) {
 	bridges := &k4allv1alpha1.NetworkBridgeList{}
-	if err := r.liveReader().List(ctx, bridges); err != nil {
-		return "", fmt.Errorf("list NetworkBridges: %w", err)
+	if err := live.List(ctx, bridges); err != nil {
+		return nil, fmt.Errorf("list NetworkBridges: %w", err)
 	}
 	networks := &k4allv1alpha1.ClusterNetworkList{}
-	if err := r.liveReader().List(ctx, networks); err != nil {
-		return "", fmt.Errorf("list ClusterNetworks: %w", err)
+	if err := live.List(ctx, networks); err != nil {
+		return nil, fmt.Errorf("list ClusterNetworks: %w", err)
 	}
-	return clusterupgrade.NetworkBusy(networkObjects(bridges.Items, networks.Items)), nil
+	return networkObjects(bridges.Items, networks.Items), nil
 }
 
 // networkObjects are the bridges and networks as an upgrade reads them:
 // status.phase, status.confirmation.state, name, phase and reason of each
 // entry of status.nodes, and whether the status is of the spec as it is.
 func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) []clusterupgrade.NetworkObject {
-	confirmation := func(c *k4allv1alpha1.NetworkConfirmation) string {
-		if c == nil {
-			return ""
+	confirm := func(o *clusterupgrade.NetworkObject, c *k4allv1alpha1.NetworkConfirmation) {
+		if c != nil {
+			o.Confirmation, o.ConfirmationMessage = c.State, c.Message
 		}
-		return c.State
 	}
 	out := make([]clusterupgrade.NetworkObject, 0, len(bridges)+len(networks))
 	for i := range bridges {
 		b := &bridges[i]
 		o := clusterupgrade.NetworkObject{Kind: "NetworkBridge", Name: b.Name, Phase: b.Status.Phase,
-			Confirmation: confirmation(b.Status.Confirmation),
-			Behind:       b.Status.Phase == "" || b.Status.ObservedGeneration < b.Generation}
+			Behind: b.Status.Phase == "" || b.Status.ObservedGeneration < b.Generation}
+		confirm(&o, b.Status.Confirmation)
 		for _, n := range b.Status.Nodes {
-			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
+			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason, Message: n.Message})
 		}
 		out = append(out, o)
 	}
 	for i := range networks {
 		c := &networks[i]
 		o := clusterupgrade.NetworkObject{Kind: "ClusterNetwork", Name: c.Name, Phase: c.Status.Phase,
-			Confirmation: confirmation(c.Status.Confirmation),
-			Behind:       c.Status.Phase == "" || c.Status.ObservedGeneration < c.Generation}
+			Behind: c.Status.Phase == "" || c.Status.ObservedGeneration < c.Generation}
+		confirm(&o, c.Status.Confirmation)
 		for _, n := range c.Status.Nodes {
-			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason})
+			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason, Message: n.Message})
 		}
 		out = append(out, o)
 	}
@@ -754,8 +766,9 @@ func nodeReady(n *corev1.Node) bool {
 	return false
 }
 
-// run applies one action of Decide to its Node.
-func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action) error {
+// run applies one action of Decide to its Node. target is the request it was
+// decided for, spec.targetRelease.
+func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action, target string) error {
 	switch a.Kind {
 	case clusterupgrade.Cordon:
 		node := &corev1.Node{}
@@ -790,6 +803,7 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 		return r.patchNode(ctx, a.Node, map[string]interface{}{
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
 				k4allv1alpha1.NodeUpgradeTargetAnnotation: a.Release,
+				k4allv1alpha1.NodeUpgradeAskedAnnotation:  clusterupgrade.Asked(a.Release, target),
 			}},
 		})
 	case clusterupgrade.Finish:
@@ -797,13 +811,17 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 		if err := r.Get(ctx, types.NamespacedName{Name: a.Node}, node); err != nil {
 			return err
 		}
+		annotations := map[string]interface{}{
+			k4allv1alpha1.NodeUpgradeCordonedAnnotation: nil,
+			k4allv1alpha1.NodeUpgradeTargetAnnotation:   nil,
+			k4allv1alpha1.NodeUpgradeDoneAnnotation:     nil,
+		}
+		if !a.KeepAsked {
+			annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = nil
+		}
 		patch := map[string]interface{}{
 			"metadata": map[string]interface{}{
-				"annotations": map[string]interface{}{
-					k4allv1alpha1.NodeUpgradeCordonedAnnotation: nil,
-					k4allv1alpha1.NodeUpgradeTargetAnnotation:   nil,
-					k4allv1alpha1.NodeUpgradeDoneAnnotation:     nil,
-				},
+				"annotations": annotations,
 				// Also from a cordon that stays (the admin's): the drain is over.
 				"labels": map[string]interface{}{clusterupgrade.DrainingLabel: nil},
 			},
@@ -819,7 +837,18 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
 				k4allv1alpha1.NodeUpgradeTargetAnnotation: nil,
 				k4allv1alpha1.NodeUpgradeDoneAnnotation:   nil,
+				k4allv1alpha1.NodeUpgradeAskedAnnotation:  nil,
 			}},
+		})
+	case clusterupgrade.NoteAsked:
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+				k4allv1alpha1.NodeUpgradeAskedAnnotation: clusterupgrade.Asked(a.Release, target),
+			}},
+		})
+	case clusterupgrade.ForgetAsked:
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{k4allv1alpha1.NodeUpgradeAskedAnnotation: nil}},
 		})
 	}
 	return fmt.Errorf("unknown action %q", a.Kind)

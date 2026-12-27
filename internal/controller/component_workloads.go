@@ -176,6 +176,9 @@ func restartRolloutsAfterPause(rm *k4allv1alpha1.ReleaseManifest, now time.Time)
 		rollout := *st.Rollout
 		rollout.Since = metav1.NewTime(now)
 		st.Rollout = &rollout
+		if strings.HasPrefix(st.Message, pastStepPrefix) {
+			st.LastTransitionTime = metav1.NewTime(now) // what waitPastStep counts from
+		}
 		rm.Status.Components[name] = st
 	}
 }
@@ -377,6 +380,9 @@ func (r *ReleaseReconciler) awaitWorkloads(
 // hooks run now either way, as they always did. after is how soon a Sync
 // wants to run again.
 //
+// One that the engine left alone (a static pod whose manifest the operator
+// did not write) stays Unmanaged, with why.
+//
 // again is set when the component was applied again because a workload it
 // waited for was gone: the time limit goes on from the first apply.
 func (r *ReleaseReconciler) afterApply(
@@ -384,6 +390,9 @@ func (r *ReleaseReconciler) afterApply(
 	config k4allv1alpha1.ClusterConfigSpec, st *k4allv1alpha1.ComponentStatus, step string, intermediate bool,
 	again *goneRollout,
 ) (after time.Duration, rolledOut bool) {
+	if st.State == k4allv1alpha1.ComponentStateUnmanaged {
+		return r.runHooks(ctx, log, name, spec, config, st, true), true
+	}
 	now := time.Now()
 	r.skipRollouts(name, spec, st)
 	if again != nil && st.Rollout != nil {

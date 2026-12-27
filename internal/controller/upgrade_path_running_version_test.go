@@ -31,11 +31,20 @@ type runningProbe struct {
 	version string
 	ready   bool
 	err     error
+	target  string
+	values  error // of PreInstall
+}
+
+func (p *runningProbe) PreInstall(_ context.Context, _ string, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec,
+	values map[string]interface{}) (map[string]interface{}, error) {
+	return values, p.values
 }
 
 func (p *runningProbe) RunningVersion(context.Context) (string, bool, error) {
 	return p.version, p.ready, p.err
 }
+
+func (p *runningProbe) TargetVersion(context.Context) (string, error) { return p.target, p.err }
 
 // The probe's release version and the upgradePath step before it.
 const (
@@ -249,11 +258,11 @@ func TestReconcile_ComponentSwitchedToManagedNotRunningInstallsTheReleaseVersion
 }
 
 // Helm components report the chart of their Helm release. The chart repository is
-// unreachable here, so the step the reconciler picked shows in the failure.
+// gone here, so the step the reconciler picked shows in the failure.
 func TestReconcile_HelmComponentSwitchedToManagedFollowsItsUpgradePathFromItsHelmRelease(t *testing.T) {
 	spec := k4allv1alpha1.ComponentSpec{
 		Type: k4allv1alpha1.ComponentTypeHelm, Namespace: "default", Version: probeRelease,
-		Repo: "http://127.0.0.1:1", Chart: "probe",
+		Repo: goneSource(t), Chart: "probe",
 		UpgradePath: []k4allv1alpha1.UpgradeStep{{Version: probeStep}},
 	}
 	c, r := onEnvtest(t, spec, k4allv1alpha1.ComponentStatus{

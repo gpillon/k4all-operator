@@ -308,7 +308,7 @@ func (c *checker) clusterFindings() []Finding {
 			}
 		}
 	}
-	out = append(out, pools...)
+	out = append(append(out, pools...), rookStalls(c.st.snap)...)
 	sortFindings(out)
 	return out
 }

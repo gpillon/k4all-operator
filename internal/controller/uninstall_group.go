@@ -111,8 +111,8 @@ func (p removalPlan) waitsFor(name string, gone map[string]bool) string {
 	return ""
 }
 
-// uninstallRefusals asks the UninstallGuard of every component of the plan
-// that is installed and has not started its uninstall, and returns the
+// uninstallRefusals asks whether every component of the plan may be
+// uninstalled (uninstallRefusal) that is installed and has not started its uninstall, and returns the
 // refusal to record on each component kept: for a group, every such member
 // gets the same one, "<member>: <reason>" for each member that refuses,
 // joined by "; ", the components the others run on first; a component
@@ -131,7 +131,7 @@ func (r *ReleaseReconciler) uninstallRefusals(
 		if !mayRefuse(name) {
 			continue
 		}
-		reason := r.uninstallRefusal(ctx, name, rm.Spec.Components[name])
+		reason := r.uninstallRefusal(ctx, name, rm.Spec.Components[name], rm.Status.Components[name])
 		if reason == "" {
 			continue
 		}
@@ -139,7 +139,7 @@ func (r *ReleaseReconciler) uninstallRefusals(
 			byGroup[group] = append(byGroup[group], name+": "+reason)
 			continue
 		}
-		log.Info("uninstall refused by the component's hook", "name", name, "reason", reason)
+		log.Info("uninstall refused", "name", name, "reason", reason)
 		refused[name] = reason
 	}
 	for group, reasons := range byGroup {
@@ -151,7 +151,7 @@ func (r *ReleaseReconciler) uninstallRefusals(
 				held = append(held, name)
 			}
 		}
-		log.Info("uninstall of a feature gate's components refused by their hooks: all of them stay",
+		log.Info("uninstall of a feature gate's components refused: all of them stay",
 			"featureGate", group, "components", held, "reason", reason)
 	}
 	return refused

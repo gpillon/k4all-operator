@@ -153,6 +153,13 @@ func (e *Engine) ReconcileComponent(
 	return st, nil
 }
 
+// ForgetDownloads makes the next try of every component read its manifests
+// anew, also those that its last, failed try could read (keptSources): what a
+// force-resync asks for.
+func (e *Engine) ForgetDownloads() {
+	e.manifest.kept.forgetAll()
+}
+
 // InstalledMessage is the message of a component that is installed: applied
 // without errors, and its workloads rolled out.
 const InstalledMessage = "installed successfully"
@@ -165,6 +172,36 @@ const AppliedMessage = "applied, its workloads are not checked yet"
 // It resolves version templates before dispatching so that manifest URLs
 // containing {{ version }} are expanded correctly.
 func (e *Engine) UninstallComponent(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installedVersion string) error {
+	spec = e.specInstalled(ctx, name, spec, installedVersion)
+	switch spec.Type {
+	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
+		return e.helm.Uninstall(ctx, name, spec.Namespace)
+	case k4allv1alpha1.ComponentTypeManifest:
+		return e.manifest.Delete(ctx, name, spec, installedVersion == "")
+	case k4allv1alpha1.ComponentTypeBinary:
+		return nil // binaries left on disk; cleaned up on OS upgrade
+	case k4allv1alpha1.ComponentTypeStaticPod:
+		return e.staticPod.Remove(ctx, name, spec)
+	default:
+		return fmt.Errorf("unsupported component type for uninstall: %s", spec.Type)
+	}
+}
+
+// CanUninstall tells why UninstallComponent could not know what to delete:
+// the manifests of a manifest component cannot be read. nil when it could.
+func (e *Engine) CanUninstall(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installedVersion string) error {
+	if spec.Type != k4allv1alpha1.ComponentTypeManifest {
+		return nil
+	}
+	_, err := e.manifest.objectsOf(ctx, e.specInstalled(ctx, name, spec, installedVersion), nil)
+	return err
+}
+
+// specInstalled is spec, templated for the version that is installed, or for
+// the one it asks for when none is known.
+func (e *Engine) specInstalled(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installedVersion string,
+) k4allv1alpha1.ComponentSpec {
 	version := installedVersion
 	if version == "" {
 		resolved, err := e.resolver.Resolve(ctx, spec)
@@ -175,20 +212,7 @@ func (e *Engine) UninstallComponent(ctx context.Context, name string, spec k4all
 			version = resolved
 		}
 	}
-	spec = e.templateSpec(spec, version)
-
-	switch spec.Type {
-	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
-		return e.helm.Uninstall(ctx, name, spec.Namespace)
-	case k4allv1alpha1.ComponentTypeManifest:
-		return e.manifest.Delete(ctx, name, spec)
-	case k4allv1alpha1.ComponentTypeBinary:
-		return nil // binaries left on disk; cleaned up on OS upgrade
-	case k4allv1alpha1.ComponentTypeStaticPod:
-		return e.staticPod.Remove(ctx, name, spec)
-	default:
-		return fmt.Errorf("unsupported component type for uninstall: %s", spec.Type)
-	}
+	return e.templateSpec(spec, version)
 }
 
 // ErrNoVersionYet is what a VersionReporter wraps when the component's
@@ -201,6 +225,13 @@ type VersionReporter interface {
 	// RunningVersion returns the version the component runs, "" when it is
 	// not installed, and whether it has finished rolling that version out.
 	RunningVersion(ctx context.Context) (version string, ready bool, err error)
+}
+
+// TargetReporter is a VersionReporter that also tells which version the
+// component rolls out, "" when nothing says so: until that runs everywhere,
+// RunningVersion is still the one before it.
+type TargetReporter interface {
+	TargetVersion(ctx context.Context) (string, error)
 }
 
 // helmReleaseReporter reports the chart version of a Helm component's release.

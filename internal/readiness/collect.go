@@ -28,7 +28,7 @@ import (
 // +kubebuilder:rbac:groups=apps,resources=replicasets;deployments;statefulsets;daemonsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstances;virtualmachines;kubevirts,verbs=get;list;watch
-// +kubebuilder:rbac:groups=ceph.rook.io,resources=cephclusters;cephblockpools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=ceph.rook.io,resources=cephclusters;cephblockpools;cephfilesystems;cephobjectstores;cephobjectzones,verbs=get;list;watch
 // +kubebuilder:rbac:groups=postgresql.cnpg.io,resources=clusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs,verbs=get;list;watch
 
@@ -70,6 +70,7 @@ func Collect(ctx context.Context, c client.Reader) (*Snapshot, error) {
 	}{
 		{VirtualMachineInstanceGVK, &s.VMIs}, {VirtualMachineGVK, &s.VMs}, {KubeVirtGVK, &s.KubeVirts},
 		{CephClusterGVK, &s.CephClusters}, {CephBlockPoolGVK, &s.CephBlockPools}, {CNPGClusterGVK, &s.CNPGClusters},
+		{CephFilesystemGVK, &s.CephPoolOwners}, {CephObjectStoreGVK, &s.CephPoolOwners}, {CephObjectZoneGVK, &s.CephPoolOwners},
 	} {
 		list := &unstructured.UnstructuredList{}
 		list.SetGroupVersionKind(k.gvk.GroupVersion().WithKind(k.gvk.Kind + "List"))
@@ -79,7 +80,7 @@ func Collect(ctx context.Context, c client.Reader) (*Snapshot, error) {
 			}
 			return nil, fmt.Errorf("list %s: %w", k.gvk.Kind, err)
 		}
-		*k.into = list.Items
+		*k.into = append(*k.into, list.Items...)
 	}
 
 	seeds := &corev1.ConfigMap{}

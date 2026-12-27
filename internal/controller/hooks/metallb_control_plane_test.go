@@ -4,10 +4,13 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -86,12 +89,33 @@ func announce(v bool) k4allv1alpha1.ClusterConfigSpec {
 func TestSpeakerAnnouncesFromControlPlane(t *testing.T) {
 	single := []client.Object{node("cp", true, nil)}
 	withWorker := []client.Object{node("cp", true, nil), node("w", false, nil)}
-	cordoned := []client.Object{node("cp", true, nil), node("w", false, func(n *corev1.Node) { n.Spec.Unschedulable = true })}
+	cordoned := func(label, mark string, step ...string) []client.Object {
+		return []client.Object{node("cp", true, nil), node("w", false, func(n *corev1.Node) {
+			n.Spec.Unschedulable = true
+			n.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule}}
+			if label != "" {
+				n.Labels = map[string]string{drain.Label: label}
+			}
+			n.Annotations = map[string]string{k4allv1alpha1.NodeUpgradeCordonedAnnotation: mark}
+			for _, cordon := range step {
+				n.Annotations[nodesettings.StepAnnotation] = nodesettings.Step{Cordon: cordon}.Encode()
+			}
+		})}
+	}
 	tainted := []client.Object{node("cp", true, nil), node("w", false, func(n *corev1.Node) {
 		n.Spec.Taints = []corev1.Taint{{Key: "dedicated", Effect: corev1.TaintEffectNoSchedule}}
 	})}
-	notReady := []client.Object{node("cp", true, nil), node("w", false, func(n *corev1.Node) {
-		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	away := func(since time.Duration, status corev1.ConditionStatus) []client.Object {
+		return []client.Object{node("cp", true, nil), node("w", false, func(n *corev1.Node) {
+			n.Spec.Unschedulable, n.Labels = true, map[string]string{drain.Label: "true"}
+			n.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule},
+				{Key: corev1.TaintNodeUnreachable, Effect: corev1.TaintEffectNoExecute}}
+			n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status,
+				LastTransitionTime: metav1.NewTime(time.Now().Add(-since))}}
+		})}
+	}
+	starting := []client.Object{node("cp", true, nil), node("w", false, func(n *corev1.Node) {
+		n.Spec.Taints = []corev1.Taint{{Key: "node.cilium.io/agent-not-ready", Effect: corev1.TaintEffectNoSchedule}}
 	})}
 	for name, c := range map[string]struct {
 		nodes  []client.Object
@@ -99,11 +123,22 @@ func TestSpeakerAnnouncesFromControlPlane(t *testing.T) {
 		args   []string
 		want   []string
 	}{
-		"one node, left out":               {single, k4allv1alpha1.ClusterConfigSpec{}, []string{"--port=7472"}, []string{"--port=7472", "--ignore-exclude-lb"}},
-		"a worker, left out":               {withWorker, k4allv1alpha1.ClusterConfigSpec{}, []string{"--port=7472"}, []string{"--port=7472"}},
-		"a cordoned worker does not count": {cordoned, k4allv1alpha1.ClusterConfigSpec{}, nil, []string{"--ignore-exclude-lb"}},
+		"one node, left out": {single, k4allv1alpha1.ClusterConfigSpec{}, []string{"--port=7472"}, []string{"--port=7472", "--ignore-exclude-lb"}},
+		"a worker, left out": {withWorker, k4allv1alpha1.ClusterConfigSpec{}, []string{"--port=7472"}, []string{"--port=7472"}},
+		"a worker that k4all drains counts": {cordoned("true", k4allv1alpha1.NodeCordonedByOperator),
+			k4allv1alpha1.ClusterConfigSpec{}, nil, []string{}},
+		"a worker cordoned by hand does not": {cordoned("", ""), k4allv1alpha1.ClusterConfigSpec{}, nil, []string{"--ignore-exclude-lb"}},
+		"a worker in a step of the node settings counts": {cordoned("true", "", nodesettings.CordonByK4all),
+			k4allv1alpha1.ClusterConfigSpec{}, nil, []string{}},
+		"nor in a step of the node settings": {cordoned("true", "", nodesettings.CordonAlready),
+			k4allv1alpha1.ClusterConfigSpec{}, nil, []string{"--ignore-exclude-lb"}},
+		"nor while k4all upgrades it": {cordoned("true", k4allv1alpha1.NodeCordonedAlready),
+			k4allv1alpha1.ClusterConfigSpec{}, nil, []string{"--ignore-exclude-lb"}},
 		"a tainted worker does not count":  {tainted, k4allv1alpha1.ClusterConfigSpec{}, nil, []string{"--ignore-exclude-lb"}},
-		"a worker that restarts counts":    {notReady, k4allv1alpha1.ClusterConfigSpec{}, nil, []string{}},
+		"a worker that restarts counts":    {away(8*time.Minute, corev1.ConditionUnknown), k4allv1alpha1.ClusterConfigSpec{}, nil, []string{}},
+		"a worker without its CNI counts":  {starting, k4allv1alpha1.ClusterConfigSpec{}, nil, []string{}},
+		"a worker away for long does not":  {away(20*time.Minute, corev1.ConditionUnknown), k4allv1alpha1.ClusterConfigSpec{}, nil, []string{"--ignore-exclude-lb"}},
+		"a worker drained for long counts": {away(20*time.Hour, corev1.ConditionTrue), k4allv1alpha1.ClusterConfigSpec{}, nil, []string{}},
 		"forced on with a worker":          {withWorker, announce(true), nil, []string{"--ignore-exclude-lb"}},
 		"forced off on one node":           {single, announce(false), []string{"--ignore-exclude-lb", "--log-level=info"}, []string{"--log-level=info"}},
 		"other forms are replaced":         {single, k4allv1alpha1.ClusterConfigSpec{}, []string{"--ignore-exclude-lb=false", "--ignore-exclude-lb"}, []string{"--ignore-exclude-lb"}},

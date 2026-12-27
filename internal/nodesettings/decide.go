@@ -1,6 +1,7 @@
 package nodesettings
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -57,6 +58,12 @@ func parseStep(text string) Step {
 		return Step{Class: DrainReboot, Cordon: CordonAlready}
 	}
 	return s
+}
+
+// CordonedByHand tells from a node's StepAnnotation ("" for none) whether the
+// admin had cordoned the node before the step.
+func CordonedByHand(step string) bool {
+	return step != "" && parseStep(step).Cordon == CordonAlready
 }
 
 // Values of NodeSettingsStatus.Phase.
@@ -154,6 +161,14 @@ type Input struct {
 	// UpgradeBusy says what of a ClusterUpgrade keeps a step from starting;
 	// "" when nothing does.
 	UpgradeBusy string
+	// NetworkBusy says which NetworkBridge or ClusterNetwork is in the
+	// middle of a change: no step starts then (#211). "" when none is. The
+	// network rollout waits for a node in its step.
+	NetworkBusy string
+	// AgentRestart says that k4all restarts the Cilium agent of a node: no step
+	// starts either. That takes a minute, and the next agent's comes at once
+	// after it: what was changed for the node of the next step stays (halted).
+	AgentRestart string
 	// PodNetwork is for the maxPods check.
 	PodNetwork PodNetwork
 	// Self is the operator's pod (nil: unknown); SelfEvictTried that the
@@ -362,6 +377,11 @@ func (d *decision) run() {
 	// Last, as the pods come and go: a pause or an upgrade says so first.
 	if msg := d.noRoom(); msg != "" {
 		d.block("Invalid", "the node settings do not fit: "+msg)
+		return
+	}
+	// Before the nodes: a network change can be why one is not Ready.
+	if busy := cmp.Or(d.in.NetworkBusy, d.in.AgentRestart); busy != "" {
+		d.block(ReasonNetworkChangeInWork, busy)
 		return
 	}
 	for _, n := range d.nodes {

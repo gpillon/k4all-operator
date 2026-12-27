@@ -33,6 +33,9 @@ const (
 	// ReasonUpgradeInProgress: a ClusterUpgrade runs, or has changes to
 	// put back; the rollout waits for it.
 	ReasonUpgradeInProgress = "UpgradeInProgress"
+	// ReasonNetworkChangeInWork: a NetworkBridge or a ClusterNetwork is in
+	// the middle of a change; the rollout waits for it, as an upgrade does.
+	ReasonNetworkChangeInWork = k4allv1alpha1.ReasonNetworkChangeInWork
 )
 
 // The phrases drain.BlockedMessage starts with: the rollout's message says
@@ -95,11 +98,11 @@ func approvals(spec *k4allv1alpha1.NodesConfig) []k4allv1alpha1.NodeRolloutAppro
 }
 
 // halted tells whether the rollout starts no step soon: paused, waiting
-// for a ClusterUpgrade, or with settings it cannot roll out (kubelet-config
-// missing, settings that do not fit). The records of a node not in its
-// step are then put back at once.
+// for a ClusterUpgrade or a network change, or with settings it cannot roll
+// out (kubelet-config missing, settings that do not fit). The records of a
+// node not in its step are then put back at once.
 func (d *decision) halted() bool {
-	if d.in.UpgradeBusy != "" || d.in.KubeletConfigMissing {
+	if d.in.UpgradeBusy != "" || d.in.NetworkBusy != "" || d.in.KubeletConfigMissing {
 		return true
 	}
 	if d.in.Spec != nil && d.in.Spec.Rollout != nil && d.in.Spec.Rollout.Paused {

@@ -164,3 +164,73 @@ func TestBlueStoreSlowOpAlertIsInfo(t *testing.T) {
 		t.Errorf("%s %s %q %v", f.Severity, f.Kind, f.Message, options(f))
 	}
 }
+
+// Rook asks from 3 OSDs whether each is ok-to-stop, and with a pool of one copy
+// none ever is: the finding names the pool and the field (#130). It holds nothing.
+func TestRookStallsOnAPoolOfOneCopy(t *testing.T) {
+	object := func(kind, namespace, name string, spec map[string]any) unstructured.Unstructured {
+		return unstructured.Unstructured{Object: map[string]any{"apiVersion": "ceph.rook.io/v1", "kind": kind,
+			"metadata": map[string]any{"namespace": namespace, "name": name}, "spec": spec}}
+	}
+	copies := func(size int64) map[string]any { return map[string]any{"replicated": map[string]any{"size": size}} }
+	coded := map[string]any{"erasureCoded": map[string]any{"dataChunks": int64(2), "codingChunks": int64(1)}}
+	block := func(name string, spec map[string]any) unstructured.Unstructured {
+		return object("CephBlockPool", rookNS, name, spec)
+	}
+	mixed := []unstructured.Unstructured{block("big", copies(3)), block("one", copies(1))}
+	for name, tc := range map[string]struct {
+		osds   int
+		pools  []unstructured.Unstructured
+		owners []unstructured.Unstructured
+		goOn   string // the spec field that lets Rook go on
+		phase  string
+		want   []string // "": no finding
+	}{
+		"beside a pool of 3 copies": {osds: 3, pools: mixed, want: []string{"CephBlockPool one keeps one copy", "until spec.continueUpgradeAfterChecksEvenIfNotHealthy is true"}},
+		"beside an erasure-coded":   {osds: 3, pools: []unstructured.Unstructured{block("ec", coded), block("one", copies(1))}, want: []string{"CephBlockPool one"}},
+		"every pool, not set":       {osds: 4, pools: mixed[1:], want: []string{"CephBlockPool one"}},
+		"Rook is at it":             {osds: 3, pools: mixed, phase: "Progressing", want: []string{"until spec.continueUpgradeAfterChecksEvenIfNotHealthy is true", "keeps one copy, so no OSD is ok-to-stop (docs/rook.md). It is Progressing now, maybe for this"}},
+		"a filesystem's data pool":  {osds: 3, pools: mixed[:1], owners: []unstructured.Unstructured{object("CephFilesystem", rookNS, "fs", map[string]any{"metadataPool": copies(3), "dataPools": []any{copies(3), copies(1)}})}, want: []string{"CephFilesystem fs"}},
+		"an object store's":         {osds: 3, pools: mixed, owners: []unstructured.Unstructured{object("CephObjectStore", rookNS, "s3", map[string]any{"metadataPool": copies(1), "dataPool": copies(3)})}, want: []string{"CephBlockPool one (and 1 more) keeps one copy"}},
+		"Rook may go on":            {osds: 3, pools: mixed, goOn: RookContinueField},
+		"Rook does not ask":         {osds: 3, pools: mixed, goOn: "skipUpgradeChecks"},
+		"two OSDs: Rook asks none":  {osds: 2, pools: mixed},
+		"no pool of one copy":       {osds: 3, pools: mixed[:1]},
+		"another cluster's pool":    {osds: 3, pools: mixed[:1], owners: []unstructured.Unstructured{object("CephFilesystem", "other", "fs", map[string]any{"metadataPool": copies(1)})}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := cephCluster("HEALTH_OK")
+			if tc.goOn != "" {
+				c.Object["spec"] = map[string]any{tc.goOn: true}
+			}
+			if tc.phase != "" {
+				_ = unstructured.SetNestedField(c.Object, tc.phase, "status", "phase")
+			}
+			s := &Snapshot{Nodes: three(), CephClusters: []unstructured.Unstructured{c}, CephBlockPools: tc.pools, CephPoolOwners: tc.owners}
+			for i := range tc.osds {
+				id := string(rune('0' + i))
+				s.Pods = append(s.Pods, pod("rook-ceph-osd-"+id, "boot", ownedBy("apps/v1", "ReplicaSet", "osd"+id),
+					withLabels("app", "rook-ceph-osd", "ceph-osd-id", id), inRook))
+			}
+			for _, o := range []Options{{}, {ClusterOnly: true}} {
+				var got []string
+				for _, f := range evaluate(t, s, o).Cluster {
+					if f.Kind == KindRookUpdateStalls {
+						if f.Severity != k4allv1alpha1.FindingInfo || len(f.Remediations) > 0 || f.Object.Kind != "CephCluster" {
+							t.Errorf("%s on %+v", f.Severity, f.Object)
+						}
+						got = append(got, f.Message)
+					}
+				}
+				if (len(got) == 1) != (len(tc.want) > 0) || len(got) > 1 {
+					t.Fatalf("findings %q, want %q", got, tc.want)
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(got[0], want) {
+						t.Errorf("%q does not say %q", got[0], want)
+					}
+				}
+			}
+		})
+	}
+}

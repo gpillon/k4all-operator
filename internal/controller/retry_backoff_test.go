@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
@@ -203,15 +205,10 @@ type failingApply struct {
 func newFailingApply(t *testing.T) *failingApply {
 	t.Helper()
 	f := &failingApply{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if strings.HasPrefix(req.URL.Path, "/try-") {
-			// No answer: the error names this address.
-			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
-				_ = conn.Close()
-			}
-			return
-		}
-		http.Redirect(w, req, fmt.Sprintf("/try-%d.yaml", f.tries.Add(1)), http.StatusFound)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// An object without a name: the error names its namespace. The
+		// download works, as the engine asks again for one that does not.
+		_, _ = fmt.Fprintf(w, "apiVersion: v1\nkind: ConfigMap\nmetadata: {namespace: try-%d}\n", f.tries.Add(1))
 	}))
 	t.Cleanup(srv.Close)
 	f.url = srv.URL + "/{{ version }}.yaml"
@@ -485,4 +482,40 @@ func TestKeepFailureTexts_NumbersAloneDoNotStartTheNextTry(t *testing.T) {
 	if got := pass(late, later); got != later.Message {
 		t.Errorf("a late rollout says %q, want how far it is now", got)
 	}
+}
+
+// A try goes on with the sources that the last one read. A force-resync does
+// not: what changed behind a URL is applied.
+func TestReconcile_AForceResyncReadsTheSourcesAgain(t *testing.T) {
+	var value atomic.Value
+	value.Store("old")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/there.yaml" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = fmt.Fprintf(w, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: there, namespace: default}\ndata: {k: %s}\n", value.Load())
+	}))
+	t.Cleanup(srv.Close)
+	cl := newCluster(t, map[string]k4allv1alpha1.ComponentSpec{"probe": {
+		Type: k4allv1alpha1.ComponentTypeManifest, Version: "1", Sources: []string{srv.URL + "/there.yaml", srv.URL + "/refused.yaml"},
+	}}, nil)
+	want := func(step, want string) {
+		t.Helper()
+		cl.reconcile()
+		cm := &corev1.ConfigMap{}
+		if err := cl.c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "there"}, cm); err != nil || cm.Data["k"] != want {
+			t.Errorf("%s: %q (%v), want %q", step, cm.Data["k"], err, want)
+		}
+	}
+	want("the first try", "old")
+	value.Store("new")
+	want("the second try", "old")
+	rm := cl.manifest()
+	rm.Annotations = map[string]string{ForceResyncAnnotation: "probe"}
+	if err := cl.c.Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	cl.reconcile() // takes the annotation
+	want("a force-resync", "new")
 }

@@ -355,7 +355,7 @@ func TestClusterUpgrade_TheNetworkIsReadAgainBeforeAClusterPatch(t *testing.T) {
 	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
 	networkWaits := func() string {
 		t.Helper()
-		busy, err := network.nodesBusy(ctx, []corev1.Node{*b.node("rp-cp"), *b.node("rp-cp2"), *b.node("rp-w")})
+		busy, _, err := network.nodesBusy(ctx, []corev1.Node{*b.node("rp-cp"), *b.node("rp-cp2"), *b.node("rp-w")})
 		if err != nil {
 			t.Fatal(err)
 		}

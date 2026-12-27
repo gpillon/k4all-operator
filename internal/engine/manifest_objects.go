@@ -3,11 +3,10 @@ package engine
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"runtime"
 	"strings"
-	"time"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -18,16 +17,29 @@ import (
 // or Source) at its version, then those of its inline manifests, each
 // namespaced object without a namespace in the component's namespace. For a
 // hook that removes its component itself and deletes only some of them (a
-// Remover). Any source or inline manifest that cannot be read fails the
-// whole list: a partial one must not pass for what the component has.
+// ManifestRemover). Any source or inline manifest that cannot be read fails
+// the whole list (ErrManifestsUnread): a partial one must not pass for what
+// the component has.
 func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
+	objects, err := NewManifestApplier(nil, logr.Discard()).objectsOf(ctx, spec, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrManifestsUnread, err)
+	}
+	return objects, nil
+}
+
+// objectsOf is ManifestObjects with the applier's client. A spec whose URLs
+// are templated already stays as it is. A source whose error skip accepts is
+// left out; nil accepts none.
+func (m *ManifestApplier) objectsOf(
+	ctx context.Context, spec k4allv1alpha1.ComponentSpec, skip func(error) bool,
+) ([]unstructured.Unstructured, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
 		urls = []string{spec.Source}
 	}
 	// The URL templating of Engine.templateSpec, which runs before Apply.
 	template := strings.NewReplacer("{{ version }}", spec.Version, "{{ arch }}", goArchToK8s(runtime.GOARCH))
-	m := &ManifestApplier{httpClient: &http.Client{Timeout: 2 * time.Minute}}
 	var objects []unstructured.Unstructured
 	add := func(objs []unstructured.Unstructured) {
 		for _, obj := range objs {
@@ -38,9 +50,13 @@ func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]u
 		}
 	}
 	for _, url := range urls {
-		objs, err := m.fetchAndDecode(ctx, template.Replace(url))
+		url = template.Replace(url)
+		objs, err := m.fetchAndDecode(ctx, url)
+		if err != nil && skip != nil && skip(err) {
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("fetch %s: %w", url, err)
 		}
 		add(objs)
 	}

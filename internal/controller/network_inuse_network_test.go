@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -282,6 +283,155 @@ func TestNetwork_NetworkInUseByAPod(t *testing.T) {
 	}
 	if !lab.goneFromTheNode(false) {
 		t.Error("the network nothing uses any more is still there")
+	}
+}
+
+// workloadAccess is turned off, or loses the namespace, under a pod or a
+// VirtualMachine: the attachment stays while one uses it, and the network says
+// so. Before, it went at once: the pod did not start again, and the network
+// could then be deleted under it (#187).
+func TestNetwork_AnAttachmentStaysWhileItIsUsed(t *testing.T) {
+	const why = "workloadAccess does not ask for the attachment in default any more, and it stays while it is used by "
+	pod, stopped := attachedPod("default", "attached", labVMs), machine("default", "stopped", labVMs)
+	for name, tc := range map[string]struct {
+		edit  func(*k4allv1alpha1.ClusterNetwork)
+		user  client.Object
+		phase string
+		want  string
+	}{
+		"turned off, under a pod": {
+			edit: func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.WorkloadAccess = nil },
+			user: &pod, phase: k4allv1alpha1.NetworkPhaseReady, want: "; " + why + "the pod default/attached",
+		},
+		"turned off, with a machine that does not run": {
+			edit: func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.WorkloadAccess = nil },
+			user: &stopped, phase: k4allv1alpha1.NetworkPhaseReady, want: "; " + why + "the VirtualMachine default/stopped",
+		},
+		"for a namespace that is not there": {
+			edit: func(n *k4allv1alpha1.ClusterNetwork) { n.Spec.WorkloadAccess.Namespaces = []string{"not-made-yet"} },
+			user: &pod, phase: k4allv1alpha1.NetworkPhaseFailed,
+			want: "the namespace not-made-yet does not exist; " + why + "the pod default/attached",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lab, rec := usedNetworkLab(t, "")
+			virtWorkloadAPIs(t)
+			lab.c = envtestClient(t)
+			lab.r.Client, lab.r.APIReader = lab.c, lab.c
+			user := tc.user.DeepCopyObject().(client.Object)
+			lab.uses(user)
+			recorded(rec)
+			before := lab.generations("net-w1")
+			n := lab.network(labVMs)
+			tc.edit(n)
+			lab.update(n)
+			for range 3 {
+				requeue := lab.reconcile()
+				n = lab.network(labVMs)
+				if lab.attachment() == nil {
+					t.Fatal("the attachment was deleted while it is used")
+				}
+				if n.Status.Phase != tc.phase || !strings.HasSuffix(n.Status.Message, tc.want) || len(n.Status.Attachments) != 1 {
+					t.Errorf("%s: %q, attachments %+v", n.Status.Phase, n.Status.Message, n.Status.Attachments)
+				}
+				if requeue <= 0 || requeue > bridgeInUsePoll {
+					t.Errorf("looked at again in %s, want within %s", requeue, bridgeInUsePoll)
+				}
+			}
+			if got := recorded(rec); len(got) != 1 || !strings.Contains(got[0], attachmentInUseReason) {
+				t.Errorf("the events: %q, want one", got)
+			}
+			lab.untouched("a network whose attachment is held", before)
+
+			lab.letsGo(user)
+			lab.reconcile()
+			if n = lab.network(labVMs); lab.attachment() != nil || strings.Contains(n.Status.Message, "it stays while") || len(n.Status.Attachments) != 0 {
+				t.Errorf("nothing uses it: attachment there %v, %q, %+v", lab.attachment() != nil, n.Status.Message, n.Status.Attachments)
+			}
+		})
+	}
+}
+
+// An attachment that is held follows its network: a pod that is made again
+// there gets the VLAN that the network has now.
+func TestNetwork_AHeldAttachmentFollowsItsNetwork(t *testing.T) {
+	lab, _ := usedNetworkLab(t, "")
+	pod := attachedPod("default", "attached", labVMs)
+	lab.uses(&pod)
+	n := lab.network(labVMs)
+	n.Spec.VLAN, n.Spec.WorkloadAccess = ptr.To(int32(8)), nil
+	lab.update(n)
+	lab.reconcile()
+	nad := lab.attachment()
+	if nad == nil {
+		t.Fatal("the attachment was deleted while it is used")
+	}
+	if config, _, _ := unstructured.NestedString(nad.Object, "spec", "config"); !strings.Contains(config, `"vlan":8`) {
+		t.Errorf("the held attachment has the VLAN of before: %s", config)
+	}
+}
+
+// The spec.mtu of a bridge that the node had before k4all managed it is more than
+// the uplink has: the bridge is Ready and its own message says what to set, until
+// that is so. The attachment and the node's NNCP have what the spec says, whatever
+// nmstate reports of the uplink (#178).
+func TestNetwork_AnMTUThatTheUplinkOfAnAdoptedBridgeDoesNotHave(t *testing.T) {
+	const main = "ovs-bridge"
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	serveCRDs(t, "multus.yaml")
+	lab.c = envtestClient(t)
+	lab.r.Client, lab.r.APIReader = lab.c, lab.c
+	b := testBridge(main, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	b.Spec.MTU = ptr.To(int32(9000))
+	lab.create(&b)
+	n := testNetwork(labVMs, main, 7, nil)
+	n.Spec.WorkloadAccess = &k4allv1alpha1.NetworkWorkloadAccess{Enabled: true}
+	lab.create(&n)
+	is := func(when string, uplink int64, mtu int, says bool) {
+		t.Helper()
+		lab.reports("net-w1", adoptedState(uplink))
+		for range 2 {
+			lab.reconcile()
+			status := lab.bridge(main).Status
+			told := strings.Contains(status.Message, "ready on 1 of 1 nodes; node net-w1: spec.mtu 9000 is more than its uplink has (1450)") &&
+				strings.HasSuffix(status.Message, "Set spec.mtu to 1450")
+			if status.Phase != k4allv1alpha1.NetworkPhaseReady || told != says {
+				t.Errorf("%s: %s %q", when, status.Phase, status.Message)
+			}
+			nad := lab.attachment()
+			if nad == nil {
+				t.Fatalf("%s: no attachment", when)
+			}
+			if config, _, _ := unstructured.NestedString(nad.Object, "spec", "config"); !strings.Contains(config, fmt.Sprintf(`"mtu":%d`, mtu)) {
+				t.Errorf("%s: the attachment is %s, want the MTU %d", when, config, mtu)
+			}
+		}
+	}
+	is("more than the uplink has", 1450, 9000, true)
+	is("the uplink says none for a moment", 0, 9000, false)
+	is("the uplink has it", 9000, 9000, false)
+	bridge := lab.bridge(main)
+	bridge.Spec.MTU = ptr.To(int32(1450))
+	lab.update(bridge)
+	is("the spec is corrected", 1450, 1450, false)
+}
+
+// Several nodes have too little: the bridge's message is about the one with the
+// least, so that one change of spec.mtu is right on all.
+func TestNetwork_TheLeastMTUOfTheNodesIsTheOneToSet(t *testing.T) {
+	const main = "ovs-bridge"
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-w2", false), labNode("net-w3", false))
+	b := testBridge(main, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	b.Spec.MTU = ptr.To(int32(9000))
+	lab.create(&b)
+	for node, mtu := range map[string]int64{"net-w1": 1500, "net-w2": 1450, "net-w3": 9000} {
+		lab.reports(node, adoptedState(mtu))
+	}
+	lab.reconcile()
+	lab.reconcile()
+	message := lab.bridge(main).Status.Message
+	if !strings.Contains(message, "; node net-w2: ") || !strings.HasSuffix(message, "Set spec.mtu to 1450") || strings.Contains(message, "net-w1") {
+		t.Errorf("message %q, want the MTU of net-w2", message)
 	}
 }
 

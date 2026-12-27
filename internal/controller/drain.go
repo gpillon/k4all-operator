@@ -20,6 +20,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
+	"github.com/gpillon/k4all-operator/internal/readiness"
 )
 
 // drainer reads and evicts the pods of a node the operator drains: for a
@@ -166,8 +167,8 @@ func declaresNoController(p corev1.Pod) bool {
 	return metav1.GetControllerOf(&p) == nil
 }
 
-// agentsNotReady lists the DaemonSet pods on nodeName that are not Ready,
-// and since when. None for "". One that is being deleted does not count: its
+// agentsNotReady lists the DaemonSet pods and the etcd member on nodeName that
+// are not Ready, and since when. None for "". One that is being deleted does not count: its
 // DaemonSet makes the next.
 func (d drainer) agentsNotReady(ctx context.Context, nodeName string) ([]clusterupgrade.AgentPod, error) {
 	if nodeName == "" {
@@ -180,7 +181,7 @@ func (d drainer) agentsNotReady(ctx context.Context, nodeName string) ([]cluster
 	var out []clusterupgrade.AgentPod
 	for _, p := range pods.Items {
 		// The fake client ignores field selectors.
-		if p.Spec.NodeName != nodeName || !ownedByDaemonSet(p) || p.DeletionTimestamp != nil {
+		if p.Spec.NodeName != nodeName || (!ownedByDaemonSet(p) && !readiness.IsEtcdMember(&p)) || p.DeletionTimestamp != nil {
 			continue
 		}
 		since, ready := p.CreationTimestamp.Time, false

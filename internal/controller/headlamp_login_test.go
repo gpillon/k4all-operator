@@ -36,7 +36,7 @@ func loginIsClusterAdmin(t *testing.T, c client.Client) bool {
 func TestReconcile_TheHeadlampLoginKeepsItsRightsWhenTheHelmStepFails(t *testing.T) {
 	spec := k4allv1alpha1.ComponentSpec{
 		Type: k4allv1alpha1.ComponentTypeHelm, Namespace: "headlamp", Version: "0.46.0",
-		Repo: "http://127.0.0.1:1", Chart: "headlamp",
+		Repo: goneSource(t), Chart: "headlamp",
 	}
 	c, r := componentOnEnvtest(t, "headlamp", spec, k4allv1alpha1.ComponentStatus{})
 	t.Cleanup(func() {

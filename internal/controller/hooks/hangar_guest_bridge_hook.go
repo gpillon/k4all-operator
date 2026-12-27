@@ -77,6 +77,9 @@ const (
 
 var apiServiceGVK = schema.GroupVersionKind{Group: "apiregistration.k8s.io", Version: "v1", Kind: "APIService"}
 
+// RemovesByManifests implements ManifestRemover.
+func (h *HangarGuestBridgeHook) RemovesByManifests() {}
+
 // Remove deletes the APIServices of the bridge's manifest (the release's
 // file at the component's version) and waits for them to be gone; then the
 // manifest's other objects but its Namespace; then the bridge's certificate

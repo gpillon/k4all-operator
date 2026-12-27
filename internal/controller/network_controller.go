@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
@@ -228,8 +229,10 @@ type nodeNNCP struct {
 	// is nncpProgressing meanwhile, and message is nmstate's between two
 	// tries, "" during one.
 	retries bool
-	hash    string
-	made    []string
+	// tries is how many tries failed, as nmstate counts them.
+	tries int64
+	hash  string
+	made  []string
 	// applied is what nmstate last applied on the node.
 	applied nodeIntent
 	// mtus are the MTUs the NICs had, as the NNCP remembers them; nil when it
@@ -454,6 +457,8 @@ type networkWorld struct {
 	nmstate bool
 	states  map[string]*networkState
 	nncps   map[string]*nodeNNCP
+	// undoPasses: an undo goes past what keeps the nodes busy now.
+	undoPasses bool
 	// orphans are the NNCPs of nodes that left the cluster.
 	orphans []*unstructured.Unstructured
 	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
@@ -551,17 +556,21 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 
 	plan, _, networksOn := planWorld(w, r.now())
-	busy, err := r.nodesBusy(ctx, w.nodes)
+	busy, undoPasses, err := r.nodesBusy(ctx, w.nodes)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	w.undoPasses = undoPasses
 	decision, err := r.decide(ctx, w, plan, busy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	view := networkView{world: w, plan: plan, decision: decision, networksOn: networksOn}
 	if decision.apply != "" || decision.restart != "" {
-		busy, err := r.announce(ctx, view)
+		busy, undoPasses, err := r.announce(ctx, view)
+		if decision.pastBusy && undoPasses {
+			busy = ""
+		}
 		if apierrors.IsConflict(err) || (err == nil && busy != "") {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
@@ -743,7 +752,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			since[node.Name], rn.portlessLong = first, now.Sub(first) > networkReportTimeout
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
-			rn.nncpState, rn.nncpHash, rn.message, rn.retries = nncp.state, nncp.hash, nncp.message, nncp.retries
+			rn.nncpState, rn.nncpHash, rn.message, rn.retries, rn.tries = nncp.state, nncp.hash, nncp.message, nncp.retries, nncp.tries
 			rn.betweenTries = nncp.retries && nncp.message != "" && nncp.vip == nil && !p.takes && !p.gives
 			rn.undoes = nncp.undoes(p, w.states[node.Name]) || nncp.followsUp(p)
 			rn.overdue = rn.overdue || (nncp.state == nncpProgressing && now.Sub(nncp.writtenAt) > applyTimeout(nncp.retries))
@@ -755,6 +764,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			}
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
+				rn.pastBusy = rn.revertOnly && w.undoPasses
 			}
 		}
 		// An address that goes back does not wait for good.
@@ -994,6 +1004,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				}
 			}
 			nncp.state, nncp.message, nncp.retries = enactmentState(policy, enactments, node.Name)
+			nncp.tries = failedTries(policy, enactments, node.Name)
 			if _, parked, _ := unstructured.NestedString(policy.Object, "spec", "nodeSelector", networkParkedKey); parked {
 				nncp.state, nncp.message, nncp.retries = nncpParked, "", false
 			}
@@ -1006,8 +1017,12 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 // readClusterConfig is the cluster's ClusterConfig (the first by name, as
 // the ReleaseReconciler takes it); nil when it has none.
 func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
+	return liveClusterConfig(ctx, r.reader())
+}
+
+func liveClusterConfig(ctx context.Context, live client.Reader) (*k4allv1alpha1.ClusterConfig, error) {
 	configs := &k4allv1alpha1.ClusterConfigList{}
-	if err := r.reader().List(ctx, configs); err != nil {
+	if err := live.List(ctx, configs); err != nil {
 		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
 	}
 	if len(configs.Items) == 0 {
@@ -1021,11 +1036,15 @@ func (r *NetworkReconciler) readClusterConfig(ctx context.Context) (*k4allv1alph
 // cluster runs (runningCNI: a switch that is refused does not count); nil
 // otherwise.
 func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (*hooks.CiliumAgents, error) {
+	return liveCilium(ctx, r.reader(), config, r.now())
+}
+
+func liveCilium(ctx context.Context, live client.Reader, config *k4allv1alpha1.ClusterConfig, now time.Time) (*hooks.CiliumAgents, error) {
 	if config == nil || runningCNI(config) != ciliumCNI {
 		return nil, nil
 	}
 	releases := &k4allv1alpha1.ReleaseManifestList{}
-	if err := r.reader().List(ctx, releases); err != nil {
+	if err := live.List(ctx, releases); err != nil {
 		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
 	}
 	namespace, managed := "", false
@@ -1036,13 +1055,34 @@ func (r *NetworkReconciler) readCilium(ctx context.Context, config *k4allv1alpha
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	agents, err := hooks.ReadCiliumAgents(ctx, r.reader(), namespace, managed, r.now())
+	agents, err := hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
 	if err != nil {
 		return nil, err
 	}
 	// Multus is there with the feature on, and while its removal is refused
 	// (status.features.ovsCniReady, as the release reconcile writes it).
 	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
+}
+
+// agentRestartHolds says that k4all restarts the Cilium agent of a node, ""
+// when it does not: the network rollout does that after the last bridge is gone
+// too, when no NetworkBridge says any more that something is in work (#255). No
+// other node is taken meanwhile. It ends with the agent, or with the time that
+// one may take. waits is who waits, as clusterupgrade.NetworkBusy says it.
+func agentRestartHolds(ctx context.Context, live client.Reader, waits string) (string, error) {
+	config, err := liveClusterConfig(ctx, live)
+	if err != nil {
+		return "", err
+	}
+	agents, err := liveCilium(ctx, live, config, time.Now())
+	if err != nil {
+		return "", err
+	}
+	node := agents.Restarting()
+	if node == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("k4all restarts the Cilium agent of node %s after a change of the network: %s until it is ready", node, waits), nil
 }
 
 // removeOrphans deletes the NNCPs of the nodes that left the cluster: a
@@ -1099,8 +1139,7 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 				return nncpFailing, nmstateFailure(str(cond, "message")), false
 			}
 		}
-		failed, _, _ := unstructured.NestedInt64(e.Object, "status", "retryCount", strconv.FormatInt(policy.GetGeneration(), 10))
-		return nncpProgressing, "", tries && failed > 0
+		return nncpProgressing, "", tries && failedTries(policy, enactments, node) > 0
 	}
 	// No enactment: nmstate found no node for the policy, or has not seen
 	// it yet.
@@ -1112,6 +1151,17 @@ func enactmentState(policy *unstructured.Unstructured, enactments []unstructured
 		}
 	}
 	return nncpProgressing, "", false
+}
+
+// failedTries is how many tries of the NNCP as it is now failed on the node.
+func failedTries(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) int64 {
+	for i := range enactments {
+		if enactments[i].GetName() == node+"."+policy.GetName() {
+			failed, _, _ := unstructured.NestedInt64(enactments[i].Object, "status", "retryCount", strconv.FormatInt(policy.GetGeneration(), 10))
+			return failed
+		}
+	}
+	return 0
 }
 
 // addFinalizers gives every bridge and network that is not being deleted
@@ -1134,16 +1184,39 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 	return nil
 }
 
-// nodesBusy says what else changes a node now, "" when nothing (networkBusy).
+// nodesBusy says what else changes a node now, "" when nothing (networkBusy),
+// and whether the undo of an unconfirmed change goes past it (undoPasses).
 // Read past the cache, as the Nodes.
-func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
+func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (busy string, undo bool, err error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
 		cu = nil
 	} else if err != nil {
-		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
+		return "", false, fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
 	}
-	return networkBusy(cu, nodes), nil
+	return networkBusy(cu, nodes), undoPasses(cu, nodes, r.now()), nil
+}
+
+// undoPasses tells whether all that keeps the nodes busy is a request for a
+// cluster patch that its node has not started (clusterupgrade.NotStarted). The
+// request waits for the node without a limit, and the node may wait for the
+// undo of the change that cut it off (k4all-operator#188).
+func undoPasses(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node, now time.Time) bool {
+	if cu == nil {
+		return false
+	}
+	passes := false
+	rest := slices.Clone(nodes)
+	for i := range nodes {
+		if clusterupgrade.NotStarted(cu.Status, decideNode(&nodes[i]), now) {
+			passes = true
+			rest[i] = *nodes[i].DeepCopy()
+			delete(rest[i].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+		}
+	}
+	// The ClusterUpgrade is in progress with that request, and with nothing
+	// more than the nodes say.
+	return passes && networkBusy(nil, rest) == ""
 }
 
 // cniSwitchBusy is said while a CNI switch is in work: the words the upgrade
@@ -1178,17 +1251,18 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 // statuses (writeStatuses), which comes after it. The upgrade reads the
 // phase once more before it cordons a node, and marks the node then. So the
 // nodes are read once more here, after the phase is written: busy says what
-// has begun to change one, and the step is not taken then.
+// has begun to change one, and the step is not taken then; undo is
+// undoPasses'.
 //
 // The world keeps the statuses from before the step, but for the objects'
 // versions: writeStatuses says what changed since, and writes the rest.
-func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, err error) {
+func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, undo bool, err error) {
 	if err := r.sayApplying(ctx, v, false); err != nil {
-		return "", err
+		return "", false, err
 	}
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
-		return "", fmt.Errorf("list Nodes: %w", err)
+		return "", false, fmt.Errorf("list Nodes: %w", err)
 	}
 	return r.nodesBusy(ctx, nodes.Items)
 }
@@ -1440,6 +1514,9 @@ type attachmentsOf struct {
 	waiting string
 	// left: attachments of the network that are still being removed.
 	left int
+	// held says which attachments the network's spec no longer asks for, and
+	// what keeps them (attachmentsHeldMessage).
+	held string
 }
 
 // reconcileAttachments makes the NetworkAttachmentDefinitions of the
@@ -1460,6 +1537,12 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 	mtus := map[string]*int32{}
 	for _, b := range w.bridges {
 		mtus[b.Name] = b.Spec.MTU
+	}
+	mtuOf := func(n *k4allv1alpha1.ClusterNetwork) *int32 {
+		if n.Spec.MTU != nil {
+			return n.Spec.MTU
+		}
+		return mtus[n.Spec.Bridge]
 	}
 	wanted := map[string]bool{}
 	// A network that fails as a whole keeps its attachments as they are: a
@@ -1492,14 +1575,10 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		if len(namespaces) == 0 {
 			namespaces = []string{metav1.NamespaceDefault}
 		}
-		mtu := n.Spec.MTU
-		if mtu == nil {
-			mtu = mtus[n.Spec.Bridge]
-		}
 		var problems []string
 		for _, ns := range namespaces {
 			wanted[ns+"/"+n.Name] = true
-			why, err := r.ensureAttachment(ctx, n, ns, mtu)
+			why, err := r.ensureAttachment(ctx, n, ns, mtuOf(n))
 			switch {
 			case err != nil:
 				return nil, err
@@ -1511,6 +1590,9 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		}
 		res.waiting = strings.Join(problems, "; ")
 		out[n.Name] = res
+	}
+	if err := r.heldAttachments(ctx, w, existing.Items, wanted, failed, mtuOf, out); err != nil {
+		return nil, err
 	}
 	for i := range existing.Items {
 		nad := &existing.Items[i]
@@ -1532,6 +1614,66 @@ func (r *NetworkReconciler) reconcileAttachments(ctx context.Context, w *network
 		}
 	}
 	return out, nil
+}
+
+// heldAttachments keeps the attachments that a network stays without by its
+// spec (a namespace taken out of workloadAccess, or that turned off) while a
+// pod or a VirtualMachine uses them: without one nothing says that it is on
+// the network, which could then be deleted under it, and it would not start
+// again (k4all-operator#187). They follow the network's spec meanwhile. They
+// are added to wanted and to out. What uses them is read only when there is
+// such an attachment.
+func (r *NetworkReconciler) heldAttachments(
+	ctx context.Context, w *networkWorld, nads []unstructured.Unstructured, wanted, failed map[string]bool,
+	mtuOf func(*k4allv1alpha1.ClusterNetwork) *int32, out map[string]attachmentsOf,
+) error {
+	stays := map[string]*k4allv1alpha1.ClusterNetwork{}
+	for i := range w.networks {
+		if n := &w.networks[i]; !failed[n.Name] && !w.networkGoes(n) {
+			stays[n.Name] = n
+		}
+	}
+	var unasked []k4allv1alpha1.NetworkAttachmentRef
+	for i := range nads {
+		// k4all gives an attachment the name of its network.
+		if name := nads[i].GetName(); stays[name] != nil && nads[i].GetLabels()[networkNameLabel] == name && !wanted[nads[i].GetNamespace()+"/"+name] {
+			unasked = append(unasked, k4allv1alpha1.NetworkAttachmentRef{Namespace: nads[i].GetNamespace(), Name: name})
+		}
+	}
+	if len(unasked) == 0 {
+		return nil
+	}
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.UnsafeDisableDeepCopy); err != nil {
+		return fmt.Errorf("list Pods: %w", err)
+	}
+	vms, err := r.listKind(ctx, vmGVK, vmCRDName)
+	if err != nil {
+		return err
+	}
+	users := attachmentUsers(pods.Items, vms)
+	held := map[string]map[string][]string{}
+	for _, ref := range unasked {
+		key := ref.Namespace + "/" + ref.Name
+		if len(users[key]) == 0 {
+			continue
+		}
+		n := stays[ref.Name]
+		// One that cannot be written stays as it is: it is on its way out.
+		if _, err := r.ensureAttachment(ctx, n, ref.Namespace, mtuOf(n)); err != nil {
+			return err
+		}
+		if held[n.Name] == nil {
+			held[n.Name] = map[string][]string{}
+		}
+		held[n.Name][ref.Namespace] = users[key]
+		wanted[key] = true
+		res := out[n.Name]
+		res.refs = append(res.refs, ref)
+		res.held = attachmentsHeldMessage(held[n.Name])
+		out[n.Name] = res
+	}
+	return nil
 }
 
 // attachmentConfig is the CNI configuration of a network's attachment.

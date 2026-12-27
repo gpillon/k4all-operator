@@ -451,8 +451,9 @@ func TestRemediation_TheNodeInFlightKeepsItsRecords(t *testing.T) {
 	if r := w.windowRecord(); r.Phase != k4allv1alpha1.RemediationApplied {
 		t.Errorf("drain timed out: %s", r.Phase)
 	}
-	// Abandoned on the node, then stopped: the operator finishes it, and
-	// puts its records back.
+	// Asked for the hop after a retry, abandoned on the node, then stopped:
+	// the operator finishes it, and puts its records back.
+	w.in.Previous.Nodes[0].Phase, w.in.Previous.Nodes[0].Reason = k4allv1alpha1.NodeUpgradeUpgrading, ""
 	cp0.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] = "ABANDONED"
 	w.decide()
 	w.expectNode(k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonAbandoned)
@@ -658,6 +659,7 @@ func TestRemediation_RestoreAnnotationForcesIt(t *testing.T) {
 	cp0 := &w.in.Nodes[2]
 	cp0.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
 	cp0.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation] = firstHop
+	cp0.Annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = Asked(firstHop, w.in.Spec.TargetRelease)
 	cp0.Ready = false
 	w.in.Readiness = nil
 	w.decide()
@@ -812,6 +814,20 @@ func TestRemediation_CephAcceptForOneNode(t *testing.T) {
 	w.in.Spec.Approvals = []k4allv1alpha1.RemediationApproval{approve(readiness.CephWaitHealthID, ceph.Object, k4allv1alpha1.ApprovalApply, "cp-0")}
 	w.decide()
 	w.expectKinds()
+}
+
+// So does the Accept of an etcd member that is away: it is for one reboot (#260).
+func TestRemediation_EtcdAcceptForOneNode(t *testing.T) {
+	etcd := found(k4allv1alpha1.FindingBlocks, readiness.KindEtcdMemberAway,
+		k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "kube-system", Name: "etcd-cp-1"}, "etcd is not Ready on cp-1")
+	etcd.Remediations = []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, etcd.Object, k4allv1alpha1.RemediationModeAsk)}
+	for node, goesOn := range map[string]bool{"": false, "cp-2": false, "cp-0": true} {
+		w := newWorld(t, map[string][]readiness.Finding{"cp-0": {etcd}}, approve(readiness.AcknowledgeID, etcd.Object, k4allv1alpha1.ApprovalAccept, node))
+		w.decide()
+		if on := len(w.actions) == 1 && w.actions[0].Kind == Cordon; on != goesOn {
+			t.Errorf("accepted for node %q: %v, want it to go on: %v", node, w.kinds(), goesOn)
+		}
+	}
 }
 
 // A single node is only cordoned: the VMs approved for vm-stop-start stop

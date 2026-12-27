@@ -324,6 +324,35 @@ func TestRollout_PausedPutsTheChangeBack(t *testing.T) {
 	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutPaused, "Paused")
 }
 
+// So it does when a network change begins before the step: that can take long.
+func TestRollout_ANetworkChangePutsTheChangeBack(t *testing.T) {
+	spec := hugepagesSpec(4)
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
+		approve(scaleUp(FromSpec(spec).Hash())).decide()
+	w.in.NetworkBusy = "the NetworkBridge br-vm is being applied to the nodes"
+	w.decide()
+	expectKinds(t, w.r.Actions, "RestoreRemediation w-0")
+	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonNetworkChangeInWork)
+}
+
+// The restart of a Cilium agent holds the step for a minute, and one can come
+// after the other: the change is not put back, and not made again in between.
+func TestRollout_AnAgentsRestartLeavesTheChange(t *testing.T) {
+	const restarts = "k4all restarts the Cilium agent of node w-1 after a change of the network: the node settings wait until it is ready"
+	spec := hugepagesSpec(4)
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
+		approve(scaleUp(FromSpec(spec).Hash())).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0")
+	for _, busy := range []string{restarts, "", restarts} {
+		w.in.AgentRestart = busy
+		w.decide()
+		expectKinds(t, w.r.Actions)
+		if busy != "" {
+			expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonNetworkChangeInWork)
+		}
+	}
+}
+
 // A restore that fails holds the rollout, RestoreFailed, and is tried
 // again at the next Decide: the rollout has no retry annotation.
 func TestRollout_AFailedRestoreHoldsAndIsTriedAgain(t *testing.T) {

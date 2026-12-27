@@ -9,6 +9,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/gpillon/k4all-operator/internal/readiness"
 )
 
 // gpillon/k4all-operator#125: on pools of one copy no OSD is ever
@@ -285,8 +287,8 @@ func TestPoolSpecsKeepOneCopy(t *testing.T) {
 			obj := newObject(cephAPIVersion, tc.kind, rookNamespace, "x")
 			obj.Object["spec"] = tc.spec
 			var got []verdict
-			for _, p := range poolSpecs(tc.kind, obj) {
-				one, isPool := keepsOneCopy(p)
+			for _, p := range readiness.CephPoolSpecs(obj) {
+				one, isPool := readiness.KeepsOneCopy(p)
 				got = append(got, verdict{one, isPool})
 			}
 			if !slices.Equal(got, tc.want) {
