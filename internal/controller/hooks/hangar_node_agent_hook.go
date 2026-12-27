@@ -51,6 +51,9 @@ const (
 	hangarNodeAgentScripts = "hangar-node-agent-scripts"
 )
 
+// RemovesByManifests implements ManifestRemover.
+func (h *HangarNodeAgentHook) RemovesByManifests() {}
+
 // Remove deletes the objects of the agent's manifest (the release's file at
 // the component's version) but its Namespace, and the script ConfigMaps of
 // earlier versions; then the namespace, unless the guest bridge has objects

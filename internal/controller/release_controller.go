@@ -83,6 +83,8 @@ type ReleaseReconciler struct {
 	// late are the components of the release whose rollout went late since
 	// the operator started, and has not ended (rolloutLate).
 	late map[string]bool
+	// leftoversAsked is when leftovers last looked, by component.
+	leftoversAsked map[string]time.Time
 	// veleroLocations are the storage locations VeleroReady was last
 	// computed from while it waits on them; nil when it does not.
 	veleroLocations atomic.Pointer[veleroLocationsSeen]
@@ -376,7 +378,9 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 // handleForceResync resets the matching components that are Installed, or
 // applied and waiting for their rollout, to Pending so the next reconcile
-// reinstalls them, then removes the force-resync annotation.
+// reinstalls them, then removes the force-resync annotation. So it does with
+// a static pod whose manifest on the node was not the operator's: nothing
+// else looks at that node again.
 func (r *ReleaseReconciler) handleForceResync(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, resyncTarget string,
 ) (ctrl.Result, error) {
@@ -395,7 +399,9 @@ func (r *ReleaseReconciler) handleForceResync(
 	for name, st := range rm.Status.Components {
 		// A component whose rollout does not end is applied again too: only
 		// its workloads are looked at otherwise.
-		if st.State != k4allv1alpha1.ComponentStateInstalled && !workloadsPending(st) {
+		foreign := st.State == k4allv1alpha1.ComponentStateUnmanaged &&
+			rm.Spec.Components[name].Type == k4allv1alpha1.ComponentTypeStaticPod
+		if st.State != k4allv1alpha1.ComponentStateInstalled && !workloadsPending(st) && !foreign {
 			continue
 		}
 		if resyncTarget != forceResyncAll && name != resyncTarget {
@@ -503,9 +509,11 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 
 	allOK := true
 	gone := make(map[string]bool, len(inactive))
+	var readBy time.Time // for all of them (leftovers)
 	for _, name := range plan.order {
 		spec := inactive[name]
 		prevStatus := rm.Status.Components[name]
+		message := skippedMessage
 		if installed[name] {
 			if !uninstallStarted(prevStatus) {
 				if reason, ok := refused[name]; ok {
@@ -538,17 +546,82 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 		}
 		gone[name] = true
 
-		if prevStatus.State == k4allv1alpha1.ComponentStateSkipped && prevStatus.Message == skippedMessage {
+		if prevStatus.State == k4allv1alpha1.ComponentStateSkipped && strings.HasPrefix(prevStatus.Message, skippedMessage) &&
+			(prevStatus.Message == skippedMessage || time.Since(r.leftoversAsked[name]) < leftoversAgain) {
 			continue
+		}
+		if !installed[name] {
+			if readBy.IsZero() {
+				readBy = time.Now().Add(manifestsReadWait)
+			}
+			message += r.leftovers(ctx, log, rm, name, spec, readBy)
 		}
 		rm.Status.Components[name] = k4allv1alpha1.ComponentStatus{
 			State:              k4allv1alpha1.ComponentStateSkipped,
-			Message:            skippedMessage,
+			Message:            message,
 			LastTransitionTime: metav1.Now(),
 		}
 	}
 	return allOK
 }
+
+// leftovers says what the first install of a component left in the cluster when
+// it failed half way, "" when nothing is known of any (k4all-operator#252). It
+// is asked as its feature goes off, and every leftoversAgain while there is
+// something to say. Nothing of it is deleted: an object of that name can be a
+// person's, and the operator's mark on it does not say who made it
+// (Engine.LeftBehind).
+func (r *ReleaseReconciler) leftovers(
+	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
+	spec k4allv1alpha1.ComponentSpec, readBy time.Time,
+) string {
+	if r.leftoversAsked == nil {
+		r.leftoversAsked = map[string]time.Time{}
+	}
+	r.leftoversAsked[name] = time.Now()
+	was := rm.Status.Components[name]
+	switch was.State {
+	case k4allv1alpha1.ComponentStateFailed, k4allv1alpha1.ComponentStatePending,
+		k4allv1alpha1.ComponentStateInstalling, k4allv1alpha1.ComponentStateUpgrading:
+	default:
+		if _, said := strings.CutPrefix(was.Message, skippedMessage+"; "); !said {
+			return "" // never applied, or uninstalled since
+		}
+	}
+	left, unknown := r.engine.LeftBehind(ctx, name, spec, readBy)
+	if len(left) == 0 && unknown == nil {
+		return ""
+	}
+	log.Info("a component that was never installed whole is turned off", "name", name, "left", left, "unknown", unknown)
+	if len(left) == 0 {
+		return fmt.Sprintf("; it was never installed whole, and whether a part of it is in the cluster is not known: %v", unknown)
+	}
+	found := strings.Join(left[:min(len(left), leftoversNamed)], ", ")
+	if more := len(left) - leftoversNamed; more > 0 {
+		found += fmt.Sprintf(" and %d more", more)
+	}
+	if unknown != nil {
+		found += fmt.Sprintf(" (there can be more: %v)", unknown)
+	}
+	message := "; its install had failed half way, and this stays in the cluster: " + found +
+		". k4all-operator does not delete it, as some of it can be yours: turn the feature on again, or delete by hand what nothing uses"
+	if !strings.HasSuffix(was.Message, message) {
+		r.event(rm, corev1.EventTypeWarning, leftoversReason, removeComponentAction, name,
+			fmt.Sprintf("%s is turned off, and its install had failed half way: %s stay in the cluster", name, found))
+	}
+	return message
+}
+
+const (
+	// leftoversReason is the reason of the Event of a component that is turned
+	// off with a part of it in the cluster.
+	leftoversReason = "LeftInCluster"
+	// leftoversNamed is how many objects leftovers names.
+	leftoversNamed = 5
+	// leftoversAgain is how soon leftovers looks again: a person may have
+	// deleted them, or a source that did not answer does now.
+	leftoversAgain = time.Hour
+)
 
 // skippedMessage is the message of a component its feature gate or the CNI
 // leaves out.
@@ -577,6 +650,20 @@ func heldFeatures(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1al
 	}
 	sort.Strings(held)
 	return held
+}
+
+// leftAlone tells whether the component is a static pod whose manifest the
+// operator did not write: it stays so until the component's spec changes or a
+// resync is asked for. One whose removal was refused is not to be removed any
+// more, and says so.
+func leftAlone(name string, st *k4allv1alpha1.ComponentStatus, hash string) bool {
+	if st.State != k4allv1alpha1.ComponentStateUnmanaged || st.AppliedHash != hash {
+		return false
+	}
+	if uninstallWasRefused(st.Message) {
+		st.Message = engine.ForeignManifestMessage(name)
+	}
+	return true
 }
 
 // reconcileActiveComponents installs or upgrades the active components in
@@ -610,9 +697,8 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 		adoptV06Hash(&currentStatus, hash, v06)
 
-		// A static pod whose manifest the operator did not write stays left
-		// alone until the component's spec changes.
-		if currentStatus.State == k4allv1alpha1.ComponentStateUnmanaged && currentStatus.AppliedHash == hash {
+		if leftAlone(name, &currentStatus, hash) {
+			rm.Status.Components[name] = currentStatus
 			continue
 		}
 		// Back in the release while its operator uninstalls it (KubeVirt,
@@ -1076,8 +1162,8 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 		if hasPrev && (inCluster(prevStatus) || prevStatus.State == k4allv1alpha1.ComponentStateFailed ||
 			prevStatus.State == k4allv1alpha1.ComponentStateUninstalling) {
 			if !uninstallStarted(prevStatus) {
-				if reason := r.uninstallRefusal(ctx, name, spec); reason != "" {
-					log.Info("removal refused by the component's hook", "name", name, "reason", reason)
+				if reason := r.uninstallRefusal(ctx, name, spec, prevStatus); reason != "" {
+					log.Info("removal refused", "name", name, "reason", reason)
 					rm.Status.Components[name] = refusedUninstall(prevStatus, reason)
 					allOK = false
 					continue
@@ -1194,11 +1280,55 @@ const uninstallRefusedReason = "UninstallRefused"
 // of k4all-upgrade) should read it as reconciled.
 const componentsHeldReason = "ComponentsHeld"
 
-// uninstallRefusal is why the component's hook, when it is an
-// UninstallGuard, refuses to let the component be uninstalled now; empty
-// when it lets it, or has no say. A hook that cannot tell refuses. spec is
-// the component in the release, for a SpecUninstallGuard.
-func (r *ReleaseReconciler) uninstallRefusal(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) string {
+// uninstallRefusal is why the component is not uninstalled now; empty when
+// it may be. Its hook refuses, when it is an UninstallGuard, or the operator
+// cannot know what to delete (manifestsUnread). A hook that cannot tell
+// refuses. spec is the component in the release, for a SpecUninstallGuard,
+// and prev its status.
+func (r *ReleaseReconciler) uninstallRefusal(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, prev k4allv1alpha1.ComponentStatus,
+) string {
+	if reason := r.guardRefusal(ctx, name, spec); reason != "" {
+		return reason
+	}
+	return r.manifestsUnread(ctx, name, spec, prev)
+}
+
+// manifestsUnread is why a manifest component that is installed whole cannot
+// be uninstalled: a manifest that says what to delete cannot be read, for now
+// or for good (its URL is gone). Such a component is kept as it is, before
+// its hook or the engine deletes a part of it, and says so. It is not Failed:
+// only a person can end that, and neither an upgrade nor the components of
+// another feature should wait for it (k4all-operator#251). An uninstall that
+// has begun is not asked.
+func (r *ReleaseReconciler) manifestsUnread(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, prev k4allv1alpha1.ComponentStatus,
+) string {
+	hook := r.hookReg.Get(name)
+	_, own := hook.(hooks.Remover)
+	_, reads := hook.(hooks.ManifestRemover)
+	if own && !reads || !inCluster(prev) || uninstallUnfinished(prev) ||
+		strings.HasPrefix(prev.Message, removalFailedPrefix) {
+		return ""
+	}
+	// Asked at every reconcile: a place that does not answer must not hold
+	// the other components for long.
+	ctx, cancel := context.WithTimeout(ctx, manifestsReadWait)
+	defer cancel()
+	err := r.engine.CanUninstall(ctx, name, spec, prev.InstalledVersion)
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf("a manifest that says what to delete cannot be read: %v (asked again soon; when it does not come back, "+
+		"delete the objects of %s by hand, or keep them, and set %s Unmanaged)", err, name, name)
+}
+
+// manifestsReadWait is how long the manifests of a component that is to be
+// uninstalled may take to be read.
+const manifestsReadWait = 30 * time.Second
+
+// guardRefusal is what the component's UninstallGuard says.
+func (r *ReleaseReconciler) guardRefusal(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec) string {
 	guard, ok := r.hookReg.Get(name).(hooks.UninstallGuard)
 	if !ok {
 		return ""
@@ -1368,8 +1498,10 @@ func (r *ReleaseReconciler) prepareUninstall(
 }
 
 // uninstallWithCleanup uninstalls a component and runs its Cleanup hook (if any),
-// returning the collected error messages. Both steps always run. A hook that
-// is a Remover uninstalls the component in place of the engine.
+// returning the collected error messages. Both steps run, but when the engine
+// deleted nothing for want of the manifests: a Cleanup deletes what the
+// component needs to run (nmstate's CRDs). A hook that is a Remover uninstalls
+// the component in place of the engine.
 func (r *ReleaseReconciler) uninstallWithCleanup(
 	ctx context.Context, log logr.Logger, name string, spec k4allv1alpha1.ComponentSpec,
 	installedVersion string, config k4allv1alpha1.ClusterConfigSpec,
@@ -1378,6 +1510,9 @@ func (r *ReleaseReconciler) uninstallWithCleanup(
 	hook := r.hookReg.Get(name)
 	var err error
 	if remover, ok := hook.(hooks.Remover); ok {
+		if installedVersion != "" {
+			spec.Version = installedVersion // what runs, not what the release asks for
+		}
 		err = remover.Remove(ctx, spec, config)
 	} else {
 		err = r.engine.UninstallComponent(ctx, name, spec, installedVersion)
@@ -1385,6 +1520,9 @@ func (r *ReleaseReconciler) uninstallWithCleanup(
 	if err != nil {
 		log.Error(err, "uninstall failed", "name", name)
 		uninstallErrs = append(uninstallErrs, fmt.Sprintf("uninstall: %v", err))
+	}
+	if goerrors.Is(err, engine.ErrManifestsUnread) {
+		return append(uninstallErrs, fmt.Sprintf("tried again; to leave what %s has in the cluster, set it Unmanaged", name))
 	}
 	if hook != nil {
 		if err := hook.Cleanup(ctx, name, config); err != nil {

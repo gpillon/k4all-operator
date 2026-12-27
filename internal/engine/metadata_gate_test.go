@@ -49,7 +49,7 @@ func TestManifestApply_NothingToApply(t *testing.T) {
 	if _, err := m.Apply(context.Background(), "k4all-metadata", spec, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Delete(context.Background(), "k4all-metadata", spec); err != nil {
+	if err := m.Delete(context.Background(), "k4all-metadata", spec, false); err != nil {
 		t.Fatal(err)
 	}
 }

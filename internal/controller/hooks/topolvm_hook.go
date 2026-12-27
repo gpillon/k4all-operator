@@ -114,6 +114,22 @@ func (h *TopolvmHook) SkipsRollout(_ k4allv1alpha1.ComponentSpec, workload k4all
 		(workload.Name == topolvmNodeDaemonSet || strings.HasPrefix(workload.Name, topolvmLvmdDaemonSets))
 }
 
+// RolloutWaits and RolloutLimit implement RolloutReporter: of the DaemonSets
+// that SkipsRollout leaves out, one thing is asked on every node, that it gets
+// their images. A node without the volume group gets them too: its pods crash
+// or wait, and that is allowed.
+func (h *TopolvmHook) RolloutWaits(ctx context.Context, c client.Reader, _ string) (string, bool) {
+	sets, err := engine.DaemonSetsOf(ctx, c, topolvmNamespace, func(w k4allv1alpha1.WorkloadReference) bool {
+		return h.SkipsRollout(k4allv1alpha1.ComponentSpec{}, w)
+	})
+	if err != nil {
+		return fmt.Sprintf("the DaemonSets of its node plugin cannot be read: %v", err), false
+	}
+	return engine.ImagesWait(ctx, c, sets), false
+}
+
+func (h *TopolvmHook) RolloutLimit() time.Duration { return 10 * time.Minute }
+
 // The DaemonSets of TopoLVM's node plugin, as the chart names them for the
 // release "topolvm".
 const (

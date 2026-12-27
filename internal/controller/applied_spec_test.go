@@ -41,6 +41,7 @@ func newCluster(t *testing.T, components map[string]k4allv1alpha1.ComponentSpec,
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(rm, cc).
 		WithStatusSubresource(&k4allv1alpha1.ReleaseManifest{}, &k4allv1alpha1.ClusterConfig{}).
+		WithReturnManagedFields().
 		Build()
 	return &cluster{t: t, c: c, r: &ReleaseReconciler{Client: c, Scheme: s, Log: logr.Discard()}}
 }
