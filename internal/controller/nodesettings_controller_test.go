@@ -615,7 +615,7 @@ func TestNodeSettings_WaitForANetworkChange(t *testing.T) {
 	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
 	holdsNetwork := func() string {
 		t.Helper()
-		busy, err := network.nodesBusy(ctx, []corev1.Node{*b.node("nn-cp"), *b.node("nn-w")})
+		busy, _, err := network.nodesBusy(ctx, []corev1.Node{*b.node("nn-cp"), *b.node("nn-w")})
 		if err != nil {
 			t.Fatal(err)
 		}

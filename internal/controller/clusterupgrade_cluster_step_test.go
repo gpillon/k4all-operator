@@ -259,7 +259,7 @@ func TestClusterUpgrade_AnUpgradeThatWaitsForTheNetworkDoesNotHoldIt(t *testing.
 	network := &NetworkReconciler{Client: b.c, APIReader: b.c}
 	busyForNetwork := func() string {
 		t.Helper()
-		busy, err := network.nodesBusy(ctx, nodes())
+		busy, _, err := network.nodesBusy(ctx, nodes())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,7 +366,7 @@ func TestClusterUpgrade_TheClusterStepWaitsWhileComponentsAreHeld(t *testing.T) 
 	if err := b.c.Status().Update(ctx, rm); err != nil {
 		t.Fatal(err)
 	}
-	ready(metav1.ConditionFalse, "ComponentsFailed", failed)
+	ready(metav1.ConditionFalse, componentsFailedReason, failed)
 	b.report("ch-cp", k4allv1alpha1.NodeUpgradeDoneAnnotation, clusterPatch)
 	cu = b.reconcile()
 	if got := b.node("ch-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; got != clusterPatch {

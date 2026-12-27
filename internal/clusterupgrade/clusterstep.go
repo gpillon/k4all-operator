@@ -120,6 +120,38 @@ func SyncInWork(nodes []Node) string {
 	return ""
 }
 
+// NotStarted tells whether the node n carries the request of a cluster step
+// that it had the time to read, and has not started: no sync runs there. It
+// may not be Ready, its agent may not run, it may wait for something, or it
+// refused the target. Nothing gives such a request up by time (noAnswer), so
+// the undo of a network change that nobody confirmed goes past it: that
+// change may be why the node does not answer. status says since when the
+// request is there.
+func NotStarted(status k4allv1alpha1.ClusterUpgradeStatus, n Node, now time.Time) bool {
+	if !clusterRequest(n) || same(n.Annotations[k4allv1alpha1.NodeUpgradeDoneAnnotation], n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]) {
+		return false
+	}
+	switch n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] {
+	case "", hostAbandoned, hostPreflight:
+	case hostHold:
+		// A refused target is the one HOLD in which nothing was applied.
+		if k4allv1alpha1.NodeUpgradeReason(n.Annotations[k4allv1alpha1.NodeUpgradeReasonAnnotation]) != k4allv1alpha1.NodeReasonTargetRejected {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, s := range status.Nodes {
+		if s.Name == n.Name {
+			// With no time, the status that had it was lost: the request is
+			// older than this one.
+			read := s.StartedAt == nil || now.Sub(s.StartedAt.Time) >= 2*agentPeriod
+			return read && (s.Phase == k4allv1alpha1.NodeUpgradeUpgrading || s.Reason == k4allv1alpha1.NodeReasonTargetRejected)
+		}
+	}
+	return false
+}
+
 // CNISwitchInWork says that a CNI switch is in work, "" when none is: any
 // Node carries the cni-switch annotation with a value. The value is never
 // read. The words are k4all-upgrade's.

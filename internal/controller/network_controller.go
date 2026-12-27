@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
@@ -456,6 +457,8 @@ type networkWorld struct {
 	nmstate bool
 	states  map[string]*networkState
 	nncps   map[string]*nodeNNCP
+	// undoPasses: an undo goes past what keeps the nodes busy now.
+	undoPasses bool
 	// orphans are the NNCPs of nodes that left the cluster.
 	orphans []*unstructured.Unstructured
 	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
@@ -553,17 +556,21 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 
 	plan, _, networksOn := planWorld(w, r.now())
-	busy, err := r.nodesBusy(ctx, w.nodes)
+	busy, undoPasses, err := r.nodesBusy(ctx, w.nodes)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	w.undoPasses = undoPasses
 	decision, err := r.decide(ctx, w, plan, busy)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	view := networkView{world: w, plan: plan, decision: decision, networksOn: networksOn}
 	if decision.apply != "" || decision.restart != "" {
-		busy, err := r.announce(ctx, view)
+		busy, undoPasses, err := r.announce(ctx, view)
+		if decision.pastBusy && undoPasses {
+			busy = ""
+		}
 		if apierrors.IsConflict(err) || (err == nil && busy != "") {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
@@ -757,6 +764,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 			}
 			if nncp.written != nil && p != nil {
 				rn.revertOnly = onlyReverting(*nncp.written, p.intent, reverting)
+				rn.pastBusy = rn.revertOnly && w.undoPasses
 			}
 		}
 		// An address that goes back does not wait for good.
@@ -1147,16 +1155,39 @@ func (r *NetworkReconciler) addFinalizers(ctx context.Context, w *networkWorld) 
 	return nil
 }
 
-// nodesBusy says what else changes a node now, "" when nothing (networkBusy).
+// nodesBusy says what else changes a node now, "" when nothing (networkBusy),
+// and whether the undo of an unconfirmed change goes past it (undoPasses).
 // Read past the cache, as the Nodes.
-func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (string, error) {
+func (r *NetworkReconciler) nodesBusy(ctx context.Context, nodes []corev1.Node) (busy string, undo bool, err error) {
 	cu := &k4allv1alpha1.ClusterUpgrade{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); apierrors.IsNotFound(err) {
 		cu = nil
 	} else if err != nil {
-		return "", fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
+		return "", false, fmt.Errorf("read ClusterUpgrade %s: %w", k4allv1alpha1.ClusterUpgradeName, err)
 	}
-	return networkBusy(cu, nodes), nil
+	return networkBusy(cu, nodes), undoPasses(cu, nodes, r.now()), nil
+}
+
+// undoPasses tells whether all that keeps the nodes busy is a request for a
+// cluster patch that its node has not started (clusterupgrade.NotStarted). The
+// request waits for the node without a limit, and the node may wait for the
+// undo of the change that cut it off (k4all-operator#188).
+func undoPasses(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node, now time.Time) bool {
+	if cu == nil {
+		return false
+	}
+	passes := false
+	rest := slices.Clone(nodes)
+	for i := range nodes {
+		if clusterupgrade.NotStarted(cu.Status, decideNode(&nodes[i]), now) {
+			passes = true
+			rest[i] = *nodes[i].DeepCopy()
+			delete(rest[i].Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+		}
+	}
+	// The ClusterUpgrade is in progress with that request, and with nothing
+	// more than the nodes say.
+	return passes && networkBusy(nil, rest) == ""
 }
 
 // cniSwitchBusy is said while a CNI switch is in work: the words the upgrade
@@ -1191,17 +1222,18 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 // statuses (writeStatuses), which comes after it. The upgrade reads the
 // phase once more before it cordons a node, and marks the node then. So the
 // nodes are read once more here, after the phase is written: busy says what
-// has begun to change one, and the step is not taken then.
+// has begun to change one, and the step is not taken then; undo is
+// undoPasses'.
 //
 // The world keeps the statuses from before the step, but for the objects'
 // versions: writeStatuses says what changed since, and writes the rest.
-func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, err error) {
+func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, undo bool, err error) {
 	if err := r.sayApplying(ctx, v, false); err != nil {
-		return "", err
+		return "", false, err
 	}
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
-		return "", fmt.Errorf("list Nodes: %w", err)
+		return "", false, fmt.Errorf("list Nodes: %w", err)
 	}
 	return r.nodesBusy(ctx, nodes.Items)
 }

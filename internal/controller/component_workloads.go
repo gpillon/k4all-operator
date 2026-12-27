@@ -53,10 +53,8 @@ const workloadsWait = 10 * time.Minute
 // two looks.
 const workloadsSettle = upgradeStepInterval
 
-// workloadsLateLook is how often a rollout that is late is looked at. Not
-// every ten seconds as one that waits: every reconcile also tries every
-// component that failed for another reason, and the backoff of those must
-// hold while a rollout is late for hours.
+// workloadsLateLook is how often a rollout that is late is looked at: not
+// every ten seconds as one that waits, it can be late for hours.
 const workloadsLateLook = time.Minute
 
 // workloadsSettling is what a rollout waits for when its workloads are
@@ -295,8 +293,8 @@ type goneRollout struct {
 
 // applyAgainDue tells whether a component whose workload is gone is applied
 // again at this look. The first time 30 s after the apply, then after twice
-// the time the try before took, and every five minutes in the end: the
-// backoff of a failed component (retryBackoff). A workload that something
+// the time the try before took, and every five minutes in the end, as a
+// failed component (retryBackoffCap). A workload that something
 // deletes again and again, or that the apply never creates, is so not
 // applied at every look.
 func applyAgainDue(rollout *k4allv1alpha1.ComponentRollout, now time.Time) bool {
@@ -341,10 +339,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	seen := r.lookOnce(ctx, name, st, now)
 	if seen.rolledOut {
 		log.Info("the component's workloads are rolled out", "name", name, "version", st.InstalledVersion)
-		if wasLate {
-			r.event(rm, corev1.EventTypeNormal, rolloutCompleteReason, rolloutAction,
-				name+": its workloads are rolled out, after the time limit")
-		}
+		r.rolloutEnded(rm, name, wasLate)
 		r.workloadsDone(ctx, name, spec, st, now)
 		return false, nil
 	}
@@ -361,7 +356,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 	flags.hookRequeue = sooner(flags.hookRequeue, r.runHooks(ctx, log, name, spec, config, st, postInstall))
 	// One Event when the rollout goes late, not one at every look after.
 	if workloadsWaiting(st, seen, now, r.rolloutLimit(name)) && !wasLate {
-		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
+		r.rolloutLate(rm, name, st.Message)
 	}
 	if st.State == k4allv1alpha1.ComponentStateFailed && !seen.settling {
 		flags.hookRequeue = sooner(flags.hookRequeue, workloadsLateLook)
@@ -414,13 +409,36 @@ func (r *ReleaseReconciler) afterApply(
 	after = r.runHooks(ctx, log, name, spec, config, st, true)
 	if seen.rolledOut {
 		st.Rollout = nil
+		if !intermediate {
+			r.rolloutEnded(rm, name, false)
+		}
 		return after, true
 	}
 	log.Info("the component is applied, its workloads are not rolled out yet", "name", name, "waits", seen.waits)
 	if workloadsWaiting(st, seen, now, r.rolloutLimit(name)) && (again == nil || !again.late) {
-		r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name+": "+st.Message)
+		r.rolloutLate(rm, name, st.Message)
 	}
 	return after, false
+}
+
+// rolloutLate records the Event of a component whose rollout goes late.
+func (r *ReleaseReconciler) rolloutLate(rm *k4allv1alpha1.ReleaseManifest, name, message string) {
+	r.event(rm, corev1.EventTypeWarning, rolloutLateReason, rolloutAction, name, name+": "+message)
+	if r.late == nil {
+		r.late = map[string]bool{}
+	}
+	r.late[name] = true
+}
+
+// rolloutEnded records the Event that answers rolloutLate's, if there was
+// one: wasLate, or a rollout that went late since the operator started and
+// was replaced by the one of other inputs, whose status does not say it.
+func (r *ReleaseReconciler) rolloutEnded(rm *k4allv1alpha1.ReleaseManifest, name string, wasLate bool) {
+	if wasLate || r.late[name] {
+		r.event(rm, corev1.EventTypeNormal, rolloutCompleteReason, rolloutAction, name,
+			name+": its workloads are rolled out, after the time limit")
+	}
+	delete(r.late, name)
 }
 
 // workloadsBase is message without its rollout part: what a hook or an

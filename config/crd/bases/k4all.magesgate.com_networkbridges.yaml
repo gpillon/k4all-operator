@@ -339,6 +339,15 @@ spec:
                       change goes to the nodes.
                     format: date-time
                     type: string
+                  doneNodes:
+                    description: |-
+                      The nodes that have had the change since it was made, in the order of
+                      their names: one that has it again is no further node. Kept while the
+                      change waits.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
                   generation:
                     description: The generation the change made.
                     format: int64
