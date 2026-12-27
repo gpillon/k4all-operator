@@ -359,6 +359,11 @@ func (d *decision) run() {
 			fmt.Sprintf("paused by spec.nodes.rollout.paused: %d nodes left (%s)", len(pending), d.names(pending)))
 		return
 	}
+	// Last, as the pods come and go: a pause or an upgrade says so first.
+	if msg := d.noRoom(); msg != "" {
+		d.block("Invalid", "the node settings do not fit: "+msg)
+		return
+	}
 	for _, n := range d.nodes {
 		if !n.Ready {
 			d.rolling("waiting for " + n.Name + " to be Ready")
@@ -424,7 +429,7 @@ func (d *decision) moveStep(i int, step Step) {
 			d.letGo(i, step)
 			return
 		}
-		if !d.in.KubeletConfigMissing && Validate(d.desired, d.in.Nodes, d.in.PodNetwork) == "" {
+		if !d.in.KubeletConfigMissing && d.unfit() == "" {
 			if write, err := d.configWrite(); err == nil {
 				if write != nil {
 					d.actions = append(d.actions, *write)

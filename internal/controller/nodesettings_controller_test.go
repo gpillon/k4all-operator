@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -438,5 +439,156 @@ func TestNodeSettings_ClearingPutsBackWhatKubeadmHad(t *testing.T) {
 	if n.Annotations[nodesettings.TargetAnnotation] != (nodesettings.Settings{}).Hash() || n.Spec.Unschedulable {
 		t.Errorf("node: target %q unschedulable %v, want the restart to the cleared settings, no cordon",
 			n.Annotations[nodesettings.TargetAnnotation], n.Spec.Unschedulable)
+	}
+}
+
+// k4all-operator#245: kubelet stops the pods that do not fit when it starts
+// again. The settings are refused while the pods that run now, without the
+// finished ones, do not fit, and roll out once they do.
+func TestNodeSettings_RefusesSettingsThatLeaveRunningPodsNoRoom(t *testing.T) {
+	one := settingsNode("ns-one", "bootstrap")
+	one.Status.Allocatable = one.Status.Capacity.DeepCopy()
+	one.Status.Allocatable[corev1.ResourcePods] = resource.MustParse("250")
+	b := newSettingsTestbed(t, one)
+	ctx := context.Background()
+	pod := func(name string, cpu string, phase corev1.PodPhase) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			Spec: corev1.PodSpec{NodeName: "ns-one", Containers: []corev1.Container{{Name: "c", Image: "busybox",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}}}}},
+		}
+		if err := b.c.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.c.Delete(context.Background(), p, client.GracePeriodSeconds(0)) })
+		p.Status.Phase = phase
+		if err := b.c.Status().Update(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := pod("room-0", "1500m", corev1.PodRunning)
+	for _, name := range []string{"room-1", "room-2", "room-3"} {
+		pod(name, "1500m", corev1.PodRunning)
+	}
+	pod("room-4", "1500m", corev1.PodPending)
+	pod("room-done", "4", corev1.PodSucceeded)
+
+	refused := func(want string) {
+		t.Helper()
+		cc := b.reconcile()
+		cond := meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
+		if cond == nil || cond.Reason != invalidReason || !strings.Contains(cond.Message, want) {
+			t.Errorf("condition = %+v\nwant Invalid with %q", cond, want)
+		}
+		if n := b.node("ns-one"); n.Annotations[nodesettings.TargetAnnotation] != "" || n.Spec.Unschedulable {
+			t.Errorf("the node was touched: %v", n.Annotations)
+		}
+		if cm := b.kubeletConfig(); cm.Data["kubelet"] != kubeadmKubeletConfig {
+			t.Errorf("kubelet-config was written:\n%s", cm.Data["kubelet"])
+		}
+	}
+	b.setNodes(&k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{MaxPods: ptrTo(int32(14))}})
+	refused("maxPods 14: the pods of node ns-one are 5.")
+	static := &k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{CPUManagerPolicy: "static", ReservedSystemCPUs: "0-1"}}
+	b.setNodes(static)
+	refused("reservedSystemCPUs 0-1 leaves 6 CPUs to the pods of node ns-one, and they request 7500m.")
+
+	if err := b.c.Delete(ctx, first, client.GracePeriodSeconds(0)); err != nil {
+		t.Fatal(err)
+	}
+	b.reconcile()
+	if got := b.node("ns-one").Annotations[nodesettings.TargetAnnotation]; got != nodesettings.FromSpec(static).Hash() {
+		t.Errorf("target = %q, want the settings asked for once the pods fit", got)
+	}
+}
+
+const invalidReason = "Invalid"
+
+// On a node that is drained only what stays there counts: the DaemonSet pod
+// (1500m), and not the other one (7).
+func TestNodeSettings_ADrainedNodeIsCheckedForThePodsThatStay(t *testing.T) {
+	worker := settingsNode("ns-w", "worker")
+	b := newSettingsTestbed(t, settingsNode("ns-cp", "bootstrap"), worker)
+	yes := true
+	for name, cpu := range map[string]string{"stays": "1500m", "moves": "7"} {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: "apps/v1", Kind: map[string]string{"stays": "DaemonSet", "moves": "ReplicaSet"}[name], Name: name, UID: "u", Controller: &yes}}},
+			Spec: corev1.PodSpec{NodeName: "ns-w", Containers: []corev1.Container{{Name: "c", Image: "busybox",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}}}}},
+		}
+		if err := b.c.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.c.Delete(context.Background(), p, client.GracePeriodSeconds(0)) })
+	}
+	reserve := func(cpus string) *metav1.Condition {
+		b.setNodes(&k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{CPUManagerPolicy: "static", ReservedSystemCPUs: cpus}})
+		return meta.FindStatusCondition(b.reconcile().Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
+	}
+	want := "reservedSystemCPUs 0-6 leaves 1 CPUs to the static and DaemonSet pods of node ns-w, and they request 1500m."
+	if cond := reserve("0-6"); cond == nil || cond.Reason != invalidReason || !strings.Contains(cond.Message, want) {
+		t.Errorf("condition = %+v\nwant Invalid with %q", cond, want)
+	}
+	if cond := reserve("0-1"); cond == nil || cond.Reason == invalidReason {
+		t.Errorf("condition = %+v, want the rollout to start: the drain moves the pod of 7 CPUs", cond)
+	}
+}
+
+// What kubelet counts when it starts: every pod but the finished ones. The
+// static and DaemonSet ones stay through a drain.
+func TestLoadOf_CountsWhatKubeletAdmitsAgain(t *testing.T) {
+	pod := func(phase corev1.PodPhase, requests corev1.ResourceList) corev1.Pod {
+		return corev1.Pod{Status: corev1.PodStatus{Phase: phase}, Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{Name: "c", Resources: corev1.ResourceRequirements{Requests: requests}}}}}
+	}
+	list := func(cpu, memory string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse(memory)}
+	}
+	vm := pod(corev1.PodRunning, list("2", "1Gi"))
+	vm.Spec.Containers[0].Resources.Requests["hugepages-1Gi"] = resource.MustParse("4Gi")
+	static := pod(corev1.PodRunning, list("250m", "0"))
+	static.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
+	agent := pod(corev1.PodPending, list("100m", "64Mi"))
+	agent.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "agent"}}
+	all, stays := loadOf([]corev1.Pod{vm, static, agent, pod(corev1.PodSucceeded, list("8", "8Gi")), pod(corev1.PodFailed, list("8", "8Gi"))})
+	if want := (nodesettings.Load{Pods: 3, CPU: 2350, Memory: 1<<30 + 64<<20, Hugepages: map[string]int64{"1Gi": 4 << 30}}); !reflect.DeepEqual(all, want) {
+		t.Errorf("all = %+v, want %+v", all, want)
+	}
+	if want := (nodesettings.Load{Pods: 2, CPU: 350, Memory: 64 << 20}); !reflect.DeepEqual(stays, want) {
+		t.Errorf("stays = %+v, want %+v", stays, want)
+	}
+}
+
+func TestRoomOf_IsTheAllocatable(t *testing.T) {
+	n := settingsNode("n", "worker")
+	n.Status.Allocatable = corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourceMemory: resource.MustParse("20Gi"),
+		corev1.ResourcePods: resource.MustParse("250"), "hugepages-2Mi": resource.MustParse("2Gi"),
+	}
+	want := nodesettings.Room{Pods: 250, CPU: 6000, Memory: 20 << 30, Hugepages: map[string]int64{"2Mi": 2 << 30}}
+	if got := roomOf(n); !reflect.DeepEqual(got, want) {
+		t.Errorf("roomOf = %+v, want %+v", got, want)
+	}
+}
+
+// A maxPods that a full node has already takes nothing from it, so the
+// rollout reads what the node has.
+func TestNodeSettings_AMaxPodsThatTheNodeHasIsNotRefused(t *testing.T) {
+	one := settingsNode("ns-one", "bootstrap")
+	one.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("10")}
+	b := newSettingsTestbed(t, one)
+	for _, name := range []string{"slot-0", "slot-1", "slot-2"} {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			Spec: corev1.PodSpec{NodeName: "ns-one", Containers: []corev1.Container{{Name: "c", Image: "busybox"}}}}
+		if err := b.c.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.c.Delete(context.Background(), p, client.GracePeriodSeconds(0)) })
+	}
+	b.setNodes(&k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{MaxPods: ptrTo(int32(10))}})
+	if cc := b.reconcile(); b.node("ns-one").Annotations[nodesettings.TargetAnnotation] == "" {
+		t.Errorf("rollout = %+v, want the node asked for the settings", cc.Status.Nodes.Rollout)
 	}
 }
