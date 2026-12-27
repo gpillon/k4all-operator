@@ -603,7 +603,7 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			status.NodeRelease = release
 		}
 	}
-	status.CurrentRelease = clusterRelease(in, status.NodeRelease)
+	status.CurrentRelease = settledRelease(in, status.NodeRelease)
 	if in.Graph != nil && status.NodeRelease != "" {
 		if r, ok := in.Graph.Find(status.CurrentRelease); ok {
 			info := releaseInfo(r)
@@ -629,7 +629,49 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 	return status
 }
 
-// clusterRelease is the cluster's release (status.currentRelease), with
+// settledRelease is the cluster's release (status.currentRelease):
+// clusterRelease, but while a node syncs that cluster patch, the last status's
+// answer. A sync writes the ReleaseManifest first, and its components change
+// after that, for minutes: whoever waits for the cluster patch in the status
+// would go on too early, and a sync that then stops would have been named all
+// the time (k4all-operator#186).
+//
+// Only the nodes say that a sync is in work. A component that changes, or
+// that failed, can do so weeks after it: then the cluster runs the cluster
+// patch, whatever the last status said.
+func settledRelease(in Input, nodeRelease string) string {
+	release := clusterRelease(in, nodeRelease)
+	if in.Graph == nil && after(in.ManifestRelease, nodeRelease) {
+		release = in.ManifestRelease // nothing tells what it is, but a node that syncs it
+	}
+	if !beingSynced(in, release) {
+		return clusterRelease(in, nodeRelease)
+	}
+	last := in.Previous.CurrentRelease
+	if same(in.Previous.NodeRelease, nodeRelease) && after(last, nodeRelease) && !older(release, last) {
+		return last // it, or an earlier cluster patch of the same nodes
+	}
+	return nodeRelease
+}
+
+// beingSynced tells whether a node is asked for the cluster patch release,
+// which the manifest names, or syncs with no request of the operator
+// (k4all-upgrade by hand), or stopped in the middle of that.
+func beingSynced(in Input, release string) bool {
+	for _, n := range in.Nodes {
+		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+			continue // a hop
+		}
+		target := n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]
+		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
+		if target != "" && same(target, release) || target == "" && (phase == hostSync || phase == hostHold) {
+			return true
+		}
+	}
+	return false
+}
+
+// clusterRelease is the release the cluster is at or being brought to, with
 // nodeRelease the oldest release among the nodes: the ReleaseManifest's
 // imageTag when that is a cluster patch of nodeRelease, else nodeRelease
 // (k4all#300, section 4). A cluster patch of nodeRelease is an entry of the
@@ -1092,7 +1134,7 @@ func hostMessage(node Node, fallback string) string {
 
 // reached tells whether the cluster is at target, or past it on the same
 // image, whatever the graph says of target now: the cluster's release
-// (status.currentRelease) is target or after it, and the nodes are not past
+// (clusterRelease) is target or after it, and the nodes are not past
 // target (plan checked that). A cluster's release is after the nodes' only
 // by a cluster patch of the nodes' image, so target lies on that image too.
 //
@@ -1105,7 +1147,7 @@ func hostMessage(node Node, fallback string) string {
 // or a release after it: that node runs another image, and then nothing
 // tells that target was a cluster patch.
 func reached(in Input, status k4allv1alpha1.ClusterUpgradeStatus, target string) bool {
-	if status.CurrentRelease == "" || older(status.CurrentRelease, target) {
+	if current := clusterRelease(in, status.NodeRelease); current == "" || older(current, target) {
 		return false
 	}
 	everyNode := same(status.NodeRelease, target)
