@@ -586,9 +586,9 @@ type ClusterUpgradeStatus struct {
 	// clusterPatches with that image release, blocked or not; or, when the
 	// graph does not list it, a version after nodeRelease and before the
 	// next node release), else nodeRelease. So it never names a cluster
-	// patch the cluster did not sync, and it names one only once its sync is
-	// done and its components are settled. Before v0.8.0 it was the oldest
-	// release among the nodes, which is nodeRelease now.
+	// patch the cluster did not sync, and while a node syncs one it still
+	// names the release before it. Before v0.8.0 it was the oldest release
+	// among the nodes, which is nodeRelease now.
 	// +optional
 	CurrentRelease string `json:"currentRelease,omitempty"`
 	// The oldest release among the nodes: the OS image the whole cluster

@@ -608,34 +608,41 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 }
 
 // settledRelease is the cluster's release (status.currentRelease):
-// clusterRelease, but while the cluster still gets a cluster patch, the last
-// status's answer. A sync writes the ReleaseManifest first, and its
-// components change after that, for minutes: whoever waits for the cluster
-// patch in the status would go on too early, and a sync that then stops
-// would have been named all the time (k4all-operator#186). A cluster patch
-// that was named once stays, also when a component fails later.
+// clusterRelease, but while a node syncs that cluster patch, the last status's
+// answer. A sync writes the ReleaseManifest first, and its components change
+// after that, for minutes: whoever waits for the cluster patch in the status
+// would go on too early, and a sync that then stops would have been named all
+// the time (k4all-operator#186).
+//
+// Only the nodes say that a sync is in work. A component that changes, or
+// that failed, can do so weeks after it: then the cluster runs the cluster
+// patch, whatever the last status said.
 func settledRelease(in Input, nodeRelease string) string {
 	release := clusterRelease(in, nodeRelease)
-	last := in.Previous.CurrentRelease
-	if same(release, nodeRelease) || same(release, last) || !beingSynced(in, release) {
-		return release
+	if in.Graph == nil && after(in.ManifestRelease, nodeRelease) {
+		release = in.ManifestRelease // nothing tells what it is, but a node that syncs it
 	}
-	if same(in.Previous.NodeRelease, nodeRelease) && after(last, nodeRelease) {
-		return last // an earlier cluster patch of the same nodes
+	if !beingSynced(in, release) {
+		return clusterRelease(in, nodeRelease)
+	}
+	last := in.Previous.CurrentRelease
+	if same(in.Previous.NodeRelease, nodeRelease) && after(last, nodeRelease) && !older(release, last) {
+		return last // it, or an earlier cluster patch of the same nodes
 	}
 	return nodeRelease
 }
 
-// beingSynced tells whether the cluster patch release, which the manifest
-// names, is not all there: the operator holds components, one failed or
-// still changes, or a node is asked for it or syncs.
+// beingSynced tells whether a node is asked for the cluster patch release,
+// which the manifest names, or syncs with no request of the operator
+// (k4all-upgrade by hand), or stopped in the middle of that.
 func beingSynced(in Input, release string) bool {
-	if notSettled(in) != "" {
-		return true
-	}
 	for _, n := range in.Nodes {
-		if n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostSync ||
-			(clusterRequest(n) && same(n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation], release)) {
+		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
+			continue // a hop
+		}
+		target := n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]
+		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
+		if target != "" && same(target, release) || target == "" && (phase == hostSync || phase == hostHold) {
 			return true
 		}
 	}

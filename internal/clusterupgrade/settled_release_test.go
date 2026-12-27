@@ -7,10 +7,16 @@ import (
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
-// currentRelease names a cluster patch once its sync is done and its
-// components are settled, not from the first write of the sync on (#186).
+// currentRelease names a cluster patch once its sync is done, not from the
+// first write of the sync on (#186). A component that changes or fails with no
+// sync in work takes nothing back, also when the last status is lost.
 func TestStatus_ACurrentReleaseIsSettled(t *testing.T) {
-	const changing = "ComponentsUpgrading: metallb"
+	const (
+		failed      = "ComponentsFailed: metallb"
+		phaseKey    = k4allv1alpha1.NodeUpgradePhaseAnnotation
+		targetKey   = k4allv1alpha1.NodeUpgradeTargetAnnotation
+		cordonedKey = k4allv1alpha1.NodeUpgradeCordonedAnnotation
+	)
 	last := func(nodes, current string) k4allv1alpha1.ClusterUpgradeStatus {
 		return k4allv1alpha1.ClusterUpgradeStatus{NodeRelease: nodes, CurrentRelease: current}
 	}
@@ -21,20 +27,24 @@ func TestStatus_ACurrentReleaseIsSettled(t *testing.T) {
 		noGraph, blocked bool
 		want             string
 	}{
-		"the node syncs":                         {previous: last(imageRelease, imageRelease), node: []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync}, want: imageRelease},
-		"the request is on the node":             {previous: last(imageRelease, imageRelease), node: []string{k4allv1alpha1.NodeUpgradeTargetAnnotation, syncedPatch}, want: imageRelease},
-		"a component still changes":              {previous: last(imageRelease, imageRelease), unsettled: changing, want: imageRelease},
-		"the operator holds components":          {previous: last(imageRelease, imageRelease), held: "cilium", want: imageRelease},
-		"over an earlier cluster patch":          {previous: last(imageRelease, "v2.8.1"), unsettled: changing, want: "v2.8.1"},
-		"the last status is of other nodes":      {previous: last("v2.7.8", "v2.7.9"), unsettled: changing, want: imageRelease},
-		"no last status":                         {unsettled: changing, want: imageRelease},
-		"a request for the next cluster patch":   {previous: last(imageRelease, syncedPatch), node: []string{k4allv1alpha1.NodeUpgradeTargetAnnotation, "v2.8.9"}, want: syncedPatch},
-		"settled":                                {previous: last(imageRelease, "v2.8.1"), want: syncedPatch},
-		"settled, and an old mark on the node":   {previous: last(imageRelease, imageRelease), node: []string{k4allv1alpha1.NodeUpgradePhaseAnnotation, hostAbandoned}, want: syncedPatch},
-		"a component fails after it was named":   {previous: last(imageRelease, syncedPatch), unsettled: "ComponentsFailed: metallb", want: syncedPatch},
-		"the same, and nobody reads the graph":   {previous: last(imageRelease, syncedPatch), unsettled: "ComponentsFailed: metallb", noGraph: true, want: syncedPatch},
-		"blocked while its components change":    {previous: last(imageRelease, imageRelease), unsettled: changing, blocked: true, want: imageRelease},
-		"blocked after it settled, first status": {blocked: true, want: syncedPatch},
+		"the node syncs":                       {previous: last(imageRelease, imageRelease), node: []string{phaseKey, hostSync}, want: imageRelease},
+		"the sync stopped":                     {previous: last(imageRelease, imageRelease), node: []string{phaseKey, hostHold}, unsettled: failed, want: imageRelease},
+		"the request is on the node":           {previous: last(imageRelease, imageRelease), node: []string{targetKey, syncedPatch}, want: imageRelease},
+		"over an earlier cluster patch":        {previous: last(imageRelease, "v2.8.1"), node: []string{phaseKey, hostSync}, want: "v2.8.1"},
+		"the last status is of other nodes":    {previous: last("v2.7.8", "v2.7.9"), node: []string{phaseKey, hostSync}, want: imageRelease},
+		"no last status, and the node syncs":   {node: []string{phaseKey, hostSync}, want: imageRelease},
+		"a request for the next one":           {previous: last(imageRelease, syncedPatch), node: []string{targetKey, "v2.8.9"}, want: syncedPatch},
+		"the same, and no last status":         {node: []string{targetKey, "v2.8.9", phaseKey, hostSync}, want: syncedPatch},
+		"a hop that stopped, no last status":   {node: []string{targetKey, "v2.9.0", cordonedKey, "true", phaseKey, hostHold}, want: syncedPatch},
+		"done":                                 {previous: last(imageRelease, "v2.8.1"), want: syncedPatch},
+		"given up after the write":             {previous: last(imageRelease, imageRelease), node: []string{phaseKey, hostAbandoned}, unsettled: failed, want: syncedPatch},
+		"a component fails later":              {previous: last(imageRelease, syncedPatch), unsettled: failed, want: syncedPatch},
+		"the same, and nobody reads the graph": {previous: last(imageRelease, syncedPatch), unsettled: failed, noGraph: true, want: syncedPatch},
+		"a failed component, no last status":   {unsettled: failed, want: syncedPatch},
+		"components held, and no last status":  {held: "cilium", want: syncedPatch},
+		"the graph is away in the middle":      {previous: last(imageRelease, "v2.8.1"), node: []string{phaseKey, hostSync}, noGraph: true, want: "v2.8.1"},
+		"blocked, and the node syncs":          {previous: last(imageRelease, imageRelease), node: []string{phaseKey, hostSync}, blocked: true, want: imageRelease},
+		"blocked, no last status":              {blocked: true, want: syncedPatch},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var g *upgradegraph.Graph
@@ -96,7 +106,7 @@ func TestDecide_ABlockedClusterPatchThatStillSettlesIsNoFailure(t *testing.T) {
 		Previous: k4allv1alpha1.ClusterUpgradeStatus{NodeRelease: imageRelease, CurrentRelease: imageRelease}})
 	expectActions(t, actions)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
-	if status.CurrentRelease != imageRelease {
-		t.Errorf("currentRelease %q, want v2.8.0 until it is settled", status.CurrentRelease)
+	if status.CurrentRelease != syncedPatch {
+		t.Errorf("Succeeded, and currentRelease is %q", status.CurrentRelease)
 	}
 }
