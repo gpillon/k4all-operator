@@ -325,10 +325,12 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 .PHONY: setup-envtest
 setup-envtest: envtest ## Download the binaries required for ENVTEST in the local bin directory.
 	@echo "Setting up envtest binaries for Kubernetes version $(ENVTEST_K8S_VERSION)..."
-	@$(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path || { \
-		echo "Error: Failed to set up envtest binaries for version $(ENVTEST_K8S_VERSION)."; \
-		exit 1; \
-	}
+	@for wait in 5 15 30 0; do \
+		$(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path && exit 0; \
+		[ $$wait -eq 0 ] || { echo "The download failed. Trying again in $$wait s..."; sleep $$wait; }; \
+	done; \
+	echo "Error: Failed to set up envtest binaries for version $(ENVTEST_K8S_VERSION)."; \
+	exit 1
 
 .PHONY: envtest
 envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.

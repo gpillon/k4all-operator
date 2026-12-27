@@ -258,11 +258,11 @@ func TestReconcile_ComponentSwitchedToManagedNotRunningInstallsTheReleaseVersion
 }
 
 // Helm components report the chart of their Helm release. The chart repository is
-// unreachable here, so the step the reconciler picked shows in the failure.
+// gone here, so the step the reconciler picked shows in the failure.
 func TestReconcile_HelmComponentSwitchedToManagedFollowsItsUpgradePathFromItsHelmRelease(t *testing.T) {
 	spec := k4allv1alpha1.ComponentSpec{
 		Type: k4allv1alpha1.ComponentTypeHelm, Namespace: "default", Version: probeRelease,
-		Repo: "http://127.0.0.1:1", Chart: "probe",
+		Repo: goneSource(t), Chart: "probe",
 		UpgradePath: []k4allv1alpha1.UpgradeStep{{Version: probeStep}},
 	}
 	c, r := onEnvtest(t, spec, k4allv1alpha1.ComponentStatus{

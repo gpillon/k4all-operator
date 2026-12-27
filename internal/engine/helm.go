@@ -4,6 +4,7 @@ import (
 	"context"
 	goerrors "errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,9 @@ import (
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
+	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/cli"
+	"helm.sh/helm/v3/pkg/downloader"
 	"helm.sh/helm/v3/pkg/getter"
 	"helm.sh/helm/v3/pkg/registry"
 	"helm.sh/helm/v3/pkg/release"
@@ -29,6 +32,7 @@ type HelmInstaller struct {
 	restConfig *rest.Config
 	log        logr.Logger
 	cacheDir   string
+	retries    retries
 	// configFor builds the Helm action configuration of a namespace.
 	configFor func(namespace string) (*action.Configuration, error)
 	// fieldManager is the field manager of this operator's Helm writes, and
@@ -45,6 +49,7 @@ func NewHelmInstaller(restConfig *rest.Config, log logr.Logger) *HelmInstaller {
 		restConfig: restConfig,
 		log:        log,
 		cacheDir:   cacheDir,
+		retries:    downloadRetries,
 	}
 	h.configFor = h.actionConfig
 	h.fieldManager = fieldManagerOf(restConfig)
@@ -93,7 +98,7 @@ func (h *HelmInstaller) Reconcile(
 		return nil, err
 	}
 
-	chartPath, err := h.pullChart(spec)
+	chartPath, err := h.pullChart(ctx, spec)
 	if err != nil {
 		return nil, fmt.Errorf("pull chart: %w", err)
 	}
@@ -277,55 +282,51 @@ func (h *HelmInstaller) getRelease(cfg *action.Configuration, name string) (inst
 }
 
 // pullChart downloads and untars the chart into the cache dir. Helm v3 pull
-// actions do not accept a context, so the download cannot be cancelled.
-func (h *HelmInstaller) pullChart(spec k4allv1alpha1.ComponentSpec) (string, error) {
+// actions do not accept a context, so a download cannot be cancelled; the
+// waits between its tries (retries) can.
+func (h *HelmInstaller) pullChart(ctx context.Context, spec k4allv1alpha1.ComponentSpec) (string, error) {
 	if spec.Type == k4allv1alpha1.ComponentTypeHelmOCI {
-		return h.pullOCI(spec)
+		return h.pullOCI(ctx, spec)
 	}
-	return h.pullFromRepo(spec)
+	return h.pullFromRepo(ctx, spec)
 }
 
-func (h *HelmInstaller) pullFromRepo(spec k4allv1alpha1.ComponentSpec) (string, error) {
-	repoEntry := &repo.Entry{
-		Name: sanitizeRepoName(spec.Repo),
-		URL:  spec.Repo,
-	}
-
+// pullFromRepo does what action.Pull does, which has getters of its own: here
+// each request, for the index and for the chart, is retried.
+func (h *HelmInstaller) pullFromRepo(ctx context.Context, spec k4allv1alpha1.ComponentSpec) (string, error) {
 	settings := cli.New()
 	settings.RepositoryCache = h.cacheDir
 	settings.RepositoryConfig = filepath.Join(h.cacheDir, "repositories.yaml")
+	getters := h.retries.getters(ctx, getter.All(settings))
 
-	chartRepo, err := repo.NewChartRepository(repoEntry, getter.All(settings))
+	chartURL, err := repo.FindChartInRepoURL(spec.Repo, spec.Chart, spec.Version, "", "", "", getters)
 	if err != nil {
-		return "", fmt.Errorf("create chart repository: %w", err)
+		return "", fmt.Errorf("find chart %s: %w", spec.Chart, err)
 	}
-	chartRepo.CachePath = h.cacheDir
-
-	_, err = chartRepo.DownloadIndexFile()
-	if err != nil {
-		return "", fmt.Errorf("download repo index: %w", err)
-	}
-
-	pull := action.NewPullWithOpts(action.WithConfig(&action.Configuration{}))
-	pull.RepoURL = spec.Repo
-	pull.Version = spec.Version
-	pull.DestDir = h.cacheDir
-	pull.Settings = settings
-	pull.Untar = true
-	pull.UntarDir = h.cacheDir
 
 	chartDir := filepath.Join(h.cacheDir, spec.Chart)
 	_ = os.RemoveAll(chartDir)
 	h.cleanTgzFiles(spec.Chart)
 
-	_, err = pull.Run(spec.Chart)
+	chartDownloader := downloader.ChartDownloader{
+		Out:              io.Discard,
+		Verify:           downloader.VerifyNever,
+		Getters:          getters,
+		RepositoryConfig: settings.RepositoryConfig,
+		RepositoryCache:  settings.RepositoryCache,
+	}
+	archive, _, err := chartDownloader.DownloadTo(chartURL, spec.Version, h.cacheDir)
 	if err != nil {
 		return "", fmt.Errorf("pull chart %s: %w", spec.Chart, err)
+	}
+	defer func() { _ = os.Remove(archive) }()
+	if err := chartutil.ExpandFile(h.cacheDir, archive); err != nil {
+		return "", fmt.Errorf("unpack chart %s: %w", spec.Chart, err)
 	}
 	return chartDir, nil
 }
 
-func (h *HelmInstaller) pullOCI(spec k4allv1alpha1.ComponentSpec) (string, error) {
+func (h *HelmInstaller) pullOCI(ctx context.Context, spec k4allv1alpha1.ComponentSpec) (string, error) {
 	ref := spec.Repo
 	if !strings.HasPrefix(ref, "oci://") {
 		ref = "oci://" + ref
@@ -348,10 +349,15 @@ func (h *HelmInstaller) pullOCI(spec k4allv1alpha1.ComponentSpec) (string, error
 
 	chartName := filepath.Base(spec.Repo)
 	chartDir := filepath.Join(h.cacheDir, chartName)
-	_ = os.RemoveAll(chartDir)
 	h.cleanTgzFiles(chartName)
 
-	_, err = pull.Run(ref)
+	// The registry client asks again itself after a 429 or 5xx, five times
+	// (oras retry.DefaultPolicy): what is left here is a network that failed.
+	err = h.retries.do(ctx, func() error {
+		_ = os.RemoveAll(chartDir)
+		_, err := pull.Run(ref)
+		return err
+	})
 	if err != nil {
 		return "", fmt.Errorf("pull OCI chart %s: %w", ref, err)
 	}
@@ -381,11 +387,4 @@ func (h *HelmInstaller) cleanTgzFiles(chartName string) {
 	for _, m := range matches {
 		_ = os.Remove(m)
 	}
-}
-
-func sanitizeRepoName(url string) string {
-	name := strings.TrimPrefix(url, "https://")
-	name = strings.TrimPrefix(name, "http://")
-	name = strings.NewReplacer("/", "-", ".", "-", ":", "-").Replace(name)
-	return name
 }
