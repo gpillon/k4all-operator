@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/drain"
 )
 
@@ -103,6 +104,36 @@ func declaresNoController(p corev1.Pod) bool {
 		return false
 	}
 	return metav1.GetControllerOf(&p) == nil
+}
+
+// agentsNotReady lists the DaemonSet pods on nodeName that are not Ready,
+// and since when. None for "". One that is being deleted does not count: its
+// DaemonSet makes the next.
+func (d drainer) agentsNotReady(ctx context.Context, nodeName string) ([]clusterupgrade.AgentPod, error) {
+	if nodeName == "" {
+		return nil, nil
+	}
+	pods := &corev1.PodList{}
+	if err := d.APIReader.List(ctx, pods, client.MatchingFields{"spec.nodeName": nodeName}); err != nil {
+		return nil, fmt.Errorf("list pods on %s: %w", nodeName, err)
+	}
+	var out []clusterupgrade.AgentPod
+	for _, p := range pods.Items {
+		// The fake client ignores field selectors.
+		if p.Spec.NodeName != nodeName || !ownedByDaemonSet(p) || p.DeletionTimestamp != nil {
+			continue
+		}
+		since, ready := p.CreationTimestamp.Time, false
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodReady {
+				since, ready = c.LastTransitionTime.Time, c.Status == corev1.ConditionTrue
+			}
+		}
+		if !ready {
+			out = append(out, clusterupgrade.AgentPod{Namespace: p.Namespace, Name: p.Name, Since: since})
+		}
+	}
+	return out, nil
 }
 
 func ownedByDaemonSet(p corev1.Pod) bool {

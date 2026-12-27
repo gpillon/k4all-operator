@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -406,6 +407,68 @@ func TestClusterUpgrade_FinishesTheNodeWhenTheHostIsDone(t *testing.T) {
 	}
 	if cu.Status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded {
 		t.Errorf("phase = %s, want Succeeded", cu.Status.Phase)
+	}
+}
+
+// setReady gives p the condition Ready with that status, since then.
+func (b *upgradeTestbed) setReady(p *corev1.Pod, status corev1.ConditionStatus, since time.Time) {
+	b.t.Helper()
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status, LastTransitionTime: metav1.NewTime(since)}}
+	if err := b.c.Status().Update(context.Background(), p); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+// The next node is not drained before the DaemonSet pods of the node that
+// just finished are Ready, and an Event names the components that are Failed
+// when it starts.
+func TestClusterUpgrade_TheNextNodeWaitsForTheDaemonSetPods(t *testing.T) {
+	done := upgradeNode("cu-cp", "bootstrap", nextRelease,
+		k4allv1alpha1.NodeUpgradeCordonedAnnotation, "true",
+		k4allv1alpha1.NodeUpgradeTargetAnnotation, nextRelease,
+		k4allv1alpha1.NodeUpgradeDoneAnnotation, nextRelease)
+	b := newUpgradeTestbed(t, done, upgradeNode("cu-w", "worker", "v2.5.0"))
+	recorder := events.NewFakeRecorder(20)
+	b.r.Recorder = recorder
+	rm := &k4allv1alpha1.ReleaseManifest{ObjectMeta: metav1.ObjectMeta{Name: "k4all"},
+		Spec: k4allv1alpha1.ReleaseManifestSpec{Components: map[string]k4allv1alpha1.ComponentSpec{
+			"velero": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1"}}}}
+	if err := b.c.Create(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), rm) })
+	rm.Status.Components = map[string]k4allv1alpha1.ComponentStatus{
+		"velero": {State: k4allv1alpha1.ComponentStateFailed, LastTransitionTime: metav1.Now()}}
+	if err := b.c.Status().Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	daemonSet := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "traefik", UID: "ds-uid", Controller: ptrTo(true)}
+	agent := b.pod("traefik-a", daemonSet)
+	b.setReady(agent, corev1.ConditionFalse, time.Now())
+	b.reconcile()
+	b.targetNextRelease()
+	b.reconcile() // cu-cp is done
+
+	cu := b.reconcile()
+	if b.node("cu-w").Spec.Unschedulable || !strings.Contains(cu.Status.Message, "waiting for pod default/traefik-a on cu-cp to be Ready") {
+		t.Fatalf("%q, cu-w cordoned %t: want the wait for the pod", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)
+	}
+
+	b.setReady(agent, corev1.ConditionTrue, time.Now())
+	cu = b.reconcile()
+	if !b.node("cu-w").Spec.Unschedulable || !strings.HasSuffix(cu.Status.Message, "components that are not Installed: velero (Failed)") {
+		t.Fatalf("%q, cu-w cordoned %t: want its drain, and velero named", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)
+	}
+	b.reconcile()
+	const want = "Warning ComponentsNotInstalled node cu-w starts its hop with components that are not Installed: velero (Failed)"
+	told := 0
+	for len(recorder.Events) > 0 {
+		if e := <-recorder.Events; e == want {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Errorf("the Event about velero was recorded %d times, want once", told)
 	}
 }
 
