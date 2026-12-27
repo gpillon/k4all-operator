@@ -1,0 +1,91 @@
+package controller
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
+)
+
+// setReady gives p the condition Ready with that status, since then.
+func (b *upgradeTestbed) setReady(p *corev1.Pod, status corev1.ConditionStatus, since time.Time) {
+	b.t.Helper()
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status, LastTransitionTime: metav1.NewTime(since)}}
+	if err := b.c.Status().Update(context.Background(), p); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+// The next node is not drained before the DaemonSet pods of the node that
+// just finished are Ready, and an Event names the components that are Failed
+// when it starts.
+func TestClusterUpgrade_TheNextNodeWaitsForTheDaemonSetPods(t *testing.T) {
+	done := upgradeNode("cu-cp", "bootstrap", nextRelease,
+		k4allv1alpha1.NodeUpgradeCordonedAnnotation, "true",
+		k4allv1alpha1.NodeUpgradeTargetAnnotation, nextRelease,
+		k4allv1alpha1.NodeUpgradeDoneAnnotation, nextRelease)
+	b := newUpgradeTestbed(t, done, upgradeNode("cu-w", "worker", "v2.5.0"))
+	recorder := events.NewFakeRecorder(20)
+	b.r.Recorder = recorder
+	rm := &k4allv1alpha1.ReleaseManifest{ObjectMeta: metav1.ObjectMeta{Name: "k4all"},
+		Spec: k4allv1alpha1.ReleaseManifestSpec{Components: map[string]k4allv1alpha1.ComponentSpec{
+			"velero": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1"}}}}
+	if err := b.c.Create(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), rm) })
+	rm.Status.Components = map[string]k4allv1alpha1.ComponentStatus{
+		"velero": {State: k4allv1alpha1.ComponentStateFailed, LastTransitionTime: metav1.Now()}}
+	if err := b.c.Status().Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	daemonSet := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "traefik", UID: "ds-uid", Controller: ptrTo(true)}
+	agent := b.pod("traefik-a", daemonSet)
+	b.setReady(agent, corev1.ConditionFalse, time.Now())
+	b.reconcile()
+	b.targetNextRelease()
+	b.reconcile() // cu-cp is done
+
+	cu := b.reconcile()
+	if b.node("cu-w").Spec.Unschedulable || !strings.Contains(cu.Status.Message, "waiting for pod default/traefik-a on cu-cp to be Ready") {
+		t.Fatalf("%q, cu-w cordoned %t: want the wait for the pod", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)
+	}
+
+	// The states of the components are from before the hop until the release
+	// controller has looked again.
+	b.setReady(agent, corev1.ConditionTrue, time.Now())
+	paused := func(status metav1.ConditionStatus, reason string) {
+		meta.SetStatusCondition(&rm.Status.Conditions, metav1.Condition{Type: manifestReady, Status: status, Reason: reason})
+		if err := b.c.Status().Update(context.Background(), rm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paused(metav1.ConditionFalse, pausedReason)
+	cu = b.reconcile()
+	if b.node("cu-w").Spec.Unschedulable || !strings.Contains(cu.Status.Message, "waiting for k4all to look at the components after the hop of cu-cp") {
+		t.Fatalf("%q, cu-w cordoned %t: want the wait for the release controller", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)
+	}
+
+	paused(metav1.ConditionFalse, "ComponentsFailed")
+	cu = b.reconcile()
+	if !b.node("cu-w").Spec.Unschedulable || !strings.HasSuffix(cu.Status.Message, "components that are not Installed: velero (Failed)") {
+		t.Fatalf("%q, cu-w cordoned %t: want its drain, and velero named", cu.Status.Message, b.node("cu-w").Spec.Unschedulable)
+	}
+	b.reconcile()
+	const want = "Warning ComponentsNotInstalled the upgrade goes on with node cu-w, and there are components that are not Installed: velero (Failed)"
+	told := 0
+	for len(recorder.Events) > 0 {
+		if e := <-recorder.Events; e == want {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Errorf("the Event about velero was recorded %d times, want once", told)
+	}
+}

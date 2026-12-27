@@ -322,6 +322,9 @@ func TestClusterUpgrade_TheClusterStepWaitsWhileComponentsAreHeld(t *testing.T) 
 		}
 	}
 	// The reason is the release controller's own.
+	if clusterupgrade.ManifestPausedReason != pausedReason {
+		t.Fatalf("ManifestPausedReason is %q, and the release controller says %q", clusterupgrade.ManifestPausedReason, pausedReason)
+	}
 	if clusterupgrade.ManifestHeldReason != componentsHeldReason {
 		t.Fatalf("ManifestHeldReason is %q, and the release controller says %q", clusterupgrade.ManifestHeldReason, componentsHeldReason)
 	}
