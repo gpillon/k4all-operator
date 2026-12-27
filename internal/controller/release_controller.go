@@ -76,6 +76,9 @@ type ReleaseReconciler struct {
 	// swept are the Removed components whose hook's SweepRemoved has run
 	// since the operator started (sweepRemoved).
 	swept map[string]bool
+	// late are the components of the release whose rollout went late since
+	// the operator started, and has not ended (rolloutLate).
+	late map[string]bool
 	// veleroLocations are the storage locations VeleroReady was last
 	// computed from while it waits on them; nil when it does not.
 	veleroLocations atomic.Pointer[veleroLocationsSeen]
@@ -316,6 +319,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	dropUnreadRollouts(rm, active)
+	maps.DeleteFunc(r.late, func(name string, _ bool) bool { _, isActive := active[name]; return !isActive })
 	keepFailedSince(before, rm)
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
@@ -1041,7 +1045,7 @@ func (r *ReleaseReconciler) reconcileRemovedComponents(
 			st := refusedRemoval(prevStatus, spec)
 			if st.Message != prevStatus.Message {
 				log.Info("removal refused: the operator does not manage the component", "name", name)
-				r.event(rm, corev1.EventTypeWarning, removalRefusedReason, removeComponentAction,
+				r.event(rm, corev1.EventTypeWarning, removalRefusedReason, removeComponentAction, name,
 					fmt.Sprintf("%s is not removed: %s", name, strings.TrimPrefix(st.Message, uninstallRefusedPrefix)))
 			}
 			rm.Status.Components[name] = st
@@ -1108,7 +1112,7 @@ func (r *ReleaseReconciler) sweepRemoved(ctx context.Context, rm *k4allv1alpha1.
 	}
 	r.markSwept(name)
 	for _, crd := range sweeper.SweepRemoved(ctx) {
-		r.event(rm, corev1.EventTypeNormal, removedCRDDeletedReason, removeComponentAction,
+		r.event(rm, corev1.EventTypeNormal, removedCRDDeletedReason, removeComponentAction, crd.Name,
 			fmt.Sprintf("%s is Removed: its CRD %s is deleted, %s", name, crd.Name, crd.Reason))
 	}
 }
@@ -1122,13 +1126,15 @@ const (
 	removeComponentAction = "RemoveComponent"
 )
 
-// event records an Event on rm, its note cut to what the API server takes;
-// nothing without a Recorder.
-func (r *ReleaseReconciler) event(rm *k4allv1alpha1.ReleaseManifest, eventType, reason, action, note string) {
+// event records an Event on rm about subject, its note cut to what the API
+// server takes; nothing without a Recorder. The subject is part of the
+// Event's action: Events with the same object, reason and action are joined
+// into one, with the note of one of them (k4all-operator#202).
+func (r *ReleaseReconciler) event(rm *k4allv1alpha1.ReleaseManifest, eventType, reason, action, subject, note string) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(rm, nil, eventType, reason, action, "%s", eventNote(note))
+	r.Recorder.Eventf(rm, nil, eventType, reason, action+"/"+subject, "%s", eventNote(note))
 }
 
 func (r *ReleaseReconciler) markSwept(name string) {
