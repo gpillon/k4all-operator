@@ -108,7 +108,8 @@ func TestDecide_TheNextNodeWaitsForTheLooksAfterAHop(t *testing.T) {
 		message  string // "" when the next node starts
 	}{
 		"the release controller has not looked": {done(1), true, "v2.6.0: waiting for k4all to look at the components after the hop of cp-0"},
-		"it does not look for five minutes":     {done(5), true, ""},
+		"nor after nine minutes":                {done(9), true, "v2.6.0: waiting for k4all to look at the components after the hop of cp-0"},
+		"it does not look for ten minutes":      {done(10), true, ""},
 		"it has looked":                         {done(1), false, ""},
 		"no node finished yet":                  {k4allv1alpha1.ClusterUpgradeStatus{}, true, ""},
 		"the end of the hop was not written":    {notWritten, false, "v2.6.0: waiting for a look at the DaemonSet pods on cp-0"},
@@ -136,9 +137,106 @@ func TestComponents(t *testing.T) {
 		"cilium":   {State: k4allv1alpha1.ComponentStateInstalled, LastTransitionTime: state},
 		"calico":   {State: k4allv1alpha1.ComponentStateSkipped, LastTransitionTime: state},
 		"rook":     {State: k4allv1alpha1.ComponentStateUninstalling, LastTransitionTime: state},
+		"nmstate":  {State: k4allv1alpha1.ComponentStatePending, LastTransitionTime: state, Rollout: &k4allv1alpha1.ComponentRollout{Since: applied}},
 	})
-	want := []Component{{"kubevirt", rollingOut, state.Time}, {"traefik", installing, applied.Time}, {"velero", broken, state.Time}}
+	want := []Component{{"kubevirt", rollingOut, state.Time}, {"nmstate", k4allv1alpha1.ComponentStatePending, state.Time}, {"traefik", installing, applied.Time}, {"velero", broken, state.Time}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// Between two daemons that Rook replaces Ceph is healthy, and a drain then
+// takes a second mon away (k4all-operator#241): the next node waits while
+// Rook gets on, until ten minutes after its last daemon, and never for more
+// than an hour after the last node's hop, whatever Rook does.
+func TestDecide_TheNextNodeWaitsForRook(t *testing.T) {
+	nodes := []Node{node("cp-0", "bootstrap", "v2.6.0"), node("w-0", "worker", "v2.5.0"), node("w-1", "worker", "v2.5.0")}
+	old := []string{"rook-ceph-mon-b", "rook-ceph-osd-0", "rook-ceph-osd-1"}
+	const (
+		end   = ": until 10 minutes after the last Ceph daemon it replaced, and for 60 minutes at most after the last node"
+		three = "v2.6.0: waiting for Rook to replace rook-ceph-mon-b and 2 more" + end
+		one   = "v2.6.0: waiting for Rook to replace rook-ceph-osd-1" + end
+		work  = "v2.6.0: waiting for Rook to finish its work on Ceph" + end
+	)
+	begun := func(m float64) k4allv1alpha1.ClusterUpgradeStatus {
+		started := metav1.NewTime(minutesAgo(m))
+		return k4allv1alpha1.ClusterUpgradeStatus{Path: []k4allv1alpha1.Hop{
+			{Release: "v2.6.0", Phase: k4allv1alpha1.HopInProgress, StartedAt: &started}}}
+	}
+	done := func(m float64) k4allv1alpha1.ClusterUpgradeStatus {
+		status, completed := begun(m+30), metav1.NewTime(minutesAgo(m))
+		status.Nodes = []k4allv1alpha1.NodeUpgradeStatus{{Name: "cp-0", Phase: k4allv1alpha1.NodeUpgradeDone, CompletedAt: &completed}}
+		return status
+	}
+	for name, c := range map[string]struct {
+		ceph     *CephRollout
+		previous k4allv1alpha1.ClusterUpgradeStatus
+		message  string // "" when the next node starts
+	}{
+		"no Ceph of Rook's":              {message: ""},
+		"every daemon is replaced":       {ceph: &CephRollout{Changed: minutesAgo(1), Replaced: minutesAgo(1)}},
+		"some daemons are not":           {ceph: &CephRollout{Old: old, Changed: minutesAgo(20), Replaced: minutesAgo(1)}, message: three},
+		"one is not, nine minutes on":    {ceph: &CephRollout{Old: old[2:], Progressing: true, Changed: minutesAgo(30), Replaced: minutesAgo(9)}, message: one},
+		"Rook is still at work":          {ceph: &CephRollout{Progressing: true, Changed: minutesAgo(30), Replaced: minutesAgo(1)}, message: work},
+		"Rook has not begun yet":         {ceph: &CephRollout{Old: old, Changed: minutesAgo(1), Replaced: minutesAgo(6000)}, message: three},
+		"a node has just finished":       {ceph: &CephRollout{Old: old[2:], Changed: minutesAgo(90), Replaced: minutesAgo(11)}, previous: done(1), message: one},
+		"Rook does not get on":           {ceph: &CephRollout{Old: old, Progressing: true, Changed: minutesAgo(30), Replaced: minutesAgo(10)}},
+		"nor after the last node's hop":  {ceph: &CephRollout{Old: old, Progressing: true, Changed: minutesAgo(90), Replaced: minutesAgo(80)}, previous: done(10)},
+		"it makes pods without an end":   {ceph: &CephRollout{Progressing: true, Changed: minutesAgo(60), Replaced: minutesAgo(2)}, previous: begun(60)},
+		"before the hour is over":        {ceph: &CephRollout{Progressing: true, Changed: minutesAgo(600), Replaced: minutesAgo(2)}, previous: begun(59), message: work},
+		"two tools change it in turn":    {ceph: &CephRollout{Old: old, Changed: minutesAgo(1), Replaced: minutesAgo(2)}, previous: done(60)},
+		"also after the last node's hop": {ceph: &CephRollout{Old: old, Progressing: true, Changed: minutesAgo(6000), Replaced: minutesAgo(2)}, previous: done(60)},
+		"a pod dated in the future":      {ceph: &CephRollout{Old: old, Changed: minutesAgo(60), Replaced: minutesAgo(-2880)}, previous: done(60)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, actions := Decide(Input{Spec: target("v2.6.0"), Previous: c.previous, Nodes: nodes, Graph: graph(t), Now: now, Ceph: c.ceph})
+			if c.message == "" {
+				if len(actions) != 1 || actions[0].Kind != Cordon {
+					t.Fatalf("%v, %q: want the next cordon", actions, status.Message)
+				}
+				return
+			}
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, c.message)
+		})
+	}
+	t.Run("a single node is not drained", func(t *testing.T) {
+		in := Input{Spec: target("v2.6.0"), Nodes: []Node{node("cp-0", "bootstrap", "v2.5.0")}, Graph: graph(t), Now: now,
+			Ceph: &CephRollout{Old: old, Changed: minutesAgo(1), Replaced: minutesAgo(1)}}
+		if status, actions := Decide(in); len(actions) == 0 {
+			t.Fatalf("no action: %q", status.Message)
+		}
+	})
+}
+
+// Ceph is read only when a node may be next.
+func TestReadsCeph(t *testing.T) {
+	two := []Node{node("cp-0", "bootstrap", "v2.6.0"), node("w-0", "worker", "v2.5.0")}
+	busy := node("w-0", "worker", "v2.5.0")
+	busy.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
+	for name, c := range map[string]struct {
+		in   Input
+		want bool
+	}{
+		"a node is next":  {Input{Spec: target("v2.6.0"), Nodes: two}, true},
+		"no target":       {Input{Nodes: two}, false},
+		"a single node":   {Input{Spec: target("v2.6.0"), Nodes: two[:1]}, false},
+		"a node in a hop": {Input{Spec: target("v2.6.0"), Nodes: []Node{two[0], busy}}, false},
+	} {
+		if got := ReadsCeph(c.in); got != c.want {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}
+
+// What the upgrade goes on with is named: also the Ceph daemons.
+func TestNotInstalled_NamesTheOldCephDaemons(t *testing.T) {
+	in := Input{Nodes: []Node{{}, {}}, Now: now, Ceph: &CephRollout{Old: []string{"rook-ceph-osd-1"}, Changed: minutesAgo(30), Replaced: minutesAgo(11)}}
+	if got, want := NotInstalled(in, k4allv1alpha1.ClusterUpgradeStatus{}), "Ceph daemons that Rook has not replaced: rook-ceph-osd-1"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	in.Components = []Component{{Name: "velero", State: k4allv1alpha1.ComponentStateFailed}}
+	if got, want := NotInstalled(in, k4allv1alpha1.ClusterUpgradeStatus{}), "components that are not Installed: velero (Failed); Ceph daemons that Rook has not replaced: rook-ceph-osd-1"; got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }

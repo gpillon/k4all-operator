@@ -170,6 +170,10 @@ type Input struct {
 	// not looked again since (ManifestPausedReason): Components are from
 	// before that hop.
 	ManifestPaused bool
+	// Ceph is what Rook does with Ceph's daemons, nil without a Ceph of
+	// Rook's, and while it does not matter (ReadsCeph): the next node waits
+	// for it, for a time (waitForCeph).
+	Ceph *CephRollout
 	// Agents are the DaemonSet pods that are not Ready on the node that
 	// finished last (LastDone): the next node waits for them, for a time.
 	Agents []AgentPod
@@ -246,7 +250,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 	rm := newRemediations(in, hop)
 	actions, why := advance(in, nodes, flight{hop: inFlight, sync: syncing}, next, &status, rm)
 	rm.finish(&status)
-	if note := NotInstalled(in); note != "" && hop != "" && status.Phase == k4allv1alpha1.ClusterUpgradeProgressing {
+	if note := NotInstalled(in, status); note != "" && hop != "" && status.Phase == k4allv1alpha1.ClusterUpgradeProgressing {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
@@ -352,7 +356,7 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		status.Message = hop + ": " + in.NetworkBusy
 		return nil, ""
 	}
-	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in)} {
+	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in), waitForCeph(in, *status)} {
 		if wait != "" {
 			status.Message = hop + ": " + wait
 			return nil, ""

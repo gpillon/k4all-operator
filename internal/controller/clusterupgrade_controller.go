@@ -460,7 +460,8 @@ func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status
 // clusterState fills in what Decide needs of the cluster besides its Nodes:
 // the PodDisruptionBudgets short of healthy pods, the release and the
 // components of the cluster's manifest, the DaemonSet pods that are not back
-// on the node that finished last, and the network change in work.
+// on the node that finished last, Rook's work on Ceph, and the network change
+// in work.
 func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, in *clusterupgrade.Input) error {
 	var err error
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
@@ -471,6 +472,11 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 	}
 	if in.Agents, err = d.agentsNotReady(ctx, clusterupgrade.LastDone(in.Previous, in.Now)); err != nil {
 		return err
+	}
+	if clusterupgrade.ReadsCeph(*in) {
+		if in.Ceph, err = cephRollout(ctx, r.liveReader()); err != nil {
+			return err
+		}
 	}
 	in.NetworkBusy, err = r.networkBusy(ctx)
 	return err
@@ -637,7 +643,7 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 func (r *ClusterUpgradeReconciler) announceNotInstalled(
 	in clusterupgrade.Input, cu *k4allv1alpha1.ClusterUpgrade, previous k4allv1alpha1.ClusterUpgradeStatus,
 ) {
-	note := clusterupgrade.NotInstalled(in)
+	note := clusterupgrade.NotInstalled(in, cu.Status)
 	if r.Recorder == nil || note == "" {
 		return
 	}
