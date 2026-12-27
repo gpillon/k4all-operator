@@ -129,7 +129,7 @@ func TestEnactmentState(t *testing.T) {
 		"its handler started again":      {is: enactment(nncp, node, 0, "ConfigurationPending", "interrupted", "Pending"), state: nncpProgressing},
 		"it gave up":                     {is: enactment(nncp, node, 5, "FailedToConfigure", gaveUp, "Failing"), state: nncpFailing, message: gaveUp},
 		"it gave up, in the retry words": {is: enactment(nncp, node, 5, "FailedToConfigure", fmt.Sprintf(nmstateRetrying, node, 5), "Failing"), state: nncpFailing, message: fmt.Sprintf(nmstateRetrying, node, 5)},
-		"it cannot make the state":       {is: enactment(nncp, node, 0, "FailedToConfigure", "failure generating desiredState and capturedStates: x", "Failing"), state: nncpFailing, message: "failure generating desiredState and capturedStates: x"},
+		"it cannot make the state":       {is: enactment(nncp, node, 0, "FailedToConfigure", "failure generating desiredState and capturedStates: x", "Failing"), state: nncpFailing, message: "failure generating desiredState and capturedStates: x. " + noChange},
 		"aborted":                        {is: enactment(nncp, node, 0, "ConfigurationAborted", "another node failed", "Aborted"), state: nncpFailing, message: "another node failed"},
 		"applied after a try failed":     {is: enactment(nncp, node, 2, "SuccessfullyConfigured", "successfully reconciled", "Available"), state: nncpAvailable},
 		"it retries the NNCP of before":  {is: enactment(older, node, 1, "Retrying", retrying, "Failing", "Progressing"), state: nncpProgressing},
