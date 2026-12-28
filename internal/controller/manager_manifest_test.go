@@ -3,6 +3,7 @@ package controller
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -50,12 +51,17 @@ func TestManagerManifest_NamesTheHelperImages(t *testing.T) {
 	for _, c := range managerPod(t).Containers {
 		args = append(args, c.Args...)
 	}
+	// A tag for readers, and the digest that decides: a tag can move (#208).
+	pinned := regexp.MustCompile(`:[\w.-]+@sha256:[0-9a-f]{64}$`)
 	for _, want := range []string{
 		"--node-runner-image=" + DefaultNodeRunnerImage,
 		"--tools-image=" + hooks.DefaultToolsImage,
 	} {
 		if !slices.Contains(args, want) {
 			t.Errorf("config/manager/manager.yaml does not have %q; its arguments: %q", want, args)
+		}
+		if !pinned.MatchString(want) {
+			t.Errorf("%q does not have a tag and a digest", want)
 		}
 	}
 }

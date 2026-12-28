@@ -75,7 +75,7 @@ spec:
           # a mirror of the release finds them. The same as the defaults in Go
           # (TestManagerManifest_NamesTheHelperImages).
           - --node-runner-image=docker.io/library/busybox:1.37-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
-          - --tools-image=ghcr.io/gpillon/k4all-tools:latest
+          - --tools-image=ghcr.io/gpillon/k4all-tools:v1@sha256:61b283acf6c4b7d355c6ab796cf25d1dbb385a12b86173e25fc6e0b970e5ccf6
         image: controller:latest
         imagePullPolicy: IfNotPresent
         name: manager

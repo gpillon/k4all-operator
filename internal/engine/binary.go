@@ -50,19 +50,25 @@ func (b *BinaryInstaller) Install(ctx context.Context, name string, spec k4allv1
 }
 
 func (b *BinaryInstaller) installSingleBinary(ctx context.Context, name, binaryName string, spec k4allv1alpha1.ComponentSpec, installPath string) error {
-	script := fmt.Sprintf(`#!/bin/sh
-set -e
-echo "Downloading %s from %s"
-mkdir -p /target
-curl -sSL -o /target/%s "%s"
-chmod +x /target/%s
-echo "Installed %s to %s/%s"
-`, name, spec.Source,
-		binaryName, spec.Source,
-		binaryName,
-		name, installPath, binaryName)
+	return b.runNodeJob(ctx, name, installPath, singleBinaryScript(name, binaryName, spec.Source, installPath))
+}
 
-	return b.runNodeJob(ctx, name, installPath, script)
+// singleBinaryScript downloads a program next to the one that is there, and
+// puts it in its place when it is complete: an answer of the server that is an
+// error must not become the program. TARGET is overridable for tests.
+func singleBinaryScript(name, binaryName, source, installPath string) string {
+	return fmt.Sprintf(`#!/bin/sh
+set -e
+T="${TARGET:-/target}"
+N="$T/.%[2]s.new"
+echo "Downloading %[1]s from %[3]s"
+mkdir -p "$T"
+trap 'rm -f "$N"' EXIT
+curl -fsSL -o "$N" "%[3]s"
+chmod 0755 "$N"
+mv -f "$N" "$T/%[2]s"
+echo "Installed %[1]s to %[4]s/%[2]s"
+`, name, binaryName, source, installPath)
 }
 
 func (b *BinaryInstaller) installTarball(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installPath string) error {
@@ -70,7 +76,7 @@ func (b *BinaryInstaller) installTarball(ctx context.Context, name string, spec 
 set -e
 TMPDIR=$(mktemp -d)
 echo "Downloading %s tarball from %s"
-curl -sSL "%s" | tar xz -C "$TMPDIR"
+curl -fsSL "%s" | tar xz -C "$TMPDIR"
 mkdir -p /target
 cp -f "$TMPDIR"/* /target/ 2>/dev/null || true
 chmod +x /target/*

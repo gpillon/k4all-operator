@@ -50,8 +50,10 @@ type NFSHook struct {
 
 // DefaultToolsImage is the operator's --tools-image default. The Deployment
 // (config/manager/manager.yaml) names it too, so that whoever mirrors the
-// images of a release finds it there.
-const DefaultToolsImage = "ghcr.io/gpillon/k4all-tools:latest"
+// images of a release finds it there. Pinned by the digest of the multi-arch
+// index, the tag for readers; tools/Dockerfile says what is in it, and
+// .github/workflows/build-tool-container.yml makes the next one.
+const DefaultToolsImage = "ghcr.io/gpillon/k4all-tools:v1@sha256:61b283acf6c4b7d355c6ab796cf25d1dbb385a12b86173e25fc6e0b970e5ccf6"
 
 func NewNFSHook(c client.Client, log logr.Logger) *NFSHook {
 	return &NFSHook{
