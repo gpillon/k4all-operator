@@ -271,9 +271,23 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 // over tells whether nmstate has ended with the NNCP, well or not.
 func (n *nodeNNCP) over() bool { return n.state == nncpAvailable || n.state == nncpFailing }
 
-// networkSettleTime is how long after nmstate ended an apply NetworkManager
-// may still be at work on what it gave back to the node.
-const networkSettleTime = 5 * time.Second
+const (
+	// networkSettleTime is how long after nmstate ended an apply
+	// NetworkManager may still be at work on what it gave back to the node.
+	networkSettleTime = 5 * time.Second
+	// networkReportTime is how long after that the node's report is surely of
+	// a later moment, whatever time it has: nmstate reads the node about every
+	// minute, and writes the report, with its time, only when something is
+	// different (kubernetes-nmstate v0.87.3).
+	networkReportTime = 150 * time.Second
+)
+
+// settled tells whether a node's report of reportedAt is from after nmstate
+// ended with the NNCP.
+func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
+	return n.over() && !n.endedAt.IsZero() &&
+		(reportedAt.After(n.endedAt.Add(networkSettleTime)) || now.Sub(n.endedAt) > networkReportTime)
+}
 
 // betweenTwo tells whether a node's NNCP only gave a bridge a port of its
 // own name: the NNCP that follows waits for the node's report.
@@ -290,11 +304,15 @@ func (w *networkWorld) betweenTwo() bool {
 // sake (asked): until then a node's state may be read from the middle of its
 // apply, and the status says what the NNCP asks for. Nothing else brings a
 // reconcile at that moment, so the statuses would keep what was said in
-// flight. Zero when every NNCP is older.
+// flight. The same goes for the moment its report counts as settled
+// (settled). Zero when every NNCP is older.
 func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	var next time.Duration
 	for _, nncp := range w.nncps {
 		if left := networkApplyTimeout - now.Sub(nncp.writtenAt); left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+		if left := networkReportTime - now.Sub(nncp.endedAt); nncp.over() && left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}
@@ -444,11 +462,18 @@ func writesIface(desired map[string]interface{}, name, kind string) bool {
 // later. The node's report alone does not say as much: nmstate writes it on
 // its own clock, so it may be older than the last apply, or from the middle
 // of an apply that was then rolled back.
+//
+// One that nmstate failed because it still finds an interface that went
+// (leftoverFound) says as much of the ports that were there before it, all
+// but those it was the first to give (anchoring): the rollback leaves them.
 func (n *nodeNNCP) anchored() []string {
-	if n.state != nncpAvailable {
-		return nil
+	switch {
+	case n.state == nncpAvailable:
+		return n.ownPorts()
+	case n.state == nncpFailing && leftoverFound(n.message):
+		return slices.DeleteFunc(n.ownPorts(), func(bridge string) bool { return slices.Contains(n.anchoring, bridge) })
 	}
-	return n.ownPorts()
+	return nil
 }
 
 // ownPorts are the bridges whose port of their own name the NNCP names in
@@ -922,7 +947,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
-			pn.settled = nncp.over() && w.reportedAt[n.Name].After(nncp.endedAt.Add(networkSettleTime))
+			pn.settled = nncp.settled(w.reportedAt[n.Name], now)
 			pn.stillFound = nncp.state == nncpFailing && leftoverFound(nncp.message)
 			if nncp.state != nncpParked {
 				pn.written = nncp.written

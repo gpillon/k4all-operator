@@ -1547,12 +1547,21 @@ func (r *nodeRender) goesWithItsBridge(doc *nmstateDoc, name string) bool {
 // the networks' ports, when the last of them goes. False when the bridge is
 // k4all's, or when a port of it that is not a network's is not up: the list
 // has only the ports that are (adoptedPorts), and one that is away for a
-// moment is the node's own.
+// moment is the node's own. False too when the list would have no NIC and no
+// bond: the report may be without one that the bridge has, and an empty list
+// asks nmstate for nothing.
 func (r *nodeRender) leavesAdopted(doc *nmstateDoc, bridge string) bool {
 	if r.made[ifaceKey(nmstateOVSBridge, bridge)] {
 		return false
 	}
-	for _, port := range bridgePorts(r.state.iface(bridge, nmstateOVSBridge)) {
+	br, uplink := r.state.iface(bridge, nmstateOVSBridge), false
+	for _, port := range adoptedPorts(r.state, br) {
+		uplink = uplink || isOVSBond(port) || r.state.uplinkIface(str(port, "name")) != nil
+	}
+	if !uplink {
+		return false
+	}
+	for _, port := range bridgePorts(br) {
 		for _, i := range r.state.named(port) {
 			kind := str(i, "type")
 			if (kind == nmstateOVSInterface || slices.Contains(uplinkTypes, kind)) && str(i, "state") != nmstateUp &&

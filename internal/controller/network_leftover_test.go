@@ -205,6 +205,17 @@ func TestPlan_WhatIsStillFoundGoesWithItsBridge(t *testing.T) {
 	if ports := bridgePorts(desiredIface(t, p, "br0", nmstateOVSBridge)); p.writesAbsent(conf) || !slices.Equal(ports, []string{labNIC, "br0"}) {
 		t.Errorf("a bridge the node had: ports %v, %v", ports, p.desired)
 	}
+	// A report without the NIC it has: the list would take the NIC away.
+	bare := main("up")
+	for i, iface := range bare.current["interfaces"].([]interface{}) {
+		if iface, _ := iface.(map[string]interface{}); iface["type"] == nmstateOVSBridge {
+			bare.current["interfaces"].([]interface{})[i] = ovsBridgeIface("br0", "up", "br0", "conf")
+		}
+	}
+	p = plan(nil, nil, bare, true, conf)
+	if !p.writesAbsent(conf) || p.writes("br0", nmstateOVSBridge) {
+		t.Errorf("a bridge reported without its NIC is written: %v", p.desired)
+	}
 	// With its NIC away for a moment the list would lose the NIC.
 	p = plan(br0, nil, main("down"), true, conf)
 	if !p.writesAbsent(conf) || p.writes("br0", nmstateOVSBridge) {
@@ -212,10 +223,81 @@ func TestPlan_WhatIsStillFoundGoesWithItsBridge(t *testing.T) {
 	}
 }
 
-// From nmstate's failure to the end, as the lab's node said it.
+// stillFoundSaid is nmstate's failure, as the lab's node said it.
+const stillFoundSaid = "NmstateError: VerificationError: Absent/Down interface conf/ovs-interface still found as OvsInterface(OvsInterface " +
+	"{ base: BaseInterface { name: \"conf\", profile_name: None } }): failed to execute nmstatectl set"
+
+// A bridge without an uplink has its own port since before the removal that
+// failed: that port is applied, and the removal goes on. One that the failed
+// NNCP was the first to give is not.
+func TestNNCP_AFailedRemovalLeavesTheOwnPort(t *testing.T) {
+	const name = "br-lab"
+	alone := []k4allv1alpha1.NetworkBridge{testBridge(name, nil)}
+	up := ovsInternal("conf", "up", static4("192.168.78.10"))
+	state := plainNode(ovsBridgeIface(name, "up", name, "conf"), ovsInternal(name, "up", off), up)
+	made := []string{ifaceKey(nmstateOVSBridge, name), ifaceKey(nmstateOVSInterface, name), "ovs-interface/conf"}
+	node := planNode{name: "n1", kind: nodeTypeWorker, state: state, made: made, anchored: []string{name}, settled: true}
+	first := planOf(alone, nil, node)
+	if !first.writesAbsent("ovs-interface/conf") {
+		t.Fatalf("the network is not removed: %v", first.desired)
+	}
+	nncp := &nodeNNCP{obj: &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"desiredState": first.desired}}},
+		state: nncpFailing, message: stillFoundSaid, hash: first.hash}
+
+	node.anchored, node.stillFound = nncp.anchored(), true
+	second := planOf(alone, nil, node)
+	if !slices.Contains(second.removing, "ovs-interface/conf") || second.writesAbsent("ovs-interface/conf") || !nncp.undoes(second, state) {
+		t.Errorf("after the failure: anchored %v, held %v, removing %v, undoes %t", node.anchored, second.held, second.removing, nncp.undoes(second, state))
+	}
+	nncp.anchoring = []string{name}
+	if got := nncp.anchored(); len(got) != 0 {
+		t.Errorf("a port that only the failed NNCP gives counts as applied: %v", got)
+	}
+	nncp.anchoring, nncp.message = nil, "NmstateError: something else"
+	if got := nncp.anchored(); len(got) != 0 {
+		t.Errorf("after another failure: %v", got)
+	}
+}
+
+// nmstate writes a node's report only when something is different: on a quiet
+// node it stays the one of the moment the apply ended.
+func TestNNCP_SettledOnAQuietNode(t *testing.T) {
+	end := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		state         string
+		reported, now time.Duration
+		want          bool
+	}{
+		{nncpAvailable, 2 * time.Second, time.Minute, false},
+		{nncpAvailable, 2 * time.Second, 3 * time.Minute, true},
+		{nncpAvailable, 40 * time.Second, time.Minute, true},
+		{nncpFailing, -time.Hour, time.Minute, false},
+		{nncpFailing, -time.Hour, 3 * time.Minute, true},
+		{nncpProgressing, time.Minute, time.Hour, false},
+	} {
+		if got := (&nodeNNCP{state: c.state, endedAt: end}).settled(end.Add(c.reported), end.Add(c.now)); got != c.want {
+			t.Errorf("%s, reported %s and now %s after the end: %t, want %t", c.state, c.reported, c.now, got, c.want)
+		}
+	}
+	// Nothing else brings a reconcile at that moment.
+	w := &networkWorld{nncps: map[string]*nodeNNCP{"n1": {state: nncpFailing, endedAt: end, writtenAt: end.Add(-time.Hour)}}}
+	if got := w.settlesIn(end.Add(time.Minute)); got <= 0 || got > networkReportTime {
+		t.Errorf("the next look is in %s", got)
+	}
+	if got := w.settlesIn(end.Add(time.Hour)); got != 0 {
+		t.Errorf("an hour later the next look is in %s", got)
+	}
+}
+
+// From nmstate's failure to the end, also on a node whose report does not
+// change any more.
 func TestNetwork_ARemovalThatNmstateStillFindsGoesOn(t *testing.T) {
-	const said = "NmstateError: VerificationError: Absent/Down interface conf/ovs-interface still found as OvsInterface(OvsInterface { base: BaseInterface " +
-		"{ name: \"conf\", profile_name: None } }): failed to execute nmstatectl set"
+	for name, quiet := range map[string]bool{"a later report": false, "a quiet node": true} {
+		t.Run(name, func(t *testing.T) { stillFoundGoesOn(t, quiet) })
+	}
+}
+
+func stillFoundGoesOn(t *testing.T, quiet bool) {
 	ctx := context.Background()
 	lab := newNetworkLab(t, true, labNode("net-w1", false))
 	at := func(field string, when time.Time) {
@@ -263,7 +345,7 @@ func TestNetwork_ARemovalThatNmstateStillFindsGoesOn(t *testing.T) {
 		t.Fatalf("absent %v", got)
 	}
 	ended := lab.now
-	lab.enacts("net-w1", nncpFailing, said)
+	lab.enacts("net-w1", nncpFailing, stillFoundSaid)
 	at("conditions", ended)
 	lab.reconcile()
 	written := lab.nncp("net-w1")
@@ -279,12 +361,23 @@ func TestNetwork_ARemovalThatNmstateStillFindsGoesOn(t *testing.T) {
 	}
 
 	// It goes, and NetworkManager's device stays: nothing more is asked.
+	ended = ended.Add(time.Minute)
+	lab.now = ended.Add(10 * time.Second)
 	lab.enacts("net-w1", nncpAvailable, "")
-	at("conditions", ended.Add(time.Minute))
+	at("conditions", ended)
 	after := bridgedNode("192.168.77.10")
 	after.current["interfaces"] = append(after.current["interfaces"].([]interface{}), leftoverIface(t, nil))
 	lab.reports("net-w1", after)
-	at("lastSuccessfulUpdateTime", ended.Add(2*time.Minute))
+	at("lastSuccessfulUpdateTime", ended.Add(2*time.Second))
+	lab.reconcile()
+	if n := lab.network("conf"); len(n.Finalizers) == 0 {
+		t.Error("the network was let go on a report that may be from the middle of the apply")
+	}
+	if quiet {
+		lab.now = ended.Add(3 * time.Minute)
+	} else {
+		at("lastSuccessfulUpdateTime", ended.Add(time.Minute))
+	}
 	lab.reconcile()
 	lab.reconcile()
 	if err := lab.c.Get(ctx, types.NamespacedName{Name: "conf"}, &k4allv1alpha1.ClusterNetwork{}); !apierrors.IsNotFound(err) {
