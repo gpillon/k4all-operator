@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
@@ -62,6 +64,13 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 		t.Errorf("a new network of that name = %v", i)
 	}
 
+	// And for a bridge.
+	p = planOne(t, []k4allv1alpha1.NetworkBridge{bridges[0], testBridge("conf", nics("ens19"))}, []k4allv1alpha1.ClusterNetwork{stor},
+		node(leftoverIface(t, nil)), made[0], made[2])
+	if on := p.bridges["conf"]; on.phase == k4allv1alpha1.NetworkPhaseFailed {
+		t.Errorf("a new bridge of that name: %+v", on)
+	}
+
 	// One that the node has goes as before, also when it is down.
 	for name, c := range map[string]struct {
 		conf  map[string]interface{}
@@ -80,5 +89,47 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 				t.Errorf("removing %v, made %v: an interface of the node is forgotten", p.removing, p.made)
 			}
 		})
+	}
+}
+
+// A node that is stuck already: nmstate failed the NNCP that has the leftover
+// absent, and the plan's hash is that NNCP's, as it does not tell what goes.
+// It is written again, once. An NNCP that nmstate is still trying is not, nor
+// one that failed to remove what the node has.
+func TestNNCP_AFailedRemovalOfALeftoverIsWrittenAgain(t *testing.T) {
+	bridges := []k4allv1alpha1.NetworkBridge{testBridge("brlab", nics("ens20"))}
+	made := []string{"ovs-bridge/brlab", "ovs-interface/conf"}
+	node := func(conf map[string]interface{}) *networkState {
+		return plainNode(ovsBridgeIface("brlab", "up", "ens20"), conf)
+	}
+	there := node(ovsInternal("conf", "up", static4("192.168.78.10")))
+	stuck := planOne(t, bridges, nil, there, made...)
+	if !reflect.DeepEqual(stuck.removing, []string{"ovs-interface/conf"}) {
+		t.Fatalf("removing %v", stuck.removing)
+	}
+	stored := func(p *nodePlan, state string) *nodeNNCP {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{}}
+		if err := unstructured.SetNestedField(obj.Object, p.desired, "spec", "desiredState"); err != nil {
+			t.Fatal(err)
+		}
+		return &nodeNNCP{obj: obj, state: state, hash: p.hash}
+	}
+	if stored(stuck, nncpFailing).undoes(stuck, there) {
+		t.Error("a removal of what the node has is written again: nmstate has failed it, and would for ever")
+	}
+
+	left := node(leftoverIface(t, nil))
+	now := planOne(t, bridges, nil, left, made...)
+	if now.hash != stuck.hash {
+		t.Fatal("the hash tells the removal: this case is gone")
+	}
+	if !stored(stuck, nncpFailing).undoes(now, left) {
+		t.Error("the NNCP that fails on the leftover stays")
+	}
+	if stored(stuck, nncpProgressing).undoes(now, left) {
+		t.Error("an NNCP that nmstate is trying is written again")
+	}
+	if stored(now, nncpFailing).undoes(now, left) {
+		t.Error("the NNCP without the removal is written again")
 	}
 }

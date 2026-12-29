@@ -297,6 +297,10 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // (k4all before v0.8.0 removed the own-name port of a bridge without an
 // uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
 // latest when its handler starts.
+//
+// One that nmstate failed is wrong too when it removes a leftover: nmstate
+// fails it each time, and the plan, whose hash does not tell what goes, has
+// no such removal.
 func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	if n.obj == nil || p == nil || state == nil {
 		return false
@@ -310,6 +314,10 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 			continue
 		}
 		key := ifaceKey(str(iface, "type"), str(iface, "name"))
+		if n.state == nncpFailing && !slices.Contains(p.removing, key) &&
+			state.leftover(state.iface(str(iface, "name"), str(iface, "type"))) {
+			return true
+		}
 		if !slices.Contains(p.made, key) || slices.Contains(p.removing, key) {
 			continue
 		}

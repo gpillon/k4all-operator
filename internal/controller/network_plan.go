@@ -588,7 +588,7 @@ func (r *nodeRender) bridge(b *k4allv1alpha1.NetworkBridge, node string) (bridge
 		return r.adopt(b, existing), nil
 	}
 	asked := r.asked.bridge(b.Name)
-	if named := s.named(b.Name); existing == nil && len(named) > 0 && (asked == nil || s.iface(b.Name, nmstateOVSInterface) == nil) {
+	if named := s.present(b.Name); existing == nil && len(named) > 0 && (asked == nil || s.iface(b.Name, nmstateOVSInterface) == nil) {
 		return nameTaken("the node has an interface named %s already (%s): give the bridge another name",
 			b.Name, str(named[0], "type"))
 	}
@@ -1030,7 +1030,7 @@ func (r *nodeRender) network(n *k4allv1alpha1.ClusterNetwork, check networkCheck
 		}
 	}
 	if !r.made[ifaceKey(nmstateOVSInterface, intent.Name)] {
-		for _, i := range r.state.named(intent.Name) {
+		for _, i := range r.state.present(intent.Name) {
 			return networkOnNode{phase: k4allv1alpha1.NetworkPhaseFailed, reason: k4allv1alpha1.NetworkReasonNameTaken,
 				message: fmt.Sprintf("the node has an interface named %s already (%s): rename the network",
 					intent.Name, str(i, "type"))}, nil
@@ -1477,7 +1477,7 @@ func (r *nodeRender) hasOwnPort(bridge string) bool {
 }
 
 // renderRemovals writes the removal of what k4all made earlier and no
-// longer wants, when the node still has it, and returns what the NNCP
+// longer wants, when the node still has it (a leftover it has not), and returns what the NNCP
 // remembers k4all made (made) and the keys of what goes (removing).
 func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removing []string) {
 	s := r.state
@@ -1488,7 +1488,7 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 	}
 	for _, key := range sortedKeys(r.made) {
 		kind, name := splitIfaceKey(key)
-		if doc.wanted[key] || s.iface(name, kind) == nil {
+		if iface := s.iface(name, kind); doc.wanted[key] || iface == nil || s.leftover(iface) {
 			continue
 		}
 		if kept[key] {

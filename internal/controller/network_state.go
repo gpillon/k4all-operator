@@ -48,6 +48,35 @@ func (s *networkState) named(name string) []map[string]interface{} {
 	return out
 }
 
+// leftover tells whether i is an OVS internal interface that nmstate reports
+// and the node does not have (k4all-operator#215). When the first apply of a
+// network fails, because another machine has its address for example, nmstate
+// takes the interface away again, from Open vSwitch and from the kernel, and
+// NetworkManager keeps a device of that name, disconnected and without a
+// profile, until it restarts. nmstate lists it as down, and fails each NNCP
+// that has it absent ("Absent/Down interface ... still found"): the network
+// could not be deleted, and nothing else could change on the node.
+//
+// An interface that is there has a MAC address, a profile or a bridge that
+// names it as its port. Only what would remove it, or refuse its name, asks:
+// for the rest it is a trace of what was there a moment ago, in a report from
+// the middle of an apply (portsByTrace, nodeRender.bridge).
+func (s *networkState) leftover(i map[string]interface{}) bool {
+	if str(i, "type") != nmstateOVSInterface || str(i, "state") != nmstateDown ||
+		str(i, "mac-address") != "" || str(i, "profile-name") != "" || str(i, "controller") != "" {
+		return false
+	}
+	// Not controllerOf: it passes by the bridge of the interface's own name.
+	return !slices.ContainsFunc(s.interfaces(), func(br map[string]interface{}) bool {
+		return str(br, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(br), str(i, "name"))
+	})
+}
+
+// present are the interfaces called name without a leftover.
+func (s *networkState) present(name string) []map[string]interface{} {
+	return slices.DeleteFunc(s.named(name), s.leftover)
+}
+
 // controllerOf is the bond or the bridge name is a port of, "" when of
 // none: what nmstate reports as its controller, or the bond or bridge
 // that lists it.
