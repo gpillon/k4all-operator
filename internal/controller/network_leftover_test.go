@@ -278,6 +278,30 @@ func TestNNCP_AFailedRemovalLeavesTheOwnPort(t *testing.T) {
 	}
 }
 
+// What nmstate applied last says what it may give back, except after an NNCP
+// that recorded nothing, and after a removal that failed.
+func TestNNCP_AppliedKnown(t *testing.T) {
+	with := func(state string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"desiredState": map[string]interface{}{
+			"interfaces": []interface{}{map[string]interface{}{"name": "conf", "type": nmstateOVSInterface, "state": state}}}}}}
+	}
+	for name, c := range map[string]struct {
+		nncp nodeNNCP
+		want bool
+	}{
+		"a first apply that failed":    {nodeNNCP{state: nncpFailing, written: &nodeIntent{}, obj: with(nmstateUp)}, true},
+		"a removal that went well":     {nodeNNCP{state: nncpAvailable, written: &nodeIntent{}, obj: with(nmstateAbsent)}, true},
+		"a removal that failed":        {nodeNNCP{state: nncpFailing, written: &nodeIntent{}, obj: with(nmstateAbsent)}, false},
+		"only a port of its own name":  {nodeNNCP{state: nncpAvailable, written: &nodeIntent{}, obj: with(nmstateUp), anchoring: []string{"br-lab"}}, false},
+		"nmstate is at work":           {nodeNNCP{state: nncpProgressing, written: &nodeIntent{}, obj: with(nmstateUp)}, false},
+		"an NNCP that does not say it": {nodeNNCP{state: nncpAvailable, obj: with(nmstateUp)}, false},
+	} {
+		if got := c.nncp.appliedKnown(); got != c.want {
+			t.Errorf("%s: %t, want %t", name, got, c.want)
+		}
+	}
+}
+
 // nmstate writes a node's report only when something is different: on a quiet
 // node it stays the one of the moment the apply ended.
 func TestNNCP_SettledOnAQuietNode(t *testing.T) {

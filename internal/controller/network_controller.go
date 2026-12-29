@@ -300,6 +300,31 @@ func (w *networkWorld) betweenTwo() bool {
 	return false
 }
 
+// appliedKnown tells whether applied is all that nmstate may give back to the
+// node: nmstate has ended with the NNCP, which says what it was written for.
+// Not for one that only gives a bridge a port of its own name, as what else it
+// applied is recorded with the next (recordApplied), and not for a removal
+// that failed, as what it removed was there before it.
+func (n *nodeNNCP) appliedKnown() bool {
+	if !n.over() || n.written == nil || len(n.anchoring) > 0 {
+		return false
+	}
+	return n.state == nncpAvailable || !n.removesInternals()
+}
+
+// removesInternals tells whether the NNCP writes an OVS internal interface
+// absent.
+func (n *nodeNNCP) removesInternals() bool {
+	if n.obj == nil {
+		return false
+	}
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	return slices.ContainsFunc(ifaces, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "type") == nmstateOVSInterface && str(iface, "state") == nmstateAbsent
+	})
+}
+
 // settlesIn is when the first NNCP stops counting as asked for the clock's
 // sake (asked): until then a node's state may be read from the middle of its
 // apply, and the status says what the NNCP asks for. Nothing else brings a
@@ -948,7 +973,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
 			pn.settled = nncp.settled(w.reportedAt[n.Name], now)
-			pn.appliedKnown = nncp.over() && nncp.written != nil
+			pn.appliedKnown = nncp.appliedKnown()
 			pn.stillFound = nncp.state == nncpFailing && leftoverFound(nncp.message)
 			if nncp.state != nncpParked {
 				pn.written = nncp.written

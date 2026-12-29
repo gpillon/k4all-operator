@@ -57,8 +57,7 @@ type planNode struct {
 	// looks like a leftover.
 	settled bool
 	// appliedKnown: applied is all that nmstate has of k4all's on the node,
-	// as nmstate has ended with its NNCP (false for an NNCP of an older
-	// operator, which does not say what it applied).
+	// or may give back to it (nodeNNCP.appliedKnown).
 	appliedKnown bool
 	// stillFound: nmstate failed the node's NNCP because an internal
 	// interface that went is still found (leftoverFound).
