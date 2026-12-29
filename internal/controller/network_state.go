@@ -22,6 +22,7 @@ const (
 	nmstateLinuxBridge = "linux-bridge"
 
 	nmstateUp     = "up"
+	nmstateDown   = "down"
 	nmstateAbsent = "absent"
 )
 

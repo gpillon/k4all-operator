@@ -28,7 +28,7 @@ type networkState struct {
 }
 
 // interfaces are the node's interfaces. An OVS bridge and its internal
-// interface share a name: two entries.
+// interface share a name: two entries. A leftover is none.
 func (s *networkState) interfaces() []map[string]interface{} {
 	list, _, _ := unstructured.NestedSlice(s.current, "interfaces")
 	out := make([]map[string]interface{}, 0, len(list))
@@ -37,7 +37,31 @@ func (s *networkState) interfaces() []map[string]interface{} {
 			out = append(out, iface)
 		}
 	}
-	return out
+	return slices.DeleteFunc(out, func(i map[string]interface{}) bool { return leftover(i, out) })
+}
+
+// leftover tells whether nmstate reports an OVS internal interface the node
+// does not have (k4all-operator#215). When the first apply of a network
+// fails, because another machine has its address for example, nmstate takes
+// the interface away again, from Open vSwitch and from the kernel, and
+// NetworkManager keeps a device of that name, disconnected and without a
+// profile, until it restarts. nmstate lists it as down, and fails each NNCP
+// that has it absent ("Absent/Down interface ... still found"): the network
+// could not be deleted, and nothing else could change on the node.
+//
+// An interface that is there has a MAC address, a profile or a bridge that
+// names it as its port. all are the interfaces of the report.
+func leftover(i map[string]interface{}, all []map[string]interface{}) bool {
+	if str(i, "type") != nmstateOVSInterface || str(i, "state") != nmstateDown ||
+		str(i, "mac-address") != "" || str(i, "profile-name") != "" || str(i, "controller") != "" {
+		return false
+	}
+	for _, br := range all {
+		if str(br, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(br), str(i, "name")) {
+			return false
+		}
+	}
+	return true
 }
 
 // ovsBridgePart is the interface ovs-bridge of type kind (the bridge, or
