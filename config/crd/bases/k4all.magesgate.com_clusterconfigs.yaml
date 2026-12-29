@@ -936,7 +936,9 @@ spec:
                     description: |-
                       The proxy for http:// addresses, like http://proxy.example.com:3128. A
                       user and password in it can be read by everybody who can read this
-                      resource, and end up in the Jobs and the CDI resource.
+                      resource, and end up in the Jobs and the CDI resource. With
+                      Virtualization on, every account of the cluster can read them, that of
+                      any pod too: CDI shows its proxy in the CDIConfig, which all may read.
                     type: string
                   httpsProxy:
                     description: |-
