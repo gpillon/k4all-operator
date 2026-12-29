@@ -655,6 +655,71 @@ func TestStatusDuringAPass_TheMetadataServiceStays(t *testing.T) {
 	}
 }
 
+// What is to be deleted is read from the manifests of the component: a server
+// that does not answer holds an uninstall too. The components keep their status
+// meanwhile, and one that stays because of it says so without a write per try.
+func TestStatusDuringAPass_SaysWhatIsUninstalled(t *testing.T) {
+	for name, out := range map[string]struct {
+		change func(*k4allv1alpha1.ComponentSpec)
+		gone   k4allv1alpha1.ComponentState
+	}{
+		"its feature is off": {gone: k4allv1alpha1.ComponentStateSkipped,
+			change: func(c *k4allv1alpha1.ComponentSpec) { c.FeatureGate = engine.FeatureRook }},
+		"it is Removed": {gone: k4allv1alpha1.ComponentStateRemoved,
+			change: func(c *k4allv1alpha1.ComponentSpec) { c.Management = k4allv1alpha1.ComponentManagementRemoved }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSlowServer(t)
+			l := newPassLab(t, map[string]k4allv1alpha1.ComponentSpec{
+				"first": s.component("v1", "/first"), "second": s.component("v1", "/second")}, nil, allReady())
+			l.pass()
+			l.wantReady(l.release(), metav1.ConditionTrue, "AllComponentsReconciled")
+
+			// A manifest that cannot be read: the uninstall is tried again.
+			leave := func(path string) {
+				l.change(func(rm *k4allv1alpha1.ReleaseManifest) {
+					second := s.component("v1", path)
+					out.change(&second)
+					rm.Spec.Components["second"] = second
+				})
+				l.r.engine = nil // it keeps the manifests that it applied
+			}
+			leave("/gone")
+			wrote := l.pass()
+			if !slices.ContainsFunc(wrote, func(rm *k4allv1alpha1.ReleaseManifest) bool {
+				return passReady(rm).Message == "in work: uninstalls second"
+			}) {
+				t.Errorf("the start of the uninstall is not in the %d statuses written", len(wrote))
+			}
+			if ready := passReady(l.release()); ready.Status != metav1.ConditionFalse || strings.Contains(ready.Message, inWorkPrefix) {
+				t.Errorf("after the uninstall that failed Ready is %s: %s", ready.Status, ready.Message)
+			}
+			for range 3 {
+				l.r.tries = nil
+				if wrote := l.pass(); len(wrote) != 0 {
+					t.Fatalf("an uninstall that failed as before wrote %d times, first %+v", len(wrote), wrote[0].Status)
+				}
+			}
+
+			l.change(func(rm *k4allv1alpha1.ReleaseManifest) { rm.Spec.Components["second"] = s.component("v1", "/second") })
+			l.pass()
+			l.wantReady(l.release(), metav1.ConditionTrue, "AllComponentsReconciled")
+
+			leave("/hang")
+			l.whileHanging(s, func() {
+				rm := l.release()
+				l.wantReady(rm, metav1.ConditionFalse, componentsInWorkReason, "in work: uninstalls second")
+				l.wantComponent(rm, "second", k4allv1alpha1.ComponentStateInstalled)
+			})
+			l.wantReady(l.release(), metav1.ConditionTrue, "AllComponentsReconciled")
+			l.wantComponent(l.release(), "second", out.gone)
+			if wrote := l.pass(); len(wrote) != 0 {
+				t.Errorf("a pass with nothing to uninstall wrote %d times", len(wrote))
+			}
+		})
+	}
+}
+
 func TestWorkText(t *testing.T) {
 	for want, spec := range map[string]k4allv1alpha1.ComponentSpec{
 		"applies 1.2.0": {Version: "1.2.0", InlineManifests: []string{"a"}},
@@ -665,6 +730,11 @@ func TestWorkText(t *testing.T) {
 		"downloads 1.1.0 (a step towards 1.2.0) from a.example.org, b.example.org and applies it": {
 			Version: "1.1.0", Type: k4allv1alpha1.ComponentTypeManifest,
 			Sources: []string{"https://a.example.org/{{ version }}/crds.yaml", "https://a.example.org/x", "https://b.example.org/y"}},
+		// The version URL is asked only for a version that is not pinned.
+		"downloads 1.2.1 (a step towards 1.2.0) from b.example.org and applies it": {
+			Version: "1.2.1", VersionURL: "https://a.example.org/releases", Source: "https://b.example.org/y"},
+		"downloads latest (a step towards 1.2.0) from a.example.org, b.example.org and applies it": {
+			Version: "latest", VersionURL: "https://a.example.org/releases", Source: "https://b.example.org/y"},
 	} {
 		if got := workText(spec, "1.2.0"); got != want {
 			t.Errorf("got %q, want %q", got, want)

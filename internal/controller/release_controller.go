@@ -339,8 +339,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	pass := r.beginPass(ctx, log, rm)
 	// Removals first: a replacement can then take over what the removed
 	// component held (traefik: the node's ports and the "nginx" IngressClass).
-	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec)
-	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held,
+	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec, pass)
+	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held, pass,
 		func(name string) { r.veleroUninstallStarts(ctx, config, name) })
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held, pass,
@@ -492,7 +492,7 @@ func markUnmanagedComponents(rm *k4allv1alpha1.ReleaseManifest) {
 func (r *ReleaseReconciler) reconcileInactiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
-	held map[string]heldComponent, uninstalling func(name string),
+	held map[string]heldComponent, pass *passStatus, uninstalling func(name string),
 ) bool {
 	inactive := make(map[string]k4allv1alpha1.ComponentSpec)
 	for name, spec := range rm.Spec.Components {
@@ -509,10 +509,15 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 		}
 	}
 	installed := make(map[string]bool, len(inactive))
+	var starting []string
 	for name := range inactive {
 		prevStatus := rm.Status.Components[name]
 		installed[name] = inCluster(prevStatus) || uninstallUnfinished(prevStatus)
+		if installed[name] && !uninstallSaid(prevStatus) {
+			starting = append(starting, name)
+		}
 	}
+	pass.uninstalls(ctx, starting)
 	plan := planRemoval(inactive)
 	refused := r.uninstallRefusals(ctx, log, rm, plan, installed)
 
@@ -1156,8 +1161,17 @@ func atLeastVersion(a, b string) bool {
 // (refusedRemoval). It returns false if any removal failed or was refused.
 func (r *ReleaseReconciler) reconcileRemovedComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
-	removed map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	removed map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, pass *passStatus,
 ) bool {
+	var starting []string
+	for name := range removed {
+		st := rm.Status.Components[name]
+		if st.State != k4allv1alpha1.ComponentStateUnmanaged && inCluster(st) && !uninstallSaid(st) {
+			starting = append(starting, name)
+		}
+	}
+	pass.uninstalls(ctx, starting)
+
 	allOK := true
 	for name, spec := range removed {
 		prevStatus, hasPrev := rm.Status.Components[name]

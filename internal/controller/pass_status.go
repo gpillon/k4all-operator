@@ -32,6 +32,9 @@ import (
 //     written with the start of the next one. In between, a status with no
 //     component in work would read as the end of the pass: k4all-upgrade ends
 //     a sync when every component is Installed at its version;
+//   - when the uninstall of components starts, once for all of them: to read
+//     what is to be deleted takes a download too. Until they are gone, or the
+//     reason why they stay is known, they keep their status;
 //   - when the pass begins and Ready is True for an older spec.
 //
 // The end of the pass writes the status as a whole, as it always did
@@ -155,6 +158,21 @@ func (p *passStatus) starts(
 	p.write(ctx, name+" ("+what+")", func(next map[string]k4allv1alpha1.ComponentStatus) { next[name] = st })
 }
 
+// uninstallSaid tells whether the status of a component says already that it is
+// uninstalled, or why it is not: a pass that tries that again writes nothing.
+func uninstallSaid(st k4allv1alpha1.ComponentStatus) bool {
+	return uninstallUnfinished(st) || keptOutOfRelease(st.Message) || strings.HasPrefix(st.Message, removalFailedPrefix)
+}
+
+// uninstalls writes that the pass uninstalls the components names now.
+func (p *passStatus) uninstalls(ctx context.Context, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	slices.Sort(names)
+	p.write(ctx, "uninstalls "+strings.Join(names, ", "), nil)
+}
+
 // ended writes that the component the pass worked on last failed, when it did
 // and the status does not say it yet.
 func (p *passStatus) ended(ctx context.Context) {
@@ -261,7 +279,11 @@ func workText(spec k4allv1alpha1.ComponentSpec, target string) string {
 		repo = "oci://" + repo
 	}
 	var hosts []string
-	for _, source := range slices.Concat([]string{spec.VersionURL, repo, spec.Source}, spec.Sources) {
+	sources := slices.Concat([]string{repo, spec.Source}, spec.Sources)
+	if v := strings.TrimSpace(spec.Version); v == "" || v == "latest" {
+		sources = slices.Insert(sources, 0, spec.VersionURL) // asked for the version (VersionResolver.Resolve)
+	}
+	for _, source := range sources {
 		// The host alone: a URL can carry a password.
 		if u, err := url.Parse(source); err == nil && u.Host != "" && !slices.Contains(hosts, u.Host) {
 			hosts = append(hosts, u.Host)
