@@ -153,9 +153,6 @@ func countOf(n int, thing string) string {
 	return fmt.Sprintf("%d %ss", n, thing)
 }
 
-// defaultServiceNetwork is the service network of a ClusterConfig without one.
-const defaultServiceNetwork = "10.96.0.0/16"
-
 // configRanges are the networks and addresses of the ClusterConfig the pod
 // addresses must stay clear of: the service network, KubeVirt's masquerade
 // network with the virtualization feature, the ingress IPs and the
@@ -165,7 +162,7 @@ func configRanges(config k4allv1alpha1.ClusterConfigSpec) []addressRange {
 	var ranges []addressRange
 	serviceNetwork := config.Cluster.ServiceNetwork
 	if serviceNetwork == "" {
-		serviceNetwork = defaultServiceNetwork
+		serviceNetwork = hooks.DefaultServiceNetwork
 	}
 	if prefix, err := netip.ParsePrefix(serviceNetwork); err == nil {
 		// The pool holding it is only a note: every cluster on the chart

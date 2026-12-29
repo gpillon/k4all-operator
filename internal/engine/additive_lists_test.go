@@ -140,7 +140,7 @@ func TestKeepLiveEntries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := tc.obj.DeepCopy()
-			if err := keepLiveEntries(obj, tc.live); err != nil {
+			if err := KeepLiveEntries(obj, tc.live); err != nil {
 				t.Fatal(err)
 			}
 			got, found, err := unstructured.NestedStringSlice(obj.Object, tc.path...)
@@ -160,7 +160,7 @@ func TestKeepLiveEntries(t *testing.T) {
 	}
 }
 
-// keepLiveEntries touches only the lists it knows, and nothing else of the
+// KeepLiveEntries touches only the lists it knows, and nothing else of the
 // object: what upstream does not set stays out of the apply.
 func TestKeepLiveEntries_OnlyTheKnownLists(t *testing.T) {
 	kubeVirt := decodeOne(t, upstreamKubeVirt)
@@ -169,7 +169,7 @@ func TestKeepLiveEntries_OnlyTheKnownLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	obj := kubeVirt.DeepCopy()
-	if err := keepLiveEntries(obj, live); err != nil {
+	if err := KeepLiveEntries(obj, live); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, _ := unstructured.NestedFieldNoCopy(obj.Object, "spec", "infra"); found {
@@ -180,7 +180,7 @@ func TestKeepLiveEntries_OnlyTheKnownLists(t *testing.T) {
 	other := withList(t, kubeVirt, []string{}, "spec", "configuration", "developerConfiguration", "featureGates")
 	other.SetAPIVersion("example.com/v1")
 	otherLive := withList(t, other, []string{"Snapshot"}, "spec", "configuration", "developerConfiguration", "featureGates")
-	if err := keepLiveEntries(other, otherLive); err != nil {
+	if err := KeepLiveEntries(other, otherLive); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := unstructured.NestedStringSlice(other.Object, "spec", "configuration", "developerConfiguration", "featureGates"); len(got) != 0 {

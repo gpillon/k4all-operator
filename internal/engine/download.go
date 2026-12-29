@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"helm.sh/helm/v3/pkg/getter"
+
+	"github.com/gpillon/k4all-operator/internal/egress"
 )
 
 // retries says how a download that failed is asked for again within one try
@@ -90,9 +92,12 @@ var http2Failure = regexp.MustCompile(`\b(stream error: |connection error: |http
 
 // temporary tells whether the same download can work a moment later: the
 // server is busy or broken (429, 5xx), or the network failed. A file, chart or
-// version that does not exist, a refusal, a bad certificate and a bad URL stay
-// what they are.
+// version that does not exist, a refusal, a bad certificate, a bad URL and a
+// proxy that cannot be told stay what they are.
 func temporary(err error) bool {
+	if errors.Is(err, egress.ErrSettings) {
+		return false
+	}
 	var answer *answerError
 	if errors.As(err, &answer) {
 		return temporaryCode(answer.code)
@@ -129,18 +134,19 @@ func temporaryCode(code int) bool {
 }
 
 // getters are Helm's getters, each request of which is retried: the index of
-// a chart repository and a chart are one request each.
-func (r retries) getters(ctx context.Context, helm getter.Providers) getter.Providers {
+// a chart repository and a chart are one request each. The error of one says
+// which way it went when a proxy is set.
+func (r retries) getters(ctx context.Context, helm getter.Providers, source *egress.Source) getter.Providers {
 	out := make(getter.Providers, 0, len(helm))
 	for _, provider := range helm {
 		out = append(out, getter.Provider{Schemes: provider.Schemes, New: func(options ...getter.Option) (getter.Getter, error) {
 			g, err := provider.New(options...)
-			return getterFunc(func(source string, options ...getter.Option) (body *bytes.Buffer, err error) {
+			return getterFunc(func(from string, options ...getter.Option) (body *bytes.Buffer, err error) {
 				err = r.do(ctx, func() error {
-					body, err = g.Get(source, options...)
+					body, err = g.Get(from, options...)
 					return err
 				})
-				return body, err
+				return body, source.Explain(ctx, from, err)
 			}), err
 		}})
 	}

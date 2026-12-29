@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -18,11 +19,13 @@ import (
 )
 
 // BinaryInstaller downloads and installs binaries on target nodes
-// using short-lived privileged Jobs.
+// using short-lived privileged Jobs. The Jobs have the proxy of the
+// ClusterConfig, not that of the operator's environment.
 type BinaryInstaller struct {
 	client     client.Client
 	log        logr.Logger
 	toolsImage string
+	egress     *egress.Source
 }
 
 func NewBinaryInstaller(c client.Client, log logr.Logger, toolsImage string) *BinaryInstaller {
@@ -50,7 +53,7 @@ func (b *BinaryInstaller) Install(ctx context.Context, name string, spec k4allv1
 }
 
 func (b *BinaryInstaller) installSingleBinary(ctx context.Context, name, binaryName string, spec k4allv1alpha1.ComponentSpec, installPath string) error {
-	return b.runNodeJob(ctx, name, installPath, singleBinaryScript(name, binaryName, spec.Source, installPath))
+	return b.runNodeJob(ctx, name, installPath, spec.Source, singleBinaryScript(name, binaryName, spec.Source, installPath))
 }
 
 // singleBinaryScript downloads a program next to the one that is there, and
@@ -86,10 +89,15 @@ echo "Installed %s to %s"
 		spec.Source,
 		name, installPath)
 
-	return b.runNodeJob(ctx, name, installPath, script)
+	return b.runNodeJob(ctx, name, installPath, spec.Source, script)
 }
 
-func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script string) error {
+// runNodeJob runs script, which downloads from source, in a Job.
+func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, source, script string) error {
+	proxies, err := b.egress.Current(ctx)
+	if err != nil {
+		return err
+	}
 	namespace := "k4all-operator-system"
 	jobName := fmt.Sprintf("k4all-binary-%s", sanitizeJobName(name))
 
@@ -131,6 +139,7 @@ func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script
 							Name:    "installer",
 							Image:   b.toolsImage,
 							Command: []string{"/bin/sh", "-c", script},
+							Env:     proxies.Env(),
 							SecurityContext: &corev1.SecurityContext{
 								Privileged: &privileged,
 							},
@@ -153,7 +162,11 @@ func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script
 		return fmt.Errorf("create binary install job: %w", err)
 	}
 
-	return b.waitForJob(ctx, jobName, namespace, 5*time.Minute)
+	err = b.waitForJob(ctx, jobName, namespace, 5*time.Minute)
+	if !proxies.FromClusterConfig() {
+		return err
+	}
+	return proxies.Explain(source, err)
 }
 
 func (b *BinaryInstaller) waitForJob(ctx context.Context, name, namespace string, timeout time.Duration) error {

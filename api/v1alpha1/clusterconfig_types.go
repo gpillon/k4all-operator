@@ -34,9 +34,12 @@ type ClusterConfigSpec struct {
 	// Ingress controller configuration
 	// +optional
 	Ingress IngressConfig `json:"ingress,omitempty"`
-	// Proxy configuration for cluster-wide HTTP(S) proxy settings.
-	// Pre-boot scripts read these before the cluster starts; the operator
-	// also exposes them for in-cluster components that need proxy awareness.
+	// The HTTP proxy that is the way to the internet. Each node has its own
+	// from its file; here it is for what runs in the cluster: the operator's
+	// downloads, those of its Jobs, and CDI's imports of disk images
+	// (importProxy of the CDI resource, unless somebody else wrote it). A
+	// change needs no restart. The operator never asks a proxy for the API
+	// server.
 	// +optional
 	Proxy *ProxyConfig `json:"proxy,omitempty"`
 	// Per-component value overrides (component name -> Helm values or custom config).
@@ -246,10 +249,20 @@ type CiliumIngressConfig struct {
 
 // ProxyConfig holds cluster-wide HTTP(S) proxy settings.
 type ProxyConfig struct {
+	// The proxy for http:// addresses, like http://proxy.example.com:3128. A
+	// user and password in it can be read by everybody who can read this
+	// resource, and end up in the Jobs and the CDI resource.
 	// +optional
 	HTTPProxy string `json:"httpProxy,omitempty"`
+	// The proxy for https:// addresses, most often the same one, with http://
+	// too: nearly every download is https. Empty: these go without a proxy.
 	// +optional
 	HTTPSProxy string `json:"httpsProxy,omitempty"`
+	// What goes without the proxy: names, domains such as .example.com, and
+	// networks, separated by commas. In the cluster the operator adds what is
+	// missing of localhost, .svc, .cluster.local, the networks of the Services,
+	// the pods and the nodes (the /24 of each node's address), and the API
+	// endpoint. The file of a node needs all of them written out.
 	// +optional
 	NoProxy string `json:"noProxy,omitempty"`
 }
