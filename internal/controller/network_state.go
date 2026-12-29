@@ -66,10 +66,18 @@ func (s *networkState) leftover(i map[string]interface{}) bool {
 		str(i, "mac-address") != "" || str(i, "profile-name") != "" || str(i, "controller") != "" {
 		return false
 	}
-	// Not controllerOf: it passes by the bridge of the interface's own name.
-	return !slices.ContainsFunc(s.interfaces(), func(br map[string]interface{}) bool {
-		return str(br, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(br), str(i, "name"))
-	})
+	return s.listedBy(str(i, "name")) == ""
+}
+
+// listedBy is the OVS bridge that names an interface as its port, also the
+// one of the interface's own name; "" when none does.
+func (s *networkState) listedBy(name string) string {
+	for _, br := range s.interfaces() {
+		if str(br, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(br), name) {
+			return str(br, "name")
+		}
+	}
+	return ""
 }
 
 // present are the interfaces called name without a leftover.

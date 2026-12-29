@@ -1,12 +1,16 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -28,6 +32,12 @@ func leftoverIface(t *testing.T, edit map[string]interface{}) map[string]interfa
 	return i
 }
 
+// planSettled is the plan of n1, whose state is from after nmstate's last
+// apply.
+func planSettled(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, state *networkState, made ...string) *nodePlan {
+	return planOf(bridges, networks, planNode{name: "n1", kind: nodeTypeWorker, state: state, made: made, settled: true})
+}
+
 // A network whose first apply failed is deleted: what NetworkManager still
 // lists of it is not asked to go, since nmstate fails every NNCP that asks
 // it, and with it every other change of the node (k4all-operator#215).
@@ -40,7 +50,7 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 			ovsInternal("stor7", "up", static4("192.168.77.10")), conf)
 	}
 
-	p := planOne(t, bridges, []k4allv1alpha1.ClusterNetwork{stor}, node(leftoverIface(t, nil)), made...)
+	p := planSettled(bridges, []k4allv1alpha1.ClusterNetwork{stor}, node(leftoverIface(t, nil)), made...)
 	if len(p.removing) != 0 || slices.Contains(p.made, "ovs-interface/conf") {
 		t.Errorf("removing %v, made %v: the leftover is asked to go", p.removing, p.made)
 	}
@@ -49,14 +59,14 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 	}
 
 	// The last network and the bridge go too, without it.
-	p = planOne(t, nil, nil, node(leftoverIface(t, nil)), made...)
+	p = planSettled(nil, nil, node(leftoverIface(t, nil)), made...)
 	if want := []string{"ovs-bridge/brlab", "ovs-interface/stor7"}; !reflect.DeepEqual(p.removing, want) {
 		t.Errorf("removing %v, want %v", p.removing, want)
 	}
 
 	// Its name is free for a network again.
 	conf := testNetwork("conf", "brlab", 77, staticAccess("n1", "192.168.78.10/24"))
-	p = planOne(t, bridges, []k4allv1alpha1.ClusterNetwork{stor, conf}, node(leftoverIface(t, nil)), made[0], made[2])
+	p = planSettled(bridges, []k4allv1alpha1.ClusterNetwork{stor, conf}, node(leftoverIface(t, nil)), made[0], made[2])
 	if on := p.networks["conf"]; on.phase == k4allv1alpha1.NetworkPhaseFailed {
 		t.Errorf("a new network of that name: %+v", on)
 	}
@@ -65,10 +75,17 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 	}
 
 	// And for a bridge.
-	p = planOne(t, []k4allv1alpha1.NetworkBridge{bridges[0], testBridge("conf", nics("ens19"))}, []k4allv1alpha1.ClusterNetwork{stor},
+	p = planSettled([]k4allv1alpha1.NetworkBridge{bridges[0], testBridge("conf", nics("ens19"))}, []k4allv1alpha1.ClusterNetwork{stor},
 		node(leftoverIface(t, nil)), made[0], made[2])
 	if on := p.bridges["conf"]; on.phase == k4allv1alpha1.NetworkPhaseFailed {
 		t.Errorf("a new bridge of that name: %+v", on)
+	}
+
+	// A report from the middle of an apply may show one that nmstate is about
+	// to give back: it is not forgotten.
+	p = planOf(bridges, []k4allv1alpha1.ClusterNetwork{stor}, planNode{name: "n1", kind: nodeTypeWorker, state: node(leftoverIface(t, nil)), made: made})
+	if !reflect.DeepEqual(p.removing, []string{"ovs-interface/conf"}) || !p.writesAbsent("ovs-interface/conf") {
+		t.Errorf("in the middle of an apply: removing %v: %v", p.removing, p.desired)
 	}
 
 	// One that the node has goes as before, also when it is down.
@@ -84,7 +101,7 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 		"its bridge names it":               {conf: leftoverIface(t, nil), ports: []string{"conf"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := planOne(t, bridges, []k4allv1alpha1.ClusterNetwork{stor}, node(c.conf, c.ports...), made...)
+			p := planSettled(bridges, []k4allv1alpha1.ClusterNetwork{stor}, node(c.conf, c.ports...), made...)
 			if !reflect.DeepEqual(p.removing, []string{"ovs-interface/conf"}) || !slices.Contains(p.made, "ovs-interface/conf") {
 				t.Errorf("removing %v, made %v: an interface of the node is forgotten", p.removing, p.made)
 			}
@@ -103,7 +120,7 @@ func TestNNCP_AFailedRemovalOfALeftoverIsWrittenAgain(t *testing.T) {
 		return plainNode(ovsBridgeIface("brlab", "up", "ens20"), conf)
 	}
 	there := node(ovsInternal("conf", "up", static4("192.168.78.10")))
-	stuck := planOne(t, bridges, nil, there, made...)
+	stuck := planSettled(bridges, nil, there, made...)
 	if !reflect.DeepEqual(stuck.removing, []string{"ovs-interface/conf"}) {
 		t.Fatalf("removing %v", stuck.removing)
 	}
@@ -119,7 +136,7 @@ func TestNNCP_AFailedRemovalOfALeftoverIsWrittenAgain(t *testing.T) {
 	}
 
 	left := node(leftoverIface(t, nil))
-	now := planOne(t, bridges, nil, left, made...)
+	now := planSettled(bridges, nil, left, made...)
 	if now.hash != stuck.hash {
 		t.Fatal("the hash tells the removal: this case is gone")
 	}
@@ -131,5 +148,149 @@ func TestNNCP_AFailedRemovalOfALeftoverIsWrittenAgain(t *testing.T) {
 	}
 	if stored(now, nncpFailing).undoes(now, left) {
 		t.Error("the NNCP without the removal is written again")
+	}
+}
+
+// Nmstate failed a removal because it still finds the interface: the device of
+// a network whose first apply failed stays NetworkManager's after a later
+// apply went well. The interface then goes with its bridge, and is not written
+// absent.
+func TestPlan_WhatIsStillFoundGoesWithItsBridge(t *testing.T) {
+	const conf = "ovs-interface/conf"
+	brlab := []k4allv1alpha1.NetworkBridge{testBridge("brlab", nics("ens20"))}
+	made := []string{"ovs-bridge/brlab", conf, "ovs-interface/stor7"}
+	stor := []k4allv1alpha1.ClusterNetwork{testNetwork("stor7", "brlab", 7, staticAccess("n1", "192.168.77.10/24"))}
+	up := ovsInternal("conf", "up", static4("192.168.78.10"))
+	state := plainNode(ovsBridgeIface("brlab", "up", "ens20", "stor7", "conf"), ovsInternal("stor7", "up", static4("192.168.77.10")), up)
+	plan := func(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, state *networkState, found bool, made ...string) *nodePlan {
+		return planOf(bridges, networks, planNode{name: "n1", kind: nodeTypeWorker, state: state, made: made, settled: true, stillFound: found})
+	}
+
+	first, second := plan(brlab, stor, state, false, made...), plan(brlab, stor, state, true, made...)
+	if !first.writesAbsent(conf) || second.writesAbsent(conf) {
+		t.Errorf("conf is absent: first %t, want true; after the failure %t, want false", first.writesAbsent(conf), second.writesAbsent(conf))
+	}
+	if first.hash != second.hash || !slices.Equal(second.removing, []string{conf}) || !slices.Contains(second.made, conf) {
+		t.Errorf("after the failure: hash %s -> %s, removing %v, made %v", first.hash, second.hash, second.removing, second.made)
+	}
+	if ports := bridgePorts(desiredIface(t, second, "brlab", nmstateOVSBridge)); !slices.Equal(ports, []string{"ens20", "stor7"}) {
+		t.Errorf("the ports of the bridge: %v", ports)
+	}
+
+	// The bridge goes, with a port of its own name: it is all that is named.
+	alone := plainNode(ovsBridgeIface("brlab", "up", "brlab", "conf"), ovsInternal("brlab", "up", off), up)
+	p := plan(nil, nil, alone, true, "ovs-bridge/brlab", "ovs-interface/brlab", conf)
+	if got := removedBy(p); !slices.Equal(got, []string{"ovs-bridge/brlab"}) || len(p.removing) != 3 {
+		t.Errorf("the bridge goes: absent %v, removing %v", got, p.removing)
+	}
+
+	// On a bridge that is not k4all's: its port list, without the network.
+	br0 := []k4allv1alpha1.NetworkBridge{testBridge("br0", &k4allv1alpha1.BridgeUplink{DefaultRoute: true})}
+	main := func(nicState string) *networkState {
+		nic := ethernet(labNIC, off, off)
+		nic["state"] = nicState
+		s := carryingNode()
+		for i, iface := range s.current["interfaces"].([]interface{}) {
+			switch iface := iface.(map[string]interface{}); {
+			case iface["name"] == labNIC:
+				s.current["interfaces"].([]interface{})[i] = nic
+			case iface["type"] == nmstateOVSBridge:
+				s.current["interfaces"].([]interface{})[i] = ovsBridgeIface("br0", "up", labNIC, "br0", "conf")
+			}
+		}
+		s.current["interfaces"] = append(s.current["interfaces"].([]interface{}), up)
+		return s
+	}
+	p = plan(br0, nil, main("up"), true, conf)
+	if ports := bridgePorts(desiredIface(t, p, "br0", nmstateOVSBridge)); p.writesAbsent(conf) || !slices.Equal(ports, []string{labNIC, "br0"}) {
+		t.Errorf("a bridge the node had: ports %v, %v", ports, p.desired)
+	}
+	// With its NIC away for a moment the list would lose the NIC.
+	p = plan(br0, nil, main("down"), true, conf)
+	if !p.writesAbsent(conf) || p.writes("br0", nmstateOVSBridge) {
+		t.Errorf("a bridge whose NIC is down is written: %v", p.desired)
+	}
+}
+
+// From nmstate's failure to the end, as the lab's node said it.
+func TestNetwork_ARemovalThatNmstateStillFindsGoesOn(t *testing.T) {
+	const said = "NmstateError: VerificationError: Absent/Down interface conf/ovs-interface still found as OvsInterface(OvsInterface { base: BaseInterface " +
+		"{ name: \"conf\", profile_name: None } }): failed to execute nmstatectl set"
+	ctx := context.Background()
+	lab := newNetworkLab(t, true, labNode("net-w1", false))
+	at := func(field string, when time.Time) {
+		t.Helper()
+		gvk, name := nnsGVK, "net-w1"
+		if field == "conditions" {
+			gvk, name = nnceGVK, "net-w1."+lab.nncp("net-w1").GetName()
+		}
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(gvk)
+		if err := lab.c.Get(ctx, types.NamespacedName{Name: name}, obj); err != nil {
+			t.Fatal(err)
+		}
+		if field == "conditions" {
+			list, _, _ := unstructured.NestedSlice(obj.Object, "status", field)
+			list[0].(map[string]interface{})["lastTransitionTime"] = when.UTC().Format(time.RFC3339)
+			_ = unstructured.SetNestedSlice(obj.Object, list, "status", field)
+		} else {
+			_ = unstructured.SetNestedField(obj.Object, when.UTC().Format(time.RFC3339), "status", field)
+		}
+		if err := lab.c.Update(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := testBridge(labBrlab, nics("ens19"))
+	stor := testNetwork("stor", labBrlab, 7, staticAccess("net-w1", "192.168.77.10/24"))
+	conf := testNetwork("conf", labBrlab, 77, staticAccess("net-w1", "192.168.78.10/24"))
+	lab.create(&b)
+	lab.create(&stor)
+	lab.create(&conf)
+	lab.reports("net-w1", plainNode())
+	lab.reconcile()
+	lab.enacts("net-w1", nncpAvailable, "")
+	both := bridgedNode("192.168.77.10")
+	both.current["interfaces"].([]interface{})[3] = ovsBridgeIface(labBrlab, "up", "ens19", "stor", "conf")
+	both.current["interfaces"] = append(both.current["interfaces"].([]interface{}), ovsInternal("conf", "up", static4("192.168.78.10")))
+	lab.reports("net-w1", both)
+	lab.reconcile()
+
+	if err := lab.c.Delete(ctx, lab.network("conf")); err != nil {
+		t.Fatal(err)
+	}
+	lab.reconcile()
+	if got := absentIn(lab.nncp("net-w1")); !slices.Equal(got, []string{"ovs-interface/conf"}) {
+		t.Fatalf("absent %v", got)
+	}
+	ended := lab.now
+	lab.enacts("net-w1", nncpFailing, said)
+	at("conditions", ended)
+	lab.reconcile()
+	written := lab.nncp("net-w1")
+	if got := absentIn(written); len(got) != 0 {
+		t.Fatalf("after the failure: absent %v", got)
+	}
+	lab.reconcile()
+	if again := lab.nncp("net-w1"); again.GetGeneration() != written.GetGeneration() {
+		t.Error("it is written again while nmstate applies it")
+	}
+	if n := lab.network("conf"); len(n.Finalizers) == 0 {
+		t.Error("the network was let go before its interface left the node")
+	}
+
+	// It goes, and NetworkManager's device stays: nothing more is asked.
+	lab.enacts("net-w1", nncpAvailable, "")
+	at("conditions", ended.Add(time.Minute))
+	after := bridgedNode("192.168.77.10")
+	after.current["interfaces"] = append(after.current["interfaces"].([]interface{}), leftoverIface(t, nil))
+	lab.reports("net-w1", after)
+	at("lastSuccessfulUpdateTime", ended.Add(2*time.Minute))
+	lab.reconcile()
+	lab.reconcile()
+	if err := lab.c.Get(ctx, types.NamespacedName{Name: "conf"}, &k4allv1alpha1.ClusterNetwork{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the deleted network is still there: %v", err)
+	}
+	if again := lab.nncp("net-w1"); again.GetGeneration() != written.GetGeneration() {
+		t.Errorf("the NNCP is written again: absent %v", absentIn(again))
 	}
 }

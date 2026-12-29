@@ -28,6 +28,8 @@ var (
 	nmstateProbe = regexp.MustCompile(`failed run\w+ probe '([^']+)'`)
 	// A value that the node does not have after the change.
 	nmstateVerification = regexp.MustCompile(`(?s)Verification failure: (\S+) desire '(.*?)', current '(.*)'`)
+	// An internal interface that nmstate removed and still finds.
+	nmstateStillFound = regexp.MustCompile(`Absent/Down interface \S+/` + nmstateOVSInterface + ` still found`)
 	// The command and its exit code, after nmstate's last error.
 	nmstateCommand = regexp.MustCompile(`(?s)\s*:\s*failed to execute nmstatectl.*$`)
 )
@@ -108,6 +110,11 @@ func nmstateFailure(message string) string {
 	}
 	return "nmstate could not " + doing + " the change: " + cutMiddle(cause) + end
 }
+
+// leftoverFound tells whether nmstate failed because it still finds an
+// internal interface that it removed (networkState.leftover). message is
+// nmstateFailure's.
+func leftoverFound(message string) bool { return nmstateStillFound.MatchString(message) }
 
 // cutValue is a value in a message, "nothing" for an empty one.
 func cutValue(value string) string {

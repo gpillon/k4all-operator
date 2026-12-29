@@ -52,6 +52,13 @@ type planNode struct {
 	// anchored are the bridges whose port of their own name nmstate has
 	// applied with the node's NNCP (nodeNNCP.anchored).
 	anchored []string
+	// settled: the state is from after nmstate's last apply, not from the
+	// middle of it, where an interface that nmstate is about to give back
+	// looks like a leftover.
+	settled bool
+	// stillFound: nmstate failed the node's NNCP because an internal
+	// interface that went is still found (leftoverFound).
+	stillFound bool
 	// written is what the node's NNCP says, applied or failed: a bridge that
 	// takes the addresses in it has waited for them already (addressWait).
 	written *nodeIntent
@@ -302,7 +309,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
 		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored,
-		uplinks: node.uplinks}
+		uplinks: node.uplinks, settled: node.settled, stillFound: node.stillFound}
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
@@ -500,6 +507,8 @@ type nodeRender struct {
 	// anchored are the bridges whose port of their own name nmstate has
 	// applied with the node's NNCP (planNode.anchored).
 	anchored []string
+	// settled and stillFound are planNode's.
+	settled, stillFound bool
 	// marked are those of made that only their marker on the node says are
 	// k4all's (claimMarked).
 	marked map[string]markOwner
@@ -1477,8 +1486,9 @@ func (r *nodeRender) hasOwnPort(bridge string) bool {
 }
 
 // renderRemovals writes the removal of what k4all made earlier and no
-// longer wants, when the node still has it (a leftover it has not), and returns what the NNCP
-// remembers k4all made (made) and the keys of what goes (removing).
+// longer wants, when the node still has it, and returns what the NNCP
+// remembers k4all made (made) and the keys of what goes (removing). A
+// leftover is not of the node any more, once a settled report says so.
 func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removing []string) {
 	s := r.state
 	kept := r.giveBack(doc, p)
@@ -1488,7 +1498,7 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 	}
 	for _, key := range sortedKeys(r.made) {
 		kind, name := splitIfaceKey(key)
-		if iface := s.iface(name, kind); doc.wanted[key] || iface == nil || s.leftover(iface) {
+		if iface := s.iface(name, kind); doc.wanted[key] || iface == nil || (r.settled && s.leftover(iface)) {
 			continue
 		}
 		if kept[key] {
@@ -1501,9 +1511,58 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 		}
 		ours[key] = true
 		removing = append(removing, key)
+		if r.stillFound && kind == nmstateOVSInterface && r.goesWithItsBridge(doc, name) {
+			continue
+		}
 		doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": name, "type": kind, "state": nmstateAbsent})
 	}
 	return sortedKeys(ours), removing
+}
+
+// goesWithItsBridge tells whether an internal interface goes with what the
+// desiredState says of its bridge, and is not to be written absent: with the
+// port list, which does not name it, or with the bridge. nmstate removes an
+// internal interface that no bridge names any more, and its profile, and does
+// not look for it afterwards.
+//
+// This is the second way to remove one, after nmstate failed the first
+// (planNode.stillFound): the device that NetworkManager keeps of a network
+// whose first apply failed (networkState.leftover) stays the same one when a
+// later apply goes well, and it is still there when the interface has gone
+// (k4all-operator#215).
+func (r *nodeRender) goesWithItsBridge(doc *nmstateDoc, name string) bool {
+	bridge := r.state.listedBy(name)
+	if bridge == "" {
+		return false
+	}
+	for _, i := range doc.ifaces {
+		if iface, _ := i.(map[string]interface{}); str(iface, "type") == nmstateOVSBridge && str(iface, "name") == bridge {
+			return bridge != name || str(iface, "state") == nmstateAbsent
+		}
+	}
+	return bridge != name && r.leavesAdopted(doc, bridge)
+}
+
+// leavesAdopted writes the port list of a bridge k4all did not make without
+// the networks' ports, when the last of them goes. False when the bridge is
+// k4all's, or when a port of it that is not a network's is not up: the list
+// has only the ports that are (adoptedPorts), and one that is away for a
+// moment is the node's own.
+func (r *nodeRender) leavesAdopted(doc *nmstateDoc, bridge string) bool {
+	if r.made[ifaceKey(nmstateOVSBridge, bridge)] {
+		return false
+	}
+	for _, port := range bridgePorts(r.state.iface(bridge, nmstateOVSBridge)) {
+		for _, i := range r.state.named(port) {
+			kind := str(i, "type")
+			if (kind == nmstateOVSInterface || slices.Contains(uplinkTypes, kind)) && str(i, "state") != nmstateUp &&
+				!r.made[ifaceKey(kind, port)] {
+				return false
+			}
+		}
+	}
+	r.renderAdopted(doc, bridge, nil)
+	return true
 }
 
 // giveBack writes, for each bridge k4all made that goes and carries the
