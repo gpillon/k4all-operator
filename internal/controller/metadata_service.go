@@ -23,7 +23,9 @@ func metadataSettings(spec k4allv1alpha1.ClusterConfigSpec, rm *k4allv1alpha1.Re
 	if s.Enabled || md == nil || !md.Enabled || rm == nil {
 		return s
 	}
-	s.Enabled = rm.Status.Components[hooks.MetadataComponent].State == k4allv1alpha1.ComponentStateInstalled
+	st := rm.Status.Components[hooks.MetadataComponent]
+	// Applied again it serves on: its Secrets stay (pass_status.go).
+	s.Enabled = st.State == k4allv1alpha1.ComponentStateInstalled || inWork(st) && st.InstalledVersion != ""
 	return s
 }
 
