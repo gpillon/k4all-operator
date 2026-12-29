@@ -250,6 +250,9 @@ type nodeNNCP struct {
 	// anchoring are the bridges it only gives a port of their own name
 	// (networkAnchoringAnnotation).
 	anchoring []string
+	// endedAt is the last change of its enactment's conditions: when nmstate
+	// ended, once state says that it did.
+	endedAt time.Time
 	// inFlight: k4all wrote it, and has not seen nmstate apply it since
 	// (networkInFlightAnnotation).
 	inFlight bool
@@ -265,6 +268,27 @@ func (n *nodeNNCP) asked(now time.Time) *nodeIntent {
 	return nil
 }
 
+// over tells whether nmstate has ended with the NNCP, well or not.
+func (n *nodeNNCP) over() bool { return n.state == nncpAvailable || n.state == nncpFailing }
+
+const (
+	// networkSettleTime is how long after nmstate ended an apply
+	// NetworkManager may still be at work on what it gave back to the node.
+	networkSettleTime = 5 * time.Second
+	// networkReportTime is how long after that the node's report is surely of
+	// a later moment, whatever time it has: nmstate reads the node about every
+	// minute, and writes the report, with its time, only when something is
+	// different (kubernetes-nmstate v0.87.3).
+	networkReportTime = 150 * time.Second
+)
+
+// settled tells whether a node's report of reportedAt is from after nmstate
+// ended with the NNCP.
+func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
+	return n.over() && !n.endedAt.IsZero() &&
+		(reportedAt.After(n.endedAt.Add(networkSettleTime)) || now.Sub(n.endedAt) > networkReportTime)
+}
+
 // betweenTwo tells whether a node's NNCP only gave a bridge a port of its
 // own name: the NNCP that follows waits for the node's report.
 func (w *networkWorld) betweenTwo() bool {
@@ -276,15 +300,44 @@ func (w *networkWorld) betweenTwo() bool {
 	return false
 }
 
+// appliedKnown tells whether applied is all that nmstate may give back to the
+// node: nmstate has ended with the NNCP, which says what it was written for.
+// Not for one that only gives a bridge a port of its own name, as what else it
+// applied is recorded with the next (recordApplied), and not for a removal
+// that failed, as what it removed was there before it.
+func (n *nodeNNCP) appliedKnown() bool {
+	if !n.over() || n.written == nil || len(n.anchoring) > 0 {
+		return false
+	}
+	return n.state == nncpAvailable || !n.removesInternals()
+}
+
+// removesInternals tells whether the NNCP writes an OVS internal interface
+// absent.
+func (n *nodeNNCP) removesInternals() bool {
+	if n.obj == nil {
+		return false
+	}
+	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
+	return slices.ContainsFunc(ifaces, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "type") == nmstateOVSInterface && str(iface, "state") == nmstateAbsent
+	})
+}
+
 // settlesIn is when the first NNCP stops counting as asked for the clock's
 // sake (asked): until then a node's state may be read from the middle of its
 // apply, and the status says what the NNCP asks for. Nothing else brings a
 // reconcile at that moment, so the statuses would keep what was said in
-// flight. Zero when every NNCP is older.
+// flight. The same goes for the moment its report counts as settled
+// (settled). Zero when every NNCP is older.
 func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	var next time.Duration
 	for _, nncp := range w.nncps {
 		if left := networkApplyTimeout - now.Sub(nncp.writtenAt); left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+		if left := networkReportTime - now.Sub(nncp.endedAt); nncp.over() && left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}
@@ -297,6 +350,11 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // (k4all before v0.8.0 removed the own-name port of a bridge without an
 // uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
 // latest when its handler starts.
+//
+// One that nmstate failed is wrong too when it writes absent what the plan
+// does not: a leftover, or what the plan removes with its bridge's port list
+// (renderRemovals). nmstate may fail it each time for that alone, and the
+// plan's hash does not tell what goes.
 func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	if n.obj == nil || p == nil || state == nil {
 		return false
@@ -310,6 +368,10 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 			continue
 		}
 		key := ifaceKey(str(iface, "type"), str(iface, "name"))
+		if n.state == nncpFailing && !p.writesAbsent(key) && (slices.Contains(p.removing, key) ||
+			state.leftover(state.iface(str(iface, "name"), str(iface, "type")))) {
+			return true
+		}
 		if !slices.Contains(p.made, key) || slices.Contains(p.removing, key) {
 			continue
 		}
@@ -323,6 +385,16 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 		return true
 	}
 	return false
+}
+
+// writesAbsent tells whether the plan's desiredState has the interface
+// absent.
+func (p *nodePlan) writesAbsent(key string) bool {
+	list, _ := p.desired["interfaces"].([]interface{})
+	return slices.ContainsFunc(list, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "state") == nmstateAbsent && ifaceKey(str(iface, "type"), str(iface, "name")) == key
+	})
 }
 
 // followsUp tells whether the NNCP that comes after this one is due though
@@ -415,11 +487,18 @@ func writesIface(desired map[string]interface{}, name, kind string) bool {
 // later. The node's report alone does not say as much: nmstate writes it on
 // its own clock, so it may be older than the last apply, or from the middle
 // of an apply that was then rolled back.
+//
+// One that nmstate failed because it still finds an interface that went
+// (leftoverFound) says as much of the ports that were there before it, all
+// but those it was the first to give (anchoring): the rollback leaves them.
 func (n *nodeNNCP) anchored() []string {
-	if n.state != nncpAvailable {
-		return nil
+	switch {
+	case n.state == nncpAvailable:
+		return n.ownPorts()
+	case n.state == nncpFailing && leftoverFound(n.message):
+		return slices.DeleteFunc(n.ownPorts(), func(bridge string) bool { return slices.Contains(n.anchoring, bridge) })
 	}
-	return n.ownPorts()
+	return nil
 }
 
 // ownPorts are the bridges whose port of their own name the NNCP names in
@@ -456,7 +535,9 @@ type networkWorld struct {
 	// nmstate: the cluster serves nmstate's kinds.
 	nmstate bool
 	states  map[string]*networkState
-	nncps   map[string]*nodeNNCP
+	// reportedAt is when nmstate took each node's state.
+	reportedAt map[string]time.Time
+	nncps      map[string]*nodeNNCP
 	// undoPasses: an undo goes past what keeps the nodes busy now.
 	undoPasses bool
 	// orphans are the NNCPs of nodes that left the cluster.
@@ -880,7 +961,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 	}
 	nodes = make([]planNode, 0, len(w.nodes))
 	for _, n := range w.nodes {
-		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name], uplinks: map[string][]string{}}
+		pn := planNode{name: n.Name, labels: n.Labels, kind: resolveNodeType(&n), state: w.states[n.Name], uplinks: map[string][]string{}, settled: true}
 		for i := range bridges {
 			for _, on := range bridges[i].Status.Nodes {
 				if on.Name == n.Name {
@@ -891,6 +972,9 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 		if nncp := w.nncps[n.Name]; nncp != nil {
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
+			pn.settled = nncp.settled(w.reportedAt[n.Name], now)
+			pn.appliedKnown = nncp.appliedKnown()
+			pn.stillFound = nncp.state == nncpFailing && leftoverFound(nncp.message)
 			if nncp.state != nncpParked {
 				pn.written = nncp.written
 			}
@@ -914,7 +998,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 // read reads the bridges, the networks, the nodes and what nmstate says of
 // them.
 func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
-	w := &networkWorld{states: map[string]*networkState{}, nncps: map[string]*nodeNNCP{}, nmstate: true}
+	w := &networkWorld{states: map[string]*networkState{}, reportedAt: map[string]time.Time{}, nncps: map[string]*nodeNNCP{}, nmstate: true}
 	bridges := &k4allv1alpha1.NetworkBridgeList{}
 	if err := r.reader().List(ctx, bridges); err != nil {
 		return nil, fmt.Errorf("list NetworkBridges: %w", err)
@@ -963,6 +1047,9 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	for i := range states {
 		if current, found, _ := unstructured.NestedMap(states[i].Object, "status", "currentState"); found {
 			state := &networkState{current: current}
+			if at, _, _ := unstructured.NestedString(states[i].Object, "status", "lastSuccessfulUpdateTime"); at != "" {
+				w.reportedAt[states[i].GetName()], _ = time.Parse(time.RFC3339, at)
+			}
 			state.withoutAnnounced(w.vip)
 			w.states[states[i].GetName()] = state
 		}
@@ -1004,7 +1091,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 				}
 			}
 			nncp.state, nncp.message, nncp.retries = enactmentState(policy, enactments, node.Name)
-			nncp.tries = failedTries(policy, enactments, node.Name)
+			nncp.tries, nncp.endedAt = failedTries(policy, enactments, node.Name), enactmentChangedAt(policy, enactments, node.Name)
 			if _, parked, _ := unstructured.NestedString(policy.Object, "spec", "nodeSelector", networkParkedKey); parked {
 				nncp.state, nncp.message, nncp.retries = nncpParked, "", false
 			}
@@ -1098,6 +1185,24 @@ func (r *NetworkReconciler) removeOrphans(ctx context.Context, w *networkWorld) 
 	}
 	w.orphans = nil
 	return nil
+}
+
+// enactmentChangedAt is when a condition of the NNCP's enactment on the node
+// last changed; zero when there is none.
+func enactmentChangedAt(policy *unstructured.Unstructured, enactments []unstructured.Unstructured, node string) (last time.Time) {
+	for i := range enactments {
+		if enactments[i].GetName() != node+"."+policy.GetName() {
+			continue
+		}
+		conditions, _, _ := unstructured.NestedSlice(enactments[i].Object, "status", "conditions")
+		for _, c := range conditions {
+			cond, _ := c.(map[string]interface{})
+			if at, err := time.Parse(time.RFC3339, str(cond, "lastTransitionTime")); err == nil && at.After(last) {
+				last = at
+			}
+		}
+	}
+	return last
 }
 
 // enactmentState is how nmstate's apply of a node's NNCP went: its
