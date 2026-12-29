@@ -948,6 +948,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 			pn.made, pn.applied, pn.asked = nncp.made, nncp.applied, nncp.asked(now)
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
 			pn.settled = nncp.settled(w.reportedAt[n.Name], now)
+			pn.appliedKnown = nncp.over() && nncp.written != nil
 			pn.stillFound = nncp.state == nncpFailing && leftoverFound(nncp.message)
 			if nncp.state != nncpParked {
 				pn.written = nncp.written

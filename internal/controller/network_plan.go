@@ -56,6 +56,10 @@ type planNode struct {
 	// middle of it, where an interface that nmstate is about to give back
 	// looks like a leftover.
 	settled bool
+	// appliedKnown: applied is all that nmstate has of k4all's on the node,
+	// as nmstate has ended with its NNCP (false for an NNCP of an older
+	// operator, which does not say what it applied).
+	appliedKnown bool
 	// stillFound: nmstate failed the node's NNCP because an internal
 	// interface that went is still found (leftoverFound).
 	stillFound bool
@@ -309,7 +313,7 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
 		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored,
-		uplinks: node.uplinks, settled: node.settled, stillFound: node.stillFound}
+		uplinks: node.uplinks, settled: node.settled, appliedKnown: node.appliedKnown, stillFound: node.stillFound}
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
@@ -507,8 +511,8 @@ type nodeRender struct {
 	// anchored are the bridges whose port of their own name nmstate has
 	// applied with the node's NNCP (planNode.anchored).
 	anchored []string
-	// settled and stillFound are planNode's.
-	settled, stillFound bool
+	// settled, appliedKnown and stillFound are planNode's.
+	settled, appliedKnown, stillFound bool
 	// marked are those of made that only their marker on the node says are
 	// k4all's (claimMarked).
 	marked map[string]markOwner
@@ -1488,7 +1492,7 @@ func (r *nodeRender) hasOwnPort(bridge string) bool {
 // renderRemovals writes the removal of what k4all made earlier and no
 // longer wants, when the node still has it, and returns what the NNCP
 // remembers k4all made (made) and the keys of what goes (removing). A
-// leftover is not of the node any more, once a settled report says so.
+// leftover is not of the node any more (gone).
 func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removing []string) {
 	s := r.state
 	kept := r.giveBack(doc, p)
@@ -1498,7 +1502,7 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 	}
 	for _, key := range sortedKeys(r.made) {
 		kind, name := splitIfaceKey(key)
-		if iface := s.iface(name, kind); doc.wanted[key] || iface == nil || (r.settled && s.leftover(iface)) {
+		if iface := s.iface(name, kind); doc.wanted[key] || iface == nil || r.gone(iface) {
 			continue
 		}
 		if kept[key] {
@@ -1517,6 +1521,14 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 		doc.ifaces = append(doc.ifaces, map[string]interface{}{"name": name, "type": kind, "state": nmstateAbsent})
 	}
 	return sortedKeys(ours), removing
+}
+
+// gone tells whether an interface that the node reports is a leftover, and not
+// one that nmstate is about to give back: the report is from after the last
+// apply, or no apply that went well had the interface.
+func (r *nodeRender) gone(iface map[string]interface{}) bool {
+	name := str(iface, "name")
+	return r.state.leftover(iface) && (r.settled || (r.appliedKnown && r.applied.port(name) == nil && r.applied.bridge(name) == nil))
 }
 
 // goesWithItsBridge tells whether an internal interface goes with what the

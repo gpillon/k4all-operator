@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -86,6 +87,24 @@ func TestPlan_ALeftoverIsNotRemoved(t *testing.T) {
 	p = planOf(bridges, []k4allv1alpha1.ClusterNetwork{stor}, planNode{name: "n1", kind: nodeTypeWorker, state: node(leftoverIface(t, nil)), made: made})
 	if !reflect.DeepEqual(p.removing, []string{"ovs-interface/conf"}) || !p.writesAbsent("ovs-interface/conf") {
 		t.Errorf("in the middle of an apply: removing %v: %v", p.removing, p.desired)
+	}
+	// Unless no apply that went well had it: there is nothing to give back.
+	stored := []portIntent{{Name: "stor7", Bridge: "brlab"}}
+	for name, c := range map[string]struct {
+		applied nodeIntent
+		known   bool
+		goes    []string
+	}{
+		"never applied":                     {nodeIntent{Ports: stored}, true, nil},
+		"applied before":                    {nodeIntent{Ports: append(stored, portIntent{Name: "conf", Bridge: "brlab"})}, true, []string{"ovs-interface/conf"}},
+		"the own port of an applied bridge": {nodeIntent{Bridges: []bridgeIntent{{Name: "conf"}}}, true, []string{"ovs-interface/conf"}},
+		"an older operator's NNCP":          {nodeIntent{}, false, []string{"ovs-interface/conf"}},
+	} {
+		p = planOf(bridges, []k4allv1alpha1.ClusterNetwork{stor}, planNode{name: "n1", kind: nodeTypeWorker, state: node(leftoverIface(t, nil)), made: made,
+			applied: c.applied, appliedKnown: c.known})
+		if !slices.Equal(p.removing, c.goes) {
+			t.Errorf("%s: removing %v, want %v", name, p.removing, c.goes)
+		}
 	}
 
 	// One that the node has goes as before, also when it is down.
@@ -289,15 +308,8 @@ func TestNNCP_SettledOnAQuietNode(t *testing.T) {
 	}
 }
 
-// From nmstate's failure to the end, also on a node whose report does not
-// change any more.
+// From nmstate's failure to the end, and the bridge right after it.
 func TestNetwork_ARemovalThatNmstateStillFindsGoesOn(t *testing.T) {
-	for name, quiet := range map[string]bool{"a later report": false, "a quiet node": true} {
-		t.Run(name, func(t *testing.T) { stillFoundGoesOn(t, quiet) })
-	}
-}
-
-func stillFoundGoesOn(t *testing.T, quiet bool) {
 	ctx := context.Background()
 	lab := newNetworkLab(t, true, labNode("net-w1", false))
 	at := func(field string, when time.Time) {
@@ -370,20 +382,22 @@ func stillFoundGoesOn(t *testing.T, quiet bool) {
 	lab.reports("net-w1", after)
 	at("lastSuccessfulUpdateTime", ended.Add(2*time.Second))
 	lab.reconcile()
-	if n := lab.network("conf"); len(n.Finalizers) == 0 {
-		t.Error("the network was let go on a report that may be from the middle of the apply")
-	}
-	if quiet {
-		lab.now = ended.Add(3 * time.Minute)
-	} else {
-		at("lastSuccessfulUpdateTime", ended.Add(time.Minute))
-	}
-	lab.reconcile()
 	lab.reconcile()
 	if err := lab.c.Get(ctx, types.NamespacedName{Name: "conf"}, &k4allv1alpha1.ClusterNetwork{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the deleted network is still there: %v", err)
 	}
 	if again := lab.nncp("net-w1"); again.GetGeneration() != written.GetGeneration() {
 		t.Errorf("the NNCP is written again: absent %v", absentIn(again))
+	}
+
+	// The rest goes a moment later: the leftover is not asked for again.
+	for _, obj := range []client.Object{lab.network("stor"), lab.bridge(labBrlab)} {
+		if err := lab.c.Delete(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lab.reconcile()
+	if got := absentIn(lab.nncp("net-w1")); slices.Contains(got, "ovs-interface/conf") || !slices.Contains(got, "ovs-bridge/"+labBrlab) {
+		t.Errorf("the bridge goes: absent %v", got)
 	}
 }
