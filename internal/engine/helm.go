@@ -31,10 +31,13 @@ import (
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/rest"
 	"oras.land/oras-go/v2/registry/remote/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // HelmInstaller manages Helm chart installations using the Helm Go SDK.
 type HelmInstaller struct {
+	client     client.Client // for the CRDs of a chart (applyCRDs)
+	crdsWait   time.Duration // crdsEstablishedWait
 	restConfig *rest.Config
 	log        logr.Logger
 	cacheDir   string
@@ -56,6 +59,7 @@ func NewHelmInstaller(restConfig *rest.Config, log logr.Logger) *HelmInstaller {
 		restConfig: restConfig,
 		log:        log,
 		cacheDir:   cacheDir,
+		crdsWait:   crdsEstablishedWait,
 		retries:    downloadRetries,
 	}
 	h.configFor = h.actionConfig
@@ -90,10 +94,13 @@ func (h *HelmInstaller) RunningVersion(_ context.Context, name, namespace string
 // nothing is done to it otherwise, not even the recovery of a pending
 // revision. It returns the workloads of the release it wrote
 // (releaseWorkloads), for the rollout that follows. before is asked with what
-// the upgrade of an installed release is about to write (BeforeApply).
+// the upgrade of an installed release is about to write (BeforeApply). The CRDs
+// in the chart's crds/ are applied before that (applyCRDs): an upgrade with
+// objects of a new kind can only be rendered when the kind is served. crdsLeft
+// is told which of them somebody else owns.
 func (h *HelmInstaller) Reconcile(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, values map[string]interface{}, wait bool,
-	allowValuesDrop func(revision int) bool, before LookAhead,
+	allowValuesDrop func(revision int) bool, before LookAhead, crdsLeft func(string),
 ) ([]k4allv1alpha1.WorkloadReference, error) {
 	cfg, err := h.actionConfig(spec.Namespace)
 	if err != nil {
@@ -114,6 +121,21 @@ func (h *HelmInstaller) Reconcile(
 	ch, err := loader.Load(chartPath)
 	if err != nil {
 		return nil, fmt.Errorf("load chart %s: %w", chartPath, err)
+	}
+
+	_, running, err := h.getRelease(cfg, name)
+	if err != nil {
+		return nil, err
+	}
+	left, err := h.applyCRDs(ctx, name, spec, chartPath, values, running)
+	if err != nil {
+		return nil, err
+	}
+	if left != "" {
+		h.log.Info("CRDs of the chart left alone, others own them", "name", name, "version", spec.Version, "crds", left)
+		if crdsLeft != nil {
+			crdsLeft(left)
+		}
 	}
 
 	if before != nil {

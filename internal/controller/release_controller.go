@@ -818,9 +818,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 
-		notLoaded := ""
+		notLoaded, otherCRDs := "", ""
 		opts := []engine.ReconcileOption{
 			engine.BeforeApply(r.imagesFirst(log, rm, pass, name, &notLoaded)),
+			engine.CRDsLeftAlone(r.crdsLeftAlone(rm, name, &otherCRDs)),
 			engine.MutateObjects(hooks.ObjectMutator(r.hookReg.Get(name), config)),
 			engine.OnlyObjects(hooks.ChosenObjects(r.hookReg.Get(name), config, held)),
 			engine.AllowValuesDrop(func(revision int) bool {
@@ -878,6 +879,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		stepsLeft = stepsLeft || intermediate || !rolledOut
 		if !rolledOut {
 			sayFound(st, notLoaded)
+			sayFound(st, otherCRDs)
 			sayFound(st, found)
 		}
 		rm.Status.Components[name] = *st
