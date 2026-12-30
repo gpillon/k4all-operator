@@ -392,6 +392,16 @@ func TestNodeSettings_DoesNotCordonANodeThatRunsABarePod(t *testing.T) {
 	}
 }
 
+func TestNodePatch_TryAgainForgetsWhatTheNodeApplied(t *testing.T) {
+	got := nodePatch(nodesettings.Action{Kind: nodesettings.TryAgain, Node: "w-0"})
+	want := map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+		nodesettings.TargetAnnotation: nil, nodesettings.MessageAnnotation: nil,
+		nodesettings.AppliedAnnotation: nodesettings.AppliedUnknown}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("patch = %v, want %v", got, want)
+	}
+}
+
 func TestNodePatch_UncordonsOnlyWhatK4allCordoned(t *testing.T) {
 	step := &nodesettings.Step{Hash: "h", Class: nodesettings.DrainReboot, Cordon: nodesettings.CordonAlready}
 	patch := nodePatch(nodesettings.Action{Kind: nodesettings.Finish, Node: "n", Step: step})
