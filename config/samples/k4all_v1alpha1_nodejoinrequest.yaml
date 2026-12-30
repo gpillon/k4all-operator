@@ -1,0 +1,10 @@
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: NodeJoinRequest
+metadata:
+  labels:
+    app.kubernetes.io/name: k4all-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: new-worker
+spec:
+  role: worker
+  ttl: 30m

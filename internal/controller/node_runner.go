@@ -106,6 +106,20 @@ func (r *NodeRunner) pod(name string, node *corev1.Node, script string, labels m
 	}
 }
 
+// podWithInput is pod, with the value of one key of a Secret in the
+// runner's namespace on the script's standard input. The value is a file
+// of the pod's: it is neither in the pod's spec nor in a command line.
+func (r *NodeRunner) podWithInput(pod *corev1.Pod, secret, key string) *corev1.Pod {
+	const volume, dir = "input", "/k4all-input"
+	c := &pod.Spec.Containers[0]
+	c.Command[len(c.Command)-1] += " < " + dir + "/" + key
+	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: volume, MountPath: dir, ReadOnly: true})
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: volume, VolumeSource: corev1.VolumeSource{
+		Secret: &corev1.SecretVolumeSource{SecretName: secret, DefaultMode: ptr.To(int32(0o400)),
+			Items: []corev1.KeyToPath{{Key: key, Path: key}}}}})
+	return pod
+}
+
 // runnerOutcome is what became of a node script.
 type runnerOutcome struct {
 	// result is the JSON the script printed; "" when it has printed none
