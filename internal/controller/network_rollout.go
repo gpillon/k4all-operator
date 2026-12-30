@@ -128,6 +128,14 @@ type rolloutNode struct {
 	// NNCP would say nothing: no interface to make, none left to remove.
 	wantHash string
 	wanted   bool
+	// unsure names what should go and may be on the node though its report
+	// does not list it (nodePlan.unsure): the node is not written, nor its
+	// NNCP removed, on such a report.
+	unsure string
+	// stuck: there is nothing to write, and what should go stays on the node
+	// (nodePlan.stuck). Its NNCP stays too, or the next reconcile would know
+	// nothing of it.
+	stuck bool
 	// The node's NNCP: the hash it was written for, and how its apply went
 	// (nncpNone when it has none).
 	nncpHash  string
@@ -229,6 +237,8 @@ const (
 		"the rollout goes on without it" + passedByWaysOut
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
+	unsureMessage = "waits for nmstate's next report of this node, a few minutes at most: " +
+		"the last one may be from the middle of an apply, and does not tell whether the node still has %s"
 	// Said also when some nodes have moved.
 	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
@@ -437,6 +447,8 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		// A node lost, or late, during an apply the spec has moved on from
 		// holds nobody: it takes the new spec as any node does.
 		return ro.progressing(n)
+	case n.stuck && n.portless == "":
+		return rolloutStep{step: rolloutDone}
 	case !n.wanted && n.portless == "":
 		// Nothing to make and nothing left to remove: the NNCP goes.
 		ro.d.remove = append(ro.d.remove, n.name)
@@ -455,6 +467,11 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	case n.refused != "":
 		return ro.fail(n, n.refused, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)
+	case n.unsure != "" && n.nncpState == nncpProgressing:
+		return ro.fail(n, fmt.Sprintf(overdueMessage, applyTimeout(n.retries)), "where nmstate has not finished", k4allv1alpha1.NetworkReasonTimeout)
+	case n.unsure != "":
+		ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+		return rolloutStep{step: rolloutApplying, message: fmt.Sprintf(unsureMessage, n.unsure), reason: k4allv1alpha1.NetworkReasonApplying}
 	}
 	return ro.turn(n)
 }
@@ -464,7 +481,7 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 // nmstate is between two tries, and it is the node's turn. Otherwise the
 // node is at work until nmstate gives up, and is written after that.
 func (ro *rollout) replaces(n rolloutNode) bool {
-	return n.betweenTries && n.wanted && n.nncpHash != n.wantHash && n.refused == "" && n.portless == "" &&
+	return n.betweenTries && n.wanted && n.unsure == "" && n.nncpHash != n.wantHash && n.refused == "" && n.portless == "" &&
 		ro.inProgress == n.name && !n.agentAway && !ro.behindIt && ro.stopped == "" && (ro.busy == "" || n.pastBusy)
 }
 

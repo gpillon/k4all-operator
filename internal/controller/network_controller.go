@@ -293,8 +293,48 @@ const (
 // settled tells whether a node's report of reportedAt is from after nmstate
 // ended with the NNCP.
 func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
-	return n.over() && !n.endedAt.IsZero() &&
-		(reportedAt.After(n.endedAt.Add(networkSettleTime)) || now.Sub(n.endedAt) > networkReportTime)
+	return n.over() && !n.endedAt.IsZero() && (n.reportedSince(reportedAt) || now.Sub(n.endedAt) > networkReportTime)
+}
+
+// reportedSince tells whether a node's report of reportedAt has a time from
+// after nmstate's end.
+func (n *nodeNNCP) reportedSince(reportedAt time.Time) bool {
+	return reportedAt.After(n.endedAt.Add(networkSettleTime))
+}
+
+// mayReturn tells whether a node may have an interface that k4all made there
+// though its report does not list it. nmstate takes an interface off the node
+// in each try, and puts it back when the try fails: a report from that moment
+// is no proof that it went (k4all-operator#280). It went when nmstate says that
+// it applied its removal, which it checks itself, or when the report is from
+// after nmstate's end. An NNCP that nmstate runs again by itself, as after a
+// reboot, removed it the first time (inFlight).
+//
+// What the NNCP was the first to make is not on the node after a try that
+// failed. A node that is away writes no report: when nmstate ended there and the
+// last report is from before that, the node is waited for until it is back, and
+// has had the time to report. One that is away before nmstate ended is not
+// waited for longer than an apply may take, and one that was away while its NNCP
+// was parked has to report itself first.
+func (n *nodeNNCP) mayReturn(key string, node *corev1.Node, reportedAt, now time.Time) bool {
+	_, name := splitIfaceKey(key)
+	removes := n.writesAbsent(key)
+	ended := n.over() || (n.retries && n.message != "")
+	switch {
+	case removes && (n.state == nncpAvailable || !n.inFlight),
+		!removes && ended && n.written != nil && len(n.anchoring) == 0 && !n.applied.names(name):
+		return false
+	case n.over():
+		// (Without an end nmstate never had it in work.)
+		return !n.endedAt.IsZero() && !n.reportedSince(reportedAt) &&
+			(!nodeReady(node) || !n.settled(reportedAt, now) || now.Sub(readySince(node)) <= networkReportTime)
+	case !nodeReady(node):
+		return now.Sub(n.writtenAt) <= applyTimeout(n.retries)
+	case n.state == nncpParked:
+		back := readySince(node)
+		return !reportedAt.After(back) && now.Sub(back) <= networkReportTime
+	}
+	return true
 }
 
 // betweenTwo tells whether a node's NNCP only gave a bridge a port of its
@@ -338,14 +378,27 @@ func (n *nodeNNCP) removesInternals() bool {
 // apply, and the status says what the NNCP asks for. Nothing else brings a
 // reconcile at that moment, so the statuses would keep what was said in
 // flight. The same goes for the moment its report counts as settled
-// (settled). Zero when every NNCP is older.
+// (settled), also on a node that was away (mayReturn). Zero when every NNCP is
+// older.
 func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	var next time.Duration
 	for _, nncp := range w.nncps {
-		if left := networkApplyTimeout - now.Sub(nncp.writtenAt); left > 0 {
-			next = sooner(next, left+time.Second)
+		for _, timeout := range []time.Duration{networkApplyTimeout, applyTimeout(nncp.retries)} {
+			if left := timeout - now.Sub(nncp.writtenAt); left > 0 {
+				next = sooner(next, left+time.Second)
+			}
 		}
 		if left := networkReportTime - now.Sub(nncp.endedAt); nncp.over() && left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+	}
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		nncp, back := w.nncps[node.Name], readySince(node)
+		if nncp == nil || !nncp.over() || nncp.endedAt.IsZero() || !nodeReady(node) || !back.After(nncp.endedAt) || nncp.reportedSince(w.reportedAt[node.Name]) {
+			continue
+		}
+		if left := networkReportTime - now.Sub(back); left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}
@@ -362,7 +415,9 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // One that nmstate failed is wrong too when it writes absent what the plan
 // does not: a leftover, or what the plan removes with its bridge's port list
 // (renderRemovals). nmstate may fail it each time for that alone, and the
-// plan's hash does not tell what goes.
+// plan's hash does not tell what goes. So is one that removes several
+// interfaces of which some have gone since, by a person's hand: the rest gets
+// tries of its own, which nmstate gives to a new NNCP only.
 func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	if n.obj == nil || p == nil || state == nil {
 		return false
@@ -370,12 +425,15 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
 	for _, i := range ifaces {
 		iface, _ := i.(map[string]interface{})
+		key := ifaceKey(str(iface, "type"), str(iface, "name"))
 		if str(iface, "state") != nmstateAbsent || state.iface(str(iface, "name"), str(iface, "type")) == nil {
+			if n.state == nncpFailing && str(iface, "state") == nmstateAbsent && len(p.removing) > 0 && !slices.Contains(p.made, key) {
+				return true
+			}
 			// Nothing removed, or nothing the node has: the plan may want
 			// it made, and that is no reason to write the NNCP again.
 			continue
 		}
-		key := ifaceKey(str(iface, "type"), str(iface, "name"))
 		if n.state == nncpFailing && !p.writesAbsent(key) && (slices.Contains(p.removing, key) ||
 			state.leftover(state.iface(str(iface, "name"), str(iface, "type")))) {
 			return true
@@ -397,8 +455,19 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 
 // writesAbsent tells whether the plan's desiredState has the interface
 // absent.
-func (p *nodePlan) writesAbsent(key string) bool {
-	list, _ := p.desired["interfaces"].([]interface{})
+func (p *nodePlan) writesAbsent(key string) bool { return absentIface(p.desired, key) }
+
+// writesAbsent tells whether the NNCP has the interface absent.
+func (n *nodeNNCP) writesAbsent(key string) bool {
+	if n.obj == nil {
+		return false
+	}
+	desired, _, _ := unstructured.NestedMap(n.obj.Object, "spec", "desiredState")
+	return absentIface(desired, key)
+}
+
+func absentIface(desired map[string]interface{}, key string) bool {
+	list, _ := desired["interfaces"].([]interface{})
 	return slices.ContainsFunc(list, func(i interface{}) bool {
 		iface, _ := i.(map[string]interface{})
 		return str(iface, "state") == nmstateAbsent && ifaceKey(str(iface, "type"), str(iface, "name")) == key
@@ -879,7 +948,8 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
-			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes, gives: p.gives,
+			wantHash: p.hash, wanted: p.desired != nil || len(p.unsure) > 0, unsure: ifaceNames(p.unsure),
+			stuck: p.onlyStuck(), takes: p.takes, gives: p.gives,
 			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
 			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
@@ -1037,6 +1107,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
 			pn.settled = nncp.settled(w.reportedAt[n.Name], now)
 			pn.appliedKnown = nncp.appliedKnown()
+			pn.mayReturn = func(key string) bool { return nncp.mayReturn(key, &n, w.reportedAt[n.Name], now) }
 			pn.stillFound = nncp.state == nncpFailing && leftoverFound(nncp.message)
 			if nncp.state != nncpParked {
 				pn.written = nncp.written

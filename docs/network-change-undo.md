@@ -50,7 +50,7 @@ two ways on:
 1. **Repair the node, then change the spec** (another MTU or uplink, not only the description): the nodes are written
    again. nmstate does not try a configuration again that it gave up on, also not after a restart. A node whose NIC was
    missing is taken back by itself when the NIC is there again. A bridge or a network that is being deleted cannot be
-   changed: remove it from the node, and the object goes.
+   changed: [remove it from the node](#a-bridge-or-a-network-that-does-not-go), and the object goes.
 2. **Accept the nodes as they are**, with the generation that the message names:
 
    ```
@@ -72,3 +72,29 @@ its own timer, or a person who runs `k4all-upgrade` there, does not wait.
 The `k4all-upgrade` of k4all v2.8.4 and older does not know `RevertFailed`, and does not wait for it. In the middle of an
 update to v2.8.5 that is the tool of the control planes that still have to restart: do not change the network with a
 confirm timeout until all of them run v2.8.5.
+
+## A bridge or a network that does not go
+
+A NetworkBridge or a ClusterNetwork that is deleted stays an object until it is off every node. A node is done when
+nmstate says that it removed what k4all made there, or when a report of the node from after nmstate's last try does not
+list it. A node that is away is waited for until it is back, or its Node object is deleted, when its last report lists the
+bridge, or when nmstate had ended there and the report is from before that. While nmstate is still at work on it, and its
+report does not list the bridge, it is waited for as long as an apply may take: 10 minutes, 30 after a try that failed.
+A node that is there and whose nmstate does not answer is waited for: look at nmstate's handler on it.
+
+nmstate tries a removal five times and then gives up; it puts the bridge back after each try. It cannot remove a bridge
+whose NIC has no link and should get an address by DHCP again, for example. The object is `RolledBack` or `Failed` then,
+names the node and what it still has, and the nodes after it wait. nmstate does not try again, also not when the cause is
+gone: k4all cannot see that in the node's report, where a NIC in a bridge is up with and without a link. Remove the
+bridge on the node, as root, with the command that the message has:
+
+```
+nmcli connection delete <bridge>-br <bridge>-if <bridge>-port <NIC>-port
+```
+
+`unknown connection` for one of them does no harm. The object goes on by itself within a few minutes, with the next node.
+The NIC's own connection still names the port that is gone: delete it too (`nmcli connection show` has its name), and
+NetworkManager makes a new one with DHCP when the NIC has a link, or give the NIC the connection that it should have.
+
+A bridge that carries the node's addresses cannot be removed this way without cutting the node off: move the addresses to
+the NIC first, at the machine's console.
