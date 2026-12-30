@@ -287,6 +287,8 @@ func TestCDISync_TheHostFollowsTheIngressDomain(t *testing.T) {
 	mustSyncCDI(t, c, traefikOn(uploadIngressIP))
 	mustSyncCDI(t, c, traefikOn("10.11.12.21"))
 	expectPublished(t, c, "cdi-uploadproxy.10.11.12.21.nip.io")
+	mustSyncCDI(t, c, onDomain(traefikOn("10.11.12.21"), "apps.example.com"))
+	expectPublished(t, c, "cdi-uploadproxy.apps.example.com")
 }
 
 // The operator owns the rules and the class of its Ingress; what others add
