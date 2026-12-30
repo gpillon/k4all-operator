@@ -185,11 +185,13 @@ case " $* " in *" -H @$LAB/k4all-auth "*) ;; *) echo "no token" >> $LAB/said ;; 
 echo "${url##*/v1/} $(/usr/bin/cat)" >> $LAB/said
 /usr/bin/head -n 1 $LAB/answers | /usr/bin/tr -d '\n'
 [ "$(/usr/bin/wc -l < $LAB/answers)" -le 1 ] || /usr/bin/sed -i 1d $LAB/answers`,
-		// The loop of the progress ends at once, a second try does not wait.
-		"sleep":      `[ "$1" != 30 ]`,
+		// The loop of the progress goes round once for each file round, a
+		// second try does not wait.
+		"sleep":      `[ "$1" != 30 ] || /usr/bin/rm $LAB/round 2> /dev/null`,
+		"df":         `printf ' Used\n %s\n' "$MIB"`,
 		"udevadm":    `[ "$1" != info ] || echo "${UDEV-ID_SERIAL_SHORT=EXAMPLE 1234}"`,
 		"blockdev":   `echo "${SIZE:-500107862016}"`,
-		"mountpoint": `exit 1`,
+		"mountpoint": `[ -n "${MIB:-}" ]`,
 		"python3": `[ "$1" != -c ] || exec ` + python + ` "$@"
 echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
 [ "${1##*/}" = storage_layout.py ] || exit 0
@@ -200,7 +202,7 @@ echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
 	}
 	// The rest of what the scripts call. The system of the installer has these
 	// (install.img of k4all v2.8.0), and has no base64, timeout, xxd or clear.
-	for _, name := range []string{"bash", "cat", "cut", "df", "grep", "readlink", "rm", "sed", "tail", "tr"} {
+	for _, name := range []string{"bash", "cat", "cut", "grep", "readlink", "rm", "sed", "tail", "tr"} {
 		path, err := exec.LookPath(name)
 		if err == nil {
 			err = os.Symlink(path, filepath.Join(l.dir, "bin", name))
@@ -345,6 +347,28 @@ func TestMachineKickstart_QuotesCloistersWords(t *testing.T) {
 	for _, want := range []string{"\nurl='@CLOISTER_URL@'\n", "<<< '@CLOISTER_CA@'\n", "\necho 'Authorization: Bearer @CLOISTER_TOKEN@'"} {
 		if !strings.Contains(string(ks), want) {
 			t.Errorf("no %q", want)
+		}
+	}
+}
+
+// The size of k4all on the disk right after its installation was 4410 MiB.
+func TestMachineKickstart_Progress(t *testing.T) {
+	for mib, want := range map[string]string{
+		"":     "progress?percent=5 The installer prepares the disk.",
+		"2200": "progress?percent=50 The system is written to the disk: 2200 MiB.",
+		"4410": "progress?percent=85 The system is written to the disk: 4410 MiB.",
+		"9000": "progress?percent=85 The system is written to the disk: 9000 MiB.",
+	} {
+		l := newInstallerLab(t)
+		l.write("round", "")
+		if !l.run(preSection, "MIB="+mib) {
+			t.Fatal("the first script failed")
+		}
+		for i := 0; i < 100 && !strings.Contains(l.read("said"), "progress"); i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if said := l.read("said"); !strings.Contains(said, want) {
+			t.Errorf("%s MiB: said %q, want %q", mib, said, want)
 		}
 	}
 }

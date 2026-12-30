@@ -118,8 +118,8 @@ grep -v '^ignoredisk ' /tmp/k4all-layout.ks > /tmp/k4all-disk.ks || stop "The la
     percent=5 text='The installer prepares the disk.'
     if mountpoint -q /mnt/sysimage; then
       mib=$(df -m --output=used /mnt/sysimage | tail -n 1 | tr -dc 0-9)
-      # An estimate: a node has about 8 GiB.
-      percent=$((15 + ${mib:-0} * 70 / 8192))
+      # An estimate: a node that was just installed has about 4400 MiB.
+      percent=$((15 + ${mib:-0} * 70 / 4400))
       [ "$percent" -le 85 ] || percent=85
       text="The system is written to the disk: ${mib:-0} MiB."
     fi
