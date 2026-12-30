@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -411,7 +412,11 @@ func TestNodeJoin_TwoMachines(t *testing.T) {
 	l.issue(l.asks(join, "kw-b"))
 	join = l.reconcile("two")
 	l.gone(join, k4allv1alpha1.NodeJoinFailed)
-	if join.Status.NodeName != "kw-a" || strings.Join(join.Status.OtherNodeNames, " ") != "kw-b" || !strings.Contains(join.Status.Message, "kw-a, kw-b") {
+	// The API server counts in seconds: which one was the first is not known here.
+	names := append([]string{join.Status.NodeName}, join.Status.OtherNodeNames...)
+	listed := strings.Join(names, ", ")
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"kw-a", "kw-b"}) || !strings.Contains(join.Status.Message, listed) {
 		t.Errorf("two nodes: %+v", join.Status)
 	}
 
