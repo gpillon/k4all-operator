@@ -293,8 +293,13 @@ const (
 // settled tells whether a node's report of reportedAt is from after nmstate
 // ended with the NNCP.
 func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
-	return n.over() && !n.endedAt.IsZero() &&
-		(reportedAt.After(n.endedAt.Add(networkSettleTime)) || now.Sub(n.endedAt) > networkReportTime)
+	return n.over() && !n.endedAt.IsZero() && (n.reportedSince(reportedAt) || now.Sub(n.endedAt) > networkReportTime)
+}
+
+// reportedSince tells whether a node's report of reportedAt has a time from
+// after nmstate's end.
+func (n *nodeNNCP) reportedSince(reportedAt time.Time) bool {
+	return reportedAt.After(n.endedAt.Add(networkSettleTime))
 }
 
 // mayReturn tells whether a node may have an interface that k4all made there
@@ -306,8 +311,11 @@ func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
 // reboot, removed it the first time (inFlight).
 //
 // What the NNCP was the first to make is not on the node after a try that
-// failed. A node that is away is not waited for longer than an apply may take,
-// and one that was away while its NNCP was parked has to report itself first.
+// failed. A node that is away writes no report: when nmstate ended there and the
+// last report is from before that, the node is waited for until it is back, and
+// has had the time to report. One that is away before nmstate ended is not
+// waited for longer than an apply may take, and one that was away while its NNCP
+// was parked has to report itself first.
 func (n *nodeNNCP) mayReturn(key string, node *corev1.Node, reportedAt, now time.Time) bool {
 	_, name := splitIfaceKey(key)
 	removes := n.writesAbsent(key)
@@ -318,7 +326,8 @@ func (n *nodeNNCP) mayReturn(key string, node *corev1.Node, reportedAt, now time
 		return false
 	case n.over():
 		// (Without an end nmstate never had it in work.)
-		return !n.endedAt.IsZero() && !n.settled(reportedAt, now)
+		return !n.endedAt.IsZero() && !n.reportedSince(reportedAt) &&
+			(!nodeReady(node) || !n.settled(reportedAt, now) || now.Sub(readySince(node)) <= networkReportTime)
 	case !nodeReady(node):
 		return now.Sub(n.writtenAt) <= applyTimeout(n.retries)
 	case n.state == nncpParked:
@@ -369,7 +378,8 @@ func (n *nodeNNCP) removesInternals() bool {
 // apply, and the status says what the NNCP asks for. Nothing else brings a
 // reconcile at that moment, so the statuses would keep what was said in
 // flight. The same goes for the moment its report counts as settled
-// (settled). Zero when every NNCP is older.
+// (settled), also on a node that was away (mayReturn). Zero when every NNCP is
+// older.
 func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	var next time.Duration
 	for _, nncp := range w.nncps {
@@ -379,6 +389,15 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 			}
 		}
 		if left := networkReportTime - now.Sub(nncp.endedAt); nncp.over() && left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+	}
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		if nncp := w.nncps[node.Name]; nncp == nil || !nncp.over() || !nodeReady(node) {
+			continue
+		}
+		if left := networkReportTime - now.Sub(readySince(node)); left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}

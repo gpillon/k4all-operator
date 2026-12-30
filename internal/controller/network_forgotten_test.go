@@ -227,6 +227,61 @@ func TestNetwork_ARemovalDoesNotWaitForeverForANodeThatIsAway(t *testing.T) {
 	}
 }
 
+// Nmstate gives up, and the node goes away before it reports again: its last
+// report is from the middle of a try. The object stays until the node is back
+// and has had the time to report, or until its Node is deleted.
+func TestNetwork_ANodeThatGoesAwayAfterNmstateGaveUp(t *testing.T) {
+	for _, back := range []string{"with the bridge", "without a new report", "its Node is deleted"} {
+		t.Run(back, func(t *testing.T) {
+			l := deletedBridge(t, undoFirst)
+			l.reported(undoFirst, l.now, plainNode())
+			l.now = l.now.Add(4 * time.Minute)
+			l.givesUp(undoFirst)
+			l.endsAt(undoFirst, l.now)
+			l.now = l.now.Add(30 * time.Second)
+			l.setReady(undoFirst, false)
+			l.stays("just away")
+			for _, long := range []time.Duration{networkReportTime, networkRetriesTimeout, 24 * time.Hour} {
+				l.now = l.now.Add(long)
+				if says := l.stays("away for " + long.String()); !strings.Contains(says, "The node is away") {
+					t.Errorf("away for %s: %q", long, says)
+				}
+			}
+			l.settled("away for good")
+
+			switch back {
+			case "its Node is deleted":
+				if err := l.c.Delete(context.Background(), labNode(undoFirst, false)); err != nil {
+					t.Fatal(err)
+				}
+			case "with the bridge":
+				l.setReady(undoFirst, true)
+				l.stays("just back")
+				l.reported(undoFirst, l.now.Add(time.Minute), bridgeOnly())
+				l.now = l.now.Add(time.Hour)
+				if says := l.stays("back"); !strings.Contains(says, "is still on this node") {
+					t.Errorf("back with the bridge: %q", says)
+				}
+				return
+			default:
+				l.setReady(undoFirst, true)
+				l.now = l.now.Add(time.Minute)
+				l.stays("just back")
+				next := l.reconcile()
+				if next <= 0 || next > networkReportTime {
+					t.Errorf("the next look is in %s", next)
+				}
+				l.now = l.now.Add(networkReportTime)
+			}
+			l.reconcile()
+			l.reconcile()
+			if !l.bridgeGone() {
+				t.Errorf("the object stays: %+v", l.bridge(labBrlab).Status)
+			}
+		})
+	}
+}
+
 // A bridge is deleted right after it was made, and the node's report is still
 // from before: it is not gone, and nothing is written until the node reports.
 func TestNetwork_ABridgeDeletedBeforeItsReport(t *testing.T) {
@@ -277,6 +332,10 @@ func TestNNCP_MayReturn(t *testing.T) {
 		"it failed, a report from a try":    {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, here, -time.Minute, time.Minute, true},
 		"it failed, a report from after it": {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, here, 20 * time.Second, time.Minute, false},
 		"it failed, a quiet node":           {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, here, -time.Minute, 3 * time.Minute, false},
+		"it failed, and the node went away": {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, away, -time.Minute, 24 * time.Hour, true},
+		"it failed, away, and reported":     {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, away, 20 * time.Second, time.Minute, false},
+		"it failed, and just back":          {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, node(corev1.ConditionTrue, end.Add(time.Hour)), -time.Minute, time.Hour + time.Minute, true},
+		"it failed, and back for long":      {nodeNNCP{state: nncpFailing, obj: with(nmstateAbsent), applied: had}, node(corev1.ConditionTrue, end.Add(time.Hour)), -time.Minute, 2 * time.Hour, false},
 		"it went":                           {nodeNNCP{state: nncpAvailable, obj: with(nmstateAbsent), applied: had}, here, -time.Minute, time.Second, false},
 		"just made":                         {nodeNNCP{state: nncpAvailable, obj: with(nmstateUp), written: &had, applied: had}, here, -time.Minute, time.Second, true},
 		"never made, nmstate gave up":       {nodeNNCP{state: nncpFailing, obj: with(nmstateUp), written: &had}, here, -time.Minute, time.Second, false},

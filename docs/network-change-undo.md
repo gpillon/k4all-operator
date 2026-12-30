@@ -69,8 +69,9 @@ an upgrade waits until the write is taken, also when the nodes were accepted.
 
 A NetworkBridge or a ClusterNetwork that is deleted stays an object until it is off every node. A node is done when
 nmstate says that it removed what k4all made there, or when a report of the node from after nmstate's last try does not
-list it. A node that is away is waited for as long as an apply may take (10 minutes, 30 after a try that failed) when its
-last report does not list the bridge, and until it is back, or its Node object is deleted, when the report does.
+list it. A node that is away is waited for until it is back, or its Node object is deleted, when its last report lists the
+bridge, or when nmstate had ended there and the report is from before that. While nmstate is still at work on it, and its
+report does not list the bridge, it is waited for as long as an apply may take: 10 minutes, 30 after a try that failed.
 A node that is there and whose nmstate does not answer is waited for: look at nmstate's handler on it.
 
 nmstate tries a removal five times and then gives up; it puts the bridge back after each try. It cannot remove a bridge
