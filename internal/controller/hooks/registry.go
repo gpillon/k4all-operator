@@ -244,6 +244,28 @@ type OverrideMerger interface {
 	HeldFeaturesUsed(held HeldFeatures) HeldFeatures
 }
 
+// ObjectChooser is implemented by a hook whose manifest component shares
+// objects with another one, and leaves them to it while that one is
+// installed (cloister-boot and cloister). The reconciler asks at every apply
+// of the component; HeldFeaturesUsed must name the held features the answer
+// follows, so that the component is applied again when they change.
+type ObjectChooser interface {
+	OverrideMerger
+	// AppliesObject tells whether the component's apply writes obj, an object
+	// of its manifests.
+	AppliesObject(config k4allv1alpha1.ClusterConfigSpec, held HeldFeatures, obj *unstructured.Unstructured) bool
+}
+
+// ChosenObjects is the component's hook as an ObjectChooser, for
+// engine.OnlyObjects. nil when the hook is none: all objects are applied.
+func ChosenObjects(hook Hook, config k4allv1alpha1.ClusterConfigSpec, held HeldFeatures) func(*unstructured.Unstructured) bool {
+	chooser, ok := hook.(ObjectChooser)
+	if !ok {
+		return nil
+	}
+	return func(obj *unstructured.Unstructured) bool { return chooser.AppliesObject(config, held, obj) }
+}
+
 // ManifestMutator is implemented by a hook that folds ClusterConfig settings
 // into objects of its manifest component before their server-side apply
 // (VirtHook: feature gates and vmStateStorageClass into the KubeVirt CR):
@@ -368,7 +390,8 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r.hooks[NFSComponent] = nfs
 	r.hooks[VeleroComponent] = NewVeleroHook(c, log.WithName("hook-velero"))
 	r.hooks[CloisterEngineComponent] = NewCloisterEngineHook(c, log.WithName("hook-cloister-engine"))
-	r.hooks[CloisterComponent] = NewCloisterHook(c, log.WithName("hook-cloister"))
+	r.hooks[CloisterComponent] = hostedClustersHook{NewCloisterHook(c, log.WithName("hook-cloister"))}
+	r.hooks[CloisterBootComponent] = NewCloisterBootHook(c, log.WithName("hook-cloister-boot"))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
 	r.hooks[MetadataComponent] = md

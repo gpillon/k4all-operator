@@ -218,6 +218,12 @@ func TestHeadlampPlugins_CloisterWithItsFeature(t *testing.T) {
 	expectPlugins(t, helmValues(t, r, release, off, "cloister"), "k4all-plugin", "cloister-plugin")
 	expectPlugins(t, helmValues(t, r, release, off), "k4all-plugin")
 	expectPlugins(t, helmValues(t, r, release, k4allv1alpha1.ClusterConfigSpec{}), "k4all-plugin")
+
+	// The boot server alone has its list of hosts in the same console.
+	boot := k4allv1alpha1.ClusterConfigSpec{}
+	boot.Features.Cloister = &k4allv1alpha1.CloisterConfig{BootServer: &k4allv1alpha1.CloisterBootServerConfig{Enabled: true}}
+	expectPlugins(t, helmValues(t, r, release, boot), "k4all-plugin", "cloister-plugin")
+	expectPlugins(t, helmValues(t, r, release, off, "cloisterBootServer"), "k4all-plugin", "cloister-plugin")
 }
 
 // Galleria, the application store, comes with features.galleria and with
