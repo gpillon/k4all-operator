@@ -398,11 +398,13 @@ func TestDecide_TheLastHopGivenUpBeforeItsSync(t *testing.T) {
 		noSync   bool   // the release syncs no manifest
 		role     string
 		want     k4allv1alpha1.ClusterUpgradePhase
+		says     string // when it is Failed, "": the hop was abandoned there
 	}{
-		"before the sync":                {manifest: imageRelease, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeFailed},
-		"after the sync":                 {manifest: last, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
-		"the release syncs none":         {manifest: imageRelease, noSync: true, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
-		"on a node that syncs none":      {manifest: imageRelease, role: "control", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"before the sync":        {manifest: imageRelease, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeFailed},
+		"after the sync":         {manifest: last, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"the release syncs none": {manifest: imageRelease, noSync: true, role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
+		"on a node that syncs none": {manifest: imageRelease, role: "control", want: k4allv1alpha1.ClusterUpgradeFailed,
+			says: "no node applied the release manifest. To update them, run on cp-0: sudo k4all-upgrade sync-manifest"},
 		"the manifest names no release":  {manifest: "", role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
 		"the manifest is another's work": {manifest: "main", role: "bootstrap", want: k4allv1alpha1.ClusterUpgradeSucceeded},
 	} {
@@ -427,7 +429,8 @@ func TestDecide_TheLastHopGivenUpBeforeItsSync(t *testing.T) {
 				t.Helper()
 				for range 3 {
 					status := u.pass()
-					if told := strings.Contains(status.Message, "on cp-0 before they were updated. To update them, run there: sudo k4all-upgrade sync-manifest"); status.Phase != want ||
+					if told := strings.Contains(status.Message, cmp.Or(tc.says,
+						"on cp-0 before they were updated. To update them, run there: sudo k4all-upgrade sync-manifest")); status.Phase != want ||
 						told != (want == k4allv1alpha1.ClusterUpgradeFailed) {
 						t.Fatalf("%s: %s %q, want %s", when, status.Phase, status.Message, want)
 					}
@@ -441,7 +444,7 @@ func TestDecide_TheLastHopGivenUpBeforeItsSync(t *testing.T) {
 				return
 			}
 			c := meta.FindStatusCondition(u.in.Previous.Conditions, k4allv1alpha1.ConditionFailed)
-			if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "NotSynced" {
+			if c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonNotSynced {
 				t.Errorf("the condition Failed is %+v", c)
 			}
 			u.in.Retry = true
@@ -531,7 +534,7 @@ func TestDecide_TheNodeSaysThatItsSyncIsMissing(t *testing.T) {
 		"a hop by hand, not synced":  {message: syncIsPending, manifest: imageRelease, says: "are still those of " + imageRelease},
 		"the release is blocked":     {message: syncIsPending, graph: blocked, says: "had ended. To finish it"},
 		"synced since":               {message: "hop abandoned with `k4all-upgrade clear-hold --abandon`", phase: hostAbandoned, unsettled: failed},
-		"the word of another node":   {message: syncIsPending, role: "control", unsettled: failed},
+		"on a control plane":         {message: syncIsPending, role: "control", unsettled: failed, says: "abandoned on cp-0 before the update of the cluster's components had ended (" + failed + ")"},
 		"a component failed, no hop": {unsettled: failed},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -569,7 +572,7 @@ func TestDecide_NoHopForANodeThatWaitsForItsSync(t *testing.T) {
 	boot[k4allv1alpha1.NodeUpgradeMessageAnnotation] = syncIsPending
 	status, actions := Decide(in)
 	c := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionFailed)
-	if len(actions) != 0 || status.Phase != k4allv1alpha1.ClusterUpgradeFailed || c == nil || c.Reason != "NotSynced" ||
+	if len(actions) != 0 || status.Phase != k4allv1alpha1.ClusterUpgradeFailed || c == nil || c.Reason != reasonNotSynced ||
 		!strings.HasPrefix(status.Message, in.Nodes[i].Name+" does not start the hop to v2.9.0: its last hop was abandoned before") ||
 		!strings.HasSuffix(status.Message, "run there: sudo k4all-upgrade sync-manifest") {
 		t.Errorf("%s %q, %v, %+v", status.Phase, status.Message, actions, c)
