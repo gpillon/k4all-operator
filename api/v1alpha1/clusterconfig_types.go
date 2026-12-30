@@ -20,6 +20,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ClusterConfigSpec defines the desired state of the k4all cluster
@@ -166,11 +167,18 @@ type NodeRolloutApproval struct {
 	// acknowledge changes nothing. On a finding that blocks it counts with
 	// Accept only; on one that disrupts every decision means Accept. A pod that
 	// declares no controller is then deleted by the drain, and nothing makes it
-	// again. One that is made later under the same name needs an Accept of its
-	// own. k4all tells it by the last write of the tool that set the approvals,
-	// so take an entry out once its pod is gone.
+	// again. The same goes for a VirtualMachineInstance that no VirtualMachine
+	// and no other controller makes again. One that is made later under the same
+	// name needs an Accept of its own: uid tells the two apart. Without uid, k4all
+	// tells it by the last write of the tool that set the approvals, so take an
+	// entry out once its object is gone.
 	// +optional
 	Decision ApprovalDecision `json:"decision,omitempty"`
+	// The uid of the object that the Accept is for, as the finding shows it. The
+	// approval then counts for that object only, and never for another one of the
+	// same name. Read for a finding that has a uid; left out: see decision.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// The status.nodes.settingsHash it was given for. An approval for another
 	// hash is ignored: approvals never carry over to the next change of
 	// spec.nodes.

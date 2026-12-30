@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Label is on a Node from the operator's cordon to its uncordon. The
@@ -22,6 +24,7 @@ const Label = "k4all.magesgate.com/draining"
 // finished pod, nor the operator itself.
 type Pod struct {
 	Namespace, Name string
+	UID             types.UID
 	Created         time.Time
 	Terminating     bool
 	// NoController: no ownerReference is its controller, so nothing

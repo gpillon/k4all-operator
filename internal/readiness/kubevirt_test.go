@@ -7,6 +7,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
 // kvNodes are three nodes that run VMs: boot and w1 Intel with the same host
@@ -172,5 +174,71 @@ func TestVMMigratesBackAfterAMigration(t *testing.T) {
 	}
 	if got := kinds(w1); got["Disrupts/"+KindVMShutdown] != 0 || got["Blocks/"+KindVMNotMigratable] != 0 {
 		t.Errorf("w1: %v", got)
+	}
+}
+
+// alone takes the VirtualMachine away: nothing makes the VMI again.
+func alone(vmi map[string]any) {
+	md := vmi["metadata"].(map[string]any)
+	delete(md, "ownerReferences")
+	md["uid"], md["creationTimestamp"] = "u-alone", "2026-12-01T00:00:00Z"
+}
+
+func inPhase(phase string) vmOpt {
+	return func(vmi map[string]any) { vmi["status"].(map[string]any)["phase"] = phase }
+}
+
+// A VMI that nothing makes again holds the node when its drain would shut it
+// down, as a bare pod does, with one answer: acknowledge on the VMI
+// (k4all-operator#232). One that moves, or that a controller makes again, or
+// that has ended, does not.
+func TestAVMIWithoutAVirtualMachineHoldsTheNode(t *testing.T) {
+	const shutdown = KindVMShutdown
+	for name, tc := range map[string]struct {
+		opts     []vmOpt
+		want     string // "" when it holds nothing
+		contains string
+	}{
+		"it could migrate":  {[]vmOpt{alone, strategy("None")}, shutdown, "makes it again; migrate it live, stop it yourself, or accept that it is lost"},
+		"it cannot migrate": {[]vmOpt{alone, strategy("LiveMigrateIfPossible"), notMigratable("DisksNotLiveMigratable")}, shutdown, "accept that it is lost (it cannot migrate live: "},
+		"its eviction is refused": {[]vmOpt{alone, strategy("LiveMigrate"), notMigratable("DisksNotLiveMigratable")},
+			KindVMNotMigratable, "nothing makes it again once it stops"},
+		"it migrates": {[]vmOpt{alone, strategy("LiveMigrate")}, "", ""},
+		"a replica set makes another": {[]vmOpt{strategy("None"), func(vmi map[string]any) {
+			vmi["metadata"].(map[string]any)["ownerReferences"] = []any{map[string]any{"apiVersion": "kubevirt.io/v1",
+				"kind": "VirtualMachineInstanceReplicaSet", "name": "web", "uid": "u-rs", "controller": true}}
+		}}, "", "its VirtualMachineInstanceReplicaSet makes another"},
+		"it has ended": {[]vmOpt{alone, inPhase("Succeeded")}, "", "stays off"},
+		"somebody deletes it": {[]vmOpt{alone, func(vmi map[string]any) {
+			vmi["metadata"].(map[string]any)["deletionTimestamp"] = "2026-12-02T00:00:00Z"
+		}}, "", "stays off"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &Snapshot{Nodes: kvNodes()}
+			vm(s, "web", "boot", tc.opts...)
+			s.VMs = nil
+			res := evaluate(t, s, Options{})
+			held := res.Holding("boot", false)
+			if tc.want == "" {
+				if len(held) != 0 {
+					t.Errorf("held by %+v", held)
+				}
+				if f := findingOf(res.Node("boot"), shutdown); tc.contains != "" && (f == nil || !strings.Contains(f.Message, tc.contains) || f.UID != "") {
+					t.Errorf("VMShutdown %+v, want %q in it and no uid", f, tc.contains)
+				}
+				return
+			}
+			if len(held) != 1 || held[0].Kind != tc.want || !strings.Contains(held[0].Message, tc.contains) {
+				t.Fatalf("held by %+v, want one %s with %q", held, tc.want, tc.contains)
+			}
+			f := held[0]
+			vmi := k4allv1alpha1.ObjectRef{Group: "kubevirt.io", Kind: "VirtualMachineInstance", Namespace: testNS, Name: "web"}
+			if f.Object != vmi || f.UID != "u-alone" || f.Created.IsZero() {
+				t.Errorf("object %+v uid %q created %v", f.Object, f.UID, f.Created)
+			}
+			if len(f.Remediations) != 1 || f.Remediations[0].Remediation != AcknowledgeID || f.Remediations[0].Target != vmi {
+				t.Errorf("options %+v, want acknowledge on the VMI alone", f.Remediations)
+			}
+		})
 	}
 }

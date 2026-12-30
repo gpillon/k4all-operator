@@ -95,7 +95,7 @@ func (l *Ledger) AcceptedBarePods(pods []drain.Pod, node string) []drain.Pod {
 	for _, p := range pods {
 		if p.NoController {
 			f := readiness.Finding{Created: p.Created, Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks,
-				Kind: readiness.KindBarePod, Object: k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: p.Namespace, Name: p.Name}}}
+				Kind: readiness.KindBarePod, UID: p.UID, Object: k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: p.Namespace, Name: p.Name}}}
 			o := k4allv1alpha1.RemediationOption{Remediation: readiness.AcknowledgeID, Target: f.Object}
 			if slices.ContainsFunc(l.in.Approvals, func(ap remediation.Approval) bool {
 				return answers(ap, o, node, f.Kind) && l.accepts(ap, f)

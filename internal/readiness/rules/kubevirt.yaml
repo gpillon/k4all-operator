@@ -18,7 +18,8 @@ rules:
 remediations:
   # A VM whose eviction strategy shuts it down, but that could migrate:
   # KubeVirt says it is LiveMigratable, it has no clipboard hook, and a node
-  # with a compatible CPU has room for it. It stays where it went.
+  # with a compatible CPU has room for it. It stays where it went. Not for a
+  # VMI without a VirtualMachine: k4all writes on no VMI.
   - id: vm-migrate-first
     title: Move the VM live first
     risk: None
@@ -28,7 +29,7 @@ remediations:
     action: {type: VMMigrate}
     for: [VMShutdown]
     offerWhen: >-
-      !vmi.?migrates.orValue(false) && vmi.?liveMigratable.orValue(false) &&
+      vm.?spec.hasValue() && !vmi.?migrates.orValue(false) && vmi.?liveMigratable.orValue(false) &&
       !vmi.?clipboardHook.orValue(false) && size(vmi.?migrationTargets.orValue([])) > 0
     restoreWhen: node.done
     summary: migrates the VM live to another node before the drain; nothing to put back, it stays where it went

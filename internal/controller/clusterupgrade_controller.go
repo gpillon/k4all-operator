@@ -310,7 +310,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 			}
 			m.run(ctx, live, *a.Record, a.Kind == clusterupgrade.ApplyRemediation, upgradeNotes{in: in, status: status}, in.Records)
 		case clusterupgrade.Evict:
-			refused, err := d.evictions(ctx, a.Pods)
+			refused, err := d.evictions(ctx, a.Pods, in.Pods[a.Node])
 			if err != nil {
 				return checks, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}
@@ -801,7 +801,7 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			"spec": map[string]interface{}{"unschedulable": true},
 		})
 	case clusterupgrade.Evict:
-		_, err := r.drainer().evict(ctx, a.Pods)
+		_, err := r.drainer().evict(ctx, a.Pods, nil)
 		return err
 	case clusterupgrade.Uncordon:
 		// From here a cordon on the node is the admin's: Finish leaves it.
