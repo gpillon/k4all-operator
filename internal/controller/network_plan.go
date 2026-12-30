@@ -140,6 +140,9 @@ type nodePlan struct {
 	// (planNode.mayReturn): made keeps them, and nothing is written for the node
 	// on this plan, as it does not know what goes with them.
 	unsure []string
+	// settled is planNode's: the node's report is from after nmstate's last
+	// apply.
+	settled bool
 	// anchoring are the bridges the desiredState only gives a port of
 	// their own name, and writes otherwise as the node has them
 	// (renderAnchoring): the rest of their change follows with the next
@@ -306,7 +309,7 @@ func planNetwork(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1
 // nodePlanOf is the plan of one node.
 func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork, checks map[string]networkCheck,
 	selectors map[string]labels.Selector, bridgeErrors map[string]string, node planNode) *nodePlan {
-	p := &nodePlan{bridges: map[string]bridgeOnNode{}, networks: map[string]networkOnNode{}}
+	p := &nodePlan{bridges: map[string]bridgeOnNode{}, networks: map[string]networkOnNode{}, settled: node.settled}
 	if node.state == nil {
 		p.waiting = "nmstate has not reported this node's network yet"
 		for _, b := range bridges {
