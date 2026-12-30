@@ -495,7 +495,7 @@ func TestNodeJoinMachine_DeletedBeforeTheNodeIsReady(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if name == "Ready" && result.RequeueAfter != time.Second {
+			if tc.told && result.RequeueAfter != time.Second {
 				t.Errorf("the request goes after %s", result.RequeueAfter)
 			}
 			if name == "node-gone" {

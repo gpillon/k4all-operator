@@ -211,15 +211,7 @@ func (r *NodeJoinReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if left := r.nodeReadyOwed(join); left > 0 {
-		requeue = left + time.Second // then the finalizer goes, whatever became of the node
-		if deleted {
-			join.Status.Message += " This request goes when Cloister knows that the node is Ready, and at " +
-				join.Status.CompletionTime.Add(nodeJoinSlow).UTC().Format(time.RFC3339) + " at the latest."
-		}
-	} else if join.Status.NodeReady && !before.NodeReady {
-		requeue = time.Second // the finalizer goes
-	}
+	requeue = r.untilNodeReady(join, before, requeue)
 	if equality.Semantic.DeepEqual(before, &join.Status) {
 		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
@@ -252,6 +244,23 @@ func (r *NodeJoinReconciler) nodeReadyOwed(join *k4allv1alpha1.NodeJoinRequest) 
 		return 0
 	}
 	return join.Status.CompletionTime.Add(nodeJoinSlow).Sub(r.now())
+}
+
+// untilNodeReady is when a request that waits for its node is looked at again:
+// at the end of that time the finalizer goes, whatever became of the node.
+func (r *NodeJoinReconciler) untilNodeReady(join *k4allv1alpha1.NodeJoinRequest, before *k4allv1alpha1.NodeJoinRequestStatus, requeue time.Duration) time.Duration {
+	left := r.nodeReadyOwed(join)
+	if left <= 0 {
+		if join.Status.NodeReady && !before.NodeReady {
+			return time.Second // the finalizer goes
+		}
+		return requeue
+	}
+	if !join.DeletionTimestamp.IsZero() {
+		join.Status.Message += " This request goes when Cloister knows that the node is Ready, and at " +
+			join.Status.CompletionTime.Add(nodeJoinSlow).UTC().Format(time.RFC3339) + " at the latest."
+	}
+	return left + time.Second
 }
 
 // setFinalizer puts the finalizer on a request, or takes it away. A patch:
