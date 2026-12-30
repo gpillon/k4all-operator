@@ -42,12 +42,13 @@ func neverAllows(namespace, pdb string, pods ...string) readiness.Finding {
 		Message: "allows no disruption of pod " + strings.Join(pods, ", ") + ": its drain would wait for ever"}, Pods: pods}
 }
 
-func barePod(namespace, name string) readiness.Finding {
-	ref := k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: namespace, Name: name}
+// barePod is the finding of a pod in default that declares no controller.
+func barePod(name string) readiness.Finding {
+	ref := k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "default", Name: name}
 	return readiness.Finding{Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks, Kind: readiness.KindBarePod,
 		Object: ref, Message: "declares no controller: a drain would delete it for good",
 		Remediations: []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, ref, k4allv1alpha1.RemediationModeAsk)}},
-		Pods: []string{namespace + "/" + name}}
+		Pods: []string{"default/" + name}}
 }
 
 func opt(id string, target k4allv1alpha1.ObjectRef, mode k4allv1alpha1.RemediationMode) k4allv1alpha1.RemediationOption {
@@ -403,7 +404,7 @@ func TestRollout_ARefusedApplyHoldsTheNode(t *testing.T) {
 func TestRollout_AnAcceptedBarePodIsEvicted(t *testing.T) {
 	spec := hugepagesSpec(4)
 	debug := k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "default", Name: "debug-x"}
-	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {barePod("default", "debug-x")}})
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {barePod("debug-x")}})
 	w.approve(k4allv1alpha1.NodeRolloutApproval{Remediation: readiness.AcknowledgeID, Target: debug, Node: w0,
 		Decision: k4allv1alpha1.ApprovalAccept, SettingsHash: FromSpec(spec).Hash()}).decide()
 	expectKinds(t, w.r.Actions, "Start w-0")
@@ -413,6 +414,43 @@ func TestRollout_AnAcceptedBarePodIsEvicted(t *testing.T) {
 	expectKinds(t, w.r.Actions, "Evict w-0")
 	if p := w.r.Actions[0].Pods; len(p) != 1 || p[0] != "default/debug-x" {
 		t.Errorf("evicts %v", p)
+	}
+}
+
+// Without the word Accept, or with one that is older than the pod, the step
+// does not start, and a drain that runs leaves the pod (k4all-operator#232).
+func TestRollout_ABarePodWithoutItsAcceptStays(t *testing.T) {
+	spec := hugepagesSpec(4)
+	made := now.Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		decision k4allv1alpha1.ApprovalDecision
+		approved time.Time
+	}{
+		"left out":                     {"", now},
+		"Apply":                        {k4allv1alpha1.ApprovalApply, now},
+		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bare := barePod("debug-x")
+			bare.Created = made
+			w := newWorld(t, spec, map[string][]readiness.Finding{w0: {bare}})
+			w.in.ApprovedAt = tc.approved
+			w.approve(k4allv1alpha1.NodeRolloutApproval{Remediation: readiness.AcknowledgeID, Target: bare.Object, Node: w0,
+				Decision: tc.decision, SettingsHash: FromSpec(spec).Hash()}).decide()
+			expectKinds(t, w.r.Actions)
+			expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonDrainBlocked)
+
+			w.in.Readiness = nil // cordoned without a look at its pods
+			w.decide()
+			expectKinds(t, w.r.Actions, "Start w-0")
+			w.in.Pods = map[string][]drain.Pod{w0: {{Namespace: "default", Name: "debug-x", Created: made, NoController: true}}}
+			w.decide()
+			for _, a := range w.r.Actions {
+				if len(a.Pods) > 0 {
+					t.Errorf("%s of %v", a.Kind, a.Pods)
+				}
+			}
+		})
 	}
 }
 

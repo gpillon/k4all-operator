@@ -147,6 +147,9 @@ type Input struct {
 	// the previous status (remediation.Rebuild), with what their conditions
 	// say at this reconcile.
 	Records []remediation.Observed
+	// ApprovedAt is when spec.approvals was last changed, zero when nobody
+	// knows (ledger.Input).
+	ApprovedAt time.Time
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
 	Restore string
