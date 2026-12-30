@@ -83,6 +83,29 @@ func TestCephGate(t *testing.T) {
 	}
 }
 
+// The hop of a single node waits for no health, so its report does not say
+// that Ceph will stop the upgrade (k4all-operator#266). The sync of a cluster
+// patch waits for it there too.
+func TestCephGate_InformsOnASingleNode(t *testing.T) {
+	for _, ceph := range []unstructured.Unstructured{cephCluster("HEALTH_WARN", "MON_DISK_LOW"), cephCluster("HEALTH_ERR", "OSD_FULL"), cephCluster("")} {
+		s := &Snapshot{Nodes: three()[:1], CephClusters: []unstructured.Unstructured{ceph}}
+		for _, clusterOnly := range []bool{false, true} {
+			res := evaluate(t, s, Options{ClusterOnly: clusterOnly})
+			want, headline := k4allv1alpha1.FindingInfo, "nothing will stop the upgrade"
+			if clusterOnly {
+				want, headline = k4allv1alpha1.FindingBlocks, "1 thing will stop the upgrade"
+			}
+			f := res.Cluster[0]
+			if f.Kind != KindCephNotHealthy || f.Severity != want || !strings.HasPrefix(res.Report.Message, headline) {
+				t.Errorf("cluster patch alone %t: %s %s, report %q; want %s, %q", clusterOnly, f.Severity, f.Kind, res.Report.Message, want, headline)
+			}
+			if !clusterOnly && (len(f.Remediations) > 0 || !strings.Contains(f.Message, "a single node does not wait for HEALTH_OK")) {
+				t.Errorf("%q offers %v, want no offer and that nothing waits", f.Message, f.Remediations)
+			}
+		}
+	}
+}
+
 func TestNoCephNoFinding(t *testing.T) {
 	res := evaluate(t, &Snapshot{Nodes: three()}, Options{})
 	if len(res.Cluster) != 0 {

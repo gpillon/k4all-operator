@@ -147,6 +147,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Pods:       map[string][]clusterupgrade.Pod{},
 		GraphURL:   cu.Spec.GraphURL,
 		Generation: cu.Generation,
+		ApprovedAt: fieldChangedAt(cu, "spec", "approvals"),
 	}
 	if in.GraphURL == "" {
 		in.GraphURL = k4allv1alpha1.DefaultUpgradeGraphURL

@@ -1,6 +1,8 @@
 package ledger
 
 import (
+	"slices"
+
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/readiness"
@@ -74,15 +76,18 @@ func DropRecord(records []k4allv1alpha1.RemediationRecordStatus, id string) []k4
 }
 
 // AcceptedBarePods are pods with the ones that declare no controller and
-// that an answer of acknowledge lets go (Accept: the drain deletes them),
+// that an Accept of acknowledge lets go (accepts: the drain deletes them),
 // marked to be evicted.
 func (l *Ledger) AcceptedBarePods(pods []drain.Pod, node string) []drain.Pod {
 	out := make([]drain.Pod, 0, len(pods))
 	for _, p := range pods {
 		if p.NoController {
-			o := k4allv1alpha1.RemediationOption{Remediation: readiness.AcknowledgeID,
-				Target: k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: p.Namespace, Name: p.Name}}
-			if l.Accepted(o, node, readiness.KindBarePod) {
+			f := readiness.Finding{Created: p.Created, Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks,
+				Kind: readiness.KindBarePod, Object: k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: p.Namespace, Name: p.Name}}}
+			o := k4allv1alpha1.RemediationOption{Remediation: readiness.AcknowledgeID, Target: f.Object}
+			if slices.ContainsFunc(l.in.Approvals, func(ap remediation.Approval) bool {
+				return answers(ap, o, node, f.Kind) && l.accepts(ap, f)
+			}) {
 				p.NoController = false
 			}
 		}

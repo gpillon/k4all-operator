@@ -273,9 +273,11 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 		return []Finding{one(k4allv1alpha1.FindingInfo, KindOperatorHere, podKey(p.pod).ref(),
 			"the operator's own pod: it drains this node last and moves itself last")}
 	case p.bare:
-		return []Finding{one(k4allv1alpha1.FindingBlocks, KindBarePod, podKey(p.pod).ref(),
+		f := one(k4allv1alpha1.FindingBlocks, KindBarePod, podKey(p.pod).ref(),
 			"declares no controller: a drain would delete it for good, and nothing recreates it; "+
-				"delete it, or recreate it under a controller")}
+				"delete it, or recreate it under a controller")
+		f.Created = p.pod.CreationTimestamp.Time
+		return []Finding{f}
 	case p.vm != nil:
 		v := p.vm
 		if (v.strategy == strategyLiveMigrate || v.strategy == strategyExternal) && !pl.canMigrate {

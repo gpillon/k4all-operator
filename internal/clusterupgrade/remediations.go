@@ -54,17 +54,18 @@ func newRemediations(in Input, hop string) *remediations {
 	}
 	stopped := hop == "" && (in.Graph != nil || in.Spec.TargetRelease == "")
 	return &remediations{Ledger: ledger.New(ledger.Input{
-		Catalog:   in.Catalog,
-		Records:   in.Records,
-		Approvals: remediation.UpgradeApprovals(in.Spec.Approvals, in.Spec.TargetRelease),
-		Hop:       hop,
-		Halted:    in.Spec.Paused || stopped,
-		Nodes:     nodes,
-		Now:       in.Now,
-		Retry:     in.Retry,
-		RetryIDs:  in.RetryRecords,
-		Offered:   func(node string) []k4allv1alpha1.Finding { return offeredOn(in, node) },
-		Restore:   in.Restore,
+		Catalog:    in.Catalog,
+		Records:    in.Records,
+		Approvals:  remediation.UpgradeApprovals(in.Spec.Approvals, in.Spec.TargetRelease),
+		ApprovedAt: in.ApprovedAt,
+		Hop:        hop,
+		Halted:     in.Spec.Paused || stopped,
+		Nodes:      nodes,
+		Now:        in.Now,
+		Retry:      in.Retry,
+		RetryIDs:   in.RetryRecords,
+		Offered:    func(node string) []k4allv1alpha1.Finding { return offeredOn(in, node) },
+		Restore:    in.Restore,
 	})}
 }
 
