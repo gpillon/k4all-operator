@@ -1,0 +1,236 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"sort"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+// The join volume: a small filesystem with one file, which the installer of
+// k4all reads. The format of the file is k4all's: docs/join-volume.md of
+// gpillon/k4all describes it, and testdata/join-volume has the same files as
+// the tests of the installer.
+const (
+	joinVolumeVersion = 1
+	joinVolumeLabel   = "K4ALLNODE"
+)
+
+type joinVolume struct {
+	Version int                               `json:"version"`
+	Release string                            `json:"release"`
+	Role    string                            `json:"role"`
+	Name    string                            `json:"name,omitempty"`
+	Disk    string                            `json:"disk"`
+	Network *k4allv1alpha1.NodeProfileNetwork `json:"network,omitempty"`
+	User    k4allv1alpha1.NodeProfileUser     `json:"user"`
+	Join    joinVolumeJoin                    `json:"join"`
+}
+
+type joinVolumeJoin struct {
+	Endpoint       string   `json:"endpoint"`
+	Token          string   `json:"token"`
+	CACertHashes   []string `json:"caCertHashes"`
+	CertificateKey string   `json:"certificateKey,omitempty"`
+	ExpiresAt      string   `json:"expiresAt"`
+}
+
+// joinVolumeFile is node.json of a request with the form profile.
+func joinVolumeFile(spec k4allv1alpha1.NodeJoinRequestSpec, release string, target joinTarget, token, certificateKey string, expires time.Time) ([]byte, error) {
+	data, err := json.MarshalIndent(joinVolume{
+		Version: joinVolumeVersion, Release: release, Role: spec.Role,
+		Name: spec.Profile.Name, Disk: spec.Profile.Disk, Network: spec.Profile.Network, User: spec.Profile.User,
+		Join: joinVolumeJoin{Endpoint: target.endpoint, Token: token, CACertHashes: target.caHashes,
+			CertificateKey: certificateKey, ExpiresAt: expires.UTC().Format(time.RFC3339)},
+	}, "", "  ")
+	return append(data, '\n'), err
+}
+
+// checkProfile says what the CRD's patterns cannot see, before a token
+// exists. "" is good.
+func checkProfile(p *k4allv1alpha1.NodeProfile) string {
+	if p == nil {
+		return "spec.profile is missing"
+	}
+	if strings.Contains(p.Disk, "..") {
+		return "spec.profile.disk is no path of a disk"
+	}
+	n := p.Network
+	if n == nil || (n.Address == "" && n.Gateway == "" && len(n.DNS) == 0) {
+		return ""
+	}
+	address, err := netip.ParsePrefix(n.Address)
+	if err != nil || !address.Addr().Is4() || address.Bits() < 1 || address.Bits() > 30 {
+		return "spec.profile.network.address is no IPv4 address with its prefix, such as 192.0.2.20/24"
+	}
+	gateway, err := netip.ParseAddr(n.Gateway)
+	if err != nil || !gateway.Is4() || !address.Contains(gateway) || gateway == address.Addr() {
+		return "spec.profile.network.gateway is no other address in the network of spec.profile.network.address"
+	}
+	if len(n.DNS) == 0 {
+		return "spec.profile.network.dns has no server"
+	}
+	for _, server := range n.DNS {
+		if a, err := netip.ParseAddr(server); err != nil || !a.Is4() {
+			return "spec.profile.network.dns has something else than IPv4 addresses"
+		}
+	}
+	return ""
+}
+
+// clusterOSRelease is the release of k4all whose OS image the nodes run: the
+// one that a new node is installed with. While the nodes have more than one,
+// it is "", with all of them.
+func (r *NodeJoinReconciler) clusterOSRelease(ctx context.Context) (string, []string, error) {
+	nodes := &corev1.NodeList{}
+	if err := r.reader().List(ctx, nodes); err != nil {
+		return "", nil, err
+	}
+	seen := map[string]bool{}
+	for i := range nodes.Items {
+		if release := nodes.Items[i].Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" {
+			seen[release] = true
+		}
+	}
+	releases := make([]string, 0, len(seen))
+	for release := range seen {
+		releases = append(releases, release)
+	}
+	sort.Strings(releases)
+	if len(releases) == 1 {
+		return releases[0], releases, nil
+	}
+	return "", releases, nil
+}
+
+// profileReady checks a request with the form profile. A message means that
+// the join cannot be opened: for good, or (wait) not yet.
+func (r *NodeJoinReconciler) profileReady(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (release, message string, wait bool, err error) {
+	if message = checkProfile(join.Spec.Profile); message != "" {
+		return "", message + ". Nothing was made: make a new request.", false, nil
+	}
+	release, releases, err := r.clusterOSRelease(ctx)
+	switch {
+	case err != nil || release != "":
+		return release, "", false, err
+	case len(releases) == 0:
+		return "", "No node says which release of k4all it runs (the annotation " + k4allv1alpha1.NodeReleaseAnnotation +
+			"), so the ISO for the new node is not known. Nothing was made.", false, nil
+	}
+	return "", "The nodes run more than one release (" + strings.Join(releases, ", ") +
+		"). Waits until the upgrade is over: a new node gets the release of the cluster.", true, nil
+}
+
+// joinProfileWaits is the message of an open join with a volume.
+func joinProfileWaits(join *k4allv1alpha1.NodeJoinRequest, where *k4allv1alpha1.NodeJoinSecretReference, release string, expires metav1.Time) string {
+	return fmt.Sprintf("Waits for the new %s until %s. Start it from the ISO of k4all %s, with the join volume as a second stick or disk: "+
+		"the key %s of the Secret %s/%s. All of the disk %s is erased.", joinRoleName(join.Spec.Role), expires.UTC().Format(time.RFC3339), release,
+		k4allv1alpha1.NodeJoinVolumeKey, where.Namespace, where.Name, join.Spec.Profile.Disk)
+}
+
+const isoSector = 2048
+
+// joinVolumeImage is an ISO 9660 filesystem with the label K4ALLNODE and the
+// one file node.json. A stick and a virtual machine's disk or CD drive take
+// the same bytes, and Linux finds the label on each of them.
+func joinVolumeImage(file []byte, made time.Time) []byte {
+	const (
+		descriptor = 16 // after the system area
+		terminator = 17
+		pathTableL = 18
+		pathTableM = 19
+		root       = 20
+		content    = 21
+		pathSize   = 10
+	)
+	sectors := content + (len(file)+isoSector-1)/isoSector
+	const least = 32 // 64 KiB: some tools refuse a smaller disk
+	sectors = max(sectors, least)
+	image := make([]byte, sectors*isoSector)
+	at := func(sector int) []byte { return image[sector*isoSector : (sector+1)*isoSector] }
+
+	both32 := func(b []byte, v int) {
+		binary.LittleEndian.PutUint32(b, uint32(v))  //nolint:gosec // below 1 MiB
+		binary.BigEndian.PutUint32(b[4:], uint32(v)) //nolint:gosec // the same
+	}
+	both16 := func(b []byte, v uint16) {
+		binary.LittleEndian.PutUint16(b, v)
+		binary.BigEndian.PutUint16(b[2:], v)
+	}
+	made = made.UTC()
+	record := func(name string, sector, size int, directory bool) []byte {
+		length := 33 + len(name)
+		length += length % 2
+		b := make([]byte, length)
+		b[0] = byte(length) //nolint:gosec // the names here are short
+		both32(b[2:], sector)
+		both32(b[10:], size)
+		copy(b[18:], []byte{byte(made.Year() - 1900), byte(made.Month()), byte(made.Day()), //nolint:gosec // a date
+			byte(made.Hour()), byte(made.Minute()), byte(made.Second()), 0}) //nolint:gosec // a time
+		if directory {
+			b[25] = 2
+		}
+		both16(b[28:], 1)
+		b[32] = byte(len(name)) //nolint:gosec // the names here are short
+		copy(b[33:], name)
+		return b
+	}
+
+	d := at(descriptor)
+	d[0] = 1
+	copy(d[1:], "CD001\x01")
+	copy(d[8:], fmt.Sprintf("%-32s%-32s", "LINUX", joinVolumeLabel))
+	both32(d[80:], sectors)
+	both16(d[120:], 1)
+	both16(d[124:], 1)
+	both16(d[128:], isoSector)
+	both32(d[132:], pathSize)
+	binary.LittleEndian.PutUint32(d[140:], pathTableL)
+	binary.BigEndian.PutUint32(d[148:], pathTableM)
+	copy(d[156:], record("\x00", root, isoSector, true))
+	copy(d[190:], strings.Repeat(" ", 813-190))
+	for _, date := range []int{813, 830, 847, 864} {
+		copy(d[date:], strings.Repeat("0", 16))
+	}
+	d[881] = 1
+
+	copy(at(terminator), "\xffCD001\x01")
+
+	for sector, order := range map[int]binary.ByteOrder{pathTableL: binary.LittleEndian, pathTableM: binary.BigEndian} {
+		b := at(sector)
+		b[0] = 1
+		order.PutUint32(b[2:], root)
+		order.PutUint16(b[6:], 1)
+	}
+
+	entries := append(record("\x00", root, isoSector, true), record("\x01", root, isoSector, true)...)
+	entries = append(entries, record("NODE.JSON;1", content, len(file), false)...)
+	copy(at(root), entries)
+	copy(image[content*isoSector:], file)
+	return image
+}
