@@ -55,8 +55,9 @@ func NewCiliumHook(c client.Client, log logr.Logger) *CiliumHook {
 // runs (the chart default 10.0.0.0/8 before), spec.cluster.podNetwork on a
 // new cluster. 4: k8sServiceHost/k8sServicePort with kubeProxyReplacement,
 // also next to kube-proxy (gpillon/k4all-operator#91). 5: with MetalLB,
-// defaultLBServiceIPAM none (gpillon/k4all#176).
-const ciliumValuesRevision = "5"
+// defaultLBServiceIPAM none (gpillon/k4all#176). 6: cni.exclusive off on
+// every cluster (gpillon/k4all-operator#180).
+const ciliumValuesRevision = "6"
 
 // ValuesRevision implements ValuesRevisioner.
 func (h *CiliumHook) ValuesRevision() string { return ciliumValuesRevision }
@@ -156,6 +157,11 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 		"externalIPs": map[string]interface{}{
 			"enabled": true,
 		},
+		// Off on every cluster, with Multus or without: an agent reads it
+		// at its start only, and one that runs with it on renames the CNI
+		// configuration of a Multus that comes later (cilium_multus.go).
+		// Off from the start, features.ovsCni needs no restart of the agents.
+		"cni": map[string]interface{}{"exclusive": false},
 	}
 
 	if cilium.L2Announcements {
@@ -176,13 +182,6 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 	// documented setting for KubeVirt (and Kata).
 	if config.Features.Virt.Enabled {
 		values["socketLB"] = map[string]interface{}{"hostNamespaceOnly": true}
-	}
-
-	// Multus (feature ovsCni) delegates to Cilium through its own CNI
-	// configuration: with cni.exclusive Cilium renames it at every start, so
-	// pods and VMs never get their secondary networks.
-	if config.Features.OVSCNI.Enabled {
-		values["cni"] = map[string]interface{}{"exclusive": false}
 	}
 
 	// The agents read these values at their next start; the operator does

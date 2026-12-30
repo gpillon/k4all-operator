@@ -795,34 +795,29 @@ func TestCiliumConfigRecorded(t *testing.T) {
 	}
 }
 
-// A bridge that waits for an admin's restart of Cilium, cni-exclusive turned
-// off being among what the node's agent has not read: where k4all runs Multus
-// the command ends with Multus's restart; elsewhere it is as it was.
-func TestCiliumAgents_TheCommandOfABridgeEndsWithMultusWhenCNIExclusiveIsToRead(t *testing.T) {
-	l := newCiliumLab(t, recordedConfig(with(plainConfig, "cni-exclusive", "true")), agentOn("n1", "a", agentsStart))
-	l.writtenAt = agentsStart.Add(-time.Hour)
-	l.writes(with(onBridge, "cni-exclusive", "false"), "br0")
-	l.records()
-
-	asBefore := "waits for Cilium: the agent on this node has not read other changes of kube-system/cilium-config either " +
-		"(cni-exclusive), which a restart would activate: k4all does not do that by itself. Restart Cilium when these changes " +
-		"may take effect: `"
-	for name, tc := range map[string]struct {
-		multus bool
-		want   string
-	}{
-		"k4all runs Multus":    {true, asBefore + restartThenMultus + "`. " + multusNote + ". " + retryNote},
-		"k4all runs no Multus": {false, asBefore + restartCilium + "`. " + retryNote},
-	} {
-		t.Run(name, func(t *testing.T) {
-			got := l.agents().WithMultus(tc.multus).BridgeWait("br0", "n1", false)
-			if got.Step != CiliumWaits || got.Message != tc.want {
-				t.Errorf("%+v, want %q", got, tc.want)
-			}
-		})
-	}
-	if got := (*CiliumAgents)(nil).WithMultus(true); got != nil {
-		t.Errorf("no agents read: %+v", got)
+// cni-exclusive turned off, which k4all gives every cluster, keeps no agent
+// from the restart k4all owes it: for a bridge that is to take the node's
+// address, and after one left the devices. Turned on by componentOverrides it
+// is a change like any other, and the bridge waits for the admin.
+func TestCiliumAgents_CNIExclusiveOffDoesNotHoldARestart(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		step     CiliumStep
+	}{{"true", "false", CiliumToRestart}, {"false", "true", CiliumWaits}} {
+		l := newCiliumLab(t, recordedConfig(with(plainConfig, "cni-exclusive", tc.from)), agentOn("n1", "a", agentsStart))
+		l.writtenAt = agentsStart.Add(-time.Hour)
+		l.writes(with(onBridge, "cni-exclusive", tc.to), "br0")
+		l.records()
+		got := l.agents().BridgeWait("br0", "n1", false)
+		if got.Step != tc.step || (tc.step == CiliumWaits && !strings.Contains(got.Message, "(cni-exclusive)")) {
+			t.Errorf("cni-exclusive %s, a bridge that comes: %+v, want %q", tc.to, got, tc.step)
+		}
+		l.now = l.now.Add(time.Hour)
+		l.writes(with(plainConfig, "cni-exclusive", tc.to))
+		l.records()
+		if got := l.removal("n1"); got.Step != tc.step {
+			t.Errorf("cni-exclusive %s, a bridge that left: %+v, want %q", tc.to, got, tc.step)
+		}
 	}
 }
 
