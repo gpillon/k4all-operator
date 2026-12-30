@@ -42,13 +42,13 @@ func neverAllows(namespace, pdb string, pods ...string) readiness.Finding {
 		Message: "allows no disruption of pod " + strings.Join(pods, ", ") + ": its drain would wait for ever"}, Pods: pods}
 }
 
-// barePod is the finding of a pod in default that declares no controller.
-func barePod(name string) readiness.Finding {
-	ref := k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "default", Name: name}
+// barePod is the finding of default/debug-x, which declares no controller.
+func barePod() readiness.Finding {
+	ref := k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "default", Name: "debug-x"}
 	return readiness.Finding{Finding: k4allv1alpha1.Finding{Severity: k4allv1alpha1.FindingBlocks, Kind: readiness.KindBarePod,
 		Object: ref, Message: "declares no controller: a drain would delete it for good",
 		Remediations: []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, ref, k4allv1alpha1.RemediationModeAsk)}},
-		Pods: []string{"default/" + name}}
+		Pods: []string{"default/debug-x"}}
 }
 
 func opt(id string, target k4allv1alpha1.ObjectRef, mode k4allv1alpha1.RemediationMode) k4allv1alpha1.RemediationOption {
@@ -404,7 +404,7 @@ func TestRollout_ARefusedApplyHoldsTheNode(t *testing.T) {
 func TestRollout_AnAcceptedBarePodIsEvicted(t *testing.T) {
 	spec := hugepagesSpec(4)
 	debug := k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "default", Name: "debug-x"}
-	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {barePod("debug-x")}})
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {barePod()}})
 	w.approve(k4allv1alpha1.NodeRolloutApproval{Remediation: readiness.AcknowledgeID, Target: debug, Node: w0,
 		Decision: k4allv1alpha1.ApprovalAccept, SettingsHash: FromSpec(spec).Hash()}).decide()
 	expectKinds(t, w.r.Actions, "Start w-0")
@@ -431,7 +431,7 @@ func TestRollout_ABarePodWithoutItsAcceptStays(t *testing.T) {
 		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			bare := barePod("debug-x")
+			bare := barePod()
 			bare.Created = made
 			w := newWorld(t, spec, map[string][]readiness.Finding{w0: {bare}})
 			w.in.ApprovedAt = tc.approved
