@@ -506,7 +506,12 @@ func TestCiliumHook_CNIExclusiveOffAsksForNoRestartWithoutMultus(t *testing.T) {
 		"a change k4all has no record of": {"false", `{"unknown":` + atChange + `}`, true, staleTwoOfTwo},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h, _, _ := ciliumConfigHook(exclusiveConfig(tc.value, tc.keys), agentOn("n1", "a", agentsStart), agentOn("n2", "b", agentsStart))
+			// cilium-operator started before too, and does not use the key.
+			operator := ciliumOperatorPod("operator-a", agentsStart)
+			operator.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: ciliumOperatorContainer,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(agentsStart)}}}}
+			h, _, _ := ciliumConfigHook(exclusiveConfig(tc.value, tc.keys), operator,
+				agentOn("n1", "a", agentsStart), agentOn("n2", "b", agentsStart))
 			if got := syncReason(t, h, ciliumConfig(false, tc.ovsCni)); got != tc.want {
 				t.Errorf("reason %q, want %q", got, tc.want)
 			}

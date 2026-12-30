@@ -392,7 +392,7 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 			onBridges++
 		}
 	}
-	operatorsBehind, operators, err := h.staleOperators(ctx, spec, changes)
+	operatorsBehind, operators, err := h.staleOperators(ctx, spec, cm, changes)
 	if err != nil {
 		return "", false, err
 	}
@@ -414,10 +414,13 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 
 // staleOperators counts the pods of cilium-operator, and those that started
 // before a change that is not only of the bridges among the devices, which
-// cilium-operator does not use. Who serves LoadBalancer Services is not
+// cilium-operator does not use. Nor does it use cni-exclusive, with Multus or
+// without (withoutExclusiveOff). Who serves LoadBalancer Services is not
 // counted either: k4all restarts cilium-operator for it
 // (restartOperatorForLBIPAM). A pod that does not run is not behind.
-func (h *CiliumHook) staleOperators(ctx context.Context, spec k4allv1alpha1.ComponentSpec, changes ciliumChanges) (behind, total int, err error) {
+func (h *CiliumHook) staleOperators(
+	ctx context.Context, spec k4allv1alpha1.ComponentSpec, cm *corev1.ConfigMap, changes ciliumChanges,
+) (behind, total int, err error) {
 	pods := &corev1.PodList{}
 	if err := h.client.List(ctx, pods, client.InNamespace(ciliumNamespaceOf(spec)),
 		client.MatchingLabels{ciliumOperatorLabel: ciliumOperatorLabelValue}); err != nil {
@@ -432,7 +435,8 @@ func (h *CiliumHook) staleOperators(ctx context.Context, spec k4allv1alpha1.Comp
 			if c.Name != ciliumOperatorContainer || c.State.Running == nil {
 				continue
 			}
-			if _, others := changes.notReadBy(c.State.Running.StartedAt.Time); len(others) > 0 {
+			_, others := changes.notReadBy(c.State.Running.StartedAt.Time)
+			if others, _ = withoutExclusiveOff(cm, others); len(others) > 0 {
 				behind++
 			}
 		}
