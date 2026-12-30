@@ -336,6 +336,26 @@ func TestRollout_ANetworkChangePutsTheChangeBack(t *testing.T) {
 	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonNetworkChangeInWork)
 }
 
+// w-1, done before, is rolled back by hand: nothing goes on until a person
+// decides, and the change made for w-0 does not stay meanwhile.
+func TestRollout_ARolledBackNodePutsTheChangeOfAnotherBack(t *testing.T) {
+	spec := hugepagesSpec(4)
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
+		approve(scaleUp(FromSpec(spec).Hash())).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0")
+	w.ready = true
+	*w.node("w-1") = rolledBackNode(*w.node("w-1"), spec)
+	for range 5 {
+		w.decide()
+	}
+	expectKinds(t, w.r.Actions)
+	for id, on := range w.onTarget {
+		if on {
+			t.Errorf("%s stays on its target while a person decides on w-1", id)
+		}
+	}
+}
+
 // The restart of a Cilium agent holds the step for a minute, and one can come
 // after the other: the change is not put back, and not made again in between.
 func TestRollout_AnAgentsRestartLeavesTheChange(t *testing.T) {

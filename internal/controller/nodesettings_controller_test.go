@@ -698,3 +698,46 @@ func TestNodeSettings_WaitForANetworkChange(t *testing.T) {
 		t.Errorf("the network waits for %q, want the node in its step", busy)
 	}
 }
+
+// The settings of a node that was rolled back leave its pods no memory any
+// more: the retry says so, as for a node that never had them, and does not
+// reboot it into them.
+func TestNodeSettings_ARetryLooksAtTheRoom(t *testing.T) {
+	one := settingsNode("ns-one", "bootstrap")
+	one.Status.Allocatable = one.Status.Capacity.DeepCopy()
+	one.Status.Allocatable[corev1.ResourcePods] = resource.MustParse("250")
+	b := newSettingsTestbed(t, one)
+	ctx := context.Background()
+	big := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "big"},
+		Spec: corev1.PodSpec{NodeName: "ns-one", Containers: []corev1.Container{{Name: "c", Image: "busybox",
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("30Gi")}}}}}}
+	if err := b.c.Create(ctx, big); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), big, client.GracePeriodSeconds(0)) })
+
+	spec := &k4allv1alpha1.NodesConfig{Hugepages: map[string]int32{"1Gi": 4}}
+	hash := nodesettings.FromSpec(spec).Hash()
+	n := b.node("ns-one")
+	n.Annotations[nodesettings.AppliedAnnotation], n.Annotations[nodesettings.TargetAnnotation] = hash, hash
+	n.Annotations[nodesettings.MessageAnnotation] = "waiting: other kernel arguments than its settings: it runs with none"
+	if err := b.c.Update(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	b.setNodes(spec)
+	b.reconcile()
+	cc := b.clusterConfig()
+	cc.Annotations = map[string]string{k4allv1alpha1.ClusterUpgradeRetryAnnotation: "now"}
+	if err := b.c.Update(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		cc = b.reconcile()
+	}
+	c := meta.FindStatusCondition(cc.Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
+	n = b.node("ns-one")
+	if n.Annotations[nodesettings.TargetAnnotation] == hash || c == nil || !strings.Contains(c.Message, "ns-one") {
+		t.Errorf("the target is %q and the condition %+v, want no step", n.Annotations[nodesettings.TargetAnnotation], c)
+	}
+	t.Log(c.Reason, c.Message)
+}
