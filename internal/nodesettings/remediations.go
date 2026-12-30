@@ -1,6 +1,7 @@
 package nodesettings
 
 import (
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -98,9 +99,10 @@ func approvals(spec *k4allv1alpha1.NodesConfig) []k4allv1alpha1.NodeRolloutAppro
 }
 
 // halted tells whether the rollout starts no step soon: paused, waiting
-// for a ClusterUpgrade or a network change, or with settings it cannot roll
-// out (kubelet-config missing, settings that do not fit). The records of a
-// node not in its step are then put back at once.
+// for a ClusterUpgrade or a network change, for a person's word about a node
+// that was rolled back, or with settings it cannot roll out (kubelet-config
+// missing, settings that do not fit). The records of a node not in its step
+// are then put back at once.
 func (d *decision) halted() bool {
 	if d.in.UpgradeBusy != "" || d.in.NetworkBusy != "" || d.in.KubeletConfigMissing {
 		return true
@@ -108,7 +110,7 @@ func (d *decision) halted() bool {
 	if d.in.Spec != nil && d.in.Spec.Rollout != nil && d.in.Spec.Rollout.Paused {
 		return true
 	}
-	return d.unfit() != ""
+	return slices.ContainsFunc(d.nodes, d.rolledBack) || d.unfit() != ""
 }
 
 // newLedger is the ledger of this Decide: the rollout's records, the
