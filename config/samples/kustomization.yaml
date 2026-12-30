@@ -8,4 +8,5 @@ resources:
 - k4all_v1alpha1_clusternetwork.yaml
 - k4all_v1alpha1_networktest.yaml
 - k4all_v1alpha1_firewallrule.yaml
+- k4all_v1alpha1_nodejoinrequest.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples
