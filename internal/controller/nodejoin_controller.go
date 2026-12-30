@@ -318,12 +318,9 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 			return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message)
 		}
 	}
-	certificateKey := ""
-	if join.Spec.Role == k4allv1alpha1.NodeJoinControl {
-		var requeue time.Duration
-		if certificateKey, requeue, err = r.controlPlaneKey(ctx, join); certificateKey == "" || err != nil {
-			return requeue, err
-		}
+	certificateKey, wait, requeue, err := r.certificateKey(ctx, join)
+	if wait || err != nil {
+		return requeue, err
 	}
 
 	// A token of an earlier try is in no code that anybody was shown.
@@ -791,12 +788,6 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 		join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, message+ofTheDisk(join)
 		return "", requeue, nil
 	}
-	if alone, err := r.noSharedAddress(ctx); err != nil {
-		return "", 0, err
-	} else if alone != "" {
-		return fail(alone)
-	}
-
 	// kubeadm keeps one upload: a second one would replace the first.
 	codes := &corev1.SecretList{}
 	if err := r.reader().List(ctx, codes, client.InNamespace(r.Runner.Namespace),

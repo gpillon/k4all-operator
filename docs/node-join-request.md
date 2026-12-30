@@ -282,12 +282,18 @@ time is over.
 
 - The cluster needs an API address that its control planes share: kube-vip, or a load balancer (kubeadm's
   `controlPlaneEndpoint`). Without one the request is `Failed` at once, and nothing was made.
-- One request for a control plane is open at a time. The next one stays `Pending` until it ends.
+- One request for a control plane is open at a time, whatever its form. The next one stays `Pending` until it ends.
+- A request also stays `Pending` while an upgrade of the cluster is under way or paused, and while a member of etcd is not
+  Ready or a control plane has none: etcd takes a new member only when all of its members are there. An etcd outside the
+  cluster is not looked at. The message has the reason, and the request goes on by itself. A node that is gone for good
+  has to leave etcd, and its Node has to be deleted. With the forms `command` and `profile` the time of the request begins
+  when the code is there, and a join that is open stays open whatever happens then.
 - The new node needs the certificates of the cluster. The operator makes a key for this request, and a pod on the first
   Ready control plane runs `kubeadm init phase upload-certs` with it. This takes the place of an upload by
   `generate_join.sh control`, whose code then no longer works. The pod gets the key as a file from the Secret of the
   code.
-- A machine that waits in Cloister has [more conditions](#a-control-plane-from-a-waiting-machine).
+- A machine that waits in Cloister has [more conditions](#a-control-plane-from-a-waiting-machine), and is looked at until it
+  has its kickstart.
 - The uploaded certificates (`kube-system/kubeadm-certs`) are deleted when the join is closed. The operator deletes only
   an upload that the request's key opens. The key is in the Secret of the code: when somebody deletes that Secret by hand, the
   uploaded certificates stay until kubeadm's own end, two hours after the upload.

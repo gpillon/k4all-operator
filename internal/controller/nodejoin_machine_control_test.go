@@ -323,6 +323,110 @@ func TestNodeJoinMachine_ControlWaits(t *testing.T) {
 	}
 }
 
+// A code and a file for a control plane wait for the same. A join that is open
+// stays open: only its start is held.
+func TestNodeJoin_ControlWaitsWithEveryForm(t *testing.T) {
+	l := newControlLab(t)
+	ctx := context.Background()
+	hop := func(value string) {
+		t.Helper()
+		node := &corev1.Node{}
+		if err := l.c.Get(ctx, types.NamespacedName{Name: "cp-b"}, node); err != nil {
+			t.Fatal(err)
+		}
+		node.Annotations = map[string]string{UpgradeInProgressAnnotation: value}
+		if err := l.c.Update(ctx, node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forms := map[string]k4allv1alpha1.NodeJoinRequestSpec{
+		k4allv1alpha1.NodeJoinCommand: {Role: "control"},
+		k4allv1alpha1.NodeJoinProfile: {Role: "control", Form: k4allv1alpha1.NodeJoinProfile, Profile: testProfile()},
+	}
+	ask := func(name, form string) *k4allv1alpha1.NodeJoinRequest {
+		t.Helper()
+		l.create(&k4allv1alpha1.NodeJoinRequest{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: forms[form]})
+		return l.reconcile(name)
+	}
+	end := func(name string) {
+		t.Helper()
+		_ = l.c.Delete(ctx, machineRequest(name))
+		l.reconcile(name)
+	}
+	for form := range forms {
+		t.Run(form, func(t *testing.T) {
+			waits := func(join *k4allv1alpha1.NodeJoinRequest, says string) {
+				t.Helper()
+				if m := join.Status.Message; join.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(m, says) ||
+					!strings.HasSuffix(m, "The request waits until that is over.") {
+					t.Errorf("%+v", join.Status)
+				}
+				forAPerson(t, join.Status.Message)
+				l.nothing(says)
+			}
+			const away, upgrade = "the one on cp-a is not Ready", "during an upgrade: node cp-b runs the hop"
+			l.member("cp-a", false)
+			waits(ask("c", form), away)
+			l.member("cp-a", true)
+			if join := l.reconcile("c"); !strings.Contains(join.Status.Message, "uploads the certificates") {
+				t.Fatalf("over: %+v", join.Status)
+			}
+			// Not open yet: the key goes again.
+			hop("v2.8.7")
+			l.podEnds(uploadWorked)
+			l.reconcile("c")
+			waits(l.reconcile("c"), upgrade)
+			hop("")
+			l.reconcile("c")
+			key := l.key()
+			l.uploads(key)
+			l.podEnds(uploadWorked)
+			join := l.reconcile("c")
+			if join.Status.Phase != k4allv1alpha1.NodeJoinReady {
+				t.Fatalf("not open: %+v", join.Status)
+			}
+			token, made := join.Status.TokenID, len(l.secrets(kubeSystemNamespace))
+
+			l.member("cp-a", false)
+			hop("v2.8.7")
+			if join = l.reconcile("c"); join.Status.Phase != k4allv1alpha1.NodeJoinReady || join.Status.TokenID != token ||
+				len(l.secrets(kubeSystemNamespace)) != made || string(l.secrets(joinNamespace)[0].Data["certificate-key"]) != key {
+				t.Errorf("an open join: %+v", join.Status)
+			}
+			l.member("cp-a", true)
+			hop("")
+
+			// One at a time, whatever the forms.
+			others := map[string]*k4allv1alpha1.NodeJoinRequest{"m": l.ask("m", control)}
+			for other := range forms {
+				others["c-"+other] = ask("c-"+other, other)
+			}
+			for name, other := range others {
+				if other.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(other.Status.Message, "Waits for the request c to end") {
+					t.Errorf("%s: %+v", name, other.Status)
+				}
+				end(name)
+			}
+			end("c")
+			l.nothing("the end")
+		})
+	}
+
+	// What never passes is not waited for.
+	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: kubeSystemNamespace, Name: "kubeadm-config"}}
+	config.Data = map[string]string{"ClusterConfiguration": "kind: ClusterConfiguration\n"}
+	if err := l.c.Update(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	l.member("cp-a", false)
+	for form := range forms {
+		if join := ask("c", form); join.Status.Phase != k4allv1alpha1.NodeJoinFailed || !strings.Contains(join.Status.Message, "cannot take another control plane") {
+			t.Errorf("%s without a shared address: %+v", form, join.Status)
+		}
+		end("c")
+	}
+}
+
 // One request for a control plane is open at a time, whatever its form.
 func TestNodeJoinMachine_TwoControlPlanes(t *testing.T) {
 	l := newControlLab(t)

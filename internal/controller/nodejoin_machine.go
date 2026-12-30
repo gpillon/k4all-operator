@@ -226,7 +226,7 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 	} else if message != "" {
 		return fail(message)
 	}
-	certificateKey, wait, requeue, err := r.machineCertificateKey(ctx, join)
+	certificateKey, wait, requeue, err := r.certificateKey(ctx, join)
 	if wait || err != nil {
 		return requeue, err
 	}

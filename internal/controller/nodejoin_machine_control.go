@@ -37,13 +37,20 @@ func (r *NodeJoinReconciler) machineForRole(ctx context.Context, join *k4allv1al
 	return r.machineHost(ctx, join)
 }
 
-// machineCertificateKey is controlPlaneKey for a machine that may become a
+// certificateKey is controlPlaneKey for a request of any form that may be for a
 // control plane. A worker has none, and does not wait. While the cluster cannot
 // take a control plane, the request waits, and what was made of the key before
-// is gone. wait: also when the request ended here.
-func (r *NodeJoinReconciler) machineCertificateKey(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (key string, wait bool, requeue time.Duration, err error) {
+// is gone. wait: also when the request ended here. An open join is not asked.
+func (r *NodeJoinReconciler) certificateKey(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (key string, wait bool, requeue time.Duration, err error) {
 	if join.Spec.Role != k4allv1alpha1.NodeJoinControl {
 		return "", false, 0, nil
+	}
+	// First what never passes: it is not waited for.
+	if never, err := r.noSharedAddress(ctx); err != nil {
+		return "", false, 0, err
+	} else if never != "" {
+		requeue, err = r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, never+ofTheDisk(join))
+		return "", true, requeue, err
 	}
 	holds, err := r.controlPlaneHolds(ctx)
 	if err != nil {
@@ -56,12 +63,12 @@ func (r *NodeJoinReconciler) machineCertificateKey(ctx context.Context, join *k4
 	if left, err := r.clean(ctx, join); err != nil || left {
 		return "", true, nodeJoinPoll, err
 	}
-	join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, holds+" The request waits until that is over."+nothingErased
+	join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, holds+" The request waits until that is over."+ofTheDisk(join)
 	return "", true, nodeJoinPoll * 5, nil
 }
 
 // controlPlaneHolds says why the cluster cannot take a control plane now, ""
-// when it can. kubeadm finds the same, but when the disk is erased.
+// when it can. kubeadm finds the same, but on a machine that is erased by then.
 func (r *NodeJoinReconciler) controlPlaneHolds(ctx context.Context) (string, error) {
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
