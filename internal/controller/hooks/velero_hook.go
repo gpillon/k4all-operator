@@ -167,7 +167,7 @@ func veleroNamespaceOf(spec k4allv1alpha1.ComponentSpec) string {
 //
 // The Nodes are read at each apply only: an amd64 node joining a cluster
 // that had none brings the plugin back at the next apply of velero (a
-// change of the ClusterConfig or of the ReleaseManifest), not before.
+// change of what ConfigInputs names or of the ReleaseManifest), not before.
 func (h *VeleroHook) PreInstall(ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, values map[string]interface{}) (map[string]interface{}, error) {
 	amd64, err := h.amd64Node(ctx, config)
