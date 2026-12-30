@@ -74,6 +74,24 @@ func (v *vmInfo) restarts() bool {
 	return v.vm != nil && (v.runStrategy == runAlways || v.runStrategy == runRerunOnFailure)
 }
 
+// lost tells whether the VM is gone for good once it shuts down, as a pod that
+// declares no controller is: no controller makes its VMI again. One that has
+// ended, or that somebody deletes, is not k4all's to keep.
+func (v *vmInfo) lost() bool {
+	phase, _, _ := unstructured.NestedString(v.vmi.Object, "status", "phase")
+	return metav1.GetControllerOfNoCopy(v.vmi) == nil && v.vmi.GetDeletionTimestamp() == nil &&
+		phase != string(corev1.PodSucceeded) && phase != string(corev1.PodFailed)
+}
+
+// about says in f, a finding about the VM, which object an Accept of it is
+// for, when the VM would be lost.
+func (v *vmInfo) about(f Finding) Finding {
+	if v.lost() {
+		f.UID, f.Created = v.vmi.GetUID(), v.vmi.GetCreationTimestamp().Time
+	}
+	return f
+}
+
 // launches is the VMI a virt-launcher pod runs; nil for any other pod.
 func (st *state) launches(p *simPod) *unstructured.Unstructured {
 	ref := metav1.GetControllerOf(p.pod)

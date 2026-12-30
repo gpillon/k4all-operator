@@ -33,8 +33,12 @@ func fixedNetwork() *k4allv1alpha1.NodeProfileNetwork {
 }
 
 func testKickstart(m *k4allv1alpha1.NodeJoinHost, card string) ([]byte, error) {
+	return testRoleKickstart("worker", "", m, card)
+}
+
+func testRoleKickstart(role, certificateKey string, m *k4allv1alpha1.NodeJoinHost, card string) ([]byte, error) {
 	target := joinTarget{endpoint: "192.0.2.10:6443", caHashes: []string{"sha256:" + strings.Repeat("a", 64)}}
-	return machineKickstart("new-worker", m, testImage, card, target, testToken, time.Date(2030, 1, 31, 12, 0, 0, 0, time.UTC))
+	return machineKickstart("new-worker", role, m, testImage, card, target, testToken, certificateKey, time.Date(2030, 1, 31, 12, 0, 0, 0, time.UTC))
 }
 
 // UPDATE_GOLDEN=1 writes the files anew: read the difference, each line of
@@ -71,6 +75,30 @@ func TestMachineKickstart_Golden(t *testing.T) {
 		}
 		if strings.Contains(string(got), "--plaintext") || strings.Contains(string(got), "password=core") {
 			t.Errorf("%s: a plain password", name)
+		}
+	}
+}
+
+// A control plane has the kickstart of a worker, with its role and the key.
+func TestMachineKickstart_Control(t *testing.T) {
+	key := strings.Repeat("0123456789abcdef", 4)
+	worker, err := testKickstart(testMachine(), "link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := testRoleKickstart("control", key, testMachine(), "link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const end = `      "expiresAt": `
+	want := strings.NewReplacer("--role=worker", "--role=control", end, `      "certificateKey": "`+key+`",`+"\n"+end).Replace(string(worker))
+	if string(got) != want {
+		t.Errorf("a control plane:\n%s", got)
+	}
+	for _, wrong := range [][2]string{{"control", ""}, {"worker", key}, {"control", key[1:]}, {"control", key + "\n"}, {"control", strings.ToUpper(key)},
+		{"control", `"` + key[1:]}, {"bootstrap", key}, {"", ""}} {
+		if _, err := testRoleKickstart(wrong[0], wrong[1], testMachine(), "link"); err == nil || strings.Contains(err.Error(), key[1:]) {
+			t.Errorf("the role %q with a key of %d characters: %v", wrong[0], len(wrong[1]), err)
 		}
 	}
 }
@@ -386,6 +414,16 @@ func TestMachineKickstart_Reports(t *testing.T) {
 	if said := l.read("said"); !strings.HasPrefix(said, "failed The installer stopped, and the disk can be partly written.") ||
 		!strings.Contains(said, "ERR storage: token (hidden) and (hidden) in a line") || strings.Contains(said, "no token") {
 		t.Errorf("%%onerror: %q", said)
+	}
+	// The key of the certificates too, also when the message was cut in the middle of it.
+	key := strings.Repeat("0123456789abcdef", 4)
+	for _, before := range []int{0, 800 - 40 - len("10:01 ERR ")} {
+		l.write("said", "")
+		l.write("anaconda.log", "10:01 ERR "+strings.Repeat("x", before)+key+" in a line\n")
+		l.run(onErrorSection)
+		if said := l.read("said"); strings.Contains(said, key[:16]) || !strings.Contains(said, "(hidden)") {
+			t.Errorf("the key after %d characters: %q", before, said)
+		}
 	}
 	for log, want := range map[string]string{
 		// As the installer of k4all v2.8.0 wrote it when it could not fetch the image.

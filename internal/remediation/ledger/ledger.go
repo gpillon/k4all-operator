@@ -541,7 +541,7 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 			case l.accepts(ap, f):
 				a.accepted = true
 			case ap.Decision == k4allv1alpha1.ApprovalAccept:
-				a.refused = "the Accept of " + ap.Remediation + " is older than this pod: approve it again for this one"
+				a.refused = "the Accept of " + ap.Remediation + notForThis(ap, f) + ": approve it again for this one"
 			case entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
 				a.refused = "the approval of " + ap.Remediation + " needs decision: Accept"
 			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff && !a.skipFailed(l, o, node):
@@ -572,16 +572,34 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 // accepts tells whether approval ap, which names an option of finding f,
 // goes on without a change: an Accept; of acknowledge any decision, but on a
 // finding that blocks the word Accept, as before a cluster patch: a decision
-// left out reads as Apply, and says nothing about what is lost. The drain
-// deletes a pod that declares no controller for good, so its Accept is for the
-// pod that was there: one made after the approvals were last changed has the
-// name alone in common with it.
+// left out reads as Apply, and says nothing about what is lost. What the drain
+// loses for good (Finding.UID) has an Accept for that object alone: the one
+// that the approval's uid names or, without it, one that was there when the
+// approvals were last changed. A later one has the name alone in common with it.
 func (l *Ledger) accepts(ap remediation.Approval, f readiness.Finding) bool {
 	if ap.Decision != k4allv1alpha1.ApprovalAccept {
 		e := l.entry(ap.Remediation)
 		return e != nil && e.Action.Type == readiness.ActionAcknowledge && f.Severity != k4allv1alpha1.FindingBlocks
 	}
-	return f.Kind != readiness.KindBarePod || l.in.ApprovedAt.IsZero() || !f.Created.After(l.in.ApprovedAt)
+	if ap.UID != "" && f.UID != "" {
+		return ap.UID == f.UID
+	}
+	return l.in.ApprovedAt.IsZero() || !f.Created.After(l.in.ApprovedAt)
+}
+
+// notForThis says why Accept ap, which names the object of finding f, is not
+// for it (accepts). The addon of k4all v2.8.5 looks for "is older than this pod".
+func notForThis(ap remediation.Approval, f readiness.Finding) string {
+	vm := f.Object.Kind == readiness.VirtualMachineInstanceGVK.Kind
+	switch {
+	case ap.UID != "" && vm:
+		return " is for another VirtualMachineInstance, which had this name before"
+	case ap.UID != "":
+		return " is for another pod, which had this name before"
+	case vm:
+		return " is older than this pod and its VirtualMachineInstance"
+	}
+	return " is older than this pod"
 }
 
 // acceptedEarlier tells whether an Accept answers finding f of node through
@@ -803,7 +821,7 @@ func (l *Ledger) Next(found []readiness.Finding, node string, holds func(readine
 		case f.Severity == k4allv1alpha1.FindingDisrupts && allOff(f):
 		default:
 			if a.refused != "" {
-				f.Message = Cut(f.Message + "; " + a.refused)
+				f.Message = CutBefore(f.Message, "; "+a.refused)
 			}
 			w.held = append(w.held, f)
 			if f.Severity != k4allv1alpha1.FindingDisrupts && !l.hasAskFix(f) {

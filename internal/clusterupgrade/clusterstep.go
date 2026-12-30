@@ -327,6 +327,8 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		return stepWait{message: rolloutBusyMessage(in.RolloutBusy)}
 	case in.NetworkBusy != "":
 		return stepWait{message: in.NetworkBusy}
+	case in.JoinBusy != "":
+		return stepWait{message: in.JoinBusy}
 	case rm.Gate() != "":
 		return stepWait{message: rm.Gate()}
 	case in.ManifestHeld != "":

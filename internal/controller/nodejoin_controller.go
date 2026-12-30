@@ -89,6 +89,9 @@ type NodeJoinReconciler struct {
 	APIReader client.Reader
 	Recorder  events.EventRecorder
 	Runner    *NodeRunner
+	// Lock is that of the ClusterUpgrade and the node settings: a control
+	// plane joins, or a node is in its step (certificateKey).
+	Lock *NodeLock
 	// Installers reads what a release says of its installer: from GitHub
 	// when nil.
 	Installers *InstallerLists
@@ -318,12 +321,9 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 			return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message)
 		}
 	}
-	certificateKey := ""
-	if join.Spec.Role == k4allv1alpha1.NodeJoinControl {
-		var requeue time.Duration
-		if certificateKey, requeue, err = r.controlPlaneKey(ctx, join); certificateKey == "" || err != nil {
-			return requeue, err
-		}
+	certificateKey, wait, requeue, err := r.certificateKey(ctx, join)
+	if wait || err != nil {
+		return requeue, err
 	}
 
 	// A token of an earlier try is in no code that anybody was shown.
@@ -687,8 +687,12 @@ func (r *NodeJoinReconciler) lookAtNode(join *k4allv1alpha1.NodeJoinRequest, nod
 		return left + time.Second
 	}
 	if half {
-		join.Status.Message = joined + ", but did not become a control plane: look at the output of join_cluster.sh on it. " +
-			"To try again, reset it (kubeadm reset), delete its Node, and make a new request."
+		where := "the output of join_cluster.sh on it"
+		if join.Spec.Machine != nil {
+			where = "its login prompt, which says why, or at journalctl -u k4all-join on it"
+		}
+		join.Status.Message = joined + ", but did not become a control plane: look at " + where +
+			". To try again, reset it (kubeadm reset), delete its Node, and make a new request."
 		return 0
 	}
 	join.Status.Message = joined + fmt.Sprintf(". It is still not Ready: look at kubectl describe node %s, "+
@@ -764,27 +768,29 @@ func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Nod
 	return first, nil
 }
 
+// noSharedAddress says that the cluster can have one control plane only, "" when
+// it can take another.
+func (r *NodeJoinReconciler) noSharedAddress(ctx context.Context) (string, error) {
+	shared, err := hooks.HasControlPlaneEndpoint(ctx, r.reader())
+	if err != nil || shared {
+		return "", err
+	}
+	return "This cluster cannot take another control plane: its API has the address of one node, and none that the control " +
+		"planes share (kube-vip, or a load balancer). That is chosen when the first node is installed. Nothing was made. Workers can join.", nil
+}
+
 // controlPlaneKey is the key of the certificates of the cluster, uploaded
 // for the new control plane. "" while the request waits for them, or when it
 // failed.
 func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (string, time.Duration, error) {
 	fail := func(message string) (string, time.Duration, error) {
-		requeue, err := r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message)
+		requeue, err := r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message+ofTheDisk(join))
 		return "", requeue, err
 	}
 	pending := func(message string, requeue time.Duration) (string, time.Duration, error) {
-		join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, message
+		join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, message+ofTheDisk(join)
 		return "", requeue, nil
 	}
-	shared, err := hooks.HasControlPlaneEndpoint(ctx, r.reader())
-	if err != nil {
-		return "", 0, err
-	}
-	if !shared {
-		return fail("This cluster cannot take another control plane: its API has the address of one node, and none that the control " +
-			"planes share (kube-vip, or a load balancer). That is chosen when the first node is installed. Nothing was made. Workers can join.")
-	}
-
 	// kubeadm keeps one upload: a second one would replace the first.
 	codes := &corev1.SecretList{}
 	if err := r.reader().List(ctx, codes, client.InNamespace(r.Runner.Namespace),
@@ -836,7 +842,11 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 	err = r.reader().Get(ctx, types.NamespacedName{Namespace: r.Runner.Namespace, Name: nodeJoinObject(join)}, pod)
 	switch {
 	case apierrors.IsNotFound(err) && !late && node != nil:
-		pod = r.Runner.podWithInput(r.Runner.pod(nodeJoinObject(join), node, uploadCertificatesScript, nil, int64(nodeJoinUpload.Seconds())),
+		script, err := r.uploadScript(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		pod = r.Runner.podWithInput(r.Runner.pod(nodeJoinObject(join), node, script, nil, int64(nodeJoinUpload.Seconds())),
 			mine.Name, nodeJoinCertificateKey)
 		if err := r.own(join, pod); err != nil {
 			return "", 0, err
@@ -848,10 +858,13 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 		return "", 0, err
 	case err == nil:
 		out := r.Runner.outcome(ctx, pod)
+		where := pod.Spec.NodeName
+		if held, requeue, err := r.heldByMember(ctx, join, out, where); held {
+			return "", requeue, err
+		}
 		var report struct {
 			Exit *int `json:"exit"`
 		}
-		where := pod.Spec.NodeName
 		switch {
 		case out.result != "" && json.Unmarshal([]byte(out.result), &report) == nil && report.Exit != nil && *report.Exit != 0:
 			return fail(fmt.Sprintf("kubeadm on %s could not upload the certificates of the cluster (exit status %d). Run there: "+
@@ -867,7 +880,8 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 		return fail(fmt.Sprintf("The certificates of the cluster were not uploaded in %s: no control plane could do it. "+
 			"Look whether the control planes are Ready, and make a new request.", nodeJoinUpload))
 	}
-	return pending("A control plane uploads the certificates of the cluster, encrypted, for the new one.", nodeJoinPoll)
+	stillUploads(join)
+	return "", nodeJoinPoll, nil
 }
 
 // uploadedCertificates is kubeadm's Secret of the cluster's certificates

@@ -237,7 +237,7 @@ func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m re
 		case nodesettings.RestoreRemediation:
 			m.run(ctx, check, *a.Remediation, false, rolloutNotes{result}, in.Records)
 		case nodesettings.Evict:
-			refused, err := d.evictions(ctx, a.Pods)
+			refused, err := d.evictions(ctx, a.Pods, in.Pods[a.Node])
 			if err != nil {
 				return checks, false, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}
@@ -425,6 +425,9 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	}
 	in.UpgradeBusy = upgradeBusy(cu, nodeList.Items)
 	if in.NetworkBusy, in.AgentRestart, err = r.networkBusy(ctx); err != nil {
+		return in, nil, err
+	}
+	if in.JoinBusy, err = controlPlaneJoins(ctx, r.reader(), r.Self.Namespace, nodeList.Items, in.Now); err != nil {
 		return in, nil, err
 	}
 	in.Drain = clusterupgrade.DrainSettings(k4allv1alpha1.ClusterUpgradeSpec{})

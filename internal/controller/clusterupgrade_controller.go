@@ -117,6 +117,7 @@ const leavingRequeue = 10 * time.Second
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=nodejoinrequests,verbs=get;list;watch
 
 // Reconcile moves the ClusterUpgrade one step on. Before each node's cordon
 // it checks that node's readiness, with dry-run evictions, and refreshes the
@@ -195,7 +196,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	in.SelfEvictTried = inFlight != "" && r.selfEvictTried == inFlight
 
-	if err := r.clusterState(ctx, d, &in); err != nil {
+	if err := r.clusterState(ctx, d, nodeList.Items, &in); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -310,7 +311,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 			}
 			m.run(ctx, live, *a.Record, a.Kind == clusterupgrade.ApplyRemediation, upgradeNotes{in: in, status: status}, in.Records)
 		case clusterupgrade.Evict:
-			refused, err := d.evictions(ctx, a.Pods)
+			refused, err := d.evictions(ctx, a.Pods, in.Pods[a.Node])
 			if err != nil {
 				return checks, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}
@@ -472,9 +473,9 @@ func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status
 // clusterState fills in what Decide needs of the cluster besides its Nodes:
 // the PodDisruptionBudgets short of healthy pods, the release and the
 // components of the cluster's manifest, the DaemonSet pods that are not back
-// on the node that finished last, Rook's work on Ceph, and the network change
-// in work.
-func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, in *clusterupgrade.Input) error {
+// on the node that finished last, Rook's work on Ceph, the network change in
+// work, and the control plane that joins.
+func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, nodes []corev1.Node, in *clusterupgrade.Input) error {
 	var err error
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return err
@@ -490,7 +491,10 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 			return err
 		}
 	}
-	in.NetworkBusy, err = r.networkBusy(ctx)
+	if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
+		return err
+	}
+	in.JoinBusy, err = controlPlaneJoins(ctx, r.liveReader(), r.Self.Namespace, nodes, in.Now)
 	return err
 }
 
@@ -801,7 +805,7 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			"spec": map[string]interface{}{"unschedulable": true},
 		})
 	case clusterupgrade.Evict:
-		_, err := r.drainer().evict(ctx, a.Pods)
+		_, err := r.drainer().evict(ctx, a.Pods, nil)
 		return err
 	case clusterupgrade.Uncordon:
 		// From here a cordon on the node is the admin's: Finish leaves it.

@@ -42,7 +42,6 @@ const (
 // +kubebuilder:validation:XValidation:rule="duration(self.ttl) <= duration('24h')",message="ttl: at most 24h"
 // +kubebuilder:validation:XValidation:rule="(self.form == 'profile') == has(self.profile)",message="profile: with the form profile, and only with it"
 // +kubebuilder:validation:XValidation:rule="(self.form == 'machine') == has(self.machine)",message="machine: with the form machine, and only with it"
-// +kubebuilder:validation:XValidation:rule="self.form != 'machine' || self.role == 'worker'",message="role: a machine that waits in Cloister becomes a worker"
 // +kubebuilder:validation:XValidation:rule="self.form != 'machine' || duration(self.ttl) >= duration('2h')",message="ttl: at least 2h for a machine: its last hour and a half is kept for the installation"
 // +kubebuilder:validation:XValidation:rule="self.role != 'control' || duration(self.ttl) <= duration('2h')",message="ttl: at most 2h for a control plane"
 type NodeJoinRequestSpec struct {
@@ -52,8 +51,8 @@ type NodeJoinRequestSpec struct {
 	// How long the join is open, from the moment the code is there: hours
 	// and minutes, such as 45m or 1h30m. 5m to 24h for a worker, at most 2h
 	// for a control plane. With the form machine it runs from the moment the
-	// request is made and is at least 2h: the machine has to begin an hour
-	// and a half before the end.
+	// request is made and is at least 2h, so for a control plane exactly 2h:
+	// the machine has to begin an hour and a half before the end.
 	// +optional
 	// +kubebuilder:default="30m"
 	// +kubebuilder:validation:MinLength=2
@@ -110,7 +109,8 @@ type NodeJoinHost struct {
 	// Accept a machine that started over the network, or through its baseboard
 	// controller (the Host's status.startedFrom). Nobody can tell whether
 	// somebody on the way changed what such a machine runs, and it gets the
-	// join data of the cluster. Only for a network that you trust.
+	// join data of the cluster. Only for a network that you trust, and only
+	// for a worker: a control plane is refused all the same.
 	// +optional
 	AllowNetworkStart bool `json:"allowNetworkStart,omitempty"`
 }

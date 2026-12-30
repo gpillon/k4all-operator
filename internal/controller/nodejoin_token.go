@@ -162,12 +162,48 @@ func opensCertificates(data map[string][]byte, key string) bool {
 	return err == nil
 }
 
+// uploadHeld is the exit status of an upload that did not begin: etcd has a
+// member without a control plane, or did not tell its members.
+const uploadHeld = 91
+
+// uploadScript is uploadCertificatesScript with the names of the control planes.
+func (r *NodeJoinReconciler) uploadScript(ctx context.Context) (string, error) {
+	list := &corev1.NodeList{}
+	if err := r.reader().List(ctx, list); err != nil {
+		return "", err
+	}
+	var names []string
+	for i := range list.Items {
+		if isControlPlane(&list.Items[i]) {
+			names = append(names, list.Items[i].Name)
+		}
+	}
+	return "nodes=" + shQuote(strings.Join(names, " ")) + "\n" + uploadCertificatesScript, nil
+}
+
 // uploadCertificatesScript uploads the certificates of the cluster from a
 // control plane, encrypted with the key on its standard input. kubeadm gets
 // the key in its configuration, on standard input too, and prints it: so
 // the script says nothing but kubeadm's exit status.
+//
+// Before that it asks etcd for its members. Nothing in the API has them, and a
+// member whose node is gone stops the join, on a machine that is erased by then.
+// kubeadm gives a member the name of its Node. An etcd outside the cluster has
+// no manifest here, and is not asked.
 const uploadCertificatesScript = `set -u
 IFS= read -r key || [ -n "$key" ] || { echo '` + runnerResultMarker + `{"exit":90}'; exit 0; }
+if [ -e /etc/kubernetes/manifests/etcd.yaml ]; then
+    pki=/etc/kubernetes/pki/etcd
+    left=$(curl -s --noproxy '*' --max-time 10 --cacert $pki/ca.crt --cert $pki/peer.crt --key $pki/peer.key \
+        -d '{"linearizable":true}' https://127.0.0.1:2379/v3/cluster/member/list 2>/dev/null |
+        jq -c --arg nodes "$nodes" 'if (.members | length) == 0 then error("no members") else [.members[] |
+            {id: .ID, name: (.name // ""), peer: (.peerURLs[0] // "")} |
+            select(.name as $name | $nodes | split(" ") | index($name) == null)] end' 2>/dev/null)
+    if [ "$left" != "[]" ]; then
+        echo "` + runnerResultMarker + `{\"exit\":91,\"left\":${left:-[]}}"
+        exit 0
+    fi
+fi
 version=$(kubeadm version -o short 2>/dev/null)
 status=0
 printf '%s\n' 'apiVersion: kubeadm.k8s.io/v1beta4' 'kind: InitConfiguration' "certificateKey: $key" --- \

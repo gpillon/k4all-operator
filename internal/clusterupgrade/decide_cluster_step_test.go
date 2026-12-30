@@ -331,6 +331,16 @@ func TestClusterStep_ARequestInFlightIsNotHeld(t *testing.T) {
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: cp-0 syncs the cluster patch (SYNC)")
 }
 
+// Its start waits for a control plane that joins, as for the network.
+func TestClusterStep_WaitsForAControlPlaneThatJoins(t *testing.T) {
+	in := clusterStepInput(t)
+	in.JoinBusy = "waiting for the new control plane of the NodeJoinRequest m"
+	status, actions := Decide(in)
+
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "v2.8.2: "+in.JoinBusy)
+}
+
 // "Done", the second form: the node's release never reaches a cluster patch,
 // so the step is done when upgrade-done is the target and the manifest's
 // imageTag is at the target or after it. Then upgrade-target and
