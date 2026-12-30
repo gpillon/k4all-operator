@@ -42,28 +42,28 @@ func changedNames(a, b nodeIntent) []string {
 
 // unconfirmedOn is what the NNCP of a node, written for p, has of changes that
 // nobody confirmed (networkUnconfirmedAnnotation): those it makes, and those
-// that the one before it made.
+// that the one before it made. One whose undo the node cannot take, because it
+// has no plan for it, stays among them.
 func (w *networkWorld) unconfirmedOn(node string, p *nodePlan) map[string]string {
 	was, before := nodeIntent{}, map[string]string{}
 	if nncp := w.nncps[node]; nncp != nil {
 		was, before = nncp.applied, nncp.unconfirmed
 	}
 	changes, out := changedNames(was, p.intent), map[string]string{}
-	add := func(name string, obj client.Object) {
+	add := func(name string, obj client.Object, open bool) {
 		base := confirmedBase(obj)
-		if had, ok := before[name]; slices.Contains(changes, name) || (ok && had == base) {
+		had, ok := before[name]
+		if changed := slices.Contains(changes, name); (open && changed) || (ok && had == base && (open || !changed)) {
 			out[name] = base
 		}
 	}
 	for i := range w.bridges {
-		if b := &w.bridges[i]; unconfirmed(b, &b.Spec) {
-			add(b.Name, b)
-		}
+		b := &w.bridges[i]
+		add(b.Name, b, unconfirmed(b, &b.Spec))
 	}
 	for i := range w.networks {
-		if n := &w.networks[i]; unconfirmed(n, &n.Spec) {
-			add(networkInterfaceName(n.Name), n)
-		}
+		n := &w.networks[i]
+		add(networkInterfaceName(n.Name), n, unconfirmed(n, &n.Spec))
 	}
 	return out
 }
@@ -118,7 +118,11 @@ func undone[S any](obj client.Object, c *k4allv1alpha1.NetworkConfirmation, spec
 // undoNote is the message of a bridge or of a network interface (name) on a node
 // where its undo failed: what the node has, as nmstate last applied it, and why.
 // The message of any other phase is as it is.
-func (v networkView) undoNote(node, name, phase, message string) string {
+//
+// A node that the operator cannot plan (its NIC is gone) keeps what it has, so
+// its plan is no measure: there the NNCP says whether it has the change (base is
+// the object's confirmedBase).
+func (v networkView) undoNote(node, name, base, phase, message string) string {
 	if phase != k4allv1alpha1.NetworkPhaseFailed && phase != k4allv1alpha1.NetworkPhaseRolledBack {
 		return message
 	}
@@ -127,6 +131,7 @@ func (v networkView) undoNote(node, name, phase, message string) string {
 		switch {
 		case nncp.state == nncpProgressing:
 			has = "k4all cannot tell whether this node still has it"
+		case nncp.carries(name, base):
 		case !slices.Contains(changedNames(nncp.applied, p.intent), name):
 			has = "nmstate last applied the confirmed configuration here"
 		}

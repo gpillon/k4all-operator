@@ -48,8 +48,9 @@ An upgrade waits, because a node that has a change nobody confirmed may not be r
 two ways on:
 
 1. **Repair the node, then change the spec** (another MTU or uplink, not only the description): the nodes are written
-   again. nmstate does not try a configuration again that it gave up on. A bridge or a network that is being deleted
-   cannot be changed: remove it from the node, and the object goes.
+   again. nmstate does not try a configuration again that it gave up on, also not after a restart. A node whose NIC was
+   missing is taken back by itself when the NIC is there again. A bridge or a network that is being deleted cannot be
+   changed: remove it from the node, and the object goes.
 2. **Accept the nodes as they are**, with the generation that the message names:
 
    ```

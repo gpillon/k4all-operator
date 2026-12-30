@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +182,51 @@ func TestNetwork_AnUndoThatFailsSaysSo(t *testing.T) {
 		l.reconcile()
 		l.says("the change goes to the nodes", confirmationWaiting)
 	})
+}
+
+// The NIC of the bridge goes from a node that has the change: the operator has no
+// undo to write there, and says that the node still has the change, also once the
+// node is written for something else. With the NIC back the node is taken back.
+func TestNetwork_AnUndoWithoutTheNICSaysSo(t *testing.T) {
+	l := newUndoLab(t)
+	l.changes(9000)
+	for _, node := range []string{undoFirst, undoSecond} {
+		l.reconcile()
+		l.enacts(node, nncpAvailable, "")
+		l.reports(node, bridgeOnly())
+	}
+	l.reconcile()
+	gone := copyOfState(t, bridgeOnly())
+	gone.current["interfaces"] = slices.DeleteFunc(gone.current["interfaces"].([]interface{}), func(i interface{}) bool {
+		return str(i.(map[string]interface{}), "name") == "ens19"
+	})
+	l.reports(undoFirst, gone)
+	l.now = l.now.Add(3 * time.Minute)
+	for range 3 {
+		l.reconcile()
+	}
+	l.enacts(undoSecond, nncpAvailable, "")
+	l.reconcile()
+	l.says("the NIC is gone", confirmationRevertFailed, "node "+undoFirst, "this node still has it", "no interface named ens19")
+
+	other := testBridge("brother", nics("ens20"))
+	l.create(&other)
+	for _, node := range []string{undoFirst, undoSecond} {
+		l.reconcile()
+		l.enacts(node, nncpAvailable, "")
+	}
+	l.reconcile()
+	if s := bridgeNode(l.bridge("brother"), undoFirst); s.Phase != k4allv1alpha1.NetworkPhaseReady {
+		t.Fatalf("another bridge on the node: %+v", s)
+	}
+	l.says("the node is written for another bridge", confirmationRevertFailed, "node "+undoFirst, "this node still has it")
+
+	l.reports(undoFirst, bridgeOnly())
+	l.reconcile()
+	l.says("the NIC is back", confirmationReverting)
+	l.enacts(undoFirst, nncpAvailable, "")
+	l.reconcile()
+	l.says("taken back", confirmationReverted)
 }
 
 // The node's reports leave out the ports of the bridge, so its undo is not
