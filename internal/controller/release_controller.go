@@ -717,6 +717,11 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 		adoptOlderHash(&currentStatus, hash, older)
 
+		if err := r.adoptWholeConfigHash(ctx, name, spec, config, held, &currentStatus, hash); err != nil {
+			log.Error(err, "reading what the component's values follow failed", "name", name)
+			stepsLeft = true
+			continue
+		}
 		if leftAlone(name, &currentStatus, hash) {
 			rm.Status.Components[name] = currentStatus
 			continue
@@ -1856,14 +1861,14 @@ func (r *ReleaseReconciler) getClusterConfig(ctx context.Context) (*k4allv1alpha
 }
 
 // appliedHash identifies what a component is applied from: its spec, its
-// componentOverrides and, when it has a hook, the rest of the ClusterConfig
-// spec the hook reads (hookedConfig), and the held features an
+// componentOverrides and, when it has a hook, the part of the ClusterConfig
+// spec the hook reads (componentConfig), and the held features an
 // OverrideMerger's values follow. Hooks are not run here: some prepare the
 // cluster.
 func (r *ReleaseReconciler) appliedHash(
 	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
 ) string {
-	return r.hashInputs(name, spec, config, held, hookedConfig(config))
+	return r.hashInputs(name, spec, config, held, componentConfig(r.hookReg.Get(name), config))
 }
 
 // hookedConfig is the ClusterConfig spec in a hooked component's
