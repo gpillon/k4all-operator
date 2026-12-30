@@ -42,6 +42,9 @@ const (
 	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop, or of the cluster patch, just finished
 	// Optional, next to HOLD: why, as a NodeUpgradeReason (TargetRejected,
 	// RollbackRebooted). Without it a HOLD is HostHold.
+	// Next to another phase, from v2.8.6 on: ApplyingManifest (SYNC: this node
+	// applies a release manifest now; for the other nodes) or Stopped (no
+	// k4all-upgrade works on the hop; upgrade-message says what goes on with it).
 	NodeUpgradeReasonAnnotation = "k4all.magesgate.com/upgrade-reason"
 
 	// Written by the operator. On the sync node, and with no
