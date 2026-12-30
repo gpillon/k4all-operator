@@ -70,8 +70,12 @@ func cloisterBootServerCondition(
 	case st.State != k4allv1alpha1.ComponentStateInstalled:
 		return set(metav1.ConditionFalse, k4allv1alpha1.ReasonCloisterBootServerInstalling, about)
 	}
+	// Hosted clusters that are off stay installed while a HostedCluster holds
+	// them (CloisterHook.UninstallBlocked).
 	with := "without hosted clusters"
-	if engine.FeatureEnabled(engine.FeatureCloister, config.Spec) {
+	cloister := rm.Status.Components[hooks.CloisterComponent]
+	if engine.FeatureEnabled(engine.FeatureCloister, config.Spec) ||
+		cloister.State == k4allv1alpha1.ComponentStateInstalled || cloister.InstalledVersion != "" {
 		with = "beside the hosted clusters"
 	}
 	return set(metav1.ConditionTrue, k4allv1alpha1.ReasonCloisterBootServerReady, fmt.Sprintf(
