@@ -778,9 +778,9 @@ type changeReach struct {
 // the nodes; phase is the object's. stands: the rollout stands still behind
 // what keeps the nodes busy (networkWorld.stands), as a request that its node
 // had the time to read, and has not started (undoPasses). The part of the
-// change that is on the nodes may be why. refused is the node whose write the
-// API server refused, "" for none: nothing is at work there.
-func reachOf(nodes map[string]nodePhase, phase string, stands bool, refused string) changeReach {
+// change that is on the nodes may be why. refused are the nodes whose write the
+// API server refused: nothing is at work there.
+func reachOf(nodes map[string]nodePhase, phase string, stands bool, refused []string) changeReach {
 	r := changeReach{}
 	if len(nodes) == 0 && phase == k4allv1alpha1.NetworkPhaseFailed {
 		// A network that fails as a whole.
@@ -806,11 +806,11 @@ func reachOf(nodes map[string]nodePhase, phase string, stands bool, refused stri
 			if n.reason == k4allv1alpha1.NetworkReasonNotReady || n.reason == k4allv1alpha1.NetworkReasonUnreported {
 				r.away = append(r.away, name)
 			}
-			if waits == "" && (n.reason == k4allv1alpha1.NetworkReasonWaitsForCilium || name == refused ||
+			if waits == "" && (n.reason == k4allv1alpha1.NetworkReasonWaitsForCilium || slices.Contains(refused, name) ||
 				stands && n.reason == k4allv1alpha1.NetworkReasonNodesBusy) {
 				waits = name
 			}
-			working = working || (n.phase == k4allv1alpha1.NetworkPhaseApplying && name != refused)
+			working = working || (n.phase == k4allv1alpha1.NetworkPhaseApplying && !slices.Contains(refused, name))
 		}
 	}
 	r.there = len(failed) == 0 && len(pending) == len(r.away) && (r.has > 0 || r.of == 0)
@@ -861,9 +861,9 @@ type networkObject[S any] struct {
 	nodes, wasNodes      map[string]nodePhase
 	settled, gone, holds bool
 	// busy: something else changes a node now, and no NNCP is written.
-	// stands and hopToStart are the networkWorld's; refused is its node.
+	// stands and hopToStart are the networkWorld's; refused are its nodes.
 	busy, stands, hopToStart bool
-	refused                  string
+	refused                  []string
 	// onNode: a node has the object's change, which nobody confirmed, by its
 	// NNCP (networkWorld.carries).
 	onNode bool
@@ -961,7 +961,7 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 	} else {
 		reach := reachOf(o.nodes, o.phase, o.stands, o.refused)
 		in.everConfirmed, in.sameAsConfirmed = last != "", sameSpec(last, o.spec)
-		in.settled, in.reach, in.further = o.settled, reach, furtherNode(o.confirmation, reach, reachOf(o.wasNodes, "", false, ""))
+		in.settled, in.reach, in.further = o.settled, reach, furtherNode(o.confirmation, reach, reachOf(o.wasNodes, "", false, nil))
 		in.onNodes = o.settled && onEveryNode(o.nodes)
 		in.waits = o.busy && o.phase != k4allv1alpha1.NetworkPhaseApplying && (!o.settled || !reach.there) && (!o.onNode || o.hopToStart)
 		d = decideConfirmation(in)

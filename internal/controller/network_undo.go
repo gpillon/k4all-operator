@@ -146,6 +146,21 @@ func (o networkObject[S]) undoReach(deleted bool) undoReach {
 	return undoReach{deleted: deleted,
 		// (What is kept because something uses it has not failed.)
 		failed:  failed && o.settled && o.inUse == "",
-		refused: o.refused != "" && o.nodes[o.refused].phase == k4allv1alpha1.NetworkPhaseApplying,
+		refused: o.onlyRefused(),
 		working: o.phase == k4allv1alpha1.NetworkPhaseApplying}
+}
+
+// onlyRefused tells whether the object is Applying for the writes alone that the
+// API server refuses: no node is at work.
+func (o networkObject[S]) onlyRefused() bool {
+	refused := false
+	for name, n := range o.nodes {
+		if n.phase == k4allv1alpha1.NetworkPhaseApplying {
+			if !slices.Contains(o.refused, name) {
+				return false
+			}
+			refused = true
+		}
+	}
+	return refused
 }

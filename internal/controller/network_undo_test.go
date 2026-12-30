@@ -370,13 +370,92 @@ func TestNetwork_AnUndoThatIsRefusedSaysSo(t *testing.T) {
 		t.Error("no upgrade waits")
 	}
 	l.refuses()
-	for _, node := range []string{undoFirst, undoSecond} {
+	for range 2 {
 		l.reconcile()
 		l.says("the write is taken", confirmationReverting)
-		l.enacts(node, nncpAvailable, "")
+		for _, node := range []string{undoFirst, undoSecond} { // the one whose turn it is
+			l.enacts(node, nncpAvailable, "")
+		}
 	}
 	l.reconcile()
 	l.says("taken back", confirmationReverted)
+}
+
+// refusedUndo is a change on both nodes that nobody confirmed, when the API
+// server refuses to take the nodes back.
+func refusedUndo(t *testing.T, nodes ...string) *undoLab {
+	t.Helper()
+	l := newUndoLab(t)
+	l.changes(9000)
+	for _, node := range []string{undoFirst, undoSecond} {
+		l.reconcile()
+		l.enacts(node, nncpAvailable, "")
+	}
+	l.reconcile()
+	l.refuses(nodes...)
+	l.now = l.now.Add(2 * time.Minute)
+	for range 4 {
+		l.reconcile()
+	}
+	return l
+}
+
+// isTakenBack fails the test unless the node was asked for the MTU of before.
+func (l *undoLab) isTakenBack(step, node string) {
+	l.t.Helper()
+	if strings.Contains(fmt.Sprint(l.nncp(node).Object["spec"]), "9000") {
+		l.t.Fatalf("%s: %s keeps the change: %+v", step, node, l.bridge(labBrlab).Status.Nodes)
+	}
+}
+
+// The API server refuses the undo of the first node alone: the second does not
+// keep the change that nobody confirmed for it, and the first is still tried.
+func TestNetwork_AnUndoGoesPastANodeThatIsRefused(t *testing.T) {
+	l := refusedUndo(t, undoFirst)
+	l.isTakenBack("the first is refused", undoSecond)
+	l.says("the second is at work", confirmationReverting)
+	l.enacts(undoSecond, nncpAvailable, "")
+	l.reconcile()
+	l.reconcile()
+	b := l.bridge(labBrlab)
+	if first, second := bridgeNode(b, undoFirst), bridgeNode(b, undoSecond); second.Phase != k4allv1alpha1.NetworkPhaseReady ||
+		first.Phase != k4allv1alpha1.NetworkPhaseApplying || !strings.Contains(first.Message, "a policy says no") {
+		t.Errorf("the second is back: %+v", b.Status.Nodes)
+	}
+	l.settled("the first is still refused")
+	l.now = l.now.Add(networkApplyTimeout)
+	l.reconcile()
+	c := l.says("refused for long", confirmationRevertFailed, undoFirst, "a policy says no")
+	if strings.Contains(c.Message, undoSecond) {
+		t.Errorf("it names the node that is back: %q", c.Message)
+	}
+
+	l.refuses()
+	l.reconcile()
+	l.isTakenBack("the write is taken", undoFirst)
+	if n := bridgeNode(l.bridge(labBrlab), undoFirst); strings.Contains(n.Message, "a policy says no") {
+		t.Errorf("the write is taken, and the node says %q", n.Message)
+	}
+	l.enacts(undoFirst, nncpAvailable, "")
+	l.reconcile()
+	l.says("taken back", confirmationReverted)
+}
+
+// Both are refused, and then the second alone is not any more: each has its
+// turn, and looking again writes no status.
+func TestNetwork_NodesThatAreRefusedTakeTurns(t *testing.T) {
+	l := refusedUndo(t, undoFirst, undoSecond)
+	l.settled("both are refused")
+	l.now = l.now.Add(networkApplyTimeout + time.Minute)
+	l.reconcile()
+	l.says("both refused for long", confirmationRevertFailed, undoFirst)
+	l.settled("both are refused for long")
+	l.refuses(undoFirst)
+	for range 2 {
+		l.now = l.now.Add(nmstatePoll)
+		l.reconcile()
+	}
+	l.isTakenBack("the second is taken", undoSecond)
 }
 
 // The operator stops between the write of the first node's change and that of

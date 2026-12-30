@@ -60,7 +60,15 @@ two ways on:
    Upgrades and node settings go on. The state stays `RevertFailed`, because the node is still not as the spec says,
    and k4all takes it back when it can.
 
-What the API server refuses, k4all tries again by itself, at least once a minute. The object is `Applying` meanwhile, so
-an upgrade waits until the write is taken, also when the nodes were accepted.
+What the API server refuses, k4all tries again by itself, every minute, one node at a time, once no other node is at
+work. The object is `Applying` meanwhile, so an upgrade waits until the write is taken, also when the nodes were
+accepted.
 
-`k4all-upgrade`, when a person runs it on a node, does not wait for `RevertFailed`.
+`k4all-upgrade` on a control plane waits in the same way, before a node restarts and before a cluster patch, whether its
+timer, a ClusterUpgrade or a person started it. It says which network and which node, and goes on once that is repaired
+or accepted. So a person who wants the update all the same accepts the nodes first. A worker does not read the networks:
+its own timer, or a person who runs `k4all-upgrade` there, does not wait.
+
+The `k4all-upgrade` of k4all v2.8.4 and older does not know `RevertFailed`, and does not wait for it. In the middle of an
+update to v2.8.5 that is the tool of the control planes that still have to restart: do not change the network with a
+confirm timeout until all of them run v2.8.5.
