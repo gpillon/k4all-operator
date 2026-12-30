@@ -1883,6 +1883,7 @@ func (r *ReleaseReconciler) appliedHash(
 func hookedConfig(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
 	config.ComponentOverrides = nil
 	config.Upgrades = nil
+	config.Ingress.Domain = "" // it applies Headlamp alone again, whose ClusterInputs have it
 	if config.Nodes != nil {
 		nodes := *config.Nodes
 		nodes.Rollout = nil

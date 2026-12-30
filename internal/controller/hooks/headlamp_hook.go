@@ -47,7 +47,7 @@ const (
 //   - Creates admin ServiceAccount + ClusterRoleBinding (the binding before
 //     the Helm step too, PreInstall)
 //   - Creates long-lived token Secret
-//   - Publishes the dashboard on dashboard.<ingress IP>.nip.io, through
+//   - Publishes the dashboard on dashboard.<ingress domain>, through
 //     Traefik from k4all v2.6.0 and NGINX before (ensureIngress)
 type HeadlampHook struct {
 	BaseHook
@@ -340,7 +340,8 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 	return h.client.Update(ctx, ing)
 }
 
-// ClusterInputs implements ClusterInputs: without a dedicated IP, the
+// ClusterInputs implements ClusterInputs: the ingress domain when the admin
+// chose one (ingressDomainInputs). Else, without a dedicated IP, the
 // dashboard's host is dashboard.<ingress domain> of the node chosen
 // (nodeInternalIP), so Headlamp is applied again, and its Ingress moved
 // (PostInstall), when that address changes. A cluster where operator v0.7.0
@@ -348,6 +349,9 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 // (#103).
 func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+	if config.Ingress.Domain != "" {
+		return ingressDomainInputs(ctx, h.client, config)
+	}
 	class, err := traefikClass(ctx, h.client)
 	if err != nil {
 		return "", err

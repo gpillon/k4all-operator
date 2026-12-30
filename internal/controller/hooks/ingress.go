@@ -134,6 +134,22 @@ func ingressNodeInputs(ctx context.Context, c client.Reader) (string, error) {
 	return "ingress-node-ip=" + ip, nil
 }
 
+// ingressDomainInputs is what a hook's work takes from the cluster when the
+// admin chose the ingress domain (ClusterInputs): that domain, whatever the
+// ingress IP is, so that the component is applied again when the admin
+// changes the domain (hookedConfig leaves it out), and not when the IP moves.
+// "" while there is no ingress IP: nothing is published then.
+func ingressDomainInputs(ctx context.Context, c client.Reader, config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+	ep, err := readIngressEndpoint(ctx, c, config)
+	switch {
+	case errors.Is(err, errNoIngressNode):
+		return "", nil
+	case err != nil:
+		return "", err
+	}
+	return "ingress-domain=" + ep.domain(), nil
+}
+
 const (
 	// traefikController is the controller of Traefik's IngressClass.
 	traefikController = "traefik.io/ingress-controller"
@@ -175,6 +191,9 @@ func traefikClass(ctx context.Context, c client.Reader) (string, error) {
 type ingressEndpoint struct {
 	// ip is the ingress IP.
 	ip string
+	// chosenDomain is the admin's ingress domain (spec.ingress.domain); ""
+	// when they chose none.
+	chosenDomain string
 	// className is k4all's IngressClass: Traefik's when the cluster has one
 	// (onTraefik), else nginx.
 	className string
@@ -191,8 +210,12 @@ type ingressEndpoint struct {
 // not be listed.
 var errIngressIP = errors.New("cannot detect the ingress IP")
 
-// domain is the ingress domain (nipDomain).
+// domain is the ingress domain: the admin's, else the ingress IP's
+// (nipDomain).
 func (e ingressEndpoint) domain() string {
+	if e.chosenDomain != "" {
+		return e.chosenDomain
+	}
 	return nipDomain(e.ip)
 }
 
@@ -228,7 +251,7 @@ func readIngressEndpoint(ctx context.Context, c client.Reader, config k4allv1alp
 	if err != nil {
 		return ingressEndpoint{}, err
 	}
-	ep := ingressEndpoint{className: class, onTraefik: class != ""}
+	ep := ingressEndpoint{className: class, onTraefik: class != "", chosenDomain: config.Ingress.Domain}
 	if !ep.onTraefik {
 		ep.className = nginxClass
 	}
@@ -246,7 +269,9 @@ func readIngressEndpoint(ctx context.Context, c client.Reader, config k4allv1alp
 // ReadIngressStatus is the ClusterConfig's status.ingress (k4all ADR-0013):
 // the ingress IP, the ingress domain and k4all's IngressClass, computed as
 // the dashboard host is (dashboard.<domain>). Nil when there is no ingress
-// IP: no dedicated IP, and no node to choose.
+// IP: no dedicated IP, and no node to choose. That holds with a domain of the
+// admin's too: nothing answers under it, and consoles know an absent
+// status.ingress.
 func ReadIngressStatus(ctx context.Context, c client.Reader, config k4allv1alpha1.ClusterConfigSpec) (*k4allv1alpha1.IngressStatus, error) {
 	ep, err := readIngressEndpoint(ctx, c, config)
 	switch {
