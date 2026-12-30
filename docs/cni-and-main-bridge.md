@@ -247,6 +247,11 @@ uninstalls MetalLB at once.
 
 ## Secondary networks (`features.ovsCni`)
 
+Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI. Of the components that are there, the operator
+applies only `cilium` again, on a cluster with Cilium, and none on a cluster with Calico. It is the same with every
+field of the ClusterConfig: an edit applies the components that read the field, in the order of their dependencies, and
+the others stay `Installed` as they are.
+
 ### Turned on over a running Cilium
 
 `spec.features.ovsCni.enabled` installs Multus and OVS CNI. On Cilium it also gives Cilium the Helm value
