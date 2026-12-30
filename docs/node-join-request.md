@@ -159,7 +159,8 @@ begins, so no disk is erased for a join that ends too early.
    kickstart has the join data, the OS image of the cluster by its digest, and the one disk.
 3. Cloister keeps the machine for this request and gives it the kickstart, once. The operator deletes the Secret then.
    `status.machine` has the phase of Cloister, what the installer says, its progress, and `fetchedAt`: until that time nothing
-   was erased.
+   was erased. It also has `beginBefore`, the last moment to begin, and the serial number, maker and model of the machine,
+   which stay there when the Host is gone.
 4. The installer asks Cloister once more, and writes to the disk only after a yes. It also stops, with nothing written, when
    the disk is not there, has another size or serial number, or when another disk has a `vg_data` of an earlier k4all.
 5. The machine starts from its disk and joins by itself. The phase is `Joined`, and `nodeReady` is true when the node is
@@ -173,6 +174,10 @@ To take a request back, delete it. Nothing begins after that. A machine that has
 installation, but it cannot join: switch it off to stop it. In the first minutes, while Cloister says that the machine
 *starts* the installer, its disk is still as it was: delete the **Host** (`kubectl -n cloister-system delete host HOST`), and
 the installer stops before it writes.
+
+A request that is deleted when its node has joined and is not Ready yet stays until the node is Ready, for a quarter of an hour
+at most: Cloister learns from it that the machine is a node. When the node takes longer, Cloister shows the machine as installed,
+without a node.
 
 ### When the node goes
 
@@ -191,7 +196,7 @@ Host yourself before you start the machine from its boot media again.
 | The machine belongs to, or is approved for, a hosted cluster; it is taken already; another request is for it | A machine has one destination. Take the other approval back, or delete the other request |
 | No such disk, another serial number, another size | Copy the disk from the Host again |
 | Another disk of the machine has the same serial number and size | Take the name under `/dev/disk/by-path` that the message has |
-| The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or accept it with `machine.allowNetworkStart` |
+| The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or allow a start from the network: `machine.allowNetworkStart` |
 | No such network card; a gateway, address or name that cannot work | Correct it in a new request |
 | The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
 | The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub with `HTTPS_PROXY`, `NO_PROXY` and the CA certificates of its own Deployment |

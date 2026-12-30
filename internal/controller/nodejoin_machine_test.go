@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,7 @@ func (l *machineLab) host(change ...func(spec, status map[string]any)) {
 	l.t.Helper()
 	spec := map[string]any{}
 	status := map[string]any{"start": testMachine().Start, "startedFrom": "Media", "inventory": map[string]any{"architecture": "amd64", "firmware": "UEFI",
+		"manufacturer": "Example Corp.", "product": "Server 7", "serialNumber": "SN-7",
 		"disks": []any{
 			map[string]any{"name": "sda", "byID": "/dev/disk/by-id/wwn-0x1", "serial": "OTHER", "size": "500107862016"},
 			map[string]any{"name": "sdb", "byID": "/dev/disk/by-id/wwn-0x2", "aliases": []any{testDiskPath}, "serial": "EXAMPLE 1234", "size": "500107862016"},
@@ -249,6 +251,16 @@ func (l *machineLab) closed(join *k4allv1alpha1.NodeJoinRequest, phase, says str
 	if !strings.Contains(join.Status.Message, says) {
 		l.t.Errorf("%s: %q, want %q", phase, join.Status.Message, says)
 	}
+	forAPerson(l.t, join.Status.Message)
+}
+
+// forAPerson: the message names nothing that only the API has. It is read on
+// a page, beside a form with words.
+func forAPerson(t *testing.T, message string) {
+	t.Helper()
+	if field := regexp.MustCompile(`\b(spec|status|features)\.\w+|\b[a-z]+[A-Z]\w*`).FindString(message); field != "" {
+		t.Errorf("%q names the field %q", message, field)
+	}
 }
 
 func (l *machineLab) token(join *k4allv1alpha1.NodeJoinRequest) string {
@@ -310,6 +322,9 @@ func TestNodeJoinMachine_Approval(t *testing.T) {
 		t.Fatalf("%d approvals", len(list))
 	}
 	begin := join.CreationTimestamp.Add(30 * time.Minute).UTC().Format(time.RFC3339)
+	if b := join.Status.Machine.BeginBefore; b == nil || b.UTC().Format(time.RFC3339) != begin {
+		t.Errorf("the machine may begin until %v, want %s", b, begin)
+	}
 	spec, _ := json.Marshal(list[0].Object["spec"])
 	want, _ := json.Marshal(map[string]any{"hostName": "machine-1", "start": testMachine().Start,
 		"disk": map[string]any{"path": testDiskPath, "serial": "EXAMPLE 1234", "bytes": 500107862016},
@@ -430,6 +445,76 @@ func TestNodeJoinMachine_Node(t *testing.T) {
 	}
 }
 
+// The request says which machine it was, also when Cloister does not have it
+// any more.
+func TestNodeJoinMachine_WhichMachine(t *testing.T) {
+	l := newMachineLab(t)
+	l.host()
+	l.ask("m")
+	l.says("Installed", "", 100, true)
+	if err := l.c.Delete(context.Background(), l.cloisterHost("machine-1")); err != nil {
+		t.Fatal(err)
+	}
+	if m := l.reconcile("m").Status.Machine; m.SerialNumber != "SN-7" || m.Manufacturer != "Example Corp." || m.Product != "Server 7" {
+		t.Errorf("%+v", m)
+	}
+}
+
+// Cloister hears that the node is Ready also when somebody deletes the request
+// before. The request does not wait for ever.
+func TestNodeJoinMachine_DeletedBeforeTheNodeIsReady(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Name: "m"}
+	for name, tc := range map[string]struct {
+		do   func(l *machineLab)
+		told bool
+	}{
+		"Ready": {func(l *machineLab) { setNodeReady(l.t, l.c, "worker-7", true, time.Now()) }, true},
+		"never": {func(l *machineLab) { l.skew = nodeJoinSlow }, false},
+		"node-gone": {func(l *machineLab) {
+			_ = l.c.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-7"}})
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newMachineLab(t)
+			l.host()
+			join := l.ask("m")
+			l.says("Installed", "", 100, true)
+			l.issue(l.asks(join, "worker-7"))
+			l.create(labNode("worker-7", false))
+			l.closed(l.reconcile("m"), k4allv1alpha1.NodeJoinJoined, "worker-7 joined", 1)
+			l.reconcile("m")
+			if err := l.c.Delete(ctx, join); err != nil {
+				t.Fatal(err)
+			}
+			if join = l.reconcile("m"); join.UID == "" || !strings.Contains(join.Status.Message, "This request goes when Cloister knows") {
+				t.Fatalf("deleted: %+v", join.Status)
+			}
+			tc.do(l)
+			result, err := l.r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "Ready" && result.RequeueAfter != time.Second {
+				t.Errorf("the request goes after %s", result.RequeueAfter)
+			}
+			if name == "node-gone" {
+				// No event of the Node comes any more: it looks by itself.
+				if result.RequeueAfter <= 0 || result.RequeueAfter > nodeJoinSlow+time.Second {
+					t.Errorf("looks again after %s", result.RequeueAfter)
+				}
+				l.skew = nodeJoinSlow
+			}
+			if join = l.reconcile("m"); join.UID != "" {
+				t.Errorf("the request is still there: %v %+v", join.Finalizers, join.Status)
+			}
+			if _, told, _ := unstructured.NestedSlice(l.approvals()[0].Object, "status", "conditions"); told != tc.told {
+				t.Errorf("Cloister was told: %v", told)
+			}
+		})
+	}
+}
+
 func TestNodeJoinMachine_Refusals(t *testing.T) {
 	l := newMachineLab(t)
 	setNodeReady(t, l.c, "first", true, time.Now())
@@ -466,7 +551,7 @@ func TestNodeJoinMachine_Refusals(t *testing.T) {
 			disks[0].(map[string]any)["serial"] = "EXAMPLE 1234"
 			disks[1].(map[string]any)["aliases"] = []any{testDiskPath, "/dev/disk/by-path/pci-0000:00:1f.2-ata-2"}
 		}, says: "For this one it is /dev/disk/by-path/pci-0000:00:1f.2-ata-2."},
-		"over the network":            {host: func(_, s map[string]any) { s["startedFrom"] = "Network" }, says: "started over the network. Nobody can tell"},
+		"over the network":            {host: func(_, s map[string]any) { s["startedFrom"] = "Network" }, says: "allow a start from the network"},
 		"by its baseboard controller": {host: func(_, s map[string]any) { s["startedFrom"] = "Baseboard" }, says: "started through its baseboard controller"},
 		"nobody says how it started":  {host: func(_, s map[string]any) { delete(s, "startedFrom") }, says: "does not say how the machine machine-1 started"},
 		"another size": {request: func(j *k4allv1alpha1.NodeJoinRequest) { j.Spec.Machine.Disk.Size = resource.MustParse("500107862017") },
@@ -474,11 +559,14 @@ func TestNodeJoinMachine_Refusals(t *testing.T) {
 		"a wrong gateway": {request: func(j *k4allv1alpha1.NodeJoinRequest) {
 			j.Spec.Machine.Network = fixedNetwork()
 			j.Spec.Machine.Network.Gateway = "203.0.113.1"
-		}, says: "spec.machine.network.gateway"},
+		}, says: "The gateway is no other address in the network"},
 		"the name of a Ready node": {request: func(j *k4allv1alpha1.NodeJoinRequest) { j.Spec.Machine.Name = "first" }, says: "a node first already"},
 		"no such card": {request: func(j *k4allv1alpha1.NodeJoinRequest) {
 			j.Spec.Machine.Network = &k4allv1alpha1.NodeProfileNetwork{Interface: "eno9"}
 		}, says: "no network card eno9. It has: eno1 (52:54:00:00:00:01), eno2"},
+		"no card for the address": {host: func(_, s map[string]any) { delete(s["inventory"].(map[string]any), "nics") }, request: func(j *k4allv1alpha1.NodeJoinRequest) {
+			j.Spec.Machine.Network = fixedNetwork()
+		}, says: "choose the card that gets the address"},
 		"an old release":       {files: map[string]string{}, says: "k4all v2.8.6 has not published the files of its installer"},
 		"no list for the kind": {host: func(_, s map[string]any) { nested(s, "arm64", "inventory", "architecture") }, says: `architecture of the machine ("arm64")`},
 		"a list of another release": {files: map[string]string{testRelease + "/installer-files.json": testInstallerList("v2.8.5", "x86_64")},
@@ -536,6 +624,7 @@ func TestNodeJoinMachine_WithoutCloister(t *testing.T) {
 		if !strings.Contains(join.Status.Message, "has no Cloister") {
 			t.Errorf("%q", join.Status.Message)
 		}
+		forAPerson(t, join.Status.Message)
 	})
 	t.Run("too-old", func(t *testing.T) {
 		l := newMachineLab(t, approvals)
@@ -713,6 +802,9 @@ func TestNodeJoinMachine_Restart(t *testing.T) {
 		join := l.reconcile("m")
 		if join.Status.Phase != k4allv1alpha1.NodeJoinReady || len(l.approvals()) != 1 || !strings.Contains(l.kickstart(), l.token(join)) {
 			t.Fatalf("opening, stopped at write %d: %+v", n, join.Status)
+		}
+		if m := join.Status.Machine; m.SerialNumber != "SN-7" || m.BeginBefore == nil {
+			t.Errorf("opening, stopped at write %d: the machine is %+v", n, m)
 		}
 		// The end, stopped at the same write.
 		for _, end := range []string{"deleted", "expired"} {

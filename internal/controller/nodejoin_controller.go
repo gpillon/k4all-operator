@@ -173,7 +173,7 @@ func (r *NodeJoinReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	deleted := !join.DeletionTimestamp.IsZero()
-	if deleted || joinClosed(join) {
+	if (deleted || joinClosed(join)) && r.nodeReadyOwed(join) <= 0 {
 		// A closed request has nothing left, and needs no operator to be
 		// deleted.
 		if controllerutil.ContainsFinalizer(join, nodeJoinFinalizer) {
@@ -187,8 +187,10 @@ func (r *NodeJoinReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if deleted {
 			return ctrl.Result{}, nil
 		}
-	} else if err := r.setFinalizer(ctx, join, true); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	} else if !joinClosed(join) {
+		if err := r.setFinalizer(ctx, join, true); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
 	}
 
 	before := join.Status.DeepCopy()
@@ -208,6 +210,15 @@ func (r *NodeJoinReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if left := r.nodeReadyOwed(join); left > 0 {
+		requeue = left + time.Second // then the finalizer goes, whatever became of the node
+		if deleted {
+			join.Status.Message += " This request goes when Cloister knows that the node is Ready, and at " +
+				join.Status.CompletionTime.Add(nodeJoinSlow).UTC().Format(time.RFC3339) + " at the latest."
+		}
+	} else if join.Status.NodeReady && !before.NodeReady {
+		requeue = time.Second // the finalizer goes
 	}
 	if equality.Semantic.DeepEqual(before, &join.Status) {
 		return ctrl.Result{RequeueAfter: requeue}, nil
@@ -231,6 +242,16 @@ func (r *NodeJoinReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// nodeReadyOwed is how long a request still waits to tell Cloister that the
+// node of its machine is Ready, also when somebody deletes it: with the request
+// goes the approval, and the Host would say for ever that it waits for the node.
+func (r *NodeJoinReconciler) nodeReadyOwed(join *k4allv1alpha1.NodeJoinRequest) time.Duration {
+	if join.Spec.Machine == nil || join.Status.Phase != k4allv1alpha1.NodeJoinJoined || join.Status.NodeReady || join.Status.CompletionTime == nil {
+		return 0
+	}
+	return join.Status.CompletionTime.Add(nodeJoinSlow).Sub(r.now())
 }
 
 // setFinalizer puts the finalizer on a request, or takes it away. A patch:
@@ -263,7 +284,7 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 	}
 	ttl, err := time.ParseDuration(join.Spec.TTL)
 	if err != nil {
-		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, "spec.ttl is no duration: nothing was made.")
+		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, "The time that the join is open cannot be read. Nothing was made.")
 	}
 	target, err := readJoinTarget(ctx, r.reader())
 	if errors.Is(err, errNoDiscovery) {

@@ -321,6 +321,12 @@ spec:
                   approval:
                     description: The NodeApproval in the namespace cloister-system.
                     type: string
+                  beginBefore:
+                    description: |-
+                      The machine must have begun before this time (fetchedAt). What is left
+                      until expiresAt is kept for the installation.
+                    format: date-time
+                    type: string
                   fetchedAt:
                     description: When the machine got the join data. Until then nothing
                       was erased.
@@ -329,6 +335,8 @@ spec:
                   installedAt:
                     description: When the operator saw that the disk is written.
                     format: date-time
+                    type: string
+                  manufacturer:
                     type: string
                   message:
                     description: What Cloister or the installer says.
@@ -339,6 +347,8 @@ spec:
                       Accepted, Installing (the machine has the join data), Installed (the
                       disk is written) or Failed. Empty until Cloister has looked at it.
                     type: string
+                  product:
+                    type: string
                   progress:
                     description: 0 to 100.
                     format: int32
@@ -346,6 +356,11 @@ spec:
                   release:
                     description: 'The release of k4all that is installed: the one
                       of the nodes.'
+                    type: string
+                  serialNumber:
+                    description: |-
+                      The machine's serial number, maker and model, as its Host had them when
+                      the join opened. They stay when the Host is gone.
                     type: string
                 required:
                 - approval

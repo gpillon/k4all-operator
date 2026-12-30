@@ -57,16 +57,16 @@ func machineKickstart(request string, m *k4allv1alpha1.NodeJoinHost, image, card
 	if m.User.PasswordHash != "" {
 		user = "user --name=core --groups=wheel --iscrypted --password=" + m.User.PasswordHash
 	} else if len(m.User.SSHKeys) == 0 {
-		return nil, errors.New("spec.machine.user has no login")
+		return nil, errors.New("the user core has no login")
 	}
 	for _, v := range []struct {
 		what, value string
 		pattern     *regexp.Regexp
 	}{
 		{"the name of the request", request, ksRequest},
-		{"spec.machine.disk.path", m.Disk.Path, ksDisk},
-		{"spec.machine.disk.serial", m.Disk.Serial, ksSerial},
-		{"spec.machine.user.passwordHash", m.User.PasswordHash, ksPassword},
+		{"the path of the disk", m.Disk.Path, ksDisk},
+		{"the serial number of the disk", m.Disk.Serial, ksSerial},
+		{"the hash of the password", m.User.PasswordHash, ksPassword},
 		{"the image of the release", image, ksImage},
 		{"the address of the API server", target.endpoint, joinEndpointPattern},
 		{"the token", token, ksToken},
@@ -78,7 +78,7 @@ func machineKickstart(request string, m *k4allv1alpha1.NodeJoinHost, image, card
 	}
 	for _, key := range m.User.SSHKeys {
 		if !kickstartValue(key, ksSSHKey) {
-			return nil, errors.New("a key in spec.machine.user.sshKeys cannot stand in a kickstart")
+			return nil, errors.New("an SSH key cannot stand in a kickstart")
 		}
 	}
 	for _, hash := range target.caHashes {
@@ -135,7 +135,7 @@ func kickstartNetwork(m *k4allv1alpha1.NodeJoinHost, card string) (string, error
 	line += " --activate --onboot=on"
 	if m.Name != "" {
 		if !kickstartValue(m.Name, ksName) {
-			return "", errors.New("spec.machine.name cannot stand in a kickstart")
+			return "", errors.New("the name of the node cannot stand in a kickstart")
 		}
 		line += " --hostname=" + m.Name
 	}
@@ -174,7 +174,7 @@ func fixedAddress(n *k4allv1alpha1.NodeProfileNetwork) (address netip.Prefix, ga
 		dns = append(dns, a)
 	}
 	if err != nil || !address.Addr().Is4() || !gateway.Is4() || len(dns) == 0 {
-		return netip.Prefix{}, netip.Addr{}, nil, errors.New("spec.machine.network has an address that cannot be read")
+		return netip.Prefix{}, netip.Addr{}, nil, errors.New("the fixed address, its gateway or a DNS server cannot be read")
 	}
 	return address, gateway, dns, nil
 }

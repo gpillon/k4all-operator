@@ -188,8 +188,7 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 		}
 		if approval.begun() || (token != "" && len(kickstarts) > 0) {
 			// All was made, and only the status of the request was not written.
-			r.machineOpened(join, approval, id, expires)
-			return time.Second, nil
+			return time.Second, r.machineOpened(ctx, join, approval, id, ttl)
 		}
 	}
 	if !r.now().Before(begin.Time) {
@@ -257,15 +256,27 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 	if err := r.createKickstart(ctx, join, approval, kickstart); err != nil {
 		return 0, err
 	}
-	r.machineOpened(join, approval, id, expires)
-	return time.Second, nil
+	return time.Second, r.machineOpened(ctx, join, approval, id, ttl)
 }
 
-func (r *NodeJoinReconciler) machineOpened(join *k4allv1alpha1.NodeJoinRequest, a *nodeApproval, tokenID string, expires metav1.Time) {
+func (r *NodeJoinReconciler) machineOpened(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest, a *nodeApproval, tokenID string, ttl time.Duration) error {
+	host := &unstructured.Unstructured{}
+	host.SetGroupVersionKind(cloisterHostKind)
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: cloisterNamespace, Name: a.Spec.HostName}, host)
+	if client.IgnoreNotFound(err) != nil && !meta.IsNoMatchError(err) {
+		return err
+	}
+	of := func(field string) string {
+		value, _, _ := unstructured.NestedString(host.Object, "status", "inventory", field)
+		return value
+	}
+	expires, begin := machineTimes(join, ttl)
 	join.Status = k4allv1alpha1.NodeJoinRequestStatus{Phase: k4allv1alpha1.NodeJoinReady, ExpiresAt: &expires, TokenID: tokenID,
 		Message: "Waits for Cloister to look at the approval of the machine " + a.Spec.HostName + ".",
-		Machine: &k4allv1alpha1.NodeJoinHostStatus{Approval: a.Name, Release: a.Spec.Installer.Release}}
+		Machine: &k4allv1alpha1.NodeJoinHostStatus{Approval: a.Name, Release: a.Spec.Installer.Release, SerialNumber: of("serialNumber"),
+			Manufacturer: of("manufacturer"), Product: of("product"), BeginBefore: &begin}}
 	r.showApproval(join, a)
+	return nil
 }
 
 // machineToken is the token that the request has already.
@@ -318,9 +329,9 @@ func (r *NodeJoinReconciler) createKickstart(ctx context.Context, join *k4allv1a
 func (r *NodeJoinReconciler) machineHost(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (host *cloisterHost, refusal string, err error) {
 	m := join.Spec.Machine
 	if m == nil {
-		return nil, "spec.machine is missing.", nil
+		return nil, "The request names no machine.", nil
 	}
-	if message := checkAnswers(&k4allv1alpha1.NodeProfile{Name: m.Name, Disk: m.Disk.Path, Network: m.Network, User: m.User}, "spec.machine"); message != "" {
+	if message := checkAnswers(&k4allv1alpha1.NodeProfile{Name: m.Name, Disk: m.Disk.Path, Network: m.Network, User: m.User}); message != "" {
 		return nil, message + ".", nil
 	}
 	if refusal, err = r.nameTaken(ctx, m.Name); refusal != "" || err != nil {
@@ -331,7 +342,7 @@ func (r *NodeJoinReconciler) machineHost(ctx context.Context, join *k4allv1alpha
 	err = r.reader().Get(ctx, types.NamespacedName{Namespace: cloisterNamespace, Name: m.Host}, u)
 	switch {
 	case meta.IsNoMatchError(err):
-		return nil, "This cluster has no Cloister, which keeps the machines that wait: turn on its boot server (features.cloister).", nil
+		return nil, "This cluster has no Cloister, which keeps the machines that wait: turn on its boot server.", nil
 	case apierrors.IsNotFound(err):
 		return nil, fmt.Sprintf("Cloister has no machine %s (any more).", m.Host), nil
 	case err != nil:
@@ -368,8 +379,8 @@ func (r *NodeJoinReconciler) machineHost(ctx context.Context, join *k4allv1alpha
 			how = "through its baseboard controller, which fetched the boot media over the network"
 		}
 		return nil, fmt.Sprintf("The machine %s started %s. Nobody can tell whether somebody on the way changed what it runs, and it would get the "+
-			"join data of this cluster. Start it from a boot media that you downloaded and wrote yourself. If you trust that network, say so in a new "+
-			"request: spec.machine.allowNetworkStart.", m.Host, how), nil
+			"join data of this cluster. Start it from a boot media that you downloaded and wrote yourself. If you trust that network, make a new "+
+			"request, and allow a start from the network in it.", m.Host, how), nil
 	case host.Status.Inventory == nil:
 		return nil, fmt.Sprintf("The machine %s has not told Cloister its hardware.", m.Host), nil
 	}
@@ -424,7 +435,7 @@ func (r *NodeJoinReconciler) machineTaken(ctx context.Context, join *k4allv1alph
 	case host.Status.ClaimedBy != nil:
 		return fmt.Sprintf("The machine %s belongs to the hosted cluster %s.", name, host.Status.ClaimedBy.Cluster), nil
 	case host.Spec.Approved:
-		return fmt.Sprintf("The machine %s is approved for hosted clusters. Take that approval back first (spec.approved of the Host).", name), nil
+		return fmt.Sprintf("The machine %s is approved for hosted clusters. Take that approval back in Cloister first.", name), nil
 	}
 	if k := host.Status.K4all; k != nil && k.Approval != nodeJoinObject(join) && k.Step != approvalFailed {
 		return fmt.Sprintf("The machine %s is taken already: it becomes a node of this cluster, or is one (NodeApproval %s).", name, k.Approval), nil
@@ -475,7 +486,7 @@ func machineCard(n *k4allv1alpha1.NodeProfileNetwork, host *cloisterHost) (card,
 		cards = append(cards, nic.Name+" ("+nic.MAC+")")
 	}
 	if n.Interface == "" {
-		return "", "", "Cloister does not say through which network card it reached the machine: name the one for the address in spec.machine.network.interface."
+		return "", "", "Cloister does not say through which network card it reached the machine: choose the card that gets the address."
 	}
 	return "", "", fmt.Sprintf("The machine has no network card %s. It has: %s.", n.Interface, strings.Join(cards, ", "))
 }

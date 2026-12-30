@@ -111,6 +111,8 @@ func TestMachineKickstart_RefusesWhatIsNoValue(t *testing.T) {
 			t.Errorf("%s: no error, and the kickstart has %d bytes", name, len(got))
 		} else if strings.ContainsAny(err.Error(), "\n") {
 			t.Errorf("%s: the message has the value: %v", name, err)
+		} else {
+			forAPerson(t, err.Error())
 		}
 	}
 	// The name of the card can come from the machine.

@@ -239,6 +239,18 @@ type NodeJoinHostStatus struct {
 	Approval string `json:"approval"`
 	// The release of k4all that is installed: the one of the nodes.
 	Release string `json:"release"`
+	// The machine's serial number, maker and model, as its Host had them when
+	// the join opened. They stay when the Host is gone.
+	// +optional
+	SerialNumber string `json:"serialNumber,omitempty"`
+	// +optional
+	Manufacturer string `json:"manufacturer,omitempty"`
+	// +optional
+	Product string `json:"product,omitempty"`
+	// The machine must have begun before this time (fetchedAt). What is left
+	// until expiresAt is kept for the installation.
+	// +optional
+	BeginBefore *metav1.Time `json:"beginBefore,omitempty"`
 	// The approval's phase: Refused (nothing was given to the machine),
 	// Accepted, Installing (the machine has the join data), Installed (the
 	// disk is written) or Failed. Empty until Cloister has looked at it.
