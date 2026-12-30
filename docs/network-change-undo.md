@@ -60,17 +60,26 @@ two ways on:
    Upgrades and node settings go on. The state stays `RevertFailed`, because the node is still not as the spec says,
    and k4all takes it back when it can.
 
-What the API server refuses, k4all tries again by itself, at least once a minute. The object is `Applying` meanwhile, so
-an upgrade waits until the write is taken, also when the nodes were accepted.
+What the API server refuses, k4all tries again by itself, every minute, one node at a time, once no other node is at
+work. The object is `Applying` meanwhile, so an upgrade waits until the write is taken, also when the nodes were
+accepted.
 
-`k4all-upgrade`, when a person runs it on a node, does not wait for `RevertFailed`.
+`k4all-upgrade` on a control plane waits in the same way, before a node restarts and before a cluster patch, whether its
+timer, a ClusterUpgrade or a person started it. It says which network and which node, and goes on once that is repaired
+or accepted. So a person who wants the update all the same accepts the nodes first. A worker does not read the networks:
+its own timer, or a person who runs `k4all-upgrade` there, does not wait.
+
+The `k4all-upgrade` of k4all v2.8.4 and older does not know `RevertFailed`, and does not wait for it. In the middle of an
+update to v2.8.5 that is the tool of the control planes that still have to restart: do not change the network with a
+confirm timeout until all of them run v2.8.5.
 
 ## A bridge or a network that does not go
 
 A NetworkBridge or a ClusterNetwork that is deleted stays an object until it is off every node. A node is done when
 nmstate says that it removed what k4all made there, or when a report of the node from after nmstate's last try does not
-list it. A node that is away is waited for as long as an apply may take (10 minutes, 30 after a try that failed) when its
-last report does not list the bridge, and until it is back, or its Node object is deleted, when the report does.
+list it. A node that is away is waited for until it is back, or its Node object is deleted, when its last report lists the
+bridge, or when nmstate had ended there and the report is from before that. While nmstate is still at work on it, and its
+report does not list the bridge, it is waited for as long as an apply may take: 10 minutes, 30 after a try that failed.
 A node that is there and whose nmstate does not answer is waited for: look at nmstate's handler on it.
 
 nmstate tries a removal five times and then gives up; it puts the bridge back after each try. It cannot remove a bridge

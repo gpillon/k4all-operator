@@ -293,8 +293,13 @@ const (
 // settled tells whether a node's report of reportedAt is from after nmstate
 // ended with the NNCP.
 func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
-	return n.over() && !n.endedAt.IsZero() &&
-		(reportedAt.After(n.endedAt.Add(networkSettleTime)) || now.Sub(n.endedAt) > networkReportTime)
+	return n.over() && !n.endedAt.IsZero() && (n.reportedSince(reportedAt) || now.Sub(n.endedAt) > networkReportTime)
+}
+
+// reportedSince tells whether a node's report of reportedAt has a time from
+// after nmstate's end.
+func (n *nodeNNCP) reportedSince(reportedAt time.Time) bool {
+	return reportedAt.After(n.endedAt.Add(networkSettleTime))
 }
 
 // mayReturn tells whether a node may have an interface that k4all made there
@@ -306,8 +311,11 @@ func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
 // reboot, removed it the first time (inFlight).
 //
 // What the NNCP was the first to make is not on the node after a try that
-// failed. A node that is away is not waited for longer than an apply may take,
-// and one that was away while its NNCP was parked has to report itself first.
+// failed. A node that is away writes no report: when nmstate ended there and the
+// last report is from before that, the node is waited for until it is back, and
+// has had the time to report. One that is away before nmstate ended is not
+// waited for longer than an apply may take, and one that was away while its NNCP
+// was parked has to report itself first.
 func (n *nodeNNCP) mayReturn(key string, node *corev1.Node, reportedAt, now time.Time) bool {
 	_, name := splitIfaceKey(key)
 	removes := n.writesAbsent(key)
@@ -318,7 +326,8 @@ func (n *nodeNNCP) mayReturn(key string, node *corev1.Node, reportedAt, now time
 		return false
 	case n.over():
 		// (Without an end nmstate never had it in work.)
-		return !n.endedAt.IsZero() && !n.settled(reportedAt, now)
+		return !n.endedAt.IsZero() && !n.reportedSince(reportedAt) &&
+			(!nodeReady(node) || !n.settled(reportedAt, now) || now.Sub(readySince(node)) <= networkReportTime)
 	case !nodeReady(node):
 		return now.Sub(n.writtenAt) <= applyTimeout(n.retries)
 	case n.state == nncpParked:
@@ -369,7 +378,8 @@ func (n *nodeNNCP) removesInternals() bool {
 // apply, and the status says what the NNCP asks for. Nothing else brings a
 // reconcile at that moment, so the statuses would keep what was said in
 // flight. The same goes for the moment its report counts as settled
-// (settled). Zero when every NNCP is older.
+// (settled), also on a node that was away (mayReturn). Zero when every NNCP is
+// older.
 func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	var next time.Duration
 	for _, nncp := range w.nncps {
@@ -379,6 +389,16 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 			}
 		}
 		if left := networkReportTime - now.Sub(nncp.endedAt); nncp.over() && left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+	}
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		nncp, back := w.nncps[node.Name], readySince(node)
+		if nncp == nil || !nncp.over() || nncp.endedAt.IsZero() || !nodeReady(node) || !back.After(nncp.endedAt) || nncp.reportedSince(w.reportedAt[node.Name]) {
+			continue
+		}
+		if left := networkReportTime - now.Sub(back); left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}
@@ -600,8 +620,9 @@ type networkWorld struct {
 	// stands: the rollout stands still behind what keeps the nodes busy, and
 	// that is no cluster patch in work, nor a hop still to start (hopToStart).
 	stands, hopToStart bool
-	// refused is the node whose NNCP the API server refused in this pass.
-	refused string
+	// refused are the nodes whose NNCP the API server refused, in this pass or
+	// when it was last tried: nothing is at work there.
+	refused []string
 	// orphans are the NNCPs of nodes that left the cluster.
 	orphans []*unstructured.Unstructured
 	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
@@ -722,11 +743,9 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		}
 	}
 	refused := r.act(ctx, w, plan, decision)
-	toLog := false
-	if refused != nil {
-		if toLog = r.sayRefused(w, plan, decision, refused); w.refused == "" {
-			return ctrl.Result{}, refused
-		}
+	said, toLog := r.sayRefused(w, plan, decision, refused)
+	if refused != nil && !said {
+		return ctrl.Result{}, refused
 	}
 
 	attachments, err := r.reconcileAttachments(ctx, w, plan)
@@ -742,7 +761,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		return ctrl.Result{}, errors.Join(refused, err)
 	}
 	if refused != nil {
-		return afterRefusal(ctx, w, refused, toLog, requeue)
+		return afterRefusal(ctx, w, decision.apply, refused, toLog, requeue)
 	}
 
 	if !watching {
@@ -768,28 +787,46 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 // the node's step, and names the node (networkWorld.refused): it says Applying,
 // and does until the node is written, also why it is not. The rest of the pass
 // goes on: the change may be on other nodes, where the time to confirm it runs,
-// or its undo. toLog is refusalWords'. An error that is no such refusal names no
-// node, and ends the pass.
-func (r *NetworkReconciler) sayRefused(w *networkWorld, plan networkPlan, d rolloutDecision, err error) (toLog bool) {
-	step := d.nodes[d.apply]
-	if !refusedByAPI(err) || step.step != rolloutApplying {
-		return false
+// or its undo. toLog is refusalWords'. An error that is no such refusal is not
+// said, and ends the pass. A write that was taken (err is nil) is not refused
+// any more.
+func (r *NetworkReconciler) sayRefused(w *networkWorld, plan networkPlan, d rolloutDecision, err error) (said, toLog bool) {
+	w.refused = d.refused
+	step, p := d.nodes[d.apply], plan.nodes[d.apply]
+	if p == nil || step.step != rolloutApplying || (err != nil && !refusedByAPI(err)) {
+		return false, false
 	}
-	step.message, toLog = r.refusalWords("NNCP "+d.apply+" "+plan.nodes[d.apply].hash, err)
-	d.nodes[d.apply], w.refused = step, d.apply
-	return toLog
+	write := nncpWrite(d.apply, p.hash)
+	w.refused = allBut(d.refused, d.apply)
+	if err == nil {
+		delete(r.refusals, write)
+		step.message = ""
+	} else {
+		step.message, toLog = r.refusalWords(write, err)
+		w.refused = append(w.refused, d.apply)
+	}
+	d.nodes[d.apply] = step
+	return err != nil, toLog
 }
+
+// allBut is names without name.
+func allBut(names []string, name string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == name })
+}
+
+// nncpWrite names the write of a node's NNCP, for refusalWords.
+func nncpWrite(node, hash string) string { return "NNCP " + node + " " + hash }
 
 // afterRefusal is how soon a write that the API server refused is tried again.
 // The pauses between the tries of an error, which is logged at each, grow past
 // the time that a change has to be confirmed or repaired (requeue), and past its
-// undo: then there is a pause of its own.
-func afterRefusal(ctx context.Context, w *networkWorld, refused error, toLog bool, requeue time.Duration) (ctrl.Result, error) {
+// undo: then there is a pause of its own. node is the one that was tried.
+func afterRefusal(ctx context.Context, w *networkWorld, node string, refused error, toLog bool, requeue time.Duration) (ctrl.Result, error) {
 	if requeue == 0 && len(revertingInterfaces(w)) == 0 {
 		return ctrl.Result{}, refused
 	}
 	if toLog {
-		logf.FromContext(ctx).Error(refused, "write a node's network NNCP", "node", w.refused)
+		logf.FromContext(ctx).Error(refused, "write a node's network NNCP", "node", node)
 	}
 	return ctrl.Result{RequeueAfter: sooner(requeue, nmstatePoll)}, nil
 }
@@ -847,6 +884,7 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 	}
 	if wait != "" {
 		d.nodes[d.apply] = rolloutStep{step: rolloutApplying, message: wait, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+		d.refused = allBut(d.refused, d.apply)
 		d.apply = ""
 	}
 	return d, nil
@@ -922,6 +960,9 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 				first = now
 			}
 			since[node.Name], rn.portlessLong = first, now.Sub(first) > networkReportTimeout
+		}
+		if was, ok := r.refusals[nncpWrite(node.Name, p.hash)]; ok {
+			rn.denied, rn.deniedAt = was.words, was.last
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message, rn.retries, rn.tries = nncp.state, nncp.hash, nncp.message, nncp.retries, nncp.tries
@@ -1501,11 +1542,13 @@ func refusedByAPI(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsInternalError(err)
 }
 
-// refusal is a write the API server refused, for the first time at: the words
-// that a status has of it, and when each of its reasons was logged last.
+// refusal is a write the API server refused, for the first time at and the last
+// time last: the words that a status has of it, and when each of its reasons was
+// logged last.
 type refusal struct {
 	words  string
 	at     time.Time
+	last   time.Time
 	logged map[metav1.StatusReason]time.Time
 }
 
@@ -1531,9 +1574,9 @@ const (
 // refusalLogPause.
 func (r *NetworkReconciler) refusalWords(what string, err error) (words string, toLog bool) {
 	now, reason := r.now(), apierrors.ReasonForError(err)
-	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.at) >= refusalWordsTimeout })
+	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.last) >= refusalWordsTimeout })
 	was, refused := r.refusals[what]
-	if !refused {
+	if !refused || now.Sub(was.at) >= refusalWordsTimeout {
 		was = refusal{at: now, logged: map[metav1.StatusReason]time.Time{}}
 	}
 	logged, said := was.logged[reason]
@@ -1546,6 +1589,7 @@ func (r *NetworkReconciler) refusalWords(what string, err error) (words string, 
 	if r.refusals == nil {
 		r.refusals = map[string]refusal{}
 	}
+	was.last = now
 	r.refusals[what] = was
 	return was.words, toLog
 }
