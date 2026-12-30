@@ -105,6 +105,30 @@ func TestDecide_NotSucceededWithoutTheManifest(t *testing.T) {
 	}
 }
 
+// A hop by hand: the last node syncs the manifest after its reboot, and no node
+// is in flight. It is Failed only once k4all-upgrade says that it stopped.
+func TestDecide_ASyncByHandIsProgressing(t *testing.T) {
+	c1 := node("c1", "control", lostTo)
+	c1.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation], c1.Annotations[k4allv1alpha1.NodeUpgradeReasonAnnotation] = "SYNC", "ApplyingManifest"
+	in := Input{Spec: target(lostTo), Nodes: []Node{c1, node("w1", "worker", lostTo)}, Graph: syncGraph(t), Now: now, ManifestRelease: lostFrom}
+	status, actions := Decide(in)
+	expectActions(t, actions)
+	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, "every node runs "+lostTo+", and c1 applies its release manifest (SYNC). "+
+		"If that does not end, look there: sudo k4all-upgrade status")
+	if meta.IsStatusConditionTrue(status.Conditions, k4allv1alpha1.ConditionFailed) {
+		t.Errorf("the conditions are %+v", status.Conditions)
+	}
+	c1.Annotations[k4allv1alpha1.NodeUpgradeReasonAnnotation] = "Stopped"
+	if status, _ = Decide(in); status.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+		t.Errorf("stopped: %s %q", status.Phase, status.Message)
+	}
+	delete(c1.Annotations, k4allv1alpha1.NodeUpgradeReasonAnnotation)
+	in.ManifestRelease, in.Previous = lostTo, status
+	if status, _ = Decide(in); status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded {
+		t.Errorf("with the manifest: %s %q", status.Phase, status.Message)
+	}
+}
+
 // k4all-upgrade says when nothing works on a hop any more: the upgrade does not
 // say that the node finishes it (k4all-operator#222).
 func TestDecide_AStoppedHopIsNotFinishing(t *testing.T) {
