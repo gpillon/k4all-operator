@@ -63,6 +63,7 @@ func New(c client.Client, restConfig *rest.Config, log logr.Logger, toolsImage s
 	for _, opt := range opts {
 		opt(e)
 	}
+	e.helm.client = c
 	return e
 }
 
@@ -75,6 +76,7 @@ type reconcileOptions struct {
 	allowValuesDrop func(revision int) bool
 	chosen          func(*unstructured.Unstructured) bool
 	beforeApply     LookAhead
+	crdsLeftAlone   func(what string)
 }
 
 // OnlyObjects makes a manifest component's apply leave out the objects that
@@ -143,7 +145,7 @@ func (e *Engine) ReconcileComponent(
 	var workloads []k4allv1alpha1.WorkloadReference
 	switch spec.Type {
 	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
-		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop, o.beforeApply)
+		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop, o.beforeApply, o.crdsLeftAlone)
 	case k4allv1alpha1.ComponentTypeManifest:
 		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator, o.chosen, o.beforeApply)
 	case k4allv1alpha1.ComponentTypeBinary:

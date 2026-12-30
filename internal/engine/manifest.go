@@ -425,6 +425,7 @@ func (m *ManifestApplier) serverSideApply(
 // FieldManager is the field manager of every write of the operator: its
 // server-side applies, and its creates, updates and patches through the
 // manager's client (spec R3, §16.2). Consoles tell what k4all owns from it.
+// The CRDs of a chart's crds/ have one of their own (chartCRDFieldManager).
 const FieldManager = "k4all-operator"
 
 // apply server-side applies obj as the k4all-operator, taking over the fields

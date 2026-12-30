@@ -857,12 +857,21 @@ spec:
 // only one.
 func chartRepo(t *testing.T, template string, versions ...string) string {
 	t.Helper()
-	dir := t.TempDir()
+	charts := make([]*chart.Chart, 0, len(versions))
 	for _, version := range versions {
-		ch := &chart.Chart{
+		charts = append(charts, &chart.Chart{
 			Metadata:  &chart.Metadata{APIVersion: chart.APIVersionV2, Name: workloadChart, Version: version},
 			Templates: []*chart.File{{Name: "templates/workload.yaml", Data: []byte(template)}},
-		}
+		})
+	}
+	return serveCharts(t, charts...)
+}
+
+// serveCharts is a Helm repository with charts.
+func serveCharts(t *testing.T, charts ...*chart.Chart) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, ch := range charts {
 		if _, err := chartutil.Save(ch, dir); err != nil {
 			t.Fatal(err)
 		}
