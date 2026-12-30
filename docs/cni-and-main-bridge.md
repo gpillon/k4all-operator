@@ -247,76 +247,81 @@ uninstalls MetalLB at once.
 
 ## Secondary networks (`features.ovsCni`)
 
-Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI. Of the components that are there, the operator
-applies only `cilium` again, on a cluster with Cilium, and none on a cluster with Calico. It is the same with every
-field of the ClusterConfig: an edit applies the components that read the field, in the order of their dependencies, and
-the others stay `Installed` as they are.
+Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI, and applies no other component again, with
+Cilium or with Calico. It is the same with every field of the ClusterConfig: an edit applies the components that read
+the field, in the order of their dependencies, and the others stay `Installed` as they are.
 
-### Turned on over a running Cilium
+### Cilium leaves other CNI configurations alone
 
-`spec.features.ovsCni.enabled` installs Multus and OVS CNI. On Cilium it also gives Cilium the Helm value
-`cni.exclusive: false`, which is `cni-exclusive: "false"` in `cilium-config`. The operator does not restart the Cilium
-agents, and an agent reads `cilium-config` only when it starts. On a cluster installed with the feature on, the
-agents start with the value and nothing more is needed. Turned on later, this happens:
+Multus works through a CNI configuration of its own, `/etc/cni/net.d/00-multus.conflist`. By default Cilium renames
+every configuration in that directory that is not its own to `*.cilium_bak`. The operator gives Cilium the Helm value
+`cni.exclusive: false` on every cluster, with `features.ovsCni` or without, which is `cni-exclusive: "false"` in
+`cilium-config`. An agent reads it only when it starts. All agents of a cluster installed with operator v0.9.0 or later
+have it from the start: there the feature can be turned on at any time, and nothing of Cilium restarts.
 
-- An agent from before still runs with `cni-exclusive` on. It watches `/etc/cni/net.d` and renames every CNI
-  configuration that is not its own: Multus's `00-multus.conflist` becomes `00-multus.conflist.cilium_bak` a moment
-  after Multus wrote it.
-- Multus writes that file once, when its pod starts.
-- The agents that restart later no longer rename anything, and nothing writes the file again.
+On a cluster that comes from an older operator, Cilium is applied once with the value. That changes `cilium-config`
+and no pod template, so no agent, no Envoy and no cilium-operator restarts. Each agent takes the value at its next
+restart, which an upgrade that restarts the node brings. Without the feature nothing waits for that, and no message
+asks for it.
 
-Every component then says `Installed`, and a pod that asks for a secondary network runs with its first interface
-only, without the annotation `k8s.v1.cni.cncf.io/network-status`. Seen with v0.7.5 and with v0.8.0-rc.1.
-
-What to do: restart cilium-operator, then the agents, then Multus. From v0.8.0 the message of the `cilium` component,
-which waits for the agents' restart, gives the whole command when `cni-exclusive` turned off is among what the agents
-have not read:
+**The feature turned on before all agents have restarted.** An agent from before still renames Multus's file a moment
+after Multus wrote it. On its node a pod that asks for a secondary network runs with its first interface only, without
+the annotation `k8s.v1.cni.cncf.io/network-status`. The message of the `cilium` component then names these nodes, and
+gives the command that restarts cilium-operator and the agents. It is the quick way; restarting the nodes does it too:
 
 ```sh
 kubectl -n kube-system delete pods -l io.cilium/app=operator --timeout=2m && \
   kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m && \
   kubectl -n kube-system rollout restart ds/cilium && \
-  kubectl -n kube-system rollout status ds/cilium --timeout=30m && \
-  kubectl -n kube-system rollout restart ds/kube-multus-ds && \
-  kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=10m
+  kubectl -n kube-system rollout status ds/cilium --timeout=30m
 ```
 
-Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary network; those
-that asked for one before then must be made again. For a VM that means a stop and a start.
+- **The operator does not restart the agents for this.** While an agent restarts, pods whose network policies have DNS
+  rules (`toFQDNs`) can lose DNS, and new pods on the node wait.
+- **The operator restarts Multus.** Multus writes its file once, when its pod starts. On each node where the agent
+  restarted after Multus, the operator deletes Multus's pod, and the new one writes the file. Running pods and VMs
+  notice nothing. It does this once for each change of the value: the annotation
+  `k4all.magesgate.com/multus-after-agents` of `cilium-config` says for which one it is done. A Multus that k4all did
+  not apply is left alone.
+- **Pods and VMs that asked for a secondary network before that must be made again.** For a VM that means a stop and a
+  start.
 
 The command is the same on a cluster of one node and on one of several:
 
 - **cilium-operator's pods are deleted, and the command goes on once one of them is available.** The agents need one
   cilium-operator that runs the new configuration: it registers the CRDs they wait for. The wait is a floor, not a
   proof: it can be met before the new pod is ready. An agent waits five minutes for its CRDs, and cilium-operator
-  registers them in seconds.
+  registers them in seconds. A rollout of its Deployment cannot end on one node: the chart runs two replicas and keeps
+  them on different nodes, so the new pods find no place next to the old one.
 - **Every step that waits has a timeout.** A step that times out ends the command with an error, and the steps after
-  it have not run. The whole command is safe to run again: cilium-operator, the agents and Multus restart once more.
-- **The agents get 30 minutes.** On a cluster where their restart takes longer, the fourth step times out while the
+  it have not run. The whole command is safe to run again: cilium-operator and the agents restart once more.
+- **The agents get 30 minutes.** On a cluster where their restart takes longer, the last step times out while the
   agents go on restarting. Do not start again from the top then: wait for them
-  (`kubectl -n kube-system rollout status ds/cilium`), then run the last two commands.
+  (`kubectl -n kube-system rollout status ds/cilium`).
 
-Before v0.8.0 the command began with `kubectl rollout restart deploy/cilium-operator` and waited for that rollout.
-On a cluster of one node that rollout cannot end: the chart runs two replicas and keeps them on different nodes, so the
-new pods find no place next to the old one, and the old one stays while no new one is available. Seen on one node
-with v0.8.0-rc.2: after ten minutes the command ended with
-`error: deployment "cilium-operator" exceeded its progress deadline`, cilium-operator, the agents and Multus had not
-restarted, and two more cilium-operator pods were left `Pending`. The command above is also the repair after that
-one: its first step deletes those pods too.
+### Another CNI installed by hand
 
-What the operator does not do:
+The container runtime uses the first configuration in `/etc/cni/net.d`, by name, and Cilium's is `05-cilium.conflist`.
+As Cilium does not rename other files, one that sorts before it (`00-...`, `01-...`) is used for every new pod on the
+node. k4all does not look for such files. Whoever installed another CNI or a CNI plugin by hand has to know:
 
-- **It does not restart Multus.** The command does.
-- **It does not see whether Multus restarted.** Once the agents have restarted, the message is gone and the component
-  is `Installed` as before, with or without Multus's restart. After a restart of the agents alone, run the last two
-  commands. On a node, `ls /etc/cni/net.d` tells: `00-multus.conflist.cilium_bak` without `00-multus.conflist` means
-  Multus has still to restart there.
-- **It names Multus only when it knows that `cni-exclusive` changed.** The annotation
-  `k4all.magesgate.com/config-changed-keys` of `cilium-config` says what it recorded. When it could not see what an
-  apply changed, the annotation says `unknown` and the command stops at the agents: restart Multus after them all the
-  same, if the feature was turned on since the agents started.
+- **Remove what is left of a CNI that is no longer used**, on every node, before the node or its agent restarts:
+  `ls /etc/cni/net.d`. A file whose name sorts after `05-cilium.conflist` is not used, and does no harm.
+- **A file that an older agent renamed stays renamed** (`*.cilium_bak`), and is not used. A program that writes its file
+  again, at its own start or at the node's, is used from then on, if its file comes first.
+- **A plugin that is meant to work with Cilium**, such as a Multus of your own, needs exactly this, and no setting.
+- **To give Cilium the directory for itself**, set the value back. Your own value always wins over k4all's. Do not do it
+  with `features.ovsCni`: no pod gets a secondary network then. The agents take it when they restart, and the message
+  of the `cilium` component asks for that.
 
-A NetworkBridge that waits for the same restart of the agents gives the same command in its status.
+  ```yaml
+  spec:
+    componentOverrides:
+      cilium:
+        values:
+          cni:
+            exclusive: true
+  ```
 
 ### Turned off: refused
 
@@ -342,7 +347,7 @@ While the edit is refused:
 | ClusterConfig condition `SecondaryNetworks` | `False`, reason `Refused`, with the message below |
 | `multus-cni`, `ovs-cni` in the ReleaseManifest | `Installed`, upgraded with the release as before |
 | `status.features.ovsCniReady` | as before the edit |
-| Cilium's `cni.exclusive` | stays `false` |
+| Cilium | not touched: its `cni.exclusive` is `false` with the feature and without |
 | ReleaseManifest `Ready` | `True` |
 
 The message: "features.ovsCni.enabled cannot be turned off on a running cluster yet: Multus is installed, and removing
