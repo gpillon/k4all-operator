@@ -132,6 +132,10 @@ type rolloutNode struct {
 	// does not list it (nodePlan.unsure): the node is not written, nor its
 	// NNCP removed, on such a report.
 	unsure string
+	// stuck: there is nothing to write, and what should go stays on the node
+	// (nodePlan.stuck). Its NNCP stays too, or the next reconcile would know
+	// nothing of it.
+	stuck bool
 	// The node's NNCP: the hash it was written for, and how its apply went
 	// (nncpNone when it has none).
 	nncpHash  string
@@ -443,6 +447,8 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		// A node lost, or late, during an apply the spec has moved on from
 		// holds nobody: it takes the new spec as any node does.
 		return ro.progressing(n)
+	case n.stuck && n.portless == "":
+		return rolloutStep{step: rolloutDone}
 	case !n.wanted && n.portless == "":
 		// Nothing to make and nothing left to remove: the NNCP goes.
 		ro.d.remove = append(ro.d.remove, n.name)
