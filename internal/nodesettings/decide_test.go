@@ -691,3 +691,76 @@ func TestDecide_ClearingPutsBackThePriorValueWithARestart(t *testing.T) {
 		t.Errorf("step = %+v, want a restart without a cordon", s)
 	}
 }
+
+// rolledBackNode is n with spec applied, saying that it runs without its
+// kernel arguments.
+func rolledBackNode(n Node, spec *k4allv1alpha1.NodesConfig) Node {
+	hash := FromSpec(spec).Hash()
+	n.Annotations[AppliedAnnotation], n.Annotations[TargetAnnotation] = hash, hash
+	n.Annotations[MessageAnnotation] = otherKargsPrefix + "it runs with none"
+	return n
+}
+
+func TestDecide_ARolledBackNodeHoldsTheRollout(t *testing.T) {
+	spec := hugepagesSpec(4)
+	in := input(spec, rolledBackNode(node(w0, "worker"), spec), node("w-1", "worker"))
+	in.Record = rolled(spec)
+	r := Decide(in)
+	expectKinds(t, r.Actions)
+	expectRollout(t, r, k4allv1alpha1.NodeRolloutBlocked, ReasonNodeRolledBack)
+	for _, want := range []string{w0, "it runs with none", k4allv1alpha1.ClusterUpgradeRetryAnnotation} {
+		if !strings.Contains(r.Condition.Message, want) {
+			t.Errorf("condition %q does not say %q", r.Condition.Message, want)
+		}
+	}
+	if got := perNode(r)[w0]; got != PhasePending {
+		t.Errorf("phase = %s, want Pending", got)
+	}
+	// An agent before v2.8.6 says nothing: as before.
+	delete(in.Nodes[0].Annotations, MessageAnnotation)
+	in.Nodes = in.Nodes[:1]
+	expectRollout(t, Decide(in), k4allv1alpha1.NodeRolloutIdle, "RolledOut")
+}
+
+func TestDecide_ARetryGivesOneRolledBackNodeAtATimeItsSettings(t *testing.T) {
+	for name, spec := range map[string]*k4allv1alpha1.NodesConfig{"pages": hugepagesSpec(4), "none": hugepagesSpec(0)} {
+		t.Run(name, func(t *testing.T) {
+			in := input(spec, rolledBackNode(node(w0, "worker"), spec), rolledBackNode(node("w-1", "worker"), spec))
+			in.Record, in.Retry = rolled(spec), true
+			r := Decide(in)
+			expectKinds(t, r.Actions, "TryAgain w-0", "TryAgain w-1", "Start w-0")
+			if step := r.Actions[2].Step; step.Class != DrainReboot || step.Cordon != CordonByK4all {
+				t.Errorf("step = %+v, want a drain and a reboot", step)
+			}
+			if _, ok := in.Nodes[0].Annotations[MessageAnnotation]; !ok {
+				t.Error("Decide changed its input")
+			}
+			// Paused, it is not forgotten: the node starts once the rollout goes on.
+			paused := *spec
+			paused.Rollout = &k4allv1alpha1.NodeRollout{Paused: true}
+			in.Spec = &paused
+			r = Decide(in)
+			expectKinds(t, r.Actions, "TryAgain w-0", "TryAgain w-1")
+			expectRollout(t, r, k4allv1alpha1.NodeRolloutPaused, "Paused")
+		})
+	}
+	spec := hugepagesSpec(4)
+	in := input(spec, node(w0, "worker"))
+	in.Nodes[0].Annotations[AppliedAnnotation] = FromSpec(spec).Hash()
+	in.Record, in.Retry = rolled(spec), true
+	expectKinds(t, Decide(in).Actions)
+}
+
+func TestDecide_ARolledBackNodeIsDrainedForAnyOtherSettings(t *testing.T) {
+	was := hugepagesSpec(4)
+	spec := hugepagesSpec(4)
+	spec.Kubelet = maxPodsSpec(200).Kubelet
+	in := input(spec, rolledBackNode(node(w0, "worker"), was), node("w-1", "worker"))
+	in.Nodes[1].Annotations[AppliedAnnotation] = FromSpec(was).Hash()
+	in.Record = rolled(was)
+	r := Decide(in)
+	expectKinds(t, r.Actions, "WriteConfig ", "Start w-0")
+	if step := r.Actions[1].Step; step.Class != DrainReboot {
+		t.Errorf("class = %s, want %s", step.Class, DrainReboot)
+	}
+}

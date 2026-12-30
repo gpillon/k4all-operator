@@ -72,7 +72,8 @@ const (
 	// reconcile that read it. On the ClusterConfig, it retries the failed
 	// records of the node-settings rollout (status.nodes.remediations), with
 	// the same rules, and no drain starts over (v0.9.0; an older operator
-	// ignores it).
+	// ignores it). It also gives a node that was rolled back by hand the
+	// kernel arguments of its settings again, in a step with its drain.
 	ClusterUpgradeRetryAnnotation = "k4all.magesgate.com/retry"
 	// Set by the user (or the UI) on the ClusterUpgrade, to the id of a
 	// remediation record (status.remediations[].id), or several ids

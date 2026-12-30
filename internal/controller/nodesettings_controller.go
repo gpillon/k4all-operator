@@ -378,7 +378,8 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 			CPUs: n.Status.Capacity.Cpu().Value(), Memory: n.Status.Capacity.Memory().Value(), PodCIDR: n.Spec.PodCIDR,
 			Room: roomOf(n),
 		}
-		if nodesettings.Pending(node, desired) {
+		// A retry gives a rolled back node its settings again: it is Pending then.
+		if in.Retry || nodesettings.Pending(node, desired) {
 			pods, err := d.podsOn(ctx, n.Name)
 			if err != nil {
 				return in, nil, err
@@ -542,6 +543,10 @@ func nodePatch(a nodesettings.Action) map[string]interface{} {
 		}
 	case nodesettings.SetTarget:
 		annotations[nodesettings.TargetAnnotation] = a.Hash
+	case nodesettings.TryAgain:
+		annotations[nodesettings.TargetAnnotation] = nil
+		annotations[nodesettings.AppliedAnnotation] = nodesettings.AppliedUnknown
+		annotations[nodesettings.MessageAnnotation] = nil
 	case nodesettings.Finish, nodesettings.LetGo:
 		annotations[nodesettings.StepAnnotation] = nil
 		if a.Step.Class.Drains() {
