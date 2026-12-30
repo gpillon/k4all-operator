@@ -202,7 +202,7 @@ echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
 	}
 	// The rest of what the scripts call. The system of the installer has these
 	// (install.img of k4all v2.8.0), and has no base64, timeout, xxd or clear.
-	for _, name := range []string{"bash", "cat", "cut", "grep", "readlink", "rm", "sed", "tail", "tr"} {
+	for _, name := range []string{"awk", "bash", "cat", "cut", "grep", "readlink", "rm", "sed", "tail", "tr"} {
 		path, err := exec.LookPath(name)
 		if err == nil {
 			err = os.Symlink(path, filepath.Join(l.dir, "bin", name))
@@ -384,6 +384,31 @@ func TestMachineKickstart_Reports(t *testing.T) {
 	if said := l.read("said"); !strings.HasPrefix(said, "failed The installer stopped, and the disk can be partly written.") ||
 		!strings.Contains(said, "ERR storage: token (hidden) and (hidden) in a line") || strings.Contains(said, "no token") {
 		t.Errorf("%%onerror: %q", said)
+	}
+	for log, want := range map[string]string{
+		// As the installer of k4all v2.8.0 wrote it when it could not fetch the image.
+		`11:53:20,101 ERR storage: something before
+11:53:54,633 ERR ui.tui: The following error occurred while installing the payload.
+
+The command 'ostree container image deploy' exited with the code 1:
+error: Performing deployment: manifest unknown
+
+11:53:54,649 DBG ui.tui: The installation has finished.
+11:53:54,662 CRT exception: Traceback (most recent call last):
+
+  File "handler.py", line 133, in _signal_callback
+RuntimeError: x
+`: "partly written. 11:53:54,633 ERR ui.tui: The following error occurred while installing the payload. " +
+			"The command 'ostree container image deploy' exited with the code 1: error: Performing deployment: manifest unknown\n",
+		"11:53:54,662 CRT exception: Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: no disk\n": "partly written. ValueError: no disk\n",
+		"11:53:54,649 DBG ui.tui: The installation has finished.\n":                                                      "partly written. Look at the screen of the machine.\n",
+	} {
+		l.write("said", "")
+		l.write("anaconda.log", log)
+		l.run(onErrorSection)
+		if said := l.read("said"); !strings.HasSuffix(said, want) {
+			t.Errorf("%%onerror: %q, want %q", said, want)
+		}
 	}
 	l.write("said", "")
 	l.write("answers", "503\n200\n")

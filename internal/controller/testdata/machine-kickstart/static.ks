@@ -131,7 +131,11 @@ exit 0
 
 %onerror --interpreter=/bin/bash
 python3 /usr/share/anaconda/addons/com_k4all_installer/join_volume.py --failed
-why=$(grep -hE '\b(ERR|CRT)\b' /tmp/anaconda.log | tail -n 2 | cut -c1-400)
+# The last error with all its lines: the reason is in the later ones. Without one, the end of a traceback.
+why=$(awk '/^[0-9][0-9:,]* [A-Z]+ / { err = / ERR /; crt = / CRT /; if (err) text = "" }
+  err && NF { text = text " " $0 }
+  crt && NF { last = $0 }
+  END { print text ? substr(text, 2) : last }' /tmp/anaconda.log | cut -c1-800)
 bash /tmp/k4all-report failed "The installer stopped, and the disk can be partly written. ${why:-Look at the screen of the machine.}"
 %end
 
