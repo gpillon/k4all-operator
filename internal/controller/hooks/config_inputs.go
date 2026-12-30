@@ -211,3 +211,12 @@ func (h *CloisterHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4all
 func (h *MetadataHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
 	return none
 }
+
+// ConfigInputs implements ConfigReader: whether hosted clusters are on, which
+// decides what of the manifest is applied (AppliesObject).
+func (h *CloisterBootHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) (in k4allv1alpha1.ClusterConfigSpec) {
+	if engine.FeatureEnabled(engine.FeatureCloister, config) {
+		in.Features.Cloister = &k4allv1alpha1.CloisterConfig{Enabled: true}
+	}
+	return in
+}

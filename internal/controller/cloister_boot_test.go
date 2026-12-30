@@ -241,6 +241,15 @@ func TestReconcile_CloisterBootServerAloneAndBesideHostedClusters(t *testing.T) 
 	w.expect("both", all, "true", "boot", "rights")
 	untouched("both")
 
+	// Nothing holds Cloister: it goes in the pass of the edit, and the
+	// controller has to lose its rights and hosted clusters all the same.
+	w.turn(false, true)
+	reconcileProbe(t, w.r)
+	w.expect("alone, at once", []string{"cloister-boot"}, "false", "boot")
+	untouched("alone, at once")
+	w.turn(true, true)
+	w.expect("both once more", all, "true", "boot", "rights")
+
 	hosted := cloisterObject("HostedCluster", "", "demo")
 	createAll(t, w.c, hosted)
 	w.turn(false, true)
