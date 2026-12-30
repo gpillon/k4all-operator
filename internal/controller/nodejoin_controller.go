@@ -318,12 +318,9 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 			return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message)
 		}
 	}
-	certificateKey := ""
-	if join.Spec.Role == k4allv1alpha1.NodeJoinControl {
-		var requeue time.Duration
-		if certificateKey, requeue, err = r.controlPlaneKey(ctx, join); certificateKey == "" || err != nil {
-			return requeue, err
-		}
+	certificateKey, wait, requeue, err := r.certificateKey(ctx, join)
+	if wait || err != nil {
+		return requeue, err
 	}
 
 	// A token of an earlier try is in no code that anybody was shown.
@@ -687,8 +684,12 @@ func (r *NodeJoinReconciler) lookAtNode(join *k4allv1alpha1.NodeJoinRequest, nod
 		return left + time.Second
 	}
 	if half {
-		join.Status.Message = joined + ", but did not become a control plane: look at the output of join_cluster.sh on it. " +
-			"To try again, reset it (kubeadm reset), delete its Node, and make a new request."
+		where := "the output of join_cluster.sh on it"
+		if join.Spec.Machine != nil {
+			where = "its login prompt, which says why, or at journalctl -u k4all-join on it"
+		}
+		join.Status.Message = joined + ", but did not become a control plane: look at " + where +
+			". To try again, reset it (kubeadm reset), delete its Node, and make a new request."
 		return 0
 	}
 	join.Status.Message = joined + fmt.Sprintf(". It is still not Ready: look at kubectl describe node %s, "+
@@ -764,27 +765,29 @@ func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Nod
 	return first, nil
 }
 
+// noSharedAddress says that the cluster can have one control plane only, "" when
+// it can take another.
+func (r *NodeJoinReconciler) noSharedAddress(ctx context.Context) (string, error) {
+	shared, err := hooks.HasControlPlaneEndpoint(ctx, r.reader())
+	if err != nil || shared {
+		return "", err
+	}
+	return "This cluster cannot take another control plane: its API has the address of one node, and none that the control " +
+		"planes share (kube-vip, or a load balancer). That is chosen when the first node is installed. Nothing was made. Workers can join.", nil
+}
+
 // controlPlaneKey is the key of the certificates of the cluster, uploaded
 // for the new control plane. "" while the request waits for them, or when it
 // failed.
 func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (string, time.Duration, error) {
 	fail := func(message string) (string, time.Duration, error) {
-		requeue, err := r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message)
+		requeue, err := r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message+ofTheDisk(join))
 		return "", requeue, err
 	}
 	pending := func(message string, requeue time.Duration) (string, time.Duration, error) {
-		join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, message
+		join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, message+ofTheDisk(join)
 		return "", requeue, nil
 	}
-	shared, err := hooks.HasControlPlaneEndpoint(ctx, r.reader())
-	if err != nil {
-		return "", 0, err
-	}
-	if !shared {
-		return fail("This cluster cannot take another control plane: its API has the address of one node, and none that the control " +
-			"planes share (kube-vip, or a load balancer). That is chosen when the first node is installed. Nothing was made. Workers can join.")
-	}
-
 	// kubeadm keeps one upload: a second one would replace the first.
 	codes := &corev1.SecretList{}
 	if err := r.reader().List(ctx, codes, client.InNamespace(r.Runner.Namespace),
