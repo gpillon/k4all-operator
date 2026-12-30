@@ -16,7 +16,7 @@ import (
 const (
 	// downloadsFrom is the first k4all release whose k4all-upgrade answers
 	// upgrade-download. An older one downloads after the drain.
-	downloadsFrom = "v2.8.6"
+	downloadsFrom = "v2.8.0"
 	// downloadAnswerTime is how long a node may leave upgrade-download without
 	// an answer; its agent looks every minute. Then it is drained as if the
 	// request did not exist: the hop downloads what misses.
