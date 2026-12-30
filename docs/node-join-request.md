@@ -64,7 +64,10 @@ request's token has the token's ID as its author and the name of the node in it.
 - **The certificate was issued and no Node appears in two minutes:** `Failed`. If the Node appears later, `Joined`.
 - **Machines with different names used the code:** `Failed`, with the names in `nodeName` and `otherNodeNames`, also when
   the join was closed already. The Nodes stay in the cluster: an admin decides which of them belongs there.
-- **The time is over:** `Expired`. The API server refuses the token from then on, also when the operator is not running.
+- **The time is over:** `Expired`. The API server refuses the token then, also when the operator is not running.
+
+The API server remembers a token that it accepted for ten seconds, so a used token can still be accepted that long after it
+was deleted. A machine that joins with it in that time is found like any other: the request becomes `Failed`.
 
 Two machines that use the code under the same name look like one. The operator does not see a machine that joined while
 it was away for more than an hour: Kubernetes deletes the certificate requests by then, and the join stays open until its
