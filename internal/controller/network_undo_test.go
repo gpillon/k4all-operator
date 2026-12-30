@@ -196,9 +196,9 @@ func TestNetwork_AnUndoWithoutTheNICSaysSo(t *testing.T) {
 		l.reports(node, bridgeOnly())
 	}
 	l.reconcile()
-	gone := copyOfState(t, bridgeOnly())
+	nic, gone := l.bridge(labBrlab).Spec.Uplink.Interfaces[0], copyOfState(t, bridgeOnly())
 	gone.current["interfaces"] = slices.DeleteFunc(gone.current["interfaces"].([]interface{}), func(i interface{}) bool {
-		return str(i.(map[string]interface{}), "name") == "ens19"
+		return str(i.(map[string]interface{}), "name") == nic
 	})
 	l.reports(undoFirst, gone)
 	l.now = l.now.Add(3 * time.Minute)
@@ -207,7 +207,7 @@ func TestNetwork_AnUndoWithoutTheNICSaysSo(t *testing.T) {
 	}
 	l.enacts(undoSecond, nncpAvailable, "")
 	l.reconcile()
-	l.says("the NIC is gone", confirmationRevertFailed, "node "+undoFirst, "this node still has it", "no interface named ens19")
+	l.says("the NIC is gone", confirmationRevertFailed, "node "+undoFirst, "this node still has it", "no interface named "+nic)
 
 	other := testBridge("brother", nics("ens20"))
 	l.create(&other)
