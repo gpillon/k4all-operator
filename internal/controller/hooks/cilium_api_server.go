@@ -137,6 +137,14 @@ func controlPlaneEndpoint(ctx context.Context, c client.Reader) (*apiServerEndpo
 	return ep, nil
 }
 
+// HasControlPlaneEndpoint tells whether kubeadm knows an API address for all
+// the control planes (kube-vip, a load balancer). Without one kubeadm
+// refuses to join a second control plane.
+func HasControlPlaneEndpoint(ctx context.Context, c client.Reader) (bool, error) {
+	ep, err := controlPlaneEndpoint(ctx, c)
+	return ep != nil, err
+}
+
 // advertisedEndpoint is the address the single kube-apiserver advertises
 // (kubeadm's annotation on its static pod). Several control planes without
 // a controlPlaneEndpoint (kubeadm joins none without one) are not guessed
