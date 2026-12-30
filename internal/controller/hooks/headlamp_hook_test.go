@@ -264,6 +264,35 @@ func TestHeadlampHook_MovesItsRuleWhenTheIPChanges(t *testing.T) {
 	}
 }
 
+// #131: the hook's rule moves to the admin's domain, to another one, and back
+// when it is removed. The rules update-routes.sh adds stay, also the one for
+// <ip>.nip.io, which is the hook's again without a domain.
+func TestHeadlampHook_MovesItsRuleWithTheDomain(t *testing.T) {
+	nip := "dashboard." + dashboardNodeIP + ".nip.io"
+	ing := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "headlamp", Name: "headlamp", Annotations: map[string]string{
+			hooks.DashboardHostAnnotation: nip,
+		}},
+		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: nip}, {Host: dashboardFQDN}}},
+	}
+	step := func(domain, owned string, want ...string) {
+		t.Helper()
+		ing.ResourceVersion = ""
+		ing = dashboard(t, onDomain(traefikOn(""), domain), releaseManifest("traefik", "headlamp"),
+			traefikIngressClass("traefik"), redirectMiddleware(), ing)
+		if !reflect.DeepEqual(hosts(ing), want) {
+			t.Errorf("domain %q: hosts = %v, want %v", domain, hosts(ing), want)
+		}
+		if v := ing.Annotations[hooks.DashboardHostAnnotation]; v != owned {
+			t.Errorf("domain %q: %s = %q, want %q", domain, hooks.DashboardHostAnnotation, v, owned)
+		}
+	}
+	step("apps.example.com", "dashboard.apps.example.com", "dashboard.apps.example.com", dashboardFQDN)
+	ing.Spec.Rules = append(ing.Spec.Rules, networkingv1.IngressRule{Host: nip}) // update-routes.sh
+	step("k4all.example.net", "dashboard.k4all.example.net", "dashboard.k4all.example.net", dashboardFQDN, nip)
+	step("", nip, nip, dashboardFQDN)
+}
+
 // labNodes are the nodes of #103's lab: the bootstrap node, a control
 // plane, and two workers whose names sort first. Documentation addresses.
 func labNodes() []client.Object {
@@ -326,6 +355,19 @@ func TestHeadlampHook_ClusterInputs(t *testing.T) {
 	}
 	if got, err := inputs.ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, traefikOn("198.51.100.30")); err != nil || got != "" {
 		t.Errorf("dedicated IP: %q, %v; want empty", got, err)
+	}
+	// The admin's domain (#131) takes the place of both addresses.
+	for _, ip := range []string{"", "198.51.100.30"} {
+		config := onDomain(traefikOn(ip), "apps.example.com")
+		if got, err := inputs.ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, config); err != nil || got != "ingress-domain=apps.example.com" {
+			t.Errorf("domain with dedicated IP %q: %q, %v", ip, got, err)
+		}
+	}
+	// With no ingress IP nothing is published: the first one applies Headlamp.
+	bare := fake.NewClientBuilder().WithScheme(operatorscheme.New()).WithObjects(traefikIngressClass("traefik")).Build()
+	inputs = hooks.NewRegistry(bare, logr.Discard()).Get("headlamp").(hooks.ClusterInputs)
+	if got, err := inputs.ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, onDomain(traefikOn(""), "apps.example.com")); err != nil || got != "" {
+		t.Errorf("domain without an ingress IP: %q, %v; want empty", got, err)
 	}
 }
 
