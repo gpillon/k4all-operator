@@ -36,12 +36,63 @@ sudo /var/opt/k4all/bin/join_cluster.sh           # from v2.8.3: paste the code 
 **Whoever has the code can put a machine into the cluster while the join is open.** The code of a control plane also opens
 the certificates of the cluster: whoever has it can take the cluster over, for good.
 
+## A node that is installed and joined with nothing typed
+
+With `form: profile` the request also has the answers of k4all's installer, and the operator makes a **join volume** of
+them: the ISO of k4all, with that volume beside it, installs the machine and joins it. This needs an ISO of k4all v2.8.6
+or later.
+
+```yaml
+spec:
+  role: worker
+  ttl: 1h                      # installation and first boot must fit
+  form: profile
+  profile:
+    name: worker-7             # optional
+    disk: /dev/disk/by-id/ata-EXAMPLE_1234      # all of it is ERASED
+    network:                   # optional: DHCP without it, or without an address
+      interface: 52:54:00:12:34:56              # optional: a name or a MAC address
+      address: 192.0.2.20/24
+      gateway: 192.0.2.1
+      dns: [192.0.2.1]
+    user:                      # the login core: SSH keys, a password hash, or both
+      sshKeys: ["ssh-ed25519 AAAA... admin@example"]
+```
+
+| Key of the Secret | What |
+|---|---|
+| `k4allnode.iso` | The volume: an ISO 9660 image of 64 KiB with the label `K4ALLNODE`. The same bytes work on a USB stick (`dd`), and in a virtual machine as a second CD drive or a second disk |
+| `node.json` | The one file in it, for a stick that already has a filesystem with that label |
+| `code` | The code, as with the form `command` |
+
+```bash
+kubectl -n k4all-operator-system get secret NAME -o jsonpath='{.data.k4allnode\.iso}' | base64 -d > k4allnode.iso
+```
+
+The message of the request names the release of the ISO to take: the one that the nodes run. While the nodes run more than
+one release, the request is `Pending`, and the message names the nodes of each. A node that is not Ready counts only while
+an upgrade is under way, so a dead node on an older release does not stop the machine that takes its place.
+
+The request is `Failed` before a token exists when:
+
+- the profile cannot work, for example with a gateway outside of the network;
+- the profile has the name of a node that is Ready: kubeadm refuses it, after the disk was erased;
+- the nodes run a release before v2.8.6: its installer does not know the join volume, and an unattended ISO of it erases
+  the first disk that it finds.
+
+Whether the disk is there, only the machine knows: its installer stops when it is not, and writes nothing.
+
+The format of `node.json` belongs to k4all:
+[docs/join-volume.md](https://github.com/gpillon/k4all/blob/main/docs/join-volume.md) has all fields, how to use the volume
+and what is erased. The profile stands in the request, which every cluster admin can read: an SSH key is better there than
+a password hash.
+
 ## Status
 
 | Phase | Meaning | What is in the cluster |
 |---|---|---|
 | `Pending` | The code is not there yet. The message says what the request waits for | no token |
-| `Ready` | The join is open until `expiresAt` | the token, the Secret with the code |
+| `Ready` | The join is open until `expiresAt` | the token, the Secret with the code and the volume |
 | `Joined` | The node `nodeName` used the code. `nodeReady` is true once its Node has been Ready, and for a control plane once its etcd and its API server are there | nothing |
 | `Expired` | No node used the code in time, or somebody deleted the token | nothing |
 | `Failed` | The message says why, and what to do | nothing |

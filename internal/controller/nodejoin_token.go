@@ -88,44 +88,55 @@ func bootstrapTokenSecret(token string, expires time.Time) *corev1.Secret {
 // kubeadm leaves it for new nodes.
 var errNoDiscovery = errors.New("the ConfigMap kube-public/cluster-info")
 
-// joinCommand reads where a new node finds the cluster, and gives the
-// `kubeadm join` for a token and, for a control plane, a certificate key.
-// It is what `kubeadm token create --print-join-command` prints.
-func joinCommand(ctx context.Context, c client.Reader) (func(token, certificateKey string) string, error) {
+// joinTarget is where a new node finds the cluster, and how it knows it.
+type joinTarget struct {
+	endpoint string
+	caHashes []string
+}
+
+// command is the `kubeadm join` for a token and, for a control plane, a
+// certificate key: what `kubeadm token create --print-join-command` prints.
+func (t joinTarget) command(token, certificateKey string) string {
+	command := "kubeadm join " + t.endpoint + " --token " + token
+	for _, hash := range t.caHashes {
+		command += " --discovery-token-ca-cert-hash " + hash
+	}
+	if certificateKey != "" {
+		command += " --control-plane --certificate-key " + certificateKey
+	}
+	return command
+}
+
+// readJoinTarget reads where a new node finds the cluster.
+func readJoinTarget(ctx context.Context, c client.Reader) (joinTarget, error) {
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "kube-public", Name: "cluster-info"}, cm); apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("%w is missing", errNoDiscovery)
+		return joinTarget{}, fmt.Errorf("%w is missing", errNoDiscovery)
 	} else if err != nil {
-		return nil, err
+		return joinTarget{}, err
 	}
 	config, err := clientcmd.Load([]byte(cm.Data["kubeconfig"]))
 	if err != nil {
-		return nil, fmt.Errorf("%w has no kubeconfig", errNoDiscovery)
+		return joinTarget{}, fmt.Errorf("%w has no kubeconfig", errNoDiscovery)
 	}
 	for _, cluster := range config.Clusters {
 		endpoint, https := strings.CutPrefix(cluster.Server, "https://")
 		endpoint = strings.TrimSuffix(endpoint, "/")
 		if !https || !joinEndpointPattern.MatchString(endpoint) {
-			return nil, fmt.Errorf("%w has no address of the API server", errNoDiscovery)
+			return joinTarget{}, fmt.Errorf("%w has no address of the API server", errNoDiscovery)
 		}
 		cas, err := cert.ParseCertsPEM(cluster.CertificateAuthorityData)
 		if err != nil {
-			return nil, fmt.Errorf("%w has no CA certificate", errNoDiscovery)
+			return joinTarget{}, fmt.Errorf("%w has no CA certificate", errNoDiscovery)
 		}
-		hashes := ""
+		target := joinTarget{endpoint: endpoint}
 		for _, ca := range cas {
 			sum := sha256.Sum256(ca.RawSubjectPublicKeyInfo)
-			hashes += " --discovery-token-ca-cert-hash sha256:" + hex.EncodeToString(sum[:])
+			target.caHashes = append(target.caHashes, "sha256:"+hex.EncodeToString(sum[:]))
 		}
-		return func(token, certificateKey string) string {
-			command := "kubeadm join " + endpoint + " --token " + token + hashes
-			if certificateKey != "" {
-				command += " --control-plane --certificate-key " + certificateKey
-			}
-			return command
-		}, nil
+		return target, nil
 	}
-	return nil, fmt.Errorf("%w names no cluster", errNoDiscovery)
+	return joinTarget{}, fmt.Errorf("%w names no cluster", errNoDiscovery)
 }
 
 // opensCertificates tells whether key opens what kubeadm uploaded (AES-GCM,
