@@ -114,7 +114,8 @@ func (d *decision) halted() bool {
 // newLedger is the ledger of this Decide: the rollout's records, the
 // approvals of the desired settings hash. A node gone takes its records
 // back at once (it will not finish a step), and a failed restore is tried
-// again at each Decide: the rollout has no retry or restore annotation.
+// again at each Decide, without an annotation. The retry annotations are for
+// the fixes whose apply failed, with the ClusterUpgrade's rules.
 func (d *decision) newLedger() *ledger.Ledger {
 	nodes := rolloutNodes{}
 	for _, n := range d.in.Nodes {
@@ -131,6 +132,9 @@ func (d *decision) newLedger() *ledger.Ledger {
 		Nodes:         nodes,
 		Now:           d.in.Now,
 		RetryRestores: true,
+		Retry:         d.in.Retry,
+		RetryIDs:      d.in.RetryRecords,
+		Offered:       d.offeredOn,
 	})
 }
 
@@ -172,6 +176,24 @@ func (d *decision) hold(i int) bool {
 	ps.Message = ledger.Cut("applying " + strings.Join(nx.Remediations, ", ") + " before its drain")
 	d.setPhase(k4allv1alpha1.NodeRolloutRolling, ReasonRemediating, n.Name+" waits for its remediations: "+ps.Message)
 	return true
+}
+
+// offeredOn are node's latest findings, with their options: of this
+// reconcile's readiness check, and its last blockers.
+func (d *decision) offeredOn(node string) []k4allv1alpha1.Finding {
+	out := append([]k4allv1alpha1.Finding(nil), d.previousBlockers(node)...)
+	if d.in.Readiness == nil {
+		return out
+	}
+	for _, f := range d.in.Readiness.Cluster {
+		out = append(out, f.Finding)
+	}
+	if n := d.in.Readiness.Node(node); n != nil {
+		for _, f := range n.Findings {
+			out = append(out, f.Finding)
+		}
+	}
+	return out
 }
 
 // previousBlockers are the blockers the last status listed for node: the
@@ -302,15 +324,14 @@ func NoteRefusedEvictions(r *Result, node string, refused []string, blockers []k
 	}
 }
 
-// failedWaysOut is what lets a node go on whose remediation failed: the
-// rollout has no retry annotation.
-const failedWaysOut = "an Accept goes on without it, an approval of another fix applies that one"
+// failedWaysOut is what lets a node go on whose remediation failed.
+const failedWaysOut = "the retry annotation on the ClusterConfig applies it again, an Accept goes on without it, an approval of another fix applies that one"
 
 // NoteRemediationFailed marks the record id, which an ApplyRemediation of
 // this reconcile could not write (why: a refusal of its primitive, or the
 // API server's, e.g. forbidden), Failed, and its node held by a
 // RemediationFailed finding (Blocks) about the target: an Accept lets the
-// node go without it.
+// node go without it, the retry annotation applies it again.
 func NoteRemediationFailed(r *Result, id, why string) {
 	if r.Status == nil {
 		return
@@ -340,7 +361,7 @@ func NoteRestoreFailed(r *Result, id, why string) {
 	if r.Status == nil {
 		return
 	}
-	rec, msg, ok := ledger.NoteRestoreFailed(r.Status.Remediations, id, why)
+	rec, msg, ok := ledger.NoteRestoreFailed(r.Status.Remediations, id, why, ". Let k4all-operator change it")
 	if !ok {
 		return
 	}

@@ -539,3 +539,45 @@ func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffIsRecorded(t *testing.T) {
 		}
 	}
 }
+
+// k4all-operator#102: only ds/cilium was restarted. The component goes on
+// waiting until cilium-operator has the new configuration too, and says how
+// to restart it alone. A change of the bridges among the devices is not
+// cilium-operator's.
+func TestCiliumHook_ACiliumOperatorOnTheOldConfigurationIsNamed(t *testing.T) {
+	const at = "2026-11-28T10:30:00Z"
+	operator := func(name string, started time.Time) *corev1.Pod {
+		p := ciliumOperatorPod(name, agentsStart)
+		status := corev1.ContainerStatus{Name: "cilium-operator"}
+		if !started.IsZero() {
+			status.State.Running = &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{status}
+		return p
+	}
+	const want = "1 of 2 cilium-operator pods run the configuration from before " + at + "; the agents have the new one, " +
+		"and cilium-operator takes it at its next restart (`kubectl -n kube-system delete pods -l io.cilium/app=operator --timeout=2m && " +
+		"kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m`). " + retryNote
+	for name, tc := range map[string]struct {
+		key     string
+		started time.Time
+		want    string
+	}{
+		"started before the change": {"enable-hubble", agentsStart, want},
+		"restarted":                 {"enable-hubble", configChange.Add(time.Minute), ""},
+		"a change of the bridges":   {ciliumBridgeKey, agentsStart, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _, _ := ciliumConfigHook(ciliumConfigMap(hubbleOn, map[string]string{
+				ciliumConfigHashAnnotation:        configHash(hubbleOn),
+				ciliumConfigChangedAtAnnotation:   at,
+				ciliumConfigChangedKeysAnnotation: `{"` + tc.key + `":"` + at + `"}`,
+			}), ciliumAgent("cilium-a", configChange.Add(time.Minute)), operator("op-a", tc.started), operator("op-pending", time.Time{}))
+			_, err := h.Sync(context.Background(), ciliumComponent, ciliumConfig(false, false))
+			var waiting Waiting
+			if errors.As(err, &waiting); waiting.Reason != tc.want {
+				t.Errorf("Sync = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

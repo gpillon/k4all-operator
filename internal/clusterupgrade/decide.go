@@ -1082,6 +1082,7 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 	status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
 	switch {
 	case n.Phase == k4allv1alpha1.NodeUpgradeFailed:
+		nameFixesInPlace(n, rm)
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(*n)
 	case n.Phase == k4allv1alpha1.NodeUpgradeUpgrading && stoppedByItself(node):
 		// The hop does not end before a person goes on with it, whatever the

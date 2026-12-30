@@ -462,3 +462,44 @@ func TestARetryOfTwoFailedOptions(t *testing.T) {
 		t.Errorf("applied %v, want the scale-up", got)
 	}
 }
+
+// k4all-operator#102: the restore annotation put a change back while its
+// node drains, and the status was not written: the annotation is still there
+// and the record is not. It is k4all's own put-back, and the fix is not
+// applied again in the same Decide.
+func TestAForcedPutBackWhoseStatusWasLost(t *testing.T) {
+	r := scaled(k4allv1alpha1.RemediationByApproval)
+	r.Phase, r.OnTarget = k4allv1alpha1.RemediationApplied, false
+	l := New(Input{Catalog: catalog(t), Records: []remediation.Observed{r}, Approvals: []remediation.Approval{apply(scaleUp, webDep)},
+		Hop: theHop, Nodes: nodes{inFlight: map[string]bool{held1: true}}, Now: at0, Restore: r.ID})
+	l.AnswerWhileDraining([]k4allv1alpha1.Finding{neverAllows().Finding}, held1)
+	if got := appliedBy(l); len(got) != 0 {
+		t.Errorf("applied %v", got)
+	}
+	if st := l.Status(false); len(st) != 1 || st[0].Phase != k4allv1alpha1.RemediationRestoring {
+		t.Errorf("records %+v, want the put-back gone on with", st)
+	}
+}
+
+// The message of a fix that failed and that the API server does not let k4all
+// put back: what failed, what is refused and what a person can do, whole in
+// the finding too, and the same at every reconcile.
+func TestNotPutBackMessage(t *testing.T) {
+	rec := failedRecord(t).RemediationRecordStatus
+	why := `deployments.apps "web" is forbidden: ` + strings.Repeat("User k4all-operator cannot patch it, ", 10)
+	rec.Message = NotPutBackMessage(rec, why)
+	if !remediation.NotPutBack(rec) || NotPutBackMessage(rec, why) != rec.Message {
+		t.Errorf("message %q, then %q", rec.Message, NotPutBackMessage(rec, why))
+	}
+	const wayOut = "or Accept the fix"
+	for _, part := range []string{"apply failed: not ready after 10 minutes", `not put back: deployments.apps "web" is forbidden`, wayOut} {
+		if !strings.Contains(rec.Message, part) {
+			t.Errorf("message %q without %q", rec.Message, part)
+		}
+	}
+	l := newLedger(t, []remediation.Observed{{RemediationRecordStatus: rec, OnTarget: true}}, false, apply(scaleUp, webDep))
+	nx := l.Next(nil, held1, blocks)
+	if len(nx.Held) != 1 || !strings.HasSuffix(nx.Held[0].Message, wayOut) {
+		t.Errorf("held %+v", nx.Held)
+	}
+}

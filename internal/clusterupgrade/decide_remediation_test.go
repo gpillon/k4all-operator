@@ -11,6 +11,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
+	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
 )
 
 // The remediations of the readiness spec §6 and §8 (OP-06): how the answers
@@ -451,6 +452,16 @@ func TestRemediation_TheNodeInFlightKeepsItsRecords(t *testing.T) {
 	if r := w.windowRecord(); r.Phase != k4allv1alpha1.RemediationApplied {
 		t.Errorf("drain timed out: %s", r.Phase)
 	}
+	// The node's message names them (#102), the same at the next Decide.
+	message := w.cp0().Message
+	if !strings.Contains(message, "; still in place for it: "+recordText(w)+" (put back after its hop, or when spec.targetRelease is emptied)") ||
+		!strings.Contains(w.status.Message, recordText(w)) || len([]rune(message)) > readiness.MaxMessage {
+		t.Errorf("cp-0 %q, upgrade %q", message, w.status.Message)
+	}
+	w.decide()
+	if got := w.cp0().Message; got != message {
+		t.Errorf("cp-0 %q, then %q", message, got)
+	}
 	// Asked for the hop after a retry, abandoned on the node, then stopped:
 	// the operator finishes it, and puts its records back.
 	w.in.Previous.Nodes[0].Phase, w.in.Previous.Nodes[0].Reason = k4allv1alpha1.NodeUpgradeUpgrading, ""
@@ -466,6 +477,30 @@ func TestRemediation_TheNodeInFlightKeepsItsRecords(t *testing.T) {
 	delete(cp0.Annotations, k4allv1alpha1.NodeUpgradeCordonedAnnotation)
 	w.decide()
 	w.expectKinds(RestoreRemediation)
+}
+
+func recordText(w *world) string { return ledger.RecordText(*w.windowRecord()) }
+
+// A refused put-back: the record says what was refused and what a person can
+// do, and so do its node and the upgrade, at the next Decide too.
+func TestRemediation_ARefusedPutBackSaysWhatToDo(t *testing.T) {
+	w := withApplied(t)
+	w.in.Nodes[2].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
+	w.in.Readiness = checked(nil)
+	w.decide()
+	id := w.windowRecord().ID
+	NoteRestoreFailed(w.in, &w.status, id, `clusters "app-pg" is forbidden: `+strings.Repeat("k4all-operator cannot patch it, ", 10))
+	w.onTarget[id] = true // nothing was put back
+	w.in.Previous = w.status
+	for _, when := range []string{"refused", "the next Decide"} {
+		for what, message := range map[string]string{"record": w.windowRecord().Message, "node": w.cp0().Message, "upgrade": w.status.Message} {
+			if !strings.Contains(message, `clusters "app-pg" is forbidden`) ||
+				(what == "record" && !strings.HasSuffix(message, "Let k4all-operator change it, then set the retry annotation")) {
+				t.Errorf("%s: the %s says %q", when, what, message)
+			}
+		}
+		w.decide()
+	}
 }
 
 func TestRemediation_RestoreFailedStopsTheNextNode(t *testing.T) {

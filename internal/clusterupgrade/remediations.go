@@ -239,6 +239,20 @@ func heldWhileDraining(n *k4allv1alpha1.NodeUpgradeStatus, failed []k4allv1alpha
 	n.Message = cut(n.Message + "; " + failed[0].Message + " (" + failedWaysOut + ")")
 }
 
+// fixesInPlace starts, in the message of a node that failed, the changes
+// made for its drain that stay in place: a retry drains it again and needs
+// them.
+const fixesInPlace = "; still in place for it: "
+
+// nameFixesInPlace has the message of node n, which failed in its hop, name
+// the changes that stay in place and when they go back.
+func nameFixesInPlace(n *k4allv1alpha1.NodeUpgradeStatus, rm *remediations) {
+	n.Message, _, _ = strings.Cut(n.Message, fixesInPlace) // of the last pass
+	if names := rm.InPlace(n.Name); names != "" {
+		n.Message = ledger.CutBefore(n.Message, fixesInPlace+names+" (put back after its hop, or when spec.targetRelease is emptied)")
+	}
+}
+
 // failedWaysOut is what lets a node go on whose remediation failed.
 const failedWaysOut = "the retry annotation applies it again, an Accept goes on without it, an approval of another fix applies that one"
 
@@ -284,7 +298,8 @@ func NoteRemediationFailed(in Input, status *k4allv1alpha1.ClusterUpgradeStatus,
 // Failed with reason RestoreFailed, the upgrade Failed, until the retry or
 // restore annotation.
 func NoteRestoreFailed(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, id, why string) {
-	if rec, msg, ok := ledger.NoteRestoreFailed(status.Remediations, id, why); ok {
+	if rec, msg, ok := ledger.NoteRestoreFailed(status.Remediations, id, why,
+		". Let k4all-operator change it, then set the retry annotation"); ok {
 		for j := range status.Nodes {
 			if n := &status.Nodes[j]; n.Name == rec.Node && n.Phase != k4allv1alpha1.NodeUpgradeDraining && n.Phase != k4allv1alpha1.NodeUpgradeUpgrading {
 				n.Phase, n.Reason, n.Message = k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonRestoreFailed, cut(msg)

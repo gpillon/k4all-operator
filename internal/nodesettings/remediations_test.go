@@ -355,7 +355,7 @@ func TestRollout_AnAgentsRestartLeavesTheChange(t *testing.T) {
 }
 
 // A restore that fails holds the rollout, RestoreFailed, and is tried
-// again at the next Decide: the rollout has no retry annotation.
+// again at the next Decide, without the retry annotation.
 func TestRollout_AFailedRestoreHoldsAndIsTriedAgain(t *testing.T) {
 	spec := hugepagesSpec(4)
 	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
@@ -644,8 +644,8 @@ func (w *world) expectFailedHold() {
 
 // gpillon/k4all-operator#96 in the rollout: a fix that fails its readyWhen
 // is put back and holds the node before its step with RemediationFailed;
-// the failed fix is not chosen again. The rollout has no retry
-// annotation: an Accept, or an approval of another option, lets it go.
+// the failed fix is not chosen again. An Accept, or an approval of another
+// option, lets it go.
 func TestRollout_AReadyWhenFailureHoldsTheNode(t *testing.T) {
 	w, hash := scaledNeverReady(t)
 	w.decide()
@@ -735,5 +735,44 @@ func TestRollout_AcceptWinsOverAuto(t *testing.T) {
 	}
 	if len(w.r.Actions) == 0 || w.r.Actions[0].Kind != Start {
 		t.Errorf("actions %+v, want the start of the step", w.r.Actions)
+	}
+}
+
+// k4all-operator#102: the retry annotations of the ClusterConfig apply a fix
+// that failed again, with the ClusterUpgrade's rules: of every record or of
+// the one named, and not one that an Accept answers.
+func TestRollout_ARetryAppliesAFailedFixAgain(t *testing.T) {
+	accept := func(hash string) k4allv1alpha1.NodeRolloutApproval {
+		return k4allv1alpha1.NodeRolloutApproval{Remediation: "pdb-relax-for-node", Target: shopBudget, Node: w0,
+			Decision: k4allv1alpha1.ApprovalAccept, SettingsHash: hash}
+	}
+	for name, tc := range map[string]struct {
+		ask      func(w *world, id string)
+		accepted bool
+		want     string
+	}{
+		"retry":              {ask: func(w *world, _ string) { w.in.Retry = true }, want: "ApplyRemediation w-0"},
+		"the record's retry": {ask: func(w *world, id string) { w.in.RetryRecords = []string{id} }, want: "ApplyRemediation w-0"},
+		"another record's":   {ask: func(w *world, _ string) { w.in.RetryRecords = []string{"rm-0000000000"} }},
+		"accepted":           {ask: func(w *world, _ string) { w.in.Retry = true }, accepted: true, want: "Start w-0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, hash := scaledNeverReady(t)
+			w.decide()
+			w.in.Readiness = checked(map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}})
+			w.decide()
+			w.expectFailedHold()
+			if tc.accepted {
+				w.approve(scaleUp(hash), accept(hash))
+			}
+			tc.ask(w, w.r.Status.Remediations[0].ID)
+			w.decide()
+			if tc.want == "" {
+				expectKinds(t, w.r.Actions)
+				w.expectFailedHold()
+				return
+			}
+			expectKinds(t, w.r.Actions, tc.want)
+		})
 	}
 }

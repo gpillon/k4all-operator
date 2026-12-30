@@ -60,6 +60,16 @@ func FailedApply(r k4allv1alpha1.RemediationRecordStatus) bool {
 	return r.Phase == k4allv1alpha1.RemediationFailed && !FailedRestore(r)
 }
 
+// NotPutBackInfix starts, in the message of a record whose apply failed, why
+// its change is still on the target: the API server refuses the put-back.
+const NotPutBackInfix = "; not put back: "
+
+// NotPutBack tells whether r failed its apply and the API server refuses to
+// put its change back.
+func NotPutBack(r k4allv1alpha1.RemediationRecordStatus) bool {
+	return FailedApply(r) && strings.Contains(r.Message, NotPutBackInfix)
+}
+
 // Done tells whether a record is over: Restored or Superseded.
 func Done(phase k4allv1alpha1.RemediationPhase) bool {
 	return phase == k4allv1alpha1.RemediationRestored || phase == k4allv1alpha1.RemediationSuperseded
@@ -100,7 +110,9 @@ type Observed struct {
 // (found) and the previous status, in the order they were applied. A record
 // on its target is there for good: its phase is the previous status's when
 // that says the change is on (Applying, Applied, Failed), else Applying, so
-// that its conditions are looked at again. The rest of the previous status
+// that its conditions are looked at again. A record applied after the one the
+// status has as Failed is a retry whose status was not read: Applying. The
+// rest of the previous status
 // stays, not on its target. A record without by reads as approval when an
 // Apply approval of the operation answers it, else as auto.
 func Rebuild(previous []k4allv1alpha1.RemediationRecordStatus, found []Found, approvals []Approval) []Observed {
@@ -118,6 +130,9 @@ func Rebuild(previous []k4allv1alpha1.RemediationRecordStatus, found []Found, ap
 		seen[rec.ID] = true
 		st, had := prev[rec.ID]
 		at := rec.At
+		if st.Phase == k4allv1alpha1.RemediationFailed && st.AppliedAt != nil && at.After(st.AppliedAt.Time) {
+			st.Phase, st.Message = k4allv1alpha1.RemediationApplying, ""
+		}
 		st.ID, st.Remediation, st.Target, st.Node, st.Hop, st.AppliedAt = rec.ID, rec.Remediation, f.Target, rec.Node, rec.Hop, &at
 		switch st.Phase {
 		case k4allv1alpha1.RemediationApplying, k4allv1alpha1.RemediationApplied, k4allv1alpha1.RemediationFailed:
