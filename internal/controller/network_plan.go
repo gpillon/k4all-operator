@@ -152,7 +152,9 @@ type nodePlan struct {
 	// written as the node has them, whatever the plan wants of them.
 	held map[string]string
 	// stuck are the bridges that should go and cannot: they carry the
-	// node's addresses and have no single uplink to give them back to.
+	// node's addresses and have no single uplink to give them back to. The
+	// node's NNCP stays for them, also with nothing to write: it remembers that
+	// k4all made them.
 	stuck []string
 	// vip is the move of the node's main address that the API VIP must
 	// follow; nil when the plan has none.
@@ -1626,6 +1628,12 @@ func (r *nodeRender) giveBack(doc *nmstateDoc, p *nodePlan) map[string]bool {
 			continue
 		}
 		uplinks := s.uplinkPorts(s.iface(name, kind))
+		if len(uplinks) != 1 && len(addresses(internal)) == 0 {
+			// DHCP that gave no address, as on a bridge whose NIC has no link:
+			// after a reboot the report does not list the NIC. There is nothing
+			// to give back, and it goes.
+			continue
+		}
 		if len(uplinks) != 1 {
 			// Nowhere to give the addresses back to: the bridge stays.
 			kept[key], kept[ifaceKey(nmstateOVSInterface, name)] = true, true

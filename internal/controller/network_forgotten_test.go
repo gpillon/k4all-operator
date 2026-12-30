@@ -282,6 +282,58 @@ func TestNetwork_ANodeThatGoesAwayAfterNmstateGaveUp(t *testing.T) {
 	}
 }
 
+// The node restarts after nmstate gave up, and its NIC has no link: the report
+// lists the bridge without the NIC. With DHCP that gave no address there is
+// nothing to give back, and the object says how to remove it. With addresses it
+// stays until a person moves them. In both the bridge is not forgotten
+// (k4all-operator#280).
+func TestNetwork_ABridgeWithoutItsNICAfterARestart(t *testing.T) {
+	for name, c := range map[string]struct {
+		ipv4 map[string]interface{}
+		says string
+	}{
+		"DHCP without an address": {map[string]interface{}{"enabled": true, "dhcp": true}, nmcliRemoves},
+		"addresses":               {static4("192.168.1.10"), "no single uplink"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := deletedBridge(t, undoFirst)
+			l.reported(undoFirst, l.now, plainNode())
+			l.now = l.now.Add(4 * time.Minute)
+			l.givesUp(undoFirst)
+			l.endsAt(undoFirst, l.now)
+			l.setReady(undoFirst, false)
+			l.now = l.now.Add(5 * time.Minute)
+			if says := l.stays("away"); !strings.Contains(says, "The node is away") {
+				t.Errorf("away: %q", says)
+			}
+			l.setReady(undoFirst, true)
+			if says := l.stays("just back"); !strings.Contains(says, "The node's next report") {
+				t.Errorf("just back: %q", says)
+			}
+			l.now = l.now.Add(30 * time.Second)
+			written := l.nncp(undoFirst).GetGeneration()
+			l.reported(undoFirst, l.now, plainNode(ovsBridgeIface(labBrlab, "up", labBrlab), ovsInternal(labBrlab, "up", c.ipv4)))
+			for _, step := range []string{"reported", "a day later"} {
+				if says := l.stays(step); !strings.Contains(says, c.says) {
+					t.Errorf("%s: %q", step, says)
+				}
+				l.settled(step)
+				l.now = l.now.Add(24 * time.Hour)
+			}
+			if got := l.nncp(undoFirst).GetGeneration(); got != written {
+				t.Errorf("the NNCP was written again: generation %d, then %d", written, got)
+			}
+
+			l.reported(undoFirst, l.now, plainNode())
+			l.reconcile()
+			l.reconcile()
+			if !l.bridgeGone() {
+				t.Errorf("a person removed it, and the object stays: %+v", l.bridge(labBrlab).Status)
+			}
+		})
+	}
+}
+
 // A bridge is deleted right after it was made, and the node's report is still
 // from before: it is not gone, and nothing is written until the node reports.
 func TestNetwork_ABridgeDeletedBeforeItsReport(t *testing.T) {

@@ -315,19 +315,26 @@ func (v networkView) stillOn(node, key string, step rolloutStep) string {
 	what, connections := "the network's interface "+name, []string{name + "-if", name + "-port"}
 	if kind == nmstateOVSBridge {
 		what, connections = "the bridge "+name, []string{name + "-br", name + "-if", name + "-port"}
-		for _, port := range bridgePorts(state.iface(name, kind)) {
-			if port != name {
+		ports := bridgePorts(state.iface(name, kind))
+		if nncp != nil {
+			// After a reboot the report does not list a NIC that has no link.
+			if had := nncp.applied.bridge(name); had != nil {
+				ports = append(append(ports, had.nics()...), had.Port)
+			}
+		}
+		for _, port := range ports {
+			if port != "" && port != name && !slices.Contains(connections, port+"-port") {
 				connections = append(connections, port+"-port")
 			}
 		}
 	}
 	switch {
-	case !p.settled && nncp != nil && !nncp.endedAt.IsZero():
-		// (Nor does an older one that lists it.)
-		return message + ". The node's next report, in a few minutes at most, tells whether " + what + " is still on this node"
 	case state.iface(name, kind) == nil && slices.ContainsFunc(v.world.nodes, func(n corev1.Node) bool { return n.Name == node && !nodeReady(&n) }):
 		return message + ". The node is away, and has not reported since whether " + what + " is still on it: " +
 			"the object goes on when the node is back, or when its Node object is deleted"
+	case nncp != nil && !nncp.endedAt.IsZero() && (!p.settled || slices.Contains(p.unsure, key)):
+		// (Nor does an older one that lists it.)
+		return message + ". The node's next report, in a few minutes at most, tells whether " + what + " is still on this node"
 	case state.iface(name, kind) == nil:
 		return message
 	case kind == nmstateOVSBridge && len(addresses(state.iface(name, nmstateOVSInterface))) > 0:
