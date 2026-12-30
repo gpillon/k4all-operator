@@ -147,7 +147,7 @@ func (h hostedClustersHook) Remove(ctx context.Context, spec k4allv1alpha1.Compo
 	if boot == nil || boot.Management == k4allv1alpha1.ComponentManagementRemoved {
 		return h.CloisterHook.Remove(ctx, spec, config)
 	}
-	objects, err := engine.ManifestObjects(ctx, *boot)
+	objects, err := engine.ManifestObjects(ctx, DownloadSource(h.client), *boot)
 	if err != nil {
 		return fmt.Errorf("read what the boot server needs: %w", err)
 	}
