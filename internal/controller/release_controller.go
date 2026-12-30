@@ -858,7 +858,8 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 // its Sync, when the hook is a Syncer. It returns how soon Sync wants to run
 // again (0: at the periodic reconcile). The first failure, or wait
 // (hooks.Waiting), goes into st's message; when neither fails nor waits, an
-// installed component's earlier hook failure or wait is cleared.
+// installed component's earlier hook failure or wait is cleared, and a Noter
+// has its say.
 func (r *ReleaseReconciler) runHooks(
 	ctx context.Context, log logr.Logger, name string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, st *k4allv1alpha1.ComponentStatus, postInstall bool,
@@ -894,8 +895,14 @@ func (r *ReleaseReconciler) runHooks(
 	switch {
 	case unfinished != nil:
 		st.Message = hookMessage(unfinished)
-	case st.State == k4allv1alpha1.ComponentStateInstalled && hookUnfinished(st.Message):
+	case st.State == k4allv1alpha1.ComponentStateInstalled &&
+		(hookUnfinished(st.Message) || strings.HasPrefix(st.Message, engine.InstalledMessage)):
 		st.Message = engine.InstalledMessage
+		if noter, ok := hook.(hooks.Noter); ok {
+			if note := noter.Note(ctx); note != "" {
+				st.Message += ". " + note
+			}
+		}
 	}
 	return after
 }

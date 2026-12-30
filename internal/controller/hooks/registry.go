@@ -73,6 +73,14 @@ type ClusterInputs interface {
 	ClusterInputs(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error)
 }
 
+// Noter is implemented by a hook whose installed component has something to
+// say that is neither a fault nor a wait (CDI: who can read the password of
+// its proxy). The reconciler asks at every reconcile, and puts it after the
+// message of an installed component; "" when there is nothing.
+type Noter interface {
+	Note(ctx context.Context) string
+}
+
 // RolloutSkipper is implemented by a hook whose component has workloads
 // that do not roll out on every cluster k4all supports (TopoLVM: the
 // DaemonSets of its node plugin get ready only on a node that has the volume

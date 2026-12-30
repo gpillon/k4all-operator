@@ -250,14 +250,16 @@ type CiliumIngressConfig struct {
 // ProxyConfig holds cluster-wide HTTP(S) proxy settings.
 type ProxyConfig struct {
 	// The proxy for http:// addresses, like http://proxy.example.com:3128. A
-	// user and password in it can be read by everybody who can read this
-	// resource, and end up in the Jobs and the CDI resource. With
-	// Virtualization on, every account of the cluster can read them, that of
-	// any pod too: CDI shows its proxy in the CDIConfig, which all may read.
+	// user and password in it are no secret: who can read this resource, the
+	// Jobs of k4all-operator-system or the CDI resource reads them. With
+	// Virtualization on it is every account of the cluster, that of any pod
+	// too: CDI imports disk images through this proxy, and shows it in the
+	// CDIConfig, which all may read. Give the proxy a user for this alone.
 	// +optional
 	HTTPProxy string `json:"httpProxy,omitempty"`
 	// The proxy for https:// addresses, most often the same one, with http://
-	// too: nearly every download is https. Empty: these go without a proxy.
+	// too: nearly every download is https. Empty: these go without a proxy. Who
+	// can read a user and password in it: see httpProxy.
 	// +optional
 	HTTPSProxy string `json:"httpsProxy,omitempty"`
 	// What goes without the proxy: names, domains such as .example.com, and

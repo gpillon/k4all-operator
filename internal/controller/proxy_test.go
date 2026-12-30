@@ -32,6 +32,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/egress"
 	"github.com/gpillon/k4all-operator/internal/egress/proxytest"
+	"github.com/gpillon/k4all-operator/internal/engine"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
@@ -253,12 +254,20 @@ data: {a: b}
 
 	reconcileProbe(t, r)
 	one.WantAsked(t, "nothing changed")
+	const readable = "every account of the cluster can read them in the CDIConfig"
+	if st := componentStatus(t, c, "cdi"); !strings.HasPrefix(st.Message, engine.InstalledMessage+". ") ||
+		!strings.Contains(st.Message, readable) || strings.Contains(st.Message, "pa55word") {
+		t.Errorf("a proxy with a password: cdi says %q, want that %s", st.Message, readable)
+	}
 
 	setProxy(t, c, proxyOf(two.URL))
 	installed("another proxy")
 	one.WantAsked(t, "another proxy: the one before")
 	if asked := two.Asked(); !slices.Equal(asked, []string{cdiAsked}) {
 		t.Errorf("another proxy: asked %q, want CDI alone", asked)
+	}
+	if st := componentStatus(t, c, "cdi"); st.Message != engine.InstalledMessage {
+		t.Errorf("a proxy without a password: cdi says %q", st.Message)
 	}
 	importProxy("another proxy", map[string]string{"HTTPProxy": two.URL, "HTTPSProxy": two.URL, "noProxy": noProxy})
 
