@@ -246,6 +246,12 @@ rules:
   - create
   - patch
 - apiGroups:
+  - k4all.cloister.magesgate.com
+  resources:
+  - nodeapprovals
+  verbs:
+  - list
+- apiGroups:
   - k4all.magesgate.com
   resources:
   - clusterconfigs

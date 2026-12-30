@@ -48,6 +48,32 @@ func NewCloisterBootHook(c client.Client, log logr.Logger) *CloisterBootHook {
 	return &CloisterBootHook{CloisterHook{client: c, log: log}}
 }
 
+// +kubebuilder:rbac:groups=k4all.cloister.magesgate.com,resources=nodeapprovals,verbs=list
+
+// nodeApprovals are the machines that Cloister gives to this cluster itself.
+var nodeApprovals = servedKind{kind: "NodeApproval", group: "k4all.cloister.magesgate.com", versions: []string{"v1alpha1"}}
+
+// UninstallBlocked refuses the uninstall while a machine installs itself from
+// the boot server: it has fetched its installation, so its disk is erased,
+// and without the boot server it never gets to the end.
+func (h *CloisterBootHook) UninstallBlocked(ctx context.Context, _ string) (string, error) {
+	approvals, err := listServed(ctx, h.client, nodeApprovals)
+	if err != nil {
+		return "", err
+	}
+	for i := range approvals {
+		fetched, _, _ := unstructured.NestedString(approvals[i].Object, "status", "fetchedAt")
+		phase, _, _ := unstructured.NestedString(approvals[i].Object, "status", "phase")
+		if fetched == "" || phase == "Installed" || phase == "Failed" {
+			continue
+		}
+		return fmt.Sprintf("a machine installs itself from the boot server (NodeApproval %s/%s), and would be left with an erased disk: "+
+			"wait until it is Installed or Failed, or delete the NodeApproval if the machine is off for good",
+			approvals[i].GetNamespace(), approvals[i].GetName()), nil
+	}
+	return "", nil
+}
+
 // bootServersOwn tells whether obj is there for the boot server alone.
 func bootServersOwn(obj *unstructured.Unstructured) bool {
 	return obj.GetLabels()[cloisterPartLabel] == cloisterBootPart
