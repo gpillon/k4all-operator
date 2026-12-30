@@ -49,8 +49,9 @@ type ComponentState string
 
 const (
 	ComponentStatePending ComponentState = "Pending"
-	// Installing: the component is applied and the operator waits for its
-	// workloads to be rolled out (ComponentStatus.Rollout).
+	// Installing: the operator works on the component now (its message says
+	// at what), or it is applied and the operator waits for its workloads to
+	// be rolled out (ComponentStatus.Rollout).
 	ComponentStateInstalling   ComponentState = "Installing"
 	ComponentStateInstalled    ComponentState = "Installed"
 	ComponentStateUpgrading    ComponentState = "Upgrading"
