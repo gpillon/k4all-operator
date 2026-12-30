@@ -132,14 +132,18 @@ func TestNetwork_ABridgeThatDoesNotGoIsNotForgotten(t *testing.T) {
 		l.tries(undoFirst, 2)
 	}
 
-	// Nmstate gives up, and that report is still the last one.
-	l.now = l.now.Add(4 * time.Minute)
-	end := l.now
-	l.givesUp(undoFirst)
-	l.endsAt(undoFirst, end)
-	if says := l.stays("nmstate gave up"); !strings.Contains(says, "next report") {
-		t.Errorf("before the report from after the end: %q", says)
+	// Nmstate gives up, and that report is still the last one, or one from
+	// before the last try, which lists it.
+	end := l.now.Add(4 * time.Minute)
+	for _, older := range []*networkState{bridgeOnly(), plainNode()} {
+		l.reported(undoFirst, l.now, older)
+		l.givesUp(undoFirst)
+		l.endsAt(undoFirst, end)
+		if says := l.stays("nmstate gave up"); !strings.Contains(says, "next report") {
+			t.Errorf("before the report from after the end: %q", says)
+		}
 	}
+	l.now = end
 	if next := l.reconcile(); next <= 0 || next > networkReportTime+time.Second {
 		t.Errorf("the next look is in %s", next)
 	}
@@ -340,6 +344,28 @@ func TestNetwork_NoAdviceToTakeBackWhatGoesBack(t *testing.T) {
 	} {
 		if strings.Contains(says, advice) || !strings.Contains(says, "2 of 5 tries of nmstate failed") {
 			t.Errorf("%s: %q", name, says)
+		}
+	}
+}
+
+// The command would cut off a node whose addresses the bridge has. DHCP on it
+// that gave no address, as on a NIC without a link, is none.
+func TestNetwork_ABridgeWithAddressesIsNotRemovedByACommand(t *testing.T) {
+	step := rolloutStep{step: rolloutFailed, message: "nmstate could not apply the change: x", reason: k4allv1alpha1.NetworkReasonApplyFailed}
+	dhcp := map[string]interface{}{"enabled": true, "dhcp": true}
+	for name, c := range map[string]struct {
+		ipv4 map[string]interface{}
+		says string
+	}{
+		"no addresses":         {off, nmcliRemoves},
+		"DHCP without a link":  {dhcp, nmcliRemoves},
+		"the node's addresses": {static4("192.168.1.10"), "move them by hand"},
+	} {
+		state := plainNode(ovsBridgeIface(labBrlab, "up", "ens19", labBrlab), ovsInternal(labBrlab, "up", c.ipv4))
+		v := networkView{world: &networkWorld{states: map[string]*networkState{"n1": state}}, plan: networkPlan{nodes: map[string]*nodePlan{"n1": {settled: true}}}}
+		if got := v.stillOn("n1", ifaceKey(nmstateOVSBridge, labBrlab), step); !strings.Contains(got, "The bridge brlab is still on this node") ||
+			!strings.Contains(got, c.says) || strings.Contains(got, "nmcli") != (c.says == nmcliRemoves) {
+			t.Errorf("%s: %q", name, got)
 		}
 	}
 }

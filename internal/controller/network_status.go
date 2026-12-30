@@ -306,7 +306,7 @@ func (v networkView) removalOn(node, key, why string) (phase, message, reason st
 // the cause is away (a NIC in a bridge is up with and without a link). The
 // names are those nmstate gives NetworkManager's connections.
 func (v networkView) stillOn(node, key string, step rolloutStep) string {
-	message, p, state := withoutAdvice(step.message), v.plan.nodes[node], v.world.states[node]
+	message, p, state, nncp := withoutAdvice(step.message), v.plan.nodes[node], v.world.states[node], v.world.nncps[node]
 	if step.reason != k4allv1alpha1.NetworkReasonApplyFailed || p == nil || state == nil {
 		return message
 	}
@@ -321,11 +321,13 @@ func (v networkView) stillOn(node, key string, step rolloutStep) string {
 		}
 	}
 	switch {
-	case slices.Contains(p.unsure, key):
+	case !p.settled && nncp != nil && !nncp.endedAt.IsZero():
+		// (Nor does an older one that lists it.)
 		return message + ". The node's next report, in a few minutes at most, tells whether " + what + " is still on this node"
 	case state.iface(name, kind) == nil:
 		return message
-	case addressed(state.iface(name, nmstateOVSInterface)) && kind == nmstateOVSBridge:
+	case kind == nmstateOVSBridge && len(addresses(state.iface(name, nmstateOVSInterface))) > 0:
+		// (With DHCP that gave it none, as without a link, nothing is lost.)
 		return message + ". " + strings.ToUpper(what[:1]) + what[1:] + " is still on this node, and nmstate does not try again by itself. " +
 			"It has addresses of the node: move them by hand, then remove it, and the object goes"
 	}
