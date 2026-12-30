@@ -540,7 +540,7 @@ func TestDecideConfirmation_SaysWhereTheChangeIs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		d := decideConfirmation(confirmInput{generation: 3, annotations: confirmTimeout("2m"), everConfirmed: true, settled: true,
-			reach: reachOf(tt.nodes, tt.phase, false), now: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)})
+			reach: reachOf(tt.nodes, tt.phase, false, ""), now: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)})
 		if d.reason != tt.reason || !strings.HasPrefix(d.note, tt.note) || d.status.Deadline == nil {
 			t.Errorf("%s: %s %q, want %s %q", tt.name, d.reason, d.note, tt.reason, tt.note)
 		}
@@ -633,17 +633,17 @@ func TestReachOf_WaitsForCilium(t *testing.T) {
 	waits := nodePhase{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForCilium, message: "waits for Cilium: why"}
 	behind := nodePhase{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonWaitsForTurn, message: "waits for node b, which waits for Cilium"}
 	applying := nodePhase{phase: k4allv1alpha1.NetworkPhaseApplying, reason: k4allv1alpha1.NetworkReasonApplying}
-	r := reachOf(map[string]nodePhase{"a": ready, "aa": behind, "b": waits}, k4allv1alpha1.NetworkPhasePending, false)
+	r := reachOf(map[string]nodePhase{"a": ready, "aa": behind, "b": waits}, k4allv1alpha1.NetworkPhasePending, false, "")
 	if !r.waits || r.there || !strings.Contains(r.stopped, "1 of 3 nodes") || !strings.Contains(r.stopped, "node b: waits for Cilium: why") {
 		t.Errorf("%+v", r)
 	}
-	if r := reachOf(map[string]nodePhase{"a": applying, "b": waits}, k4allv1alpha1.NetworkPhaseApplying, false); r.waits {
+	if r := reachOf(map[string]nodePhase{"a": applying, "b": waits}, k4allv1alpha1.NetworkPhaseApplying, false, ""); r.waits {
 		t.Errorf("while another node applies: %+v", r)
 	}
 	// What keeps the nodes busy ends by itself, or a node does not answer it.
 	busy := nodePhase{phase: k4allv1alpha1.NetworkPhasePending, reason: k4allv1alpha1.NetworkReasonNodesBusy, message: "waits: node a is asked"}
 	for _, unanswered := range []bool{false, true} {
-		if r := reachOf(map[string]nodePhase{"a": ready, "b": busy}, k4allv1alpha1.NetworkPhasePending, unanswered); r.waits != unanswered {
+		if r := reachOf(map[string]nodePhase{"a": ready, "b": busy}, k4allv1alpha1.NetworkPhasePending, unanswered, ""); r.waits != unanswered {
 			t.Errorf("behind a request, unanswered %v: %+v", unanswered, r)
 		}
 	}
