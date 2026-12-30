@@ -833,14 +833,10 @@ const (
 // each version: one Deployment, its image tag the chart's version.
 func workloadChartRepo(t *testing.T, versions ...string) string {
 	t.Helper()
-	dir := t.TempDir()
-	for _, version := range versions {
-		ch := &chart.Chart{
-			Metadata: &chart.Metadata{APIVersion: chart.APIVersionV2, Name: workloadChart, Version: version},
-			Templates: []*chart.File{{Name: "templates/deployment.yaml", Data: []byte(`apiVersion: apps/v1
+	return chartRepo(t, `apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ` + workloadChartName + `
+  name: `+workloadChartName+`
 spec:
   replicas: 1
   selector:
@@ -854,7 +850,18 @@ spec:
       containers:
         - name: web
           image: registry.example/web:{{ .Chart.Version }}
-`)}},
+`, versions...)
+}
+
+// chartRepo serves workloadChart at each of versions, with template as its
+// only one.
+func chartRepo(t *testing.T, template string, versions ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, version := range versions {
+		ch := &chart.Chart{
+			Metadata:  &chart.Metadata{APIVersion: chart.APIVersionV2, Name: workloadChart, Version: version},
+			Templates: []*chart.File{{Name: "templates/workload.yaml", Data: []byte(template)}},
 		}
 		if _, err := chartutil.Save(ch, dir); err != nil {
 			t.Fatal(err)

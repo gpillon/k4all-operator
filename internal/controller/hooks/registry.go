@@ -109,6 +109,16 @@ type RolloutReporter interface {
 	RolloutLimit(nodes int) time.Duration
 }
 
+// ImagesFirst is implemented by a hook whose component makes pods restart that
+// are in none of its manifests, with an image that the component names
+// (rook-ceph: Ceph's own). The nodes of these pods load it before the apply, as
+// they do for the component's DaemonSets. spec is the component about to be
+// applied; nothing is returned when its pods have the image, or there are none.
+// c reads the API server, not a cache.
+type ImagesFirst interface {
+	NewPodImages(ctx context.Context, c client.Reader, spec k4allv1alpha1.ComponentSpec) ([]engine.PodImages, error)
+}
+
 // OtherOperatorsRollout is a RolloutReporter whose component applies no
 // workload: what it applies is for the operator of another component, which
 // makes them (ceph-csi-drivers: Driver resources, for rook-ceph's ceph-csi

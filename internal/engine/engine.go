@@ -74,6 +74,7 @@ type reconcileOptions struct {
 	mutator         ObjectMutator
 	allowValuesDrop func(revision int) bool
 	chosen          func(*unstructured.Unstructured) bool
+	beforeApply     LookAhead
 }
 
 // OnlyObjects makes a manifest component's apply leave out the objects that
@@ -142,9 +143,9 @@ func (e *Engine) ReconcileComponent(
 	var workloads []k4allv1alpha1.WorkloadReference
 	switch spec.Type {
 	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
-		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop)
+		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop, o.beforeApply)
 	case k4allv1alpha1.ComponentTypeManifest:
-		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator, o.chosen)
+		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator, o.chosen, o.beforeApply)
 	case k4allv1alpha1.ComponentTypeBinary:
 		err = e.binary.Install(ctx, name, spec)
 	case k4allv1alpha1.ComponentTypeStaticPod:

@@ -72,16 +72,17 @@ type ObjectMutator interface {
 func (m *ManifestApplier) Apply(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
 ) ([]k4allv1alpha1.ComponentPatch, error) {
-	patches, _, err := m.applyObjects(ctx, name, spec, mutator, nil)
+	patches, _, err := m.applyObjects(ctx, name, spec, mutator, nil, nil)
 	return patches, err
 }
 
 // applyObjects is Apply for the objects chosen accepts (OnlyObjects), all of
 // them when it is nil. It also names the workloads among the objects it
-// applied (workloadsOf), for the rollout that follows.
+// applied (workloadsOf), for the rollout that follows. before is asked with all
+// of them first (BeforeApply).
 func (m *ManifestApplier) applyObjects(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
-	chosen func(*unstructured.Unstructured) bool,
+	chosen func(*unstructured.Unstructured) bool, before LookAhead,
 ) ([]k4allv1alpha1.ComponentPatch, []k4allv1alpha1.WorkloadReference, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
@@ -96,25 +97,21 @@ func (m *ManifestApplier) applyObjects(
 	// The workloads among the objects applied, for the rollout that follows.
 	var applied []unstructured.Unstructured
 	patches := newPatchFolder(spec.Patches, m.client.Scheme())
-	// prepare fills in the component's namespace and folds the patches into
-	// obj, once: the inline manifests' apply is retried with the same object.
-	prepare := func(obj *unstructured.Unstructured) error {
-		manifestNamespace := obj.GetNamespace()
-		if spec.Namespace != "" && obj.GetNamespace() == "" && isNamespaced(*obj) {
-			obj.SetNamespace(spec.Namespace)
+	read := m.sourceReader(ctx, name, spec)
+	if before != nil {
+		if objects, err := m.applyWrites(spec, urls, read, chosen); err != nil {
+			m.log.Info("what the apply would write cannot be read", "component", name, "error", err.Error())
+		} else if err := before(ctx, spec, objects); err != nil {
+			return nil, nil, err
 		}
-		return patches.fold(obj, manifestNamespace)
 	}
 
 	// Apply URL-sourced manifests first
 	for _, url := range urls {
 		m.log.Info("applying manifest", "component", name, "url", url)
-		body, kept := m.kept.get(name, spec, url)
-		if !kept {
-			var err error
-			if body, err = m.fetch(ctx, url); err != nil {
-				return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
-			}
+		body, err := read(url)
+		if err != nil {
+			return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
 		}
 		objects, err := decodeMultiDoc(body)
 		if err != nil {
@@ -122,7 +119,7 @@ func (m *ManifestApplier) applyObjects(
 		}
 
 		for _, obj := range objects {
-			if err := prepare(&obj); err != nil {
+			if err := prepareObject(&obj, spec, patches); err != nil {
 				return nil, nil, fmt.Errorf("%s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
 			}
 			if chosen != nil && !chosen(&obj) {
@@ -150,7 +147,7 @@ func (m *ManifestApplier) applyObjects(
 		}
 
 		for _, obj := range objects {
-			if err := prepare(&obj); err != nil {
+			if err := prepareObject(&obj, spec, patches); err != nil {
 				return nil, nil, fmt.Errorf("inline %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
 			}
 			if chosen != nil && !chosen(&obj) {
@@ -168,6 +165,76 @@ func (m *ManifestApplier) applyObjects(
 
 	m.kept.forget(name)
 	return patches.unfolded(), workloadsOf(applied, spec.Namespace), nil
+}
+
+// prepareObject fills in the component's namespace and folds the patches into
+// obj, once: the inline manifests' apply is retried with the same object.
+func prepareObject(obj *unstructured.Unstructured, spec k4allv1alpha1.ComponentSpec, patches *patchFolder) error {
+	manifestNamespace := obj.GetNamespace()
+	if spec.Namespace != "" && obj.GetNamespace() == "" && isNamespaced(*obj) {
+		obj.SetNamespace(spec.Namespace)
+	}
+	return patches.fold(obj, manifestNamespace)
+}
+
+// sourceReader reads the sources of one apply: what the try before kept of
+// them (keptSources), and each of the others once, also when it fails.
+func (m *ManifestApplier) sourceReader(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec,
+) func(url string) ([]byte, error) {
+	type answer struct {
+		body []byte
+		err  error
+	}
+	answers := map[string]answer{}
+	return func(url string) ([]byte, error) {
+		if body, kept := m.kept.get(name, spec, url); kept {
+			return body, nil
+		}
+		a, asked := answers[url]
+		if !asked {
+			a.body, a.err = m.fetch(ctx, url)
+			answers[url] = a
+		}
+		return a.body, a.err
+	}
+}
+
+// applyWrites are the objects as applyObjects is about to write them, but for
+// what its mutator changes. It folds the patches with a folder of its own: in
+// the one of the apply a patch counts as folded once its object is written.
+func (m *ManifestApplier) applyWrites(
+	spec k4allv1alpha1.ComponentSpec, urls []string, read func(url string) ([]byte, error),
+	chosen func(*unstructured.Unstructured) bool,
+) ([]unstructured.Unstructured, error) {
+	bodies := make([][]byte, 0, len(urls)+len(spec.InlineManifests))
+	for _, url := range urls {
+		body, err := read(url)
+		if err != nil {
+			return nil, fmt.Errorf("fetch %s: %w", url, err)
+		}
+		bodies = append(bodies, body)
+	}
+	for _, raw := range spec.InlineManifests {
+		bodies = append(bodies, []byte(raw))
+	}
+	patches := newPatchFolder(spec.Patches, m.client.Scheme())
+	var writes []unstructured.Unstructured
+	for _, body := range bodies {
+		objects, err := decodeMultiDoc(body)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range objects {
+			if err := prepareObject(&obj, spec, patches); err != nil {
+				return nil, err
+			}
+			if chosen == nil || chosen(&obj) {
+				writes = append(writes, obj)
+			}
+		}
+	}
+	return writes, nil
 }
 
 func (m *ManifestApplier) serverSideApplyWithRetry(
