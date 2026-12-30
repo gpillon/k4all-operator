@@ -98,7 +98,8 @@ func (h *HeadlampHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4al
 	if engine.FeatureEnabled(engine.FeatureVelero, config) {
 		in.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: true}
 	}
-	if engine.FeatureEnabled(engine.FeatureCloister, config) {
+	// Hosted clusters or the boot server: the same plugin.
+	if engine.FeatureEnabled(engine.FeatureCloister, config) || engine.FeatureEnabled(engine.FeatureCloisterBootServer, config) {
 		in.Features.Cloister = &k4allv1alpha1.CloisterConfig{Enabled: true}
 	}
 	if engine.FeatureEnabled(engine.FeatureGalleria, config) {
