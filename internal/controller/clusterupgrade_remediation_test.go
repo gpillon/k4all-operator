@@ -296,6 +296,10 @@ func TestClusterUpgrade_AChangeNeverReadyHoldsTheNode(t *testing.T) {
 	later := time.Now().Add(11 * time.Minute)
 	b.r.Now = func() time.Time { return later }
 	events.take()
+	// The failure is in the status before the change goes back (#102).
+	if rec := findRecord(b.reconcile(), id); rec == nil || !remediation.FailedApply(*rec) || len(recordsOnBudget(t, b.budget("web"))) != 1 {
+		t.Errorf("record %+v, want it failed with its change still there", rec)
+	}
 	cu := b.reconcile()
 	b.expectFailedRelax(cu, id)
 	pdb = b.budget("web")
@@ -336,6 +340,96 @@ func TestClusterUpgrade_AChangeNeverReadyHoldsTheNode(t *testing.T) {
 	}
 }
 
+// neverReady has b's relax applied and its ready timeout over: the
+// disruption controller never let the pod go. It returns the record's id.
+func (b *upgradeTestbed) neverReady() string {
+	b.t.Helper()
+	b.reconcile()
+	pdb := b.budget("web")
+	if len(recordsOnBudget(b.t, pdb)) != 1 {
+		b.t.Fatal("the relax is not applied")
+	}
+	pdb.Status.ObservedGeneration = pdb.Generation
+	if err := b.c.Status().Update(context.Background(), pdb); err != nil {
+		b.t.Fatal(err)
+	}
+	later := time.Now().Add(11 * time.Minute)
+	b.r.Now = func() time.Time { return later }
+	return remediation.ID(relaxForNode, webPDB, "cu-cp", nextRelease)
+}
+
+// k4all-operator#102: the status write that says a fix failed is lost. The
+// fix is not applied a second time: the next reconcile finds it failed again,
+// and only then puts it back.
+func TestClusterUpgrade_AFailureWhoseStatusWasLostIsNotAppliedAgain(t *testing.T) {
+	b := heldByABudget(t)
+	id := b.neverReady()
+	at := recordsOnBudget(t, b.budget("web"))[0].At
+	normal := b.r.Client
+	b.r.Client = failingStatusWrites(t)
+	if _, err := b.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}}); err == nil {
+		t.Fatal("the status write went through")
+	}
+	b.r.Client = normal
+	rec := findRecord(b.reconcile(), id)
+	if rec == nil || !remediation.FailedApply(*rec) || !rec.AppliedAt.Equal(&at) {
+		t.Fatalf("record %+v, want the one of %s failed", rec, at)
+	}
+	b.expectFailedRelax(b.reconcile(), id)
+}
+
+// k4all-operator#102: the API server refuses to take back the change of a fix
+// that failed. The record says so and what a person can do, an Event says it
+// once, and k4all goes on trying.
+func TestClusterUpgrade_ARefusedPutBackIsSaidOnce(t *testing.T) {
+	b := heldByABudget(t)
+	events := &eventLog{}
+	b.r.Recorder = events
+	id := b.neverReady()
+	normal := b.r.Client
+	ww, err := client.NewWithWatch(envtestConfig(t), client.Options{Scheme: gateScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	b.r.Client = interceptor.NewClient(ww, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetObjectKind().GroupVersionKind().Kind == "PodDisruptionBudget" {
+				refused++
+				return apierrors.NewForbidden(schema.GroupResource{Group: "policy", Resource: "poddisruptionbudgets"}, obj.GetName(),
+					errors.New("a policy denies it"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	b.reconcile()
+	events.take()
+	for range 3 {
+		rec := findRecord(b.reconcile(), id)
+		if rec == nil || !remediation.FailedApply(*rec) || !strings.Contains(rec.Message, "not ready after 10 minutes") ||
+			!strings.Contains(rec.Message, `not put back: poddisruptionbudgets.policy "web" is forbidden: a policy denies it`) ||
+			!strings.Contains(rec.Message, "Let k4all-operator change it") || !strings.Contains(rec.Message, "Accept the fix") {
+			t.Fatalf("record %+v", rec)
+		}
+	}
+	said := map[string]int{}
+	for _, e := range events.take() {
+		if e.reason == "RemediationNotPutBack" && e.eventType == corev1.EventTypeWarning && strings.Contains(e.note, "is forbidden") {
+			said[e.regarding]++
+		}
+	}
+	if refused != 3 || said["ClusterUpgrade k4all"] != 1 || said["PodDisruptionBudget default/web"] != 1 || len(said) != 2 {
+		t.Errorf("refused %d times, Events %v, want one on the ClusterUpgrade and one on the budget", refused, said)
+	}
+
+	b.r.Client = normal
+	cu := b.reconcile()
+	b.expectFailedRelax(cu, id)
+	if rec := findRecord(cu, id); rec == nil || remediation.NotPutBack(*rec) {
+		t.Errorf("record %+v once it is put back", rec)
+	}
+}
+
 // expectFailedRelax: the relax record id is Failed in its apply, not on
 // the budget, and cu-cp is held, not cordoned, by its RemediationFailed
 // finding.
@@ -371,6 +465,7 @@ func TestClusterUpgrade_RetriesTheRecordTheAnnotationNames(t *testing.T) {
 	}
 	later := time.Now().Add(11 * time.Minute)
 	b.r.Now = func() time.Time { return later }
+	b.reconcile()
 	b.expectFailedRelax(b.reconcile(), id)
 	pdb = b.budget("web")
 	pdb.Status.ObservedGeneration = pdb.Generation
@@ -437,6 +532,35 @@ func TestUnknownRemediationCondition(t *testing.T) {
 
 // The three metrics are in controller-runtime's registry, the one /metrics
 // serves.
+// gaugeValue is the gauge name{labels} of the operator's registry; -1 when
+// there is none.
+func gaugeValue(t *testing.T, name string, labels ...string) float64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			got := map[string]string{}
+			for _, l := range m.GetLabel() {
+				got[l.GetName()] = l.GetValue()
+			}
+			match := true
+			for i := 0; i+1 < len(labels); i += 2 {
+				match = match && got[labels[i]] == labels[i+1]
+			}
+			if match {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
 func TestUpgradeMetrics(t *testing.T) {
 	recordUpgradeMetrics(k4allv1alpha1.ClusterUpgradeStatus{
 		Readiness: &k4allv1alpha1.ReadinessReport{Nodes: []k4allv1alpha1.NodeReadiness{
@@ -445,32 +569,9 @@ func TestUpgradeMetrics(t *testing.T) {
 		Remediations: []k4allv1alpha1.RemediationRecordStatus{
 			{ID: "rm-1", Phase: k4allv1alpha1.RemediationApplied}, {ID: "rm-2", Phase: k4allv1alpha1.RemediationRestored}},
 	})
-	families, err := metrics.Registry.Gather()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// value is the gauge name{labels}; -1 when there is none.
-	value := func(name string, labels ...string) float64 {
-		for _, f := range families {
-			if f.GetName() != name {
-				continue
-			}
-			for _, m := range f.GetMetric() {
-				got := map[string]string{}
-				for _, l := range m.GetLabel() {
-					got[l.GetName()] = l.GetValue()
-				}
-				match := true
-				for i := 0; i+1 < len(labels); i += 2 {
-					match = match && got[labels[i]] == labels[i+1]
-				}
-				if match {
-					return m.GetGauge().GetValue()
-				}
-			}
-		}
-		return -1
-	}
+	recordActiveRemediations(rolloutOperation, []k4allv1alpha1.RemediationRecordStatus{
+		{ID: "rm-3", Phase: k4allv1alpha1.RemediationApplied}, {ID: "rm-4", Phase: k4allv1alpha1.RemediationFailed}})
+	value := func(name string, labels ...string) float64 { return gaugeValue(t, name, labels...) }
 	if v := value("k4all_upgrade_findings", "node", "cp-0", "severity", "Disrupts"); v != 2 {
 		t.Errorf("findings cp-0 Disrupts = %v", v)
 	}
@@ -480,7 +581,10 @@ func TestUpgradeMetrics(t *testing.T) {
 	if v := value("k4all_upgrade_node_blocked", "node", "w-0", "reason", "WaitingForApproval"); v != 0 {
 		t.Errorf("w-0 blocked = %v", v)
 	}
-	if v := value("k4all_remediations_active"); v != 1 {
+	if v := value("k4all_remediations_active", "operation", ""); v != 1 {
 		t.Errorf("active = %v", v)
+	}
+	if v := value("k4all_remediations_active", "operation", "node-settings"); v != 2 {
+		t.Errorf("active of the rollout = %v", v)
 	}
 }

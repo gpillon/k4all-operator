@@ -77,7 +77,7 @@ type NodeSettingsReconciler struct {
 	restoreStarted map[string]metav1.Time
 }
 
-// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterconfigs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=clusterupgrades,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch
@@ -93,7 +93,9 @@ type NodeSettingsReconciler struct {
 // evictions; a finding that blocks holds the node, not cordoned, unless an
 // answer lets it go or a remediation is applied for it (Decide). The
 // rollout's remediation records are read back from their targets at every
-// reconcile, and put back once the node has its settings.
+// reconcile, and put back once the node has its settings. The retry and
+// retry-remediation annotations on the ClusterConfig try its failed fixes
+// again; they go once a reconcile that read them wrote its status.
 func (r *NodeSettingsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	config, err := r.clusterConfig(ctx)
 	if err != nil || config == nil || config.Name != req.Name {
@@ -139,7 +141,17 @@ func (r *NodeSettingsReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	announceBlockers(r.Recorder, config, rolloutBlockers(previous), rolloutBlockers(current), checks)
 	announceRemediations(ctx, r.Recorder, m.act, config, previous.Remediations, current.Remediations)
-	return ctrl.Result{RequeueAfter: settingsRequeue(result.Status)}, nil
+	recordActiveRemediations(rolloutOperation, current.Remediations)
+	var asked []string
+	for _, name := range []string{k4allv1alpha1.ClusterUpgradeRetryAnnotation, k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation} {
+		if _, ok := config.Annotations[name]; ok {
+			asked = append(asked, name)
+		}
+	}
+	if err := removeAnnotations(ctx, r.Client, config, asked); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: putBackSoon(settingsRequeue(result.Status), previous.Remediations, current.Remediations)}, nil
 }
 
 // readinessAndRecords completes in with the rollout's records, read back
@@ -347,6 +359,8 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	log := logf.FromContext(ctx)
 	in := nodesettings.Input{Spec: config.Spec.Nodes, Now: r.now(), Generation: config.Generation, Pods: map[string][]drain.Pod{},
 		Previous: config.Status.Nodes, ApprovedAt: fieldChangedAt(config, "spec", "nodes", "rollout", "approvals")}
+	_, in.Retry = config.Annotations[k4allv1alpha1.ClusterUpgradeRetryAnnotation]
+	in.RetryRecords = recordIDs(config.Annotations[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation])
 	if rules, err := readiness.Builtin(); err == nil {
 		in.Catalog = rules
 	}

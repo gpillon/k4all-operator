@@ -257,7 +257,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		restore: askedRestore}); err != nil {
 		return ctrl.Result{}, err
 	}
-	after := requeueAfter(status)
+	after := putBackSoon(requeueAfter(status), base.Status.Remediations, status.Remediations)
 	if plan.Periodic && status.Readiness != nil {
 		if next := clusterupgrade.NextCheck(status.Readiness).Sub(in.Now); next < after {
 			after = max(next, time.Second)
@@ -362,28 +362,38 @@ func recordIDs(value string) []string {
 // consumeAsks removes the admin's asks this reconcile answered: the retry,
 // retry-remediation, check-readiness and restore annotations.
 func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1alpha1.ClusterUpgrade, a asks) error {
-	consumed := map[string]interface{}{}
+	var consumed []string
 	if a.retry {
-		consumed[k4allv1alpha1.ClusterUpgradeRetryAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeRetryAnnotation)
 	}
 	if a.retryRecords {
-		consumed[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation)
 	}
 	if a.check {
-		consumed[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation)
 	}
 	if a.restore {
-		consumed[k4allv1alpha1.ClusterUpgradeRestoreAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeRestoreAnnotation)
 	}
-	if len(consumed) == 0 {
+	return removeAnnotations(ctx, r.Client, cu, consumed)
+}
+
+// removeAnnotations removes the annotations names of obj, an admin's asks
+// that were answered.
+func removeAnnotations(ctx context.Context, c client.Client, obj client.Object, names []string) error {
+	if len(names) == 0 {
 		return nil
+	}
+	consumed := map[string]interface{}{}
+	for _, name := range names {
+		consumed[name] = nil
 	}
 	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": consumed}})
 	if err != nil {
 		return err
 	}
-	if err := r.Patch(ctx, cu, client.RawPatch(types.MergePatchType, patch)); err != nil {
-		return fmt.Errorf("remove the retry, check-readiness and restore annotations: %w", err)
+	if err := c.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return fmt.Errorf("remove the annotations %s: %w", strings.Join(names, ", "), err)
 	}
 	return nil
 }

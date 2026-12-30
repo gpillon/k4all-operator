@@ -69,7 +69,10 @@ const (
 	// ClusterUpgradeRetryRemediationAnnotation does for the records it
 	// names (a fix that an Accept or another approved option answers is
 	// not applied again). The operator removes the annotation after the
-	// reconcile that read it.
+	// reconcile that read it. On the ClusterConfig, it retries the failed
+	// records of the node-settings rollout (status.nodes.remediations), with
+	// the same rules, and no drain starts over (v0.9.0; an older operator
+	// ignores it).
 	ClusterUpgradeRetryAnnotation = "k4all.magesgate.com/retry"
 	// Set by the user (or the UI) on the ClusterUpgrade, to the id of a
 	// remediation record (status.remediations[].id), or several ids
@@ -81,7 +84,8 @@ const (
 	// touched, and an id that names no record retries nothing. While another
 	// failed fix of the node holds it, a fix retried waits, approved, until
 	// that hold is answered. The operator removes the annotation after the
-	// reconcile that read it (v0.7.1; an older operator ignores it).
+	// reconcile that read it (v0.7.1; an older operator ignores it). On the
+	// ClusterConfig, it names records of the node-settings rollout (v0.9.0).
 	ClusterUpgradeRetryRemediationAnnotation = "k4all.magesgate.com/retry-remediation"
 
 	// Set by the user (or the UI) on the ClusterUpgrade, with any value: the

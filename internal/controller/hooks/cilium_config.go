@@ -346,7 +346,9 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 // restarts those itself (CiliumAgents.RemovalWait). An agent not running yet
 // takes the new one when it starts. multus: k4all runs Multus here, and the
 // command ends with its restart when it must follow the agents'
-// (multusAfterAgents).
+// (multusAfterAgents). The pods of cilium-operator count too: they read the
+// configuration when they start, and a restart of the agents alone leaves
+// them on the one from before.
 func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.ComponentSpec, cm *corev1.ConfigMap, multus bool) (message string, asks bool, err error) {
 	changes := changesOf(cm)
 	if len(changes) == 0 {
@@ -380,9 +382,15 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 			onBridges++
 		}
 	}
+	operatorsBehind, operators, err := h.staleOperators(ctx, spec, changes)
+	if err != nil {
+		return "", false, err
+	}
 	switch {
 	case behind > 0:
 		return staleAgentsMessage(behind, total, changes.last(), ciliumNamespaceOf(spec), thenMultus), true, nil
+	case operatorsBehind > 0:
+		return staleOperatorsMessage(operatorsBehind, operators, changes.last(), ciliumNamespaceOf(spec)), true, nil
 	case onGone > 0:
 		return fmt.Sprintf("%d of %d Cilium agents started before %s, when a bridge left Cilium's devices: no node has that bridge any more, "+
 			"and k4all restarts these agents itself, one node at a time", onGone, total, gone.UTC().Format(time.RFC3339)), false, nil
@@ -392,6 +400,34 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 			onBridges, total, changes[ciliumBridgeKey].UTC().Format(time.RFC3339)), false, nil
 	}
 	return "", false, nil
+}
+
+// staleOperators counts the pods of cilium-operator, and those that started
+// before a change that is not only of the bridges among the devices, which
+// cilium-operator does not use. Who serves LoadBalancer Services is not
+// counted either: k4all restarts cilium-operator for it
+// (restartOperatorForLBIPAM). A pod that does not run is not behind.
+func (h *CiliumHook) staleOperators(ctx context.Context, spec k4allv1alpha1.ComponentSpec, changes ciliumChanges) (behind, total int, err error) {
+	pods := &corev1.PodList{}
+	if err := h.client.List(ctx, pods, client.InNamespace(ciliumNamespaceOf(spec)),
+		client.MatchingLabels{ciliumOperatorLabel: ciliumOperatorLabelValue}); err != nil {
+		return 0, 0, fmt.Errorf("list the pods of cilium-operator: %w", err)
+	}
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp != nil {
+			continue
+		}
+		total++
+		for _, c := range pods.Items[i].Status.ContainerStatuses {
+			if c.Name != ciliumOperatorContainer || c.State.Running == nil {
+				continue
+			}
+			if _, others := changes.notReadBy(c.State.Running.StartedAt.Time); len(others) > 0 {
+				behind++
+			}
+		}
+	}
+	return behind, total, nil
 }
 
 // ciliumChanges is when the keys of cilium-config last changed
@@ -465,6 +501,23 @@ func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string,
 	return message + ". " + CiliumRestartRetryNote
 }
 
+// staleOperatorsMessage says that stale of total pods of cilium-operator run
+// the configuration from before changedAt, while every agent has it, and how
+// to restart them.
+func staleOperatorsMessage(stale, total int, changedAt time.Time, namespace string) string {
+	return fmt.Sprintf("%d of %d cilium-operator pods run the configuration from before %s; the agents have the new one, "+
+		"and cilium-operator takes it at its next restart (`%s`). %s", stale, total, changedAt.UTC().Format(time.RFC3339),
+		ciliumOperatorRestartCommand(namespace), CiliumRestartRetryNote)
+}
+
+// ciliumOperatorRestartCommand is the first part of CiliumRestartCommand:
+// cilium-operator alone.
+func ciliumOperatorRestartCommand(namespace string) string {
+	return fmt.Sprintf("kubectl -n %[1]s delete pods -l %[2]s=%[3]s --timeout=2m && "+
+		"kubectl -n %[1]s wait --for=condition=Available deploy/cilium-operator --timeout=5m",
+		namespace, ciliumOperatorLabel, ciliumOperatorLabelValue)
+}
+
 // CiliumRestartCommand restarts Cilium in namespace on its configuration:
 // cilium-operator, then the agents once one cilium-operator is available, and
 // waits for them. One command for a cluster of one node and of several: the
@@ -484,10 +537,8 @@ func staleAgentsMessage(stale, total int, changedAt time.Time, namespace string,
 // for them, and cilium-operator registers them in seconds. Every step that
 // waits has a timeout.
 func CiliumRestartCommand(namespace string) string {
-	return fmt.Sprintf("kubectl -n %[1]s delete pods -l %[2]s=%[3]s --timeout=2m && "+
-		"kubectl -n %[1]s wait --for=condition=Available deploy/cilium-operator --timeout=5m && "+
-		"kubectl -n %[1]s rollout restart ds/cilium && "+
-		"kubectl -n %[1]s rollout status ds/cilium --timeout=30m", namespace, ciliumOperatorLabel, ciliumOperatorLabelValue)
+	return ciliumOperatorRestartCommand(namespace) + fmt.Sprintf(" && kubectl -n %[1]s rollout restart ds/cilium && "+
+		"kubectl -n %[1]s rollout status ds/cilium --timeout=30m", namespace)
 }
 
 // CiliumRestartRetryNote follows the command in every message that gives it:

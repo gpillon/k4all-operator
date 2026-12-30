@@ -47,6 +47,8 @@ const (
 	// ciliumOperatorLabel selects the pods of Deployment cilium-operator.
 	ciliumOperatorLabel      = "io.cilium/app"
 	ciliumOperatorLabelValue = "operator"
+	// ciliumOperatorContainer is the container of those pods.
+	ciliumOperatorContainer = "cilium-operator"
 
 	metalLBController = "controller" // MetalLB's Deployment
 )
