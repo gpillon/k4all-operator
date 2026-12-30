@@ -62,9 +62,9 @@ func olderOperatorsHash(t *testing.T, r *ReleaseReconciler, name string, spec k4
 
 // The hashes of operator v0.8.x, as it computed them, for a cluster without a
 // proxy: spec.proxy absent, and with its three fields empty, which is what
-// k4all writes into every ClusterConfig. Another one would apply every
-// component of every cluster again (k4all-operator#182).
-func TestAppliedHash_WithoutAProxyItIsTheOneOfV08(t *testing.T) {
+// k4all writes into every ClusterConfig. Each is taken over: otherwise the
+// upgrade would apply every component of every cluster again.
+func TestAppliedHash_WithoutAProxyTheOneOfV08IsTakenOver(t *testing.T) {
 	const absent = "0025ab6f2e7933dc1bcb7b0a52adace477c9629189eb35abed57aa046f060108"
 	const empty = "10153221052b4cf9c4c56a51668dc8c55d41b56c810b336e780fd1efd69fe23e"
 	r := &ReleaseReconciler{Log: logr.Discard()}
@@ -83,15 +83,15 @@ func TestAppliedHash_WithoutAProxyItIsTheOneOfV08(t *testing.T) {
 		}{{nil, absent}, {&k4allv1alpha1.ProxyConfig{}, empty}, {noProxyAlone, ""}} {
 			config.Proxy = tc.proxy
 			v08 := olderOperatorsHash(t, r, name, spec, config, config) // with spec.proxy as it was
-			got, _, err := r.appliedHashWithInputs(context.Background(), name, spec, config, nil)
-			if err != nil || got != v08 {
-				t.Errorf("%s with proxy %+v: hash %s, %v; want the one of v0.8, %s", name, tc.proxy, got, err, v08)
+			_, older, err := r.appliedHashWithInputs(context.Background(), name, spec, config, nil)
+			if err != nil || !slices.Contains(older, v08) {
+				t.Errorf("%s with proxy %+v: older hashes %q, %v; want the one of v0.8 among them, %s", name, tc.proxy, older, err, v08)
 			}
 			// A values revision is in the hash, and changes on purpose.
 			if _, revised := r.hookReg.Get(name).(hooks.ValuesRevisioner); !revised && tc.want != "" {
 				compared++
-				if got := r.appliedHash(name, spec, config, nil); got != tc.want {
-					t.Errorf("%s with proxy %+v: hash %s, want %s", name, tc.proxy, got, tc.want)
+				if got := r.hashInputs(name, spec, config, nil, config); got != tc.want {
+					t.Errorf("%s with proxy %+v: the hash of v0.8 is %s here, want %s", name, tc.proxy, got, tc.want)
 				}
 			}
 		}
