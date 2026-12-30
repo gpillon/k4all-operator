@@ -27,6 +27,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/repo"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/rest"
 	"oras.land/oras-go/v2/registry/remote/retry"
@@ -88,10 +89,11 @@ func (h *HelmInstaller) RunningVersion(_ context.Context, name, namespace string
 // drop none of its values, or allowValuesDrop allows it (checkTakeover);
 // nothing is done to it otherwise, not even the recovery of a pending
 // revision. It returns the workloads of the release it wrote
-// (releaseWorkloads), for the rollout that follows.
+// (releaseWorkloads), for the rollout that follows. before is asked with what
+// the upgrade of an installed release is about to write (BeforeApply).
 func (h *HelmInstaller) Reconcile(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, values map[string]interface{}, wait bool,
-	allowValuesDrop func(revision int) bool,
+	allowValuesDrop func(revision int) bool, before LookAhead,
 ) ([]k4allv1alpha1.WorkloadReference, error) {
 	cfg, err := h.actionConfig(spec.Namespace)
 	if err != nil {
@@ -114,10 +116,47 @@ func (h *HelmInstaller) Reconcile(
 		return nil, fmt.Errorf("load chart %s: %w", chartPath, err)
 	}
 
+	if before != nil {
+		objects, err := h.upgradeWrites(ctx, cfg, name, spec, chartPath, values)
+		if err != nil {
+			h.log.Info("what the upgrade would write cannot be rendered", "name", name, "error", err.Error())
+		} else if objects != nil {
+			if err := before(ctx, spec, objects); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	if err := h.installOrUpgrade(ctx, cfg, name, spec, ch, values, wait); err != nil {
 		return nil, err
 	}
 	return h.releaseWorkloads(cfg, name, spec.Namespace)
+}
+
+// upgradeWrites are the objects that an upgrade of the release would write: a
+// dry run of it, with the lookups of the chart in the cluster. nil when the
+// release is not installed. It loads the chart anew, as Helm changes the one it
+// renders.
+func (h *HelmInstaller) upgradeWrites(
+	ctx context.Context, cfg *action.Configuration, name string, spec k4allv1alpha1.ComponentSpec, chartPath string,
+	values map[string]interface{},
+) ([]unstructured.Unstructured, error) {
+	installed, _, err := h.getRelease(cfg, name)
+	if err != nil || !installed {
+		return nil, err
+	}
+	ch, err := loader.Load(chartPath)
+	if err != nil {
+		return nil, err
+	}
+	upgrade := action.NewUpgrade(cfg)
+	upgrade.Namespace = spec.Namespace
+	upgrade.DryRunOption = "server"
+	rel, err := upgrade.RunWithContext(ctx, name, ch, NormalizeHelmValues(values))
+	if err != nil {
+		return nil, err
+	}
+	return decodeMultiDoc([]byte(rel.Manifest))
 }
 
 // releaseWorkloads names the workloads in the rendered manifest of the

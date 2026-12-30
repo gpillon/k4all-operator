@@ -27,7 +27,8 @@ import (
 //
 //   - when the work on a component starts: it is Installing (Upgrading
 //     between two steps of its path), its message says what is downloaded or
-//     applied, and Ready is False with componentsInWorkReason;
+//     applied, or which node loads its images before that (images_first.go),
+//     and Ready is False with componentsInWorkReason;
 //   - when it failed, before the next component. One that went well is
 //     written with the start of the next one. In between, a status with no
 //     component in work would read as the end of the pass: k4all-upgrade ends
@@ -96,6 +97,8 @@ type passStatus struct {
 	// worked on last, said or not.
 	said map[string]bool
 	last string
+	// work is the status of the component in work, as starts wrote it.
+	work k4allv1alpha1.ComponentStatus
 	// wrote: a write was tried, so the cache can be behind the status.
 	wrote bool
 }
@@ -155,6 +158,20 @@ func (p *passStatus) starts(
 	if st.AppliedHash != nextStepHash {
 		st.AppliedHash = applyAgainHash
 	}
+	p.work = st
+	p.write(ctx, name+" ("+what+")", func(next map[string]k4allv1alpha1.ComponentStatus) { next[name] = st })
+}
+
+// loads writes what the nodes load before the component in work is applied
+// (imagesFirst). A try that is not written as work (starts) says nothing here
+// either.
+func (p *passStatus) loads(ctx context.Context, what string) {
+	name := p.last
+	if !p.said[name] {
+		return
+	}
+	st := p.work
+	st.Message = inWorkPrefix + what
 	p.write(ctx, name+" ("+what+")", func(next map[string]k4allv1alpha1.ComponentStatus) { next[name] = st })
 }
 

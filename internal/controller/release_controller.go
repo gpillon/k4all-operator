@@ -89,6 +89,13 @@ type ReleaseReconciler struct {
 	// late are the components of the release whose rollout went late since
 	// the operator started, and has not ended (rolloutLate).
 	late map[string]bool
+	// imagesSpent is how long the nodes loaded images for the release
+	// (imagesFirst), and imagesLook the time between two looks at them
+	// (engine.ImageLoader.Every).
+	imagesSpent imagesTime
+	imagesLook  time.Duration
+	// imageLoadsRemoved: no pod that loads images is left (removeImageLoads).
+	imageLoadsRemoved bool
 	// leftoversAsked is when leftovers last looked, by component.
 	leftoversAsked map[string]time.Time
 	// veleroLocations are the storage locations VeleroReady was last
@@ -253,6 +260,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if upgrading != "" {
 		log.Info("component reconcile paused", "upgrading", upgrading)
+		r.removeImageLoads(ctx, log)
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, pausedReason,
 			"node upgrade in progress: "+upgrading)
 		if err := r.patchStatus(ctx, rm); err != nil {
@@ -348,6 +356,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held, pass,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
+	r.removeImageLoads(ctx, log)
 	dropUnreadRollouts(rm, active)
 	hookRequeue = sooner(hookRequeue, r.keepFailureTexts(pass.before, rm))
 	r.noteFailedTries(rm)
@@ -809,7 +818,9 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 
+		notLoaded := ""
 		opts := []engine.ReconcileOption{
+			engine.BeforeApply(r.imagesFirst(log, rm, pass, name, &notLoaded)),
 			engine.MutateObjects(hooks.ObjectMutator(r.hookReg.Get(name), config)),
 			engine.OnlyObjects(hooks.ChosenObjects(r.hookReg.Get(name), config, held)),
 			engine.AllowValuesDrop(func(revision int) bool {
@@ -831,9 +842,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			rm.Status.Components[name] = refusedTakeover(currentStatus, name, dropped)
 			continue
 		}
-		if goerrors.Is(err, engine.ErrHelmReleaseBusy) {
+		if applyWaits(err) {
 			// A helm operation that may still run (a previous leader
-			// finishing it): come back soon, as on an upgrade step.
+			// finishing it), or a node upgrade that began before the apply:
+			// come back soon, as on an upgrade step.
 			stepsLeft = true
 			if currentStatus.State != k4allv1alpha1.ComponentStatePending {
 				currentStatus.State = k4allv1alpha1.ComponentStatePending
@@ -865,6 +877,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		hookRequeue = sooner(hookRequeue, after)
 		stepsLeft = stepsLeft || intermediate || !rolledOut
 		if !rolledOut {
+			sayFound(st, notLoaded)
 			sayFound(st, found)
 		}
 		rm.Status.Components[name] = *st
