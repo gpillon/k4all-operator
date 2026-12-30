@@ -19,7 +19,7 @@ import (
 //
 // With more than one node the lease is 35 seconds. A sidecar renews it every
 // 4, and tries for 30 before it gives up: an API behind a shared address can be
-// without an answer for about 15 while a control plane restarts. By then (4+30)
+// without an answer for up to 18 while a control plane restarts. By then (4+30)
 // the lease has not ended yet. A sidecar that gives up starts again in its pod
 // and takes its own lease at once. On one node no pod moves to another one, and
 // the drivers keep upstream's lease, which writes less to etcd.
