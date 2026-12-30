@@ -45,7 +45,8 @@ import (
 
 // workloadsWait is how long the workloads of an apply may take to roll out
 // before their component is Failed: the time Helm waits for the resources of
-// an upgradePath step. KubeVirt and CDI have a longer limit (rolloutLimit).
+// an upgradePath step. A component whose operator makes the workloads can
+// have a longer limit (rolloutLimit).
 const workloadsWait = 10 * time.Minute
 
 // workloadsSettle is how long the workloads must stay rolled out, with no
@@ -286,6 +287,15 @@ func (r *ReleaseReconciler) skipRollouts(name string, spec k4allv1alpha1.Compone
 	}
 }
 
+// awaitOtherOperator gives st a rollout with no workloads when the apply
+// wrote none to wait for, and the operator of another component makes them
+// from it (hooks.OtherOperatorsRollout).
+func (r *ReleaseReconciler) awaitOtherOperator(name string, st *k4allv1alpha1.ComponentStatus, now time.Time) {
+	if hook, ok := r.hookReg.Get(name).(hooks.OtherOperatorsRollout); ok && hook.AwaitsOtherOperator() && st.Rollout == nil {
+		st.Rollout = &k4allv1alpha1.ComponentRollout{Since: metav1.NewTime(now)}
+	}
+}
+
 // goneRollout is what a component that is applied again, because a workload
 // it waited for was gone, keeps of the rollout before: when it started, and
 // whether it was late.
@@ -373,7 +383,7 @@ func (r *ReleaseReconciler) awaitWorkloads(
 // afterApply finishes st, the status the engine returned for an apply of
 // the component without an error, at version step of its upgradePath when
 // intermediate. With no workload to wait for (the apply wrote none, or the
-// hook skips them all) the component is Installed, or Upgrading between two
+// hook skips them all, and no other operator makes any) the component is Installed, or Upgrading between two
 // steps, as it always was at this point. If not, its workloads are looked
 // at for the first time, and it is Installing (or Upgrading) with the
 // rollout it waits for: the looks after this one end it (lookOnce). Its
@@ -395,6 +405,7 @@ func (r *ReleaseReconciler) afterApply(
 	}
 	now := time.Now()
 	r.skipRollouts(name, spec, st)
+	r.awaitOtherOperator(name, st, now)
 	if again != nil && st.Rollout != nil {
 		rollout := *st.Rollout
 		rollout.Since, rollout.AppliedAgain = again.since, ptr.To(metav1.NewTime(now))
