@@ -492,7 +492,9 @@ func (r *NodeJoinReconciler) wait(ctx context.Context, join *k4allv1alpha1.NodeJ
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinExpired,
 			"The token of this join was deleted before a node used it, so the code does not work any more. Make a new request.")
 	}
-	join.Status.Message = joinWaits(join.Spec.Role, join.Status.SecretRef, *join.Status.ExpiresAt)
+	if join.Status.Message, err = r.openMessage(ctx, join); err != nil {
+		return 0, err
+	}
 	if use.waiting != "" {
 		join.Status.Message = fmt.Sprintf("The node %s asked for its certificate, and nobody approved it yet. That is done by the "+
 			"controller manager in some seconds; if it is not, look at kubectl get csr.", use.waiting)

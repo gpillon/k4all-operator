@@ -70,9 +70,17 @@ kubectl -n k4all-operator-system get secret NAME -o jsonpath='{.data.k4allnode\.
 ```
 
 The message of the request names the release of the ISO to take: the one that the nodes run. While the nodes run more than
-one release, because an upgrade is under way, the request is `Pending`. A profile that cannot work (a gateway outside of
-the network, for example) is `Failed` before a token exists. Whether the disk is there, only the machine knows: its
-installer stops when it is not, and writes nothing.
+one release, the request is `Pending`, and the message names the nodes of each. A node that is not Ready counts only while
+an upgrade is under way, so a dead node on an older release does not stop the machine that takes its place.
+
+The request is `Failed` before a token exists when:
+
+- the profile cannot work, for example with a gateway outside of the network;
+- the profile has the name of a node that is Ready: kubeadm refuses it, after the disk was erased;
+- the nodes run a release before v2.8.6: its installer does not know the join volume, and an unattended ISO of it erases
+  the first disk that it finds.
+
+Whether the disk is there, only the machine knows: its installer stops when it is not, and writes nothing.
 
 The format of `node.json` belongs to k4all:
 [docs/join-volume.md](https://github.com/gpillon/k4all/blob/main/docs/join-volume.md) has all fields, how to use the volume

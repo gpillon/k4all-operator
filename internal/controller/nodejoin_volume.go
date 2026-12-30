@@ -22,14 +22,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
 // The join volume: a small filesystem with one file, which the installer of
@@ -114,28 +119,46 @@ func isHostOf(network netip.Prefix, a netip.Addr) bool {
 
 // clusterOSRelease is the release of k4all whose OS image the nodes run: the
 // one that a new node is installed with. While the nodes have more than one,
-// it is "", with all of them.
+// it is "", with all of them and their nodes. A node that is not Ready counts
+// only while an upgrade is under way: one that is gone for good, on an older
+// release, must not stop the machine that takes its place.
 func (r *NodeJoinReconciler) clusterOSRelease(ctx context.Context) (string, []string, error) {
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
 		return "", nil, err
 	}
-	seen := map[string]bool{}
-	for i := range nodes.Items {
-		if release := nodes.Items[i].Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" {
-			seen[release] = true
+	upgrade := &k4allv1alpha1.ClusterUpgrade{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, upgrade); client.IgnoreNotFound(err) != nil {
+		return "", nil, err
+	}
+	counted := slices.DeleteFunc(slices.Clone(nodes.Items), func(n corev1.Node) bool { return !nodeReady(&n) })
+	if len(counted) == 0 || upgradeBusy(upgrade, counted) != "" {
+		counted = nodes.Items
+	}
+	running := map[string][]string{}
+	for i := range counted {
+		if release := counted[i].Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" {
+			running[release] = append(running[release], counted[i].Name)
 		}
 	}
-	releases := make([]string, 0, len(seen))
-	for release := range seen {
-		releases = append(releases, release)
+	releases := make([]string, 0, len(running))
+	for release, names := range running {
+		if len(running) == 1 {
+			return release, []string{release}, nil
+		}
+		sort.Strings(names)
+		if len(names) > 3 {
+			names = append(names[:3], fmt.Sprintf("%d more", len(names)-3))
+		}
+		releases = append(releases, fmt.Sprintf("%s (%s)", release, strings.Join(names, ", ")))
 	}
 	sort.Strings(releases)
-	if len(releases) == 1 {
-		return releases[0], releases, nil
-	}
 	return "", releases, nil
 }
+
+// joinVolumeSince is the first release whose installer reads the join volume,
+// its candidates too.
+const joinVolumeSince = "v2.8.6-0"
 
 // profileReady checks a request with the form profile. A message means that
 // the join cannot be opened: for good, or (wait) not yet.
@@ -143,16 +166,71 @@ func (r *NodeJoinReconciler) profileReady(ctx context.Context, join *k4allv1alph
 	if message = checkProfile(join.Spec.Profile); message != "" {
 		return "", message + ". Nothing was made: make a new request.", false, nil
 	}
+	if message, err = r.nameTaken(ctx, join.Spec.Profile.Name); message != "" || err != nil {
+		return "", message + " Nothing was made: make a new request.", false, err
+	}
+	release, message, wait, err = r.newNodeRelease(ctx)
+	if order, ok := engine.CompareVersions(release, joinVolumeSince); ok && order < 0 {
+		return "", fmt.Sprintf("The nodes run k4all %s, and its installer does not know the join volume: an unattended ISO of it would not read "+
+			"the profile, and erase the first disk that it finds. Nothing was made. Upgrade the cluster to v2.8.6 or later first, or make a request "+
+			"with the form %s.", release, k4allv1alpha1.NodeJoinCommand), false, nil
+	}
+	return release, message, wait, err
+}
+
+// nameTaken says that a new node cannot have the name, "" when it can.
+// kubeadm refuses the name of a Ready node, but the disk of the new machine
+// is erased by then. A name whose Node is not Ready is that of a machine that
+// is installed again.
+func (r *NodeJoinReconciler) nameTaken(ctx context.Context, name string) (string, error) {
+	if name == "" {
+		return "", nil
+	}
+	node := &corev1.Node{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	if !nodeReady(node) {
+		return "", nil
+	}
+	return fmt.Sprintf("The cluster has a node %s already, and it is Ready: choose another name.", name), nil
+}
+
+// newNodeRelease is the release that a new node is installed with. A message
+// means that there is none: for good, or (wait) not yet.
+func (r *NodeJoinReconciler) newNodeRelease(ctx context.Context) (release, message string, wait bool, err error) {
 	release, releases, err := r.clusterOSRelease(ctx)
 	switch {
 	case err != nil || release != "":
 		return release, "", false, err
 	case len(releases) == 0:
 		return "", "No node says which release of k4all it runs (the annotation " + k4allv1alpha1.NodeReleaseAnnotation +
-			"), so the ISO for the new node is not known. Nothing was made.", false, nil
+			"), so the release for the new node is not known. Nothing was made.", false, nil
 	}
-	return "", "The nodes run more than one release (" + strings.Join(releases, ", ") +
-		"). Waits until the upgrade is over: a new node gets the release of the cluster.", true, nil
+	return "", "The nodes run more than one release: " + strings.Join(releases, ", ") +
+		". Waits until they run one: a new node gets the release of the cluster. When no upgrade is under way, upgrade the node that is " +
+		"behind, or delete its Node if it is gone for good.", true, nil
+}
+
+// openMessage is the message of an open join that nobody uses yet. The
+// release of the ISO for a join volume is the one in its node.json.
+func (r *NodeJoinReconciler) openMessage(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (string, error) {
+	where, expires := join.Status.SecretRef, *join.Status.ExpiresAt
+	if join.Spec.Form != k4allv1alpha1.NodeJoinProfile {
+		return joinWaits(join.Spec.Role, where, expires), nil
+	}
+	secret := &corev1.Secret{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: where.Namespace, Name: where.Name}, secret); apierrors.IsNotFound(err) {
+		return fmt.Sprintf("The Secret %s/%s with the join volume was deleted. If nobody has the volume, delete this request and make a new one.",
+			where.Namespace, where.Name), nil
+	} else if err != nil {
+		return "", err
+	}
+	volume := joinVolume{}
+	if err := json.Unmarshal(secret.Data[k4allv1alpha1.NodeJoinVolumeFileKey], &volume); err != nil {
+		return "", fmt.Errorf("read %s of the join volume", k4allv1alpha1.NodeJoinVolumeFileKey) // not err: it can quote the token
+	}
+	return joinProfileWaits(join, where, volume.Release, expires), nil
 }
 
 // joinProfileWaits is the message of an open join with a volume.
