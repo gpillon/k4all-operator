@@ -36,6 +36,8 @@ var errNoIngressNode = errors.New("no control-plane node with an InternalIP foun
 type ingressNodes struct {
 	// ip is the address it is published on; "" when none.
 	ip string
+	// name is the node that has ip.
+	name string
 	// elsewhere are the InternalIPs of the nodes it does not run on (the
 	// workers): nothing answers for it there.
 	elsewhere []string
@@ -64,11 +66,10 @@ func readIngressNodes(ctx context.Context, c client.Reader) (ingressNodes, error
 
 // chooseIngressNode picks the node whose InternalIP the ingress controller
 // is published on: a control-plane node, the bootstrap one first (its
-// k4all.magesgate.com/node-type, the node update-routes.sh publishes too),
-// then by name. The cache lists the nodes in no set order and the choice
-// must not follow it: the first node listed may be a worker, where nothing
-// answers, and another node at the next reconcile (#103). A node being
-// deleted is left out; readiness and cordons are not looked at, so a reboot
+// k4all.magesgate.com/node-type), then by name. The cache lists the nodes in
+// no set order and the choice must not follow it: the first node listed may
+// be a worker, where nothing answers, and another node at the next reconcile
+// (#103). A node being deleted is left out; readiness and cordons are not looked at, so a reboot
 // moves nothing. On a cluster with no control-plane label at all (not set
 // up by k4all), every node is a candidate, in the same order.
 func chooseIngressNode(nodes []corev1.Node) ingressNodes {
@@ -102,7 +103,7 @@ func chooseIngressNode(nodes []corev1.Node) ingressNodes {
 		case controlPlanes && !c.control:
 			out.elsewhere = append(out.elsewhere, c.ip)
 		case out.ip == "":
-			out.ip = c.ip
+			out.ip, out.name = c.ip, c.name
 		}
 	}
 	return out
