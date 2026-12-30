@@ -236,12 +236,25 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 	if err != nil {
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, "spec.ttl is no duration: nothing was made.")
 	}
-	command, err := joinCommand(ctx, r.reader())
+	target, err := readJoinTarget(ctx, r.reader())
 	if errors.Is(err, errNoDiscovery) {
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, fmt.Sprintf(
 			"A new node cannot find this cluster: %v. Nothing was made.", err))
 	} else if err != nil {
 		return 0, err
+	}
+	release := ""
+	if join.Spec.Form == k4allv1alpha1.NodeJoinProfile {
+		var message string
+		var wait bool
+		if release, message, wait, err = r.profileReady(ctx, join); err != nil {
+			return 0, err
+		} else if wait {
+			join.Status.Phase, join.Status.Message = k4allv1alpha1.NodeJoinPending, message
+			return nodeJoinIdle, nil
+		} else if message != "" {
+			return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, message)
+		}
 	}
 	certificateKey := ""
 	if join.Spec.Role == k4allv1alpha1.NodeJoinControl {
@@ -273,34 +286,49 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 	if err := r.Create(ctx, secret); err != nil {
 		return 0, fmt.Errorf("create the bootstrap token: %w", err)
 	}
-	if err := r.writeCode(ctx, join, command(token, certificateKey), certificateKey); err != nil {
+	data := map[string][]byte{k4allv1alpha1.NodeJoinCodeKey: []byte(base64.StdEncoding.EncodeToString(
+		[]byte(target.command(token, certificateKey) + "\n")))}
+	if certificateKey != "" {
+		data[nodeJoinCertificateKey] = []byte(certificateKey)
+	}
+	if join.Spec.Form == k4allv1alpha1.NodeJoinProfile {
+		file, err := joinVolumeFile(join.Spec, release, target, token, certificateKey, expires.Time)
+		if err != nil {
+			return 0, err
+		}
+		data[k4allv1alpha1.NodeJoinVolumeFileKey] = file
+		data[k4allv1alpha1.NodeJoinVolumeKey] = joinVolumeImage(file, start)
+	}
+	if err := r.writeCode(ctx, join, data); err != nil {
 		return 0, err
 	}
 
 	where := &k4allv1alpha1.NodeJoinSecretReference{Namespace: r.Runner.Namespace, Name: nodeJoinObject(join)}
 	join.Status = k4allv1alpha1.NodeJoinRequestStatus{Phase: k4allv1alpha1.NodeJoinReady, ExpiresAt: &expires, TokenID: id,
 		SecretRef: where, Message: joinWaits(join.Spec.Role, where, expires)}
+	if join.Spec.Form == k4allv1alpha1.NodeJoinProfile {
+		join.Status.Message = joinProfileWaits(join, where, release, expires)
+	}
 	return nodeJoinIdle, nil
+}
+
+func joinRoleName(role string) string {
+	if role == k4allv1alpha1.NodeJoinControl {
+		return "control plane"
+	}
+	return role
 }
 
 // joinWaits is the message of an open join that nobody uses yet.
 func joinWaits(role string, where *k4allv1alpha1.NodeJoinSecretReference, expires metav1.Time) string {
-	what := "worker"
-	if role == k4allv1alpha1.NodeJoinControl {
-		what = "control plane"
-	}
 	return fmt.Sprintf("Waits for the new %s until %s. Run sudo /var/opt/k4all/bin/join_cluster.sh on it, with the code: "+
-		"the key %s of the Secret %s/%s.", what, expires.UTC().Format(time.RFC3339), k4allv1alpha1.NodeJoinCodeKey, where.Namespace, where.Name)
+		"the key %s of the Secret %s/%s.", joinRoleName(role), expires.UTC().Format(time.RFC3339), k4allv1alpha1.NodeJoinCodeKey, where.Namespace, where.Name)
 }
 
 // writeCode puts the code of a join into its Secret: what generate_join.sh
-// prints, the join command in base64.
-func (r *NodeJoinReconciler) writeCode(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest, command, certificateKey string) error {
+// prints, the join command in base64. A join volume is in the same Secret.
+func (r *NodeJoinReconciler) writeCode(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest, data map[string][]byte) error {
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: r.Runner.Namespace, Name: nodeJoinObject(join)}}
-	data := map[string][]byte{k4allv1alpha1.NodeJoinCodeKey: []byte(base64.StdEncoding.EncodeToString([]byte(command + "\n")))}
-	if certificateKey != "" {
-		data[nodeJoinCertificateKey] = []byte(certificateKey)
-	}
 	err := r.reader().Get(ctx, client.ObjectKeyFromObject(secret), secret)
 	if err == nil {
 		secret.Data = data

@@ -21,13 +21,24 @@ const (
 	NodeJoinFailed  = "Failed"  // the message says why, and what to do
 )
 
-// NodeJoinCodeKey is the key of the code in the Secret of status.secretRef.
-const NodeJoinCodeKey = "code"
+// The forms of a join.
+const (
+	NodeJoinCommand = "command"
+	NodeJoinProfile = "profile"
+)
+
+// The keys of the Secret of status.secretRef.
+const (
+	NodeJoinCodeKey       = "code"          // the code for join_cluster.sh
+	NodeJoinVolumeFileKey = "node.json"     // form profile: the file of the join volume
+	NodeJoinVolumeKey     = "k4allnode.iso" // form profile: the volume itself, as an image with that file
+)
 
 // NodeJoinRequestSpec opens the cluster for one new node. It cannot change.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a join request cannot change: make a new one"
 // +kubebuilder:validation:XValidation:rule="duration(self.ttl) >= duration('5m')",message="ttl: at least 5m"
 // +kubebuilder:validation:XValidation:rule="duration(self.ttl) <= duration('24h')",message="ttl: at most 24h"
+// +kubebuilder:validation:XValidation:rule="(self.form == 'profile') == has(self.profile)",message="profile: with the form profile, and only with it"
 // +kubebuilder:validation:XValidation:rule="self.role != 'control' || duration(self.ttl) <= duration('2h')",message="ttl: at most 2h for a control plane"
 type NodeJoinRequestSpec struct {
 	// What the new node is: worker or control (a control plane).
@@ -43,11 +54,76 @@ type NodeJoinRequestSpec struct {
 	// +kubebuilder:validation:Pattern=`^([0-9]{1,2}h)?([0-9]{1,4}m)?$`
 	TTL string `json:"ttl,omitempty"`
 	// How the new node gets the join. command: a code, which an admin gives
-	// to join_cluster.sh on the new node.
+	// to join_cluster.sh on the new node. profile: a join volume, with which
+	// the ISO of k4all installs the new node and joins it, and asks nothing.
 	// +optional
 	// +kubebuilder:default=command
-	// +kubebuilder:validation:Enum=command
+	// +kubebuilder:validation:Enum=command;profile
 	Form string `json:"form,omitempty"`
+	// What the installer needs to know. Only with the form profile.
+	// +optional
+	Profile *NodeProfile `json:"profile,omitempty"`
+}
+
+// NodeProfile is the answers of the installer for one new node.
+type NodeProfile struct {
+	// The name of the node. Without it k4all makes one, such as
+	// kube-worker-1a2b3.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
+	Name string `json:"name,omitempty"`
+	// The disk that is ERASED and gets the system: /dev/sda, or better a
+	// name that does not change, below /dev/disk/by-id/. When the machine
+	// does not have it, the installer stops and writes nothing.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^/dev/[A-Za-z0-9][A-Za-z0-9/_.:+=@-]*$`
+	Disk string `json:"disk"`
+	// The network. Without it, or without an address, DHCP.
+	// +optional
+	Network *NodeProfileNetwork `json:"network,omitempty"`
+	// How an admin logs in to the node, as the user core.
+	User NodeProfileUser `json:"user"`
+}
+
+// NodeProfileNetwork is one network card. An address needs a gateway and a
+// DNS server.
+type NodeProfileNetwork struct {
+	// The card, by its name or its MAC address. Without it, the first one
+	// with a link.
+	// +optional
+	// +kubebuilder:validation:MaxLength=17
+	// +kubebuilder:validation:Pattern=`^([A-Za-z0-9][A-Za-z0-9_.-]{0,14}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})$`
+	Interface string `json:"interface,omitempty"`
+	// IPv4 with its prefix, such as 192.0.2.20/24.
+	// +optional
+	// +kubebuilder:validation:MaxLength=18
+	Address string `json:"address,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxLength=15
+	Gateway string `json:"gateway,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:items:MaxLength=15
+	DNS []string `json:"dns,omitempty"`
+}
+
+// NodeProfileUser is the login of the user core: at least one of the two.
+// +kubebuilder:validation:XValidation:rule="size(self.sshKeys) > 0 || size(self.passwordHash) > 0",message="user: an SSH key or a password hash, or nobody can log in"
+type NodeProfileUser struct {
+	// Public SSH keys, one line each.
+	// +optional
+	// +kubebuilder:validation:MaxItems=10
+	// +kubebuilder:validation:items:MaxLength=2048
+	// +kubebuilder:validation:items:Pattern=`^(ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/]+={0,3}( [A-Za-z0-9@._+:/ -]*)?$`
+	SSHKeys []string `json:"sshKeys,omitempty"`
+	// The hash of a password, as `mkpasswd` or `openssl passwd -6` writes
+	// it, never the password. Who can read the request can read it: an SSH
+	// key is better.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^\$(y|6|5|2[aby])\$[A-Za-z0-9./$=,]{20,200}$`
+	PasswordHash string `json:"passwordHash,omitempty"`
 }
 
 // NodeJoinRequestStatus is where the join stands. It has nothing secret.
@@ -64,8 +140,10 @@ type NodeJoinRequestStatus struct {
 	// The public half of the bootstrap token.
 	// +optional
 	TokenID string `json:"tokenID,omitempty"`
-	// The Secret that has the code, under the key code. Only while the
-	// phase is Ready: the Secret is deleted when the join closes.
+	// The Secret that has the code, under the key code, and with the form
+	// profile the join volume, under k4allnode.iso and as the file
+	// node.json. Only while the phase is Ready: the Secret is deleted when
+	// the join closes.
 	// +optional
 	SecretRef *NodeJoinSecretReference `json:"secretRef,omitempty"`
 	// The Node that joined.
