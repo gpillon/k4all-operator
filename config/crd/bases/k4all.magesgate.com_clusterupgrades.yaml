@@ -487,6 +487,12 @@ spec:
                         drain that a Stop ended (Finish).
                       format: date-time
                       type: string
+                    downloadStartedAt:
+                      description: |-
+                        When the operator asked the node for the image of its next hop. Gone
+                        once the node is cordoned.
+                      format: date-time
+                      type: string
                     drainStartedAt:
                       description: |-
                         When the operator cordoned the node for the current hop. A retry
@@ -521,6 +527,8 @@ spec:
                       - TargetRejected
                       - RollbackRebooted
                       - NodeNotReady
+                      - Downloading
+                      - DownloadFailed
                       - DrainBlocked
                       - WaitingForApproval
                       - Remediating
