@@ -55,11 +55,12 @@ drivers:
     name: rook-ceph.nvmeof.csi.ceph.com
 `
 
-// renderDrivers renders the Driver objects of ceph-csi-drivers 1.1.0 (its
-// templates/driver.yaml, _helpers.tpl and values.yaml, as published; Apache
-// 2.0, in testdata/charts) with k4all's release values and extra on top, as
-// the engine layers a hook's values, in namespace.
-func renderDrivers(t *testing.T, namespace string, extra map[string]interface{}) []*unstructured.Unstructured {
+// renderCephCSIDrivers renders ceph-csi-drivers 1.1.0 (its
+// templates/driver.yaml, operatorConfig.yaml, _helpers.tpl and values.yaml, as
+// published; Apache 2.0, in testdata/charts) with k4all's release values and
+// extra on top, as the engine layers a hook's values, in namespace. By the
+// template's file name.
+func renderCephCSIDrivers(t *testing.T, namespace string, extra map[string]interface{}) map[string]string {
 	t.Helper()
 	ch, err := loader.Load(filepath.Join("testdata", "charts", "ceph-csi-drivers"))
 	if err != nil {
@@ -80,8 +81,18 @@ func renderDrivers(t *testing.T, namespace string, extra map[string]interface{})
 	if err != nil {
 		t.Fatalf("render the chart: %v", err)
 	}
+	files := map[string]string{}
+	for path, content := range out {
+		files[filepath.Base(path)] = content
+	}
+	return files
+}
+
+// renderDrivers renders the Driver objects of ceph-csi-drivers.
+func renderDrivers(t *testing.T, namespace string, extra map[string]interface{}) []*unstructured.Unstructured {
+	t.Helper()
 	var drivers []*unstructured.Unstructured
-	for _, doc := range strings.Split(out["ceph-csi-drivers/templates/driver.yaml"], "\n---") {
+	for _, doc := range strings.Split(renderCephCSIDrivers(t, namespace, extra)["driver.yaml"], "\n---") {
 		obj := map[string]interface{}{}
 		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
 			t.Fatalf("rendered Driver: %v\n%s", err, doc)
