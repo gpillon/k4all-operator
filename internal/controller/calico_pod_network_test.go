@@ -222,21 +222,24 @@ func TestCalicoPodNetwork_AnApplyDoesNotWriteTheReleases(t *testing.T) {
 	if len(*applied) != 0 {
 		t.Errorf("the operator's upgrade applied components again: %v", *applied)
 	}
-	if after := lab.status(calicoCNI); !reflect.DeepEqual(after, before) {
-		t.Errorf("calico's status changed at the operator's upgrade: %+v, before %+v", after, before)
-	}
+	lab.wantCalicoTakenOver("at the operator's upgrade", before)
 	// Sync writes the method once (#209), and no pool.
 	if got := seen(); !slices.Equal(got, []string{ownPodNetwork}) {
 		t.Errorf("at the operator's upgrade the Installation's pod network was %q, want %s", got, ownPodNetwork)
+	}
+
+	// Nor does a feature that Calico does not follow apply it (#182).
+	isCalicos := func(obj string) bool { return strings.Contains(obj, `"operator.tigera.io/v1"`) }
+	lab.editConfig(func(spec *k4allv1alpha1.ClusterConfigSpec) { spec.Features.OVSCNI.Enabled = true })
+	lab.reconcile()
+	if slices.ContainsFunc(*applied, isCalicos) {
+		t.Errorf("a feature turned on applied Calico again: %v", *applied)
 	}
 
 	for _, tc := range []struct {
 		name string
 		do   func()
 	}{
-		{"a feature turned on", func() {
-			lab.editConfig(func(spec *k4allv1alpha1.ClusterConfigSpec) { spec.Features.Virt.Enabled = true })
-		}},
 		{"a componentOverride of calico", func() {
 			lab.editConfig(func(spec *k4allv1alpha1.ClusterConfigSpec) {
 				spec.ComponentOverrides = map[string]k4allv1alpha1.ComponentOverride{

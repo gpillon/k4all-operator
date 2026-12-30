@@ -160,6 +160,20 @@ func (l *cniLab) wantCalicoInstalled(when string) {
 	}
 }
 
+// wantCalicoTakenOver checks that Calico's status is as operator v0.8.1 left
+// it, but for the hash: that one hashed the whole ClusterConfig.
+func (l *cniLab) wantCalicoTakenOver(when string, before k4allv1alpha1.ComponentStatus) {
+	l.t.Helper()
+	after := l.status(calicoCNI)
+	if after.AppliedHash == before.AppliedHash {
+		l.t.Errorf("%s: calico still has the hash of operator v0.8.1", when)
+	}
+	after.AppliedHash = before.AppliedHash
+	if !reflect.DeepEqual(after, before) {
+		l.t.Errorf("%s: calico's status changed: %+v, before %+v", when, after, before)
+	}
+}
+
 // wantNoWrite reconciles twice and checks that nothing writes the
 // Installation: calico-node would roll again.
 func (l *cniLab) wantNoWrite(when string) {
@@ -220,9 +234,7 @@ func TestCalicoNodeAddress_AClusterThatRunsGetsItOnce(t *testing.T) {
 	if len(*applied) != 0 {
 		t.Errorf("the operator's upgrade applied components again: %v", *applied)
 	}
-	if after := lab.status(calicoCNI); !reflect.DeepEqual(after, before) {
-		t.Errorf("calico's status changed: %+v, before %+v", after, before)
-	}
+	lab.wantCalicoTakenOver("after the operator's upgrade", before)
 	if now, _, _ := unstructured.NestedSlice(lab.readInstallation().Object, "spec", "calicoNetwork", "ipPools"); len(pools) != 1 ||
 		!reflect.DeepEqual(now, pools) {
 		t.Errorf("ipPools = %v, before %v", now, pools)
