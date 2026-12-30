@@ -1288,3 +1288,22 @@ func TestDecide_AnEndedUpgradeStaysSucceededWithoutTheGraph(t *testing.T) {
 		})
 	}
 }
+
+// The nodes' timer syncs cluster patches with nobody writing targetRelease: the
+// upgrade to the release before them stays over without the graph too.
+func TestDecide_AClusterPatchAfterAnEndedUpgradeKeepsItEndedWithoutTheGraph(t *testing.T) {
+	ended, _ := Decide(Input{Spec: target(imageRelease), Nodes: threeNodes(imageRelease), ManifestRelease: "v2.8.1",
+		Graph: graph28(t), Now: now, Generation: 3})
+	expectPhase(t, ended, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if ended.CurrentRelease != "v2.8.1" {
+		t.Fatalf("currentRelease %s, want the cluster patch", ended.CurrentRelease)
+	}
+	in := Input{Spec: target(imageRelease), Nodes: threeNodes(imageRelease), ManifestRelease: "v2.8.1",
+		GraphErr: errors.New("no route to host"), Now: now, Generation: 3, Previous: ended}
+	for range 2 {
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+		in.Previous = status
+	}
+}
