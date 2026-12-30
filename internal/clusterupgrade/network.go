@@ -52,9 +52,7 @@ type NetworkObjectNode struct {
 //   - its confirmation is Waiting or Reverting; or
 //   - its confirmation is RevertFailed, and nobody accepted the nodes as they
 //     are: a node may have a change that nobody confirmed, and may not be
-//     reached any more once it reboots. k4all-upgrade does not wait for that:
-//     it is a person's to end, and a node drained for its hop would wait too;
-//     or
+//     reached any more once it reboots; or
 //   - its phase is Pending and one of its nodes has already changed: that
 //     node's phase is Ready. k4all-upgrade reads the same fields on the
 //     nodes, with the same rule, up to here; or

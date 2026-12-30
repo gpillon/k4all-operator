@@ -168,6 +168,10 @@ type rolloutNode struct {
 	// refused says why the node's change was not made at all: the API VIP
 	// could not follow the node's address.
 	refused string
+	// denied is why the API server refused this write of the node when it was
+	// last tried, at deniedAt; "" when it did not (NetworkReconciler.refusals).
+	denied   string
+	deniedAt time.Time
 	// takes: a bridge takes the node's addresses in this change.
 	takes bool
 	// gives: a bridge gives them back.
@@ -274,6 +278,9 @@ type rolloutDecision struct {
 	// it goes past what keeps the nodes busy (rolloutNode.pastBusy).
 	apply    string
 	pastBusy bool
+	// refused are the nodes in their turn whose write the API server refused
+	// when it was last tried (rolloutNode.denied). apply may be one of them.
+	refused []string
 	// restart names the node whose Cilium agent is restarted now; "" for
 	// none. Never with apply. removal: because a bridge left Cilium's
 	// devices, not for a bridge that takes the node's address next.
@@ -359,6 +366,9 @@ type rollout struct {
 	// behind one that waits for what keeps the nodes busy.
 	forCilium bool
 	forBusy   bool
+	// again is the node, of those whose write the API server refused, that was
+	// tried first: it is tried again when no other node takes its turn.
+	again *rolloutNode
 	// addressesStay says why no node gives its address to a bridge now.
 	addressesStay string
 }
@@ -387,6 +397,9 @@ func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
 		if n.cilium.Step != hooks.CiliumKnows {
 			ro.d.cilium[n.name] = ro.ciliumTurn(n, step)
 		}
+	}
+	if n := ro.again; n != nil && ro.inProgress == "" {
+		ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
 	}
 	ro.afterRemoval(ordered)
 	return ro.d
@@ -547,9 +560,17 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	if (n.takes || n.gives) && n.agentsAway != "" {
 		return ro.waitForCilium(n, fmt.Sprintf("waits for Cilium: %s, and no node's address moves meanwhile", n.agentsAway))
 	}
-	ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
+	if n.denied == "" {
+		ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
+	} else {
+		// What takes the other nodes back goes past it.
+		ro.d.refused = append(ro.d.refused, n.name)
+		if ro.again == nil || n.deniedAt.Before(ro.again.deniedAt) {
+			ro.again = &n
+		}
+	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
-	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
+	return rolloutStep{step: rolloutApplying, message: n.denied, reason: k4allv1alpha1.NetworkReasonApplying}
 }
 
 // waitForPorts is the step of a node in its turn whose report names no port of
@@ -577,7 +598,7 @@ func (ro *rollout) waitForCilium(n rolloutNode, why string) rolloutStep {
 // waits is why it is not the turn of a ready node; moves: its address is to
 // move.
 func (ro *rollout) waits(n rolloutNode, moves bool) (step rolloutStep, waits bool) {
-	past := n.revertOnly && (ro.failed || ro.forCilium || (ro.forBusy && n.pastBusy))
+	past := n.revertOnly && (ro.failed || ro.forCilium || ro.again != nil || (ro.forBusy && n.pastBusy))
 	switch {
 	case ro.stopped != "" && !past:
 		// Behind a node that waits for Cilium the rollout has ended too, for
