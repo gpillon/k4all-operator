@@ -146,9 +146,14 @@ sets `nodeAddressAutodetectionV4` of the Installation to `kubernetes: NodeIntern
 Kubernetes has for the node, whatever interfaces a network adds later. Before, Calico took the address of the newest
 interface.
 
-The operator does that once, and only where no method was set or Calico's default (`firstFound: true`) was. A method of
-your own stays, also one you set later. If you remove the method, Calico writes `firstFound: true` back, and the
-operator leaves it. A Calico that is `Unmanaged` in the ReleaseManifest never gets the change: set it by hand.
+A new Installation has the setting from its first moment. In one that is there the operator sets it once, and only where
+no method was set or Calico's default (`firstFound: true`) was. A method of your own stays, also one you set later. If
+you remove the method, Calico writes `firstFound: true` back, and the operator leaves it. A Calico that is `Unmanaged`
+in the ReleaseManifest never gets the change: set it by hand.
+
+Calico takes one method only. With `firstFound: true` next to another one it starts no `calico-node`, and says `no more
+than one node address autodetection method can be specified per-family`. The operator then takes `firstFound` away and
+leaves the other: when it starts, and at least every five minutes.
 
 The change restarts `calico-node`, one node after the other. k4all does not show when that is done (#195). To see it:
 
