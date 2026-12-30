@@ -57,7 +57,8 @@ type PodImages struct {
 
 // BeforeApply calls f with the objects that an apply is about to write, those
 // of a Helm component as Helm renders them, and the component as it is applied,
-// its version resolved. An error of f stops the apply: nothing is written. f is
+// its version resolved. An error of f stops the apply: nothing is written but
+// the CRDs of a chart (applyCRDs), which are there before f is asked. f is
 // not called for a Helm release that is not installed yet, nor when the objects
 // cannot be read: the apply itself says that then.
 func BeforeApply(f LookAhead) ReconcileOption {
