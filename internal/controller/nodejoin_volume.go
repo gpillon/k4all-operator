@@ -80,16 +80,19 @@ func checkProfile(p *k4allv1alpha1.NodeProfile) string {
 	if strings.Contains(p.Disk, "..") {
 		return "spec.profile.disk is no path of a disk"
 	}
+	if strings.HasPrefix(p.Name, "localhost") { // the installer refuses it too
+		return "spec.profile.name is the name that every machine has for itself"
+	}
 	n := p.Network
 	if n == nil || (n.Address == "" && n.Gateway == "" && len(n.DNS) == 0) {
 		return ""
 	}
 	address, err := netip.ParsePrefix(n.Address)
-	if err != nil || !address.Addr().Is4() || address.Bits() < 1 || address.Bits() > 30 {
-		return "spec.profile.network.address is no IPv4 address with its prefix, such as 192.0.2.20/24"
+	if err != nil || !address.Addr().Is4() || address.Bits() < 1 || address.Bits() > 30 || !isHostOf(address, address.Addr()) {
+		return "spec.profile.network.address is no IPv4 address of a machine with its prefix, such as 192.0.2.20/24"
 	}
 	gateway, err := netip.ParseAddr(n.Gateway)
-	if err != nil || !gateway.Is4() || !address.Contains(gateway) || gateway == address.Addr() {
+	if err != nil || !gateway.Is4() || !isHostOf(address, gateway) || gateway == address.Addr() {
 		return "spec.profile.network.gateway is no other address in the network of spec.profile.network.address"
 	}
 	if len(n.DNS) == 0 {
@@ -101,6 +104,12 @@ func checkProfile(p *k4allv1alpha1.NodeProfile) string {
 		}
 	}
 	return ""
+}
+
+// isHostOf: an IPv4 address in the network that a machine can have, so not the
+// first (the network itself) and not the last (the broadcast address).
+func isHostOf(network netip.Prefix, a netip.Addr) bool {
+	return network.Contains(a) && a != network.Masked().Addr() && network.Contains(a.Next())
 }
 
 // clusterOSRelease is the release of k4all whose OS image the nodes run: the
