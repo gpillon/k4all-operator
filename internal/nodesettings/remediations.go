@@ -37,6 +37,9 @@ const (
 	// ReasonNetworkChangeInWork: a NetworkBridge or a ClusterNetwork is in
 	// the middle of a change; the rollout waits for it, as an upgrade does.
 	ReasonNetworkChangeInWork = k4allv1alpha1.ReasonNetworkChangeInWork
+	// ReasonControlPlaneJoining: a control plane joins the cluster; the
+	// rollout waits for it, as an upgrade does.
+	ReasonControlPlaneJoining = "ControlPlaneJoining"
 )
 
 // The phrases drain.BlockedMessage starts with: the rollout's message says
@@ -99,12 +102,12 @@ func approvals(spec *k4allv1alpha1.NodesConfig) []k4allv1alpha1.NodeRolloutAppro
 }
 
 // halted tells whether the rollout starts no step soon: paused, waiting
-// for a ClusterUpgrade or a network change, for a person's word about a node
+// for a ClusterUpgrade, a network change or a new control plane, for a person's word about a node
 // that was rolled back, or with settings it cannot roll out (kubelet-config
 // missing, settings that do not fit). The records of a node not in its step
 // are then put back at once.
 func (d *decision) halted() bool {
-	if d.in.UpgradeBusy != "" || d.in.NetworkBusy != "" || d.in.KubeletConfigMissing {
+	if d.in.UpgradeBusy != "" || d.in.NetworkBusy != "" || d.in.JoinBusy != "" || d.in.KubeletConfigMissing {
 		return true
 	}
 	if d.in.Spec != nil && d.in.Spec.Rollout != nil && d.in.Spec.Rollout.Paused {

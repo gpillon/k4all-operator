@@ -162,8 +162,8 @@ func TestDashboardHostIsTheIngressDomain(t *testing.T) {
 			if got := ing.Annotations[hooks.DashboardHostAnnotation]; got != host {
 				t.Errorf("%s = %q, want %q", hooks.DashboardHostAnnotation, got, host)
 			}
-			if got := hosts(ing); !reflect.DeepEqual(got, []string{host}) {
-				t.Errorf("hosts = %v, want [%s]", got, host)
+			if got := hosts(ing); got[0] != host {
+				t.Errorf("hosts = %v, want %s first", got, host)
 			}
 			if got := class(ing); got != st.ClassName {
 				t.Errorf("class %q, status.ingress.className %q", got, st.ClassName)

@@ -86,7 +86,8 @@ spec:
                       Accept a machine that started over the network, or through its baseboard
                       controller (the Host's status.startedFrom). Nobody can tell whether
                       somebody on the way changed what such a machine runs, and it gets the
-                      join data of the cluster. Only for a network that you trust.
+                      join data of the cluster. Only for a network that you trust, and only
+                      for a worker: a control plane is refused all the same.
                     type: boolean
                   disk:
                     description: The disk that is ERASED and gets the system.
@@ -276,8 +277,8 @@ spec:
                   How long the join is open, from the moment the code is there: hours
                   and minutes, such as 45m or 1h30m. 5m to 24h for a worker, at most 2h
                   for a control plane. With the form machine it runs from the moment the
-                  request is made and is at least 2h: the machine has to begin an hour
-                  and a half before the end.
+                  request is made and is at least 2h, so for a control plane exactly 2h:
+                  the machine has to begin an hour and a half before the end.
                 maxLength: 8
                 minLength: 2
                 pattern: ^([0-9]{1,2}h)?([0-9]{1,4}m)?$
@@ -296,8 +297,6 @@ spec:
               rule: (self.form == 'profile') == has(self.profile)
             - message: 'machine: with the form machine, and only with it'
               rule: (self.form == 'machine') == has(self.machine)
-            - message: 'role: a machine that waits in Cloister becomes a worker'
-              rule: self.form != 'machine' || self.role == 'worker'
             - message: 'ttl: at least 2h for a machine: its last hour and a half is
                 kept for the installation'
               rule: self.form != 'machine' || duration(self.ttl) >= duration('2h')

@@ -187,6 +187,9 @@ type Input struct {
 	// starts either. That takes a minute, and the next agent's comes at once
 	// after it: what was changed for the node of the next step stays (halted).
 	AgentRestart string
+	// JoinBusy says which control plane joins the cluster: no step starts
+	// while etcd takes its member. "" when none does.
+	JoinBusy string
 	// PodNetwork is for the maxPods check.
 	PodNetwork PodNetwork
 	// Self is the operator's pod (nil: unknown); SelfEvictTried that the
@@ -453,6 +456,10 @@ func (d *decision) run() {
 	// Before the nodes: a network change can be why one is not Ready.
 	if busy := cmp.Or(d.in.NetworkBusy, d.in.AgentRestart); busy != "" {
 		d.block(ReasonNetworkChangeInWork, busy)
+		return
+	}
+	if d.in.JoinBusy != "" {
+		d.block(ReasonControlPlaneJoining, d.in.JoinBusy)
 		return
 	}
 	for _, n := range d.nodes {

@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ClusterUpgradeName is the name of the only ClusterUpgrade. The operator
@@ -226,11 +227,18 @@ type RemediationApproval struct {
 	// acknowledge changes nothing. On a finding that blocks it counts with
 	// Accept only; on one that disrupts every decision means Accept. A pod that
 	// declares no controller is then deleted by the drain, and nothing makes it
-	// again. One that is made later under the same name needs an Accept of its
-	// own. k4all tells it by the last write of the tool that set the approvals,
-	// so take an entry out once its pod is gone.
+	// again. The same goes for a VirtualMachineInstance that no VirtualMachine
+	// and no other controller makes again. One that is made later under the same
+	// name needs an Accept of its own: uid tells the two apart. Without uid, k4all
+	// tells it by the last write of the tool that set the approvals, so take an
+	// entry out once its object is gone.
 	// +optional
 	Decision ApprovalDecision `json:"decision,omitempty"`
+	// The uid of the object that the Accept is for, as the finding shows it. The
+	// approval then counts for that object only, and never for another one of the
+	// same name. Read for a finding that has a uid; left out: see decision.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// The targetRelease it was given for. An approval for another release is
 	// ignored: approvals never carry over to the next upgrade.
 	// +kubebuilder:validation:Pattern=`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`
@@ -524,6 +532,11 @@ type Finding struct {
 	Kind string `json:"kind"`
 	// The object the finding is about.
 	Object ObjectRef `json:"object"`
+	// The object's uid, when the drain loses the object for good: a pod that
+	// declares no controller, or a VirtualMachineInstance that nothing makes
+	// again. For the uid of its approval.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 	// The remediations that remove or soften the finding.

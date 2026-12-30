@@ -4,6 +4,7 @@
 package clusterupgrade
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -185,6 +186,10 @@ type Input struct {
 	// middle of a change (NetworkBusy): no node starts a hop and the cluster
 	// step does not start until it is over. "" when none is.
 	NetworkBusy string
+	// JoinBusy says which control plane joins the cluster: etcd takes a
+	// member, and that stops halfway when another control plane reboots. No
+	// node starts a hop and the cluster step does not start. "" when none does.
+	JoinBusy string
 	// Components are the components of the ReleaseManifest that roll out or
 	// are Failed (Components), sorted. The next node waits for the first
 	// kind, for a time (waitForComponents); the status names the others.
@@ -396,11 +401,11 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		status.Message = hop + ": " + msg
 		return nil, ""
 	}
-	if in.NetworkBusy != "" {
+	if busy := cmp.Or(in.NetworkBusy, in.JoinBusy); busy != "" {
 		if i := nextPending(*status); i >= 0 {
-			status.Nodes[i].Message = cut(in.NetworkBusy)
+			status.Nodes[i].Message = cut(busy)
 		}
-		status.Message = hop + ": " + in.NetworkBusy
+		status.Message = hop + ": " + busy
 		return nil, ""
 	}
 	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in), waitForCeph(in, *status)} {
@@ -752,6 +757,17 @@ func clusterRelease(in Input, nodeRelease string) string {
 	return tag
 }
 
+// ended says, without the graph, that the upgrade is over: it had Succeeded
+// for this target, and the cluster still runs it or a cluster patch after it,
+// with a node that joined since then too. The server of the graph not
+// answering is no reason to call it Progressing, which holds the node settings
+// and a new control plane.
+func ended(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	target := in.Spec.TargetRelease
+	return in.Previous.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && accepted(in, target) &&
+		!older(clusterRelease(in, status.NodeRelease), target) && !slices.ContainsFunc(in.Nodes, syncPending)
+}
+
 // syncedRelease is the release the cluster's manifest is at, whatever kind
 // of release that is: the ReleaseManifest's imageTag when it is a version
 // after nodeRelease, else nodeRelease. A cluster patch at or before it has
@@ -814,6 +830,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		}
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
 			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
+	case in.Graph == nil && ended(in, *status):
+		status.Path = reachedPath(in, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):

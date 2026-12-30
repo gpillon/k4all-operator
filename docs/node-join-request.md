@@ -94,7 +94,7 @@ a password hash.
 ## A machine that waits in Cloister
 
 With `form: machine` a machine that started from a boot media of Cloister, and waits there, is installed with k4all and
-becomes a worker of the cluster that Cloister runs on. Nobody types anything on it. This needs Cloister's boot server, a
+becomes a worker or a control plane of the cluster that Cloister runs on. Nobody types anything on it. This needs Cloister's boot server, a
 Cloister that has the kind `NodeApproval`, and nodes with the OS image of k4all v2.8.6 or later.
 
 **The disk that the request names is erased**, all of it. One thing stays, as with every k4all installer: a volume group
@@ -106,8 +106,8 @@ kind: NodeJoinRequest
 metadata:
   name: worker-7
 spec:
-  role: worker                 # a control plane is not possible
-  ttl: 3h                      # at least 2h, see below
+  role: worker                 # or control, see "A control plane from a waiting machine"
+  ttl: 3h                      # at least 2h, for a control plane exactly 2h; see below
   form: machine
   machine:
     host: HOST                 # the name of the Host in cloister-system
@@ -139,7 +139,8 @@ others, so the request does not count any more.
 of this cluster, and whoever had the media in their hands can read them. Cloister refuses a media that was changed since it
 was made, one with SSH keys, and one with other kernel arguments than `console=`. A machine that started over the network, or
 through its baseboard controller (`startedFrom` of the Host), is refused too: nobody can tell whether somebody on the way
-changed what it runs. In a network that you trust, `machine.allowNetworkStart: true` accepts it.
+changed what it runs. In a network that you trust, `machine.allowNetworkStart: true` accepts it for a worker, and never for a
+control plane.
 
 When two disks of the machine have the same serial number and size, as two namespaces of one NVMe drive, only a `path` under
 `/dev/disk/by-path` counts: any other name can lead to the wrong one of the two after the next start.
@@ -179,6 +180,31 @@ A request that is deleted when its node has joined and is not Ready yet stays un
 at most: Cloister learns from it that the machine is a node. When the node takes longer, Cloister shows the machine as installed,
 without a node.
 
+### A control plane from a waiting machine
+
+`role: control` with `ttl: 2h`. The machine has half an hour to begin. A control plane gets the certificates of the cluster, so
+more has to be right than for a worker, and the operator looks at it before anything is erased:
+
+| What | When it is not so |
+|---|---|
+| The API has an address that the control planes share | `Failed` at once |
+| The machine started from a boot media that somebody downloaded (`startedFrom: Media`) | `Failed` at once, also with `allowNetworkStart: true` |
+| No other request for a control plane is open, of any form | `Pending` until it ends |
+| No upgrade of the cluster is under way or paused, and no node takes new settings | `Pending` until it is over |
+| Each control plane has its member of etcd, and each member is Ready. An etcd outside the cluster is not looked at | `Pending` until it is so |
+| etcd has no member besides these: none is [left of a node that is gone](#a-member-that-is-left-in-etcd) | `Pending` until it is so |
+
+`Pending` ends as `Expired` when the machine could not begin any more. The operator looks whether a node is in its hop or its
+step, whether the members are Ready, and at the uploaded certificates, until the machine has its kickstart. When one of them is not right any more, it takes the approval back and the
+request is `Failed`, with nothing erased.
+
+The number of control planes is not checked. Have one or three: with two, the API stops when one of them is away.
+
+**The key of the certificates** is made when all of this is right, and the certificates are uploaded for it as for every
+[control plane](#a-control-plane). It is in a Secret of the operator's namespace and in the kickstart, and in no status, event, log or
+approval. The Secret with the kickstart goes when the machine has it. The key and the uploaded certificates go when the node joins,
+and when the request ends or is deleted. An operator that was away then does it when it starts.
+
 ### When the node goes
 
 The Host of the machine stays in Cloister as long as the node is in the cluster, so that nobody takes the machine for a free
@@ -197,6 +223,10 @@ Host yourself before you start the machine from its boot media again.
 | No such disk, another serial number, another size | Copy the disk from the Host again |
 | Another disk of the machine has the same serial number and size | Take the name under `/dev/disk/by-path` that the message has |
 | The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or allow a start from the network: `machine.allowNetworkStart` |
+| A control plane is taken only when it started from a boot media that you downloaded | Start the machine from one. There is no setting that allows another start |
+| Waits for another request to end; one control plane joins at a time; no control plane joins during an upgrade, or while a node takes new settings; a member of etcd is not Ready (`Pending`) | It goes on by itself. A node that is gone for good has to leave etcd, and its Node has to be deleted |
+| etcd still has a member, and no control plane has that name; etcd does not tell its members (`Pending`) | See [A member that is left in etcd](#a-member-that-is-left-in-etcd) |
+| The cluster cannot take the machine as a control plane any more | The message has the reason. Make a new request when it is over |
 | No such network card; a gateway, address or name that cannot work | Correct it in a new request |
 | The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
 | The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub with `HTTPS_PROXY`, `NO_PROXY` and the CA certificates of its own Deployment |
@@ -213,7 +243,7 @@ The `NodeApproval` of a machine that got its data stays as a record, and goes wi
 | Phase | Meaning | What is in the cluster |
 |---|---|---|
 | `Pending` | The code is not there yet. The message says what the request waits for | no token |
-| `Ready` | The join is open until `expiresAt` | the token, and the Secret with the code and the volume; for a machine the `NodeApproval`, and the kickstart until the machine has it |
+| `Ready` | The join is open until `expiresAt` | the token, and the Secret with the code and the volume; for a machine the `NodeApproval`, and the kickstart until the machine has it; for a control plane also the uploaded certificates and their key |
 | `Joined` | The node `nodeName` used the code. `nodeReady` is true once its Node has been Ready, and for a control plane once its etcd and its API server are there | nothing |
 | `Expired` | No node used the code in time, or somebody deleted the token | nothing |
 | `Failed` | The message says why, and what to do | nothing |
@@ -254,14 +284,62 @@ time is over.
 
 - The cluster needs an API address that its control planes share: kube-vip, or a load balancer (kubeadm's
   `controlPlaneEndpoint`). Without one the request is `Failed` at once, and nothing was made.
-- One request for a control plane is open at a time. The next one stays `Pending` until it ends.
+- One request for a control plane is open at a time, whatever its form. The next one stays `Pending` until it ends and its
+  node is a control plane, which comes some seconds after its Node. A join that stopped halfway holds the next one for 15
+  minutes, or until its Node is deleted.
+- A request also stays `Pending` while an upgrade of the cluster is under way or paused, and while a member of etcd is not
+  Ready or a control plane has none: etcd takes a new member only when all of its members are there. An etcd outside the
+  cluster is not looked at. The message has the reason, and the request goes on by itself. A node that is gone for good
+  has to leave etcd, and its Node has to be deleted. With the forms `command` and `profile` the time of the request begins
+  when the code is there, and a join that is open stays open whatever happens then.
+- An upgrade and the rollout of node settings wait in turn: see
+  [An upgrade while a control plane joins](#an-upgrade-while-a-control-plane-joins).
 - The new node needs the certificates of the cluster. The operator makes a key for this request, and a pod on the first
   Ready control plane runs `kubeadm init phase upload-certs` with it. This takes the place of an upload by
   `generate_join.sh control`, whose code then no longer works. The pod gets the key as a file from the Secret of the
   code.
+- A machine that waits in Cloister has [more conditions](#a-control-plane-from-a-waiting-machine), and is looked at until it
+  has its kickstart.
 - The uploaded certificates (`kube-system/kubeadm-certs`) are deleted when the join is closed. The operator deletes only
   an upload that the request's key opens. The key is in the Secret of the code: when somebody deletes that Secret by hand, the
   uploaded certificates stay until kubeadm's own end, two hours after the upload.
+
+### A member that is left in etcd
+
+When a control plane dies and only its Node is deleted, etcd keeps its member, and refuses a new one. Nothing in the API shows that,
+so the pod that uploads the certificates asks etcd on its control plane for the members first. When one of them has not the name of a
+control plane, or never started, nothing is uploaded, and the request stays `Pending` and looks again every minute. The message names
+the member, and has the command that takes it out:
+
+```bash
+kubectl -n kube-system exec etcd-<control-plane> -- etcdctl \
+  --cacert /etc/kubernetes/pki/etcd/ca.crt --cert /etc/kubernetes/pki/etcd/peer.crt \
+  --key /etc/kubernetes/pki/etcd/peer.key member remove <member-id>
+```
+
+Do that only when the machine is gone for good. One that still runs, and whose Node was deleted by mistake, gets its Node back when
+its kubelet starts again (`systemctl restart kubelet`). A control plane without the label `node-role.kubernetes.io/control-plane`
+counts as none: give it the label back. When etcd does not tell its members, the request waits too. `generate_join.sh control` on a
+control plane makes a code without this look.
+
+### An upgrade while a control plane joins
+
+etcd takes the new member some minutes after the machine began, and the join stops halfway when another control plane restarts in that
+moment. So no node starts its hop, no cluster patch starts and no node starts to take new settings:
+
+- from the moment that a request for a control plane makes its key until it ends, at most until `expiresAt` and two minutes. A code
+  or a file that nobody has used yet counts too, because it can be used at any time;
+- then until the new node is a control plane, at most 15 minutes.
+
+What waits says so, with the name of the request and the latest time: the ClusterUpgrade in `status.message`, the node settings in the
+condition `NodeSettingsRollout` with the reason `ControlPlaneJoining`. A request that is `Pending` for another reason, is over or is
+deleted holds nothing, and neither does one for a worker. To let the upgrade go first, delete the request: a machine that began
+already is then erased and does not join.
+
+Of an upgrade and a request that begin at the same time one goes first, and the other waits. A node that is in its hop finishes it.
+`k4all-upgrade` started by hand on a node does not know of a request: one that has not begun waits for that node, or is `Failed` with
+nothing erased, but a machine that is being installed can find a control plane away. Do not start it by hand while a request for a
+control plane is open.
 
 ## Who may do it
 

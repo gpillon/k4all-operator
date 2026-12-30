@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
@@ -193,6 +195,8 @@ type Approval struct {
 	Node string
 	// Apply or Accept, Apply when the approval leaves it out.
 	Decision k4allv1alpha1.ApprovalDecision
+	// The object it is for; empty: whichever has the target's name.
+	UID types.UID
 }
 
 // UpgradeApprovals are the approvals of a ClusterUpgrade whose
@@ -201,7 +205,7 @@ func UpgradeApprovals(approvals []k4allv1alpha1.RemediationApproval, release str
 	var out []Approval
 	for _, a := range approvals {
 		if release != "" && a.Release == release {
-			out = append(out, Approval{Remediation: a.Remediation, Target: a.Target, Node: a.Node, Decision: a.EffectiveDecision()})
+			out = append(out, Approval{Remediation: a.Remediation, Target: a.Target, Node: a.Node, Decision: a.EffectiveDecision(), UID: a.UID})
 		}
 	}
 	return out
@@ -213,7 +217,7 @@ func RolloutApprovals(approvals []k4allv1alpha1.NodeRolloutApproval, hash string
 	var out []Approval
 	for _, a := range approvals {
 		if hash != "" && a.SettingsHash == hash {
-			out = append(out, Approval{Remediation: a.Remediation, Target: a.Target, Node: a.Node, Decision: a.EffectiveDecision()})
+			out = append(out, Approval{Remediation: a.Remediation, Target: a.Target, Node: a.Node, Decision: a.EffectiveDecision(), UID: a.UID})
 		}
 	}
 	return out
