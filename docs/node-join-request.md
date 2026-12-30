@@ -70,9 +70,17 @@ kubectl -n k4all-operator-system get secret NAME -o jsonpath='{.data.k4allnode\.
 ```
 
 The message of the request names the release of the ISO to take: the one that the nodes run. While the nodes run more than
-one release, because an upgrade is under way, the request is `Pending`. A profile that cannot work (a gateway outside of
-the network, for example) is `Failed` before a token exists. Whether the disk is there, only the machine knows: its
-installer stops when it is not, and writes nothing.
+one release, the request is `Pending`, and the message names the nodes of each. A node that is not Ready counts only while
+an upgrade is under way, so a dead node on an older release does not stop the machine that takes its place.
+
+The request is `Failed` before a token exists when:
+
+- the profile cannot work, for example with a gateway outside of the network;
+- the profile has the name of a node that is Ready: kubeadm refuses it, after the disk was erased;
+- the nodes run a release before v2.8.6: its installer does not know the join volume, and an unattended ISO of it erases
+  the first disk that it finds.
+
+Whether the disk is there, only the machine knows: its installer stops when it is not, and writes nothing.
 
 The format of `node.json` belongs to k4all:
 [docs/join-volume.md](https://github.com/gpillon/k4all/blob/main/docs/join-volume.md) has all fields, how to use the volume
@@ -93,6 +101,11 @@ a password hash.
 neither the token nor the code.
 
 A closed request stays as a record and can be deleted at any time. An open one closes when it is deleted.
+
+A request that Velero brings back from a backup is `Failed` and opens nothing: Velero restores it without its status, and
+the operator knows it by Velero's label `velero.io/restore-name`. Another backup tool that leaves out the status has no
+such mark, and each request it brings back opens the cluster for its `ttl`: delete closed requests, or leave the kind out
+of such a backup.
 
 ## When the operator closes a join
 

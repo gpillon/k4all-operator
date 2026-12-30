@@ -68,6 +68,14 @@ const (
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;update;delete
 
+// veleroRestoreLabel is on every object that Velero restored, with the name
+// of the restore.
+const veleroRestoreLabel = "velero.io/restore-name"
+
+// nodeJoinClock is how far the operator's clock may be ahead of the API
+// server's when a join opens.
+const nodeJoinClock = 5 * time.Minute
+
 // NodeJoinReconciler opens the cluster for one new node per
 // NodeJoinRequest, and closes it again. The request and the Secrets are its
 // only state. The code of a join is in one Secret, and in no status, event,
@@ -232,6 +240,13 @@ func (r *NodeJoinReconciler) setFinalizer(ctx context.Context, join *k4allv1alph
 // open makes the token and the code of a request. What stands in the way of
 // a join is found before a token exists.
 func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (time.Duration, error) {
+	// Velero marks what it restores, and leaves the status out: a request that
+	// was closed long ago looks new.
+	if restore := join.Labels[veleroRestoreLabel]; restore != "" {
+		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, fmt.Sprintf(
+			"This request came back from a backup (Velero's restore %s), so it does not open the cluster again. Nothing was made. "+
+				"For a new node make a new request.", restore))
+	}
 	ttl, err := time.ParseDuration(join.Spec.TTL)
 	if err != nil {
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, "spec.ttl is no duration: nothing was made.")
@@ -285,6 +300,12 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 	}
 	if err := r.Create(ctx, secret); err != nil {
 		return 0, fmt.Errorf("create the bootstrap token: %w", err)
+	}
+	// One whose clock is ahead would leave the cluster open for longer.
+	if ahead := start.Sub(secret.CreationTimestamp.Time); !secret.CreationTimestamp.IsZero() && ahead > nodeJoinClock {
+		return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, fmt.Sprintf(
+			"The clock of the operator's node is %s ahead of the API server's, so the join would stay open for longer than asked. "+
+				"The code is deleted. Set the clocks of the nodes right (chronyc tracking) and make a new request.", ahead.Round(time.Second)))
 	}
 	data := map[string][]byte{k4allv1alpha1.NodeJoinCodeKey: []byte(base64.StdEncoding.EncodeToString(
 		[]byte(target.command(token, certificateKey) + "\n")))}
@@ -471,7 +492,9 @@ func (r *NodeJoinReconciler) wait(ctx context.Context, join *k4allv1alpha1.NodeJ
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinExpired,
 			"The token of this join was deleted before a node used it, so the code does not work any more. Make a new request.")
 	}
-	join.Status.Message = joinWaits(join.Spec.Role, join.Status.SecretRef, *join.Status.ExpiresAt)
+	if join.Status.Message, err = r.openMessage(ctx, join); err != nil {
+		return 0, err
+	}
 	if use.waiting != "" {
 		join.Status.Message = fmt.Sprintf("The node %s asked for its certificate, and nobody approved it yet. That is done by the "+
 			"controller manager in some seconds; if it is not, look at kubectl get csr.", use.waiting)

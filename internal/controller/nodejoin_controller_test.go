@@ -477,6 +477,30 @@ func TestNodeJoin_Clock(t *testing.T) {
 	}
 }
 
+// One whose clock is ahead would keep the cluster open for longer.
+func TestNodeJoin_ClockAhead(t *testing.T) {
+	l := newJoinLab(t)
+	l.skew = 24 * time.Hour
+	join := l.request("clock-ahead", "worker")
+	l.gone(join, k4allv1alpha1.NodeJoinFailed)
+	if !strings.Contains(join.Status.Message, "ahead of the API server's") {
+		t.Error(join.Status.Message)
+	}
+}
+
+// Velero restores a request without its status, so a closed one looks new.
+func TestNodeJoin_ARequestFromABackupOpensNothing(t *testing.T) {
+	l := newJoinLab(t)
+	l.create(&k4allv1alpha1.NodeJoinRequest{Spec: k4allv1alpha1.NodeJoinRequestSpec{Role: "worker"},
+		ObjectMeta: metav1.ObjectMeta{Name: "restored", Labels: map[string]string{
+			"velero.io/backup-name": "daily-1", "velero.io/restore-name": "daily-1-restore"}}})
+	join := l.reconcile("restored")
+	l.gone(join, k4allv1alpha1.NodeJoinFailed)
+	if !strings.Contains(join.Status.Message, "from a backup (Velero's restore daily-1-restore)") {
+		t.Error(join.Status.Message)
+	}
+}
+
 func TestNodeJoin_NoClusterInfo(t *testing.T) {
 	l := newJoinLab(t)
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-public", Name: "cluster-info"}}
