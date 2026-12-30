@@ -149,14 +149,15 @@ func TestCheckProfile(t *testing.T) {
 		"no gateway":        {func(p *k4allv1alpha1.NodeProfile) { p.Network.Gateway = "" }, "gateway"},
 		"a gateway outside": {func(p *k4allv1alpha1.NodeProfile) { p.Network.Gateway = "198.51.100.1" }, "gateway"},
 		"itself":            {func(p *k4allv1alpha1.NodeProfile) { p.Network.Gateway = "192.0.2.20" }, "gateway"},
-		"no DNS":            {func(p *k4allv1alpha1.NodeProfile) { p.Network.DNS = nil }, "dns"},
-		"a name as DNS":     {func(p *k4allv1alpha1.NodeProfile) { p.Network.DNS = []string{"one.one"} }, "dns"},
+		"no DNS":            {func(p *k4allv1alpha1.NodeProfile) { p.Network.DNS = nil }, "DNS server"},
+		"a name as DNS":     {func(p *k4allv1alpha1.NodeProfile) { p.Network.DNS = []string{"one.one"} }, "DNS server"},
 	} {
 		p := testProfile()
 		tc.change(p)
 		if got := checkProfile(p); (tc.says == "") != (got == "") || !strings.Contains(got, tc.says) {
 			t.Errorf("%s: %q, want %q in it", name, got, tc.says)
 		}
+		forAPerson(t, checkProfile(p))
 	}
 	if checkProfile(nil) == "" {
 		t.Error("no profile is good")
