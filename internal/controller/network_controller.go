@@ -949,7 +949,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
 			wantHash: p.hash, wanted: p.desired != nil || len(p.unsure) > 0, unsure: ifaceNames(p.unsure),
-			stuck: p.desired == nil && len(p.unsure) == 0 && len(p.stuck) > 0, takes: p.takes, gives: p.gives,
+			stuck: p.onlyStuck(), takes: p.takes, gives: p.gives,
 			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
 			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
