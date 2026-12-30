@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -298,6 +300,37 @@ func TestFeatureEnabled_CloisterFollowsTheClusterConfig(t *testing.T) {
 		Cloister: &k4allv1alpha1.CloisterConfig{Enabled: true}}}
 	if FeatureEnabled(FeatureSnapshots, alone) {
 		t.Error("cloister alone turns the snapshot controller on")
+	}
+}
+
+// The boot server has a switch of its own beside hosted clusters: alone it
+// brings neither Cloister with hosted clusters nor the engine, and
+// features.cloister.enabled means what it meant without it.
+func TestFeatureEnabled_CloisterBootServerWithAndWithoutHostedClusters(t *testing.T) {
+	gated := func(gate string) k4allv1alpha1.ComponentSpec {
+		return k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeManifest, Version: "v1", FeatureGate: gate}
+	}
+	components := map[string]k4allv1alpha1.ComponentSpec{
+		"cloister-engine": gated(FeatureCloister), "cloister": gated(FeatureCloister), "cloister-boot": gated(FeatureCloisterBootServer),
+	}
+	boot := func(on bool) *k4allv1alpha1.CloisterBootServerConfig {
+		return &k4allv1alpha1.CloisterBootServerConfig{Enabled: on}
+	}
+	for _, tc := range []struct {
+		name     string
+		cloister *k4allv1alpha1.CloisterConfig
+		want     []string
+	}{
+		{"nothing", nil, nil},
+		{"both off", &k4allv1alpha1.CloisterConfig{BootServer: boot(false)}, nil},
+		{"hosted clusters, as ever", &k4allv1alpha1.CloisterConfig{Enabled: true}, []string{"cloister", "cloister-engine"}},
+		{"the boot server alone", &k4allv1alpha1.CloisterConfig{BootServer: boot(true)}, []string{"cloister-boot"}},
+		{"both", &k4allv1alpha1.CloisterConfig{Enabled: true, BootServer: boot(true)}, []string{"cloister", "cloister-boot", "cloister-engine"}},
+	} {
+		config := k4allv1alpha1.ClusterConfigSpec{Features: k4allv1alpha1.FeaturesConfig{Cloister: tc.cloister}}
+		if got := slices.Sorted(maps.Keys(FilterActiveComponents(components, config))); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

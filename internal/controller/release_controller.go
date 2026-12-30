@@ -703,6 +703,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 	pass *passStatus, applying func(name string, state k4allv1alpha1.ComponentState),
 ) (allOK, stepsLeft bool, hookRequeue time.Duration) {
 	allOK = true
+	config = appliedConfig(config, rm.Spec.Components)
 	for _, name := range order {
 		pass.ended(ctx) // the one before
 		spec := active[name]
@@ -816,6 +817,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 
 		opts := []engine.ReconcileOption{
 			engine.MutateObjects(hooks.ObjectMutator(r.hookReg.Get(name), config)),
+			engine.OnlyObjects(hooks.ChosenObjects(r.hookReg.Get(name), config, held)),
 			engine.AllowValuesDrop(func(revision int) bool {
 				return valuesDropAllowed(rm.GetAnnotations()[AllowValuesDropAnnotation], name, revision)
 			}),
@@ -1748,6 +1750,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
+	}
+	if cond, ok := cloisterBootServerCondition(config, rm); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionCloisterBootServerReady)
 	}
 
 	r.patchClusterConfigStatus(ctx, config)

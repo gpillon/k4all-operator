@@ -72,14 +72,16 @@ type ObjectMutator interface {
 func (m *ManifestApplier) Apply(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
 ) ([]k4allv1alpha1.ComponentPatch, error) {
-	patches, _, err := m.applyObjects(ctx, name, spec, mutator)
+	patches, _, err := m.applyObjects(ctx, name, spec, mutator, nil)
 	return patches, err
 }
 
-// applyObjects is Apply. It also names the workloads among the objects it
+// applyObjects is Apply for the objects chosen accepts (OnlyObjects), all of
+// them when it is nil. It also names the workloads among the objects it
 // applied (workloadsOf), for the rollout that follows.
 func (m *ManifestApplier) applyObjects(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
+	chosen func(*unstructured.Unstructured) bool,
 ) ([]k4allv1alpha1.ComponentPatch, []k4allv1alpha1.WorkloadReference, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
@@ -123,6 +125,9 @@ func (m *ManifestApplier) applyObjects(
 			if err := prepare(&obj); err != nil {
 				return nil, nil, fmt.Errorf("%s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
 			}
+			if chosen != nil && !chosen(&obj) {
+				continue
+			}
 			if err := m.serverSideApply(ctx, &obj, spec, mutator); err != nil {
 				return nil, nil, fmt.Errorf("apply %s %s/%s: %w",
 					obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
@@ -147,6 +152,9 @@ func (m *ManifestApplier) applyObjects(
 		for _, obj := range objects {
 			if err := prepare(&obj); err != nil {
 				return nil, nil, fmt.Errorf("inline %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+			}
+			if chosen != nil && !chosen(&obj) {
+				continue
 			}
 			if err := m.serverSideApplyWithRetry(ctx, &obj, spec, mutator); err != nil {
 				return nil, nil, fmt.Errorf("apply inline %s %s/%s: %w",

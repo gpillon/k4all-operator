@@ -135,6 +135,11 @@ const (
 	// its console: features.cloister.enabled. An operator before the one
 	// that knows it installs nothing.
 	FeatureCloister = "cloister"
+	// FeatureCloisterBootServer is Cloister's boot server, with hosted
+	// clusters (FeatureCloister) or alone:
+	// features.cloister.bootServer.enabled. An operator before the one that
+	// knows it installs nothing.
+	FeatureCloisterBootServer = "cloisterBootServer"
 	// FeatureGalleria is the Galleria application store in Headlamp:
 	// features.galleria.enabled. It gates no component, only Headlamp's
 	// galleria-plugin entries. An operator before the one that knows it
@@ -170,6 +175,8 @@ func FeatureEnabled(gate string, config k4allv1alpha1.ClusterConfigSpec) bool {
 		return veleroEnabled(config)
 	case FeatureCloister:
 		return cloisterEnabled(config)
+	case FeatureCloisterBootServer:
+		return cloisterBootServerEnabled(config)
 	case FeatureGalleria:
 		return config.Features.Galleria != nil && config.Features.Galleria.Enabled
 	case FeatureSnapshots:
@@ -211,10 +218,17 @@ func veleroEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 	return config.Features.Velero != nil && config.Features.Velero.Enabled
 }
 
-// cloisterEnabled says whether k4all runs Cloister:
+// cloisterEnabled says whether k4all runs Cloister with hosted clusters:
 // features.cloister.enabled. A cluster without the field runs none.
 func cloisterEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
 	return config.Features.Cloister != nil && config.Features.Cloister.Enabled
+}
+
+// cloisterBootServerEnabled says whether k4all runs Cloister's boot server,
+// whatever cloisterEnabled says: features.cloister.bootServer.enabled.
+func cloisterBootServerEnabled(config k4allv1alpha1.ClusterConfigSpec) bool {
+	cloister := config.Features.Cloister
+	return cloister != nil && cloister.BootServer != nil && cloister.BootServer.Enabled
 }
 
 // The components of Hangar's two bundles in hangar-system: its privileged
