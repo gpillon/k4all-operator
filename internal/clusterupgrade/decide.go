@@ -730,6 +730,16 @@ func clusterRelease(in Input, nodeRelease string) string {
 	return tag
 }
 
+// ended says, without the graph, that the upgrade is over: it had Succeeded
+// for this target, and the cluster still runs it, with a node that joined
+// since then too. The server of the graph not answering is no reason to call
+// it Progressing, which holds the node settings and a new control plane.
+func ended(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	target := in.Spec.TargetRelease
+	return in.Previous.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && accepted(in, target) &&
+		same(clusterRelease(in, status.NodeRelease), target) && !slices.ContainsFunc(in.Nodes, syncPending)
+}
+
 // syncedRelease is the release the cluster's manifest is at, whatever kind
 // of release that is: the ReleaseManifest's imageTag when it is a version
 // after nodeRelease, else nodeRelease. A cluster patch at or before it has
@@ -789,6 +799,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		status.Path = passedPath(in, status.NodeRelease, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
 			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
+	case in.Graph == nil && ended(in, *status):
+		status.Path = reachedPath(in, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):
