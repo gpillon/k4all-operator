@@ -123,6 +123,7 @@ func undone[S any](obj client.Object, c *k4allv1alpha1.NetworkConfirmation, spec
 // its plan is no measure: there the NNCP says whether it has the change (base is
 // the object's confirmedBase).
 func (v networkView) undoNote(node, name, base, phase, message string) string {
+	message = withoutAdvice(message)
 	if phase != k4allv1alpha1.NetworkPhaseFailed && phase != k4allv1alpha1.NetworkPhaseRolledBack {
 		return message
 	}

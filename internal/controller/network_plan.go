@@ -59,6 +59,10 @@ type planNode struct {
 	// appliedKnown: applied is all that nmstate has of k4all's on the node,
 	// or may give back to it (nodeNNCP.appliedKnown).
 	appliedKnown bool
+	// mayReturn tells of what k4all made, by ifaceKey, whether the node may
+	// have it though its report does not list it (nodeNNCP.mayReturn); nil for
+	// a node without an NNCP.
+	mayReturn func(key string) bool
 	// stillFound: nmstate failed the node's NNCP because an internal
 	// interface that went is still found (leftoverFound).
 	stillFound bool
@@ -131,6 +135,11 @@ type nodePlan struct {
 	made []string
 	// removing are the interfaces the desiredState removes.
 	removing []string
+	// unsure are the interfaces k4all made that should go and that the node's
+	// report does not list, when that report may be from the middle of an apply
+	// (planNode.mayReturn): made keeps them, and nothing is written for the node
+	// on this plan, as it does not know what goes with them.
+	unsure []string
 	// anchoring are the bridges the desiredState only gives a port of
 	// their own name, and writes otherwise as the node has them
 	// (renderAnchoring): the rest of their change follows with the next
@@ -312,7 +321,8 @@ func nodePlanOf(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.
 	}
 	r := &nodeRender{state: node.state, made: map[string]bool{}, taken: map[string]string{}, mtu: map[string]int32{},
 		applied: node.applied, addressWait: node.addressWait, vip: node.vip, internals: node.internals, anchored: node.anchored,
-		uplinks: node.uplinks, settled: node.settled, appliedKnown: node.appliedKnown, stillFound: node.stillFound}
+		uplinks: node.uplinks, settled: node.settled, appliedKnown: node.appliedKnown, stillFound: node.stillFound,
+		mayReturn: node.mayReturn}
 	if node.asked != nil {
 		r.asked = *node.asked
 	}
@@ -512,6 +522,8 @@ type nodeRender struct {
 	anchored []string
 	// settled, appliedKnown and stillFound are planNode's.
 	settled, appliedKnown, stillFound bool
+	// mayReturn is planNode's.
+	mayReturn func(key string) bool
 	// marked are those of made that only their marker on the node says are
 	// k4all's (claimMarked).
 	marked map[string]markOwner
@@ -1491,7 +1503,8 @@ func (r *nodeRender) hasOwnPort(bridge string) bool {
 // renderRemovals writes the removal of what k4all made earlier and no
 // longer wants, when the node still has it, and returns what the NNCP
 // remembers k4all made (made) and the keys of what goes (removing). A
-// leftover is not of the node any more (gone).
+// leftover is not of the node any more (gone). What the report does not list
+// is gone too, unless nmstate may give it back (nodePlan.unsure).
 func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removing []string) {
 	s := r.state
 	kept := r.giveBack(doc, p)
@@ -1501,7 +1514,15 @@ func (r *nodeRender) renderRemovals(doc *nmstateDoc, p *nodePlan) (made, removin
 	}
 	for _, key := range sortedKeys(r.made) {
 		kind, name := splitIfaceKey(key)
-		if iface := s.iface(name, kind); doc.wanted[key] || iface == nil || r.gone(iface) {
+		if doc.wanted[key] {
+			continue
+		}
+		iface := s.iface(name, kind)
+		if iface == nil && r.mayReturn != nil && r.mayReturn(key) {
+			ours[key] = true
+			p.unsure = append(p.unsure, key)
+		}
+		if iface == nil || r.gone(iface) {
 			continue
 		}
 		if kept[key] {
@@ -1710,6 +1731,12 @@ func (i nodeIntent) port(name string) *portIntent {
 		}
 	}
 	return nil
+}
+
+// names tells whether the intent has an interface called name: a bridge, its
+// bond, or a network's port.
+func (i nodeIntent) names(name string) bool {
+	return i.port(name) != nil || slices.ContainsFunc(i.Bridges, func(b bridgeIntent) bool { return b.Name == name || b.Port == name })
 }
 
 // networkCheck is what is wrong with a ClusterNetwork: err for all of it,

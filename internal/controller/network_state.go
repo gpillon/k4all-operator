@@ -231,6 +231,17 @@ func splitIfaceKey(key string) (kind, name string) {
 	return kind, name
 }
 
+// ifaceNames are the names in ifaceKeys, each once, with ", " between several.
+func ifaceNames(keys []string) string {
+	var names []string
+	for _, key := range keys {
+		if _, name := splitIfaceKey(key); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
 // sortedKeys are the keys of a set, sorted.
 func sortedKeys[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))

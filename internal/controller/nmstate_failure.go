@@ -155,8 +155,17 @@ func failedPhase(message string) string {
 // retriesMessage is said while nmstate goes on trying: failed of its tries
 // failed (0: it does not say how many). nmstate gives the reason after the
 // last one only. An upgrade that waits repeats the first sentence.
+//
+// The advice at its end is for who made the change: what goes, or goes back,
+// is said without it (withoutAdvice).
 func retriesMessage(failed int64) string {
 	return fmt.Sprintf("%d of %d tries of nmstate failed, and it tries again by itself. "+
-		"After the last one it gives the reason, and the node keeps the network it had; that can take a quarter of an hour. "+
-		"To end it sooner, take the change back", max(failed, 1), nmstateTries)
+		"After the last one it gives the reason, and the node keeps the network it had; that can take a quarter of an hour"+
+		takeBackAdvice, max(failed, 1), nmstateTries)
 }
+
+const takeBackAdvice = ". To end it sooner, take the change back"
+
+// withoutAdvice is a step's message where no change can be taken back: of a
+// removal, of an undo, and of what does not change.
+func withoutAdvice(message string) string { return strings.TrimSuffix(message, takeBackAdvice) }
