@@ -655,7 +655,8 @@ type CloisterBootServerConfig struct {
 	// Turning cloister.enabled on or off leaves the hosts and the boot media
 	// as they are. It keeps system images on a volume of 5 GiB, and machines
 	// reach it at the node ports 30443 and, to start from the network, 30080.
-	// Turning it off keeps the hosts, the boot media and their certificate.
+	// Turning it off keeps the hosts, the boot media and their certificate, and
+	// waits for a machine that is installing itself as a node of this cluster.
 	// Needs a k4all release with the component cloister-boot: the condition
 	// CloisterBootServerReady says when it is missing.
 	// +optional
