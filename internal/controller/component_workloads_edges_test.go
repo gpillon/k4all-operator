@@ -370,9 +370,9 @@ func TestReconcile_ALateRolloutIsLookedAtOnceAMinute(t *testing.T) {
 
 // A component waits for its rollout. The release pins an older version for
 // a moment (refused: no downgrades), then the version it had again. The
-// refusal does not read the rollout, so it does not keep it: back at the
-// version that was applied the component is applied again and waits, as
-// after any apply. It is not Failed, and its message does not speak of a
+// refusal does not read the rollout, and keeps it for the release that comes
+// next (keepsRollout): back at the version that was applied the component is
+// applied again and waits, as after any apply. It is not Failed, and its message does not speak of a
 // downgrade.
 func TestReconcile_ARefusedDowngradeDoesNotStayOnAWaitingComponent(t *testing.T) {
 	spec := webSpec("registry.example/web:v1")
@@ -387,8 +387,8 @@ func TestReconcile_ARefusedDowngradeDoesNotStayOnAWaitingComponent(t *testing.T)
 	setProbe(t, c, older)
 	reconcileRelease(t, r)
 	st := componentOf(t, c, "probe")
-	if st.State != k4allv1alpha1.ComponentStateFailed || !strings.HasPrefix(st.Message, downgradeRefusedPrefix) || st.Rollout != nil {
-		t.Fatalf("an older pin: %s (%s), rollout %+v, want Failed, downgrade refused, and no rollout", st.State, st.Message, st.Rollout)
+	if st.State != k4allv1alpha1.ComponentStateFailed || !strings.HasPrefix(st.Message, downgradeRefusedPrefix) || st.Rollout == nil {
+		t.Fatalf("an older pin: %s (%s), rollout %+v, want Failed, downgrade refused, with its rollout", st.State, st.Message, st.Rollout)
 	}
 
 	setProbe(t, c, spec)

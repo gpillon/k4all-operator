@@ -262,6 +262,13 @@ type TargetReporter interface {
 	TargetVersion(ctx context.Context) (string, error)
 }
 
+// VersionPinner is a VersionReporter whose component a person can pin to a
+// version in the cluster: an apply then changes the component's operator, and
+// not the version that the component runs.
+type VersionPinner interface {
+	VersionPinned(ctx context.Context) bool
+}
+
 // helmReleaseReporter reports the chart version of a Helm component's release.
 type helmReleaseReporter struct {
 	helm            *HelmInstaller
