@@ -198,6 +198,15 @@ func (w *bootWalk) metalOn() bool {
 	return on
 }
 
+// says checks what the condition of the boot server says of hosted clusters.
+func (w *bootWalk) says(step, want string) {
+	w.t.Helper()
+	cond := meta.FindStatusCondition(w.config().Status.Conditions, k4allv1alpha1.ConditionCloisterBootServerReady)
+	if cond == nil || cond.Status != metav1.ConditionTrue || !strings.HasSuffix(cond.Message, want) {
+		w.t.Errorf("%s: CloisterBootServerReady is %+v, want True and %q", step, cond, want)
+	}
+}
+
 // The boot server alone, hosted clusters turned on, off again, and all of it
 // off: the boot server, the hosts, the boot media and the certificate are the
 // same objects all along, untouched, and the engine is there only with hosted
@@ -249,6 +258,7 @@ func TestReconcile_CloisterBootServerAloneAndBesideHostedClusters(t *testing.T) 
 		t.Errorf("held: cloister-engine says %q, want the refusal", st.Message)
 	}
 	untouched("held by a hosted cluster")
+	w.says("held by a hosted cluster", "runs beside the hosted clusters")
 
 	if err := deleteNow(w.c, hosted); err != nil {
 		t.Fatal(err)
@@ -256,6 +266,7 @@ func TestReconcile_CloisterBootServerAloneAndBesideHostedClusters(t *testing.T) 
 	reconcileProbe(t, w.r)
 	w.expect("alone again", []string{"cloister-boot"}, "false", "boot")
 	untouched("alone again")
+	w.says("alone again", "runs without hosted clusters")
 	if got := w.get("controller"); got.UID != controller || got.Data["image"] != "" {
 		t.Errorf("alone again: the controller was made anew, or keeps what it had for hosted clusters: %v", got.Data)
 	}
