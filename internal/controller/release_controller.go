@@ -121,8 +121,8 @@ const forceResyncAll = "all"
 // AllowDowngradeAnnotation on the ReleaseManifest names the downgrades a
 // person allows, as "component=version" entries separated by commas.
 // Without one the operator never applies a version lower than the one a
-// component has installed (k4all ADR-0010): the entry allows exactly that
-// version, so a stale annotation allows nothing else.
+// component has installed, or reports to run (k4all ADR-0010): the entry
+// allows exactly that version, so a stale annotation allows nothing else.
 const AllowDowngradeAnnotation = "k4all.magesgate.com/allow-downgrade"
 
 // UpgradeInProgressAnnotation is set by the host tool k4all-upgrade on its own
@@ -422,7 +422,7 @@ func (r *ReleaseReconciler) handleForceResync(
 			LastTransitionTime: metav1.Now(),
 		}
 		// At a step that was not seen rolled out: that step again.
-		if _, atStep := awaitedStep(spec, st); atStep {
+		if keepsRollout(spec, st) {
 			pending.Rollout = st.Rollout
 		} else if betweenSteps(st) {
 			pending.AppliedHash = nextStepHash
@@ -748,18 +748,12 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 
-		if why := downgradeRefused(rm, name, spec, currentStatus); why != "" {
+		if refuseDowngrade(rm, name, spec, currentStatus) {
 			allOK = false
-			if currentStatus.State != k4allv1alpha1.ComponentStateFailed {
-				currentStatus.State = k4allv1alpha1.ComponentStateFailed
-				currentStatus.LastTransitionTime = metav1.Now()
-			}
-			currentStatus.Message = why
-			rm.Status.Components[name] = currentStatus
 			continue
 		}
 
-		toApply, intermediate, ok := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
+		toApply, intermediate, ok, found := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
 		// After nextStep: a step that a hook refuses is asked at every
 		// reconcile. A workload that is gone has a pause of its own (again).
 		if !ok || r.retryNotDue(rm, name, hash, currentStatus, again != nil, &allOK) {
@@ -830,7 +824,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			// Keep the version still running: the next attempt resumes the path from it.
 			st.InstalledVersion = currentStatus.InstalledVersion
 			// A step that was not seen rolled out is tried again, not left.
-			if _, atStep := awaitedStep(spec, currentStatus); atStep {
+			if keepsRollout(spec, currentStatus) {
 				st.Rollout = currentStatus.Rollout
 			}
 			if intermediate {
@@ -845,6 +839,9 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		after, rolledOut := r.afterApply(ctx, log, rm, name, spec, config, st, toApply.Version, intermediate, again)
 		hookRequeue = sooner(hookRequeue, after)
 		stepsLeft = stepsLeft || intermediate || !rolledOut
+		if !rolledOut {
+			sayFound(st, found)
+		}
 		rm.Status.Components[name] = *st
 	}
 	return allOK, stepsLeft, hookRequeue
@@ -919,11 +916,11 @@ func (w waitForStep) Error() string { return w.reason }
 // not run a ready version to go on from yet. Running past the recorded step
 // is fine: the status write after a step can be lost. Any other error means
 // nothing may be applied: what runs cannot be read, or it is newer than the
-// release (no downgrades). A CR whose operator has not reported a version yet
+// release (no downgrades, unless mayGoDown). A CR whose operator has not reported a version yet
 // is waited on too: on a fresh install the first apply can fail after the CR
 // is in, and its operator is then still starting (gpillon/k4all#81).
 func (r *ReleaseReconciler) upgradePathStart(
-	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus,
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus, mayGoDown bool,
 ) (string, error) {
 	switchedToManaged := st.InstalledVersion == ""
 	if len(spec.UpgradePath) == 0 ||
@@ -944,8 +941,8 @@ func (r *ReleaseReconciler) upgradePathStart(
 		return "", waitForStep{fmt.Sprintf("upgrade step %s applied, waiting for it to run: %v", st.InstalledVersion, err)}
 	case switchedToManaged && running == "":
 		return "", nil // nothing runs: a fresh install
-	case newerVersion(running, spec.Version):
-		return "", fmt.Errorf("%s runs %s, newer than the release's %s: not downgrading it", name, running, spec.Version)
+	case !mayGoDown && newerVersion(running, spec.Version):
+		return "", goerrors.New(newerThanRelease(name, running, spec.Version))
 	case switchedToManaged && !ready:
 		return "", waitForStep{fmt.Sprintf("%s runs %s but is not ready: waiting before upgrading it towards %s",
 			name, running, spec.Version)}
@@ -980,6 +977,28 @@ func downgradeRefused(rm *k4allv1alpha1.ReleaseManifest, name string, spec k4all
 	return fmt.Sprintf("%sthe release pins %s, older than the installed %s "+
 		"(to allow it, annotate the ReleaseManifest with %s: %s=%s)",
 		downgradeRefusedPrefix, spec.Version, st.InstalledVersion, AllowDowngradeAnnotation, name, spec.Version)
+}
+
+// refuseDowngrade records in rm that the component is left at the version it
+// has installed, when downgradeRefused says why, and tells whether it did.
+// Back at the release that it was on, the component goes on from the step it
+// was at (nextStepHash, keepsRollout).
+func refuseDowngrade(rm *k4allv1alpha1.ReleaseManifest, name string, spec k4allv1alpha1.ComponentSpec,
+	st k4allv1alpha1.ComponentStatus) bool {
+	why := downgradeRefused(rm, name, spec, st)
+	if why == "" {
+		return false
+	}
+	if betweenSteps(st) {
+		st.AppliedHash = nextStepHash
+	}
+	if st.State != k4allv1alpha1.ComponentStateFailed {
+		st.State = k4allv1alpha1.ComponentStateFailed
+		st.LastTransitionTime = metav1.Now()
+	}
+	st.Message = why
+	rm.Status.Components[name] = st
+	return true
 }
 
 // downgradeAllowed tells whether the AllowDowngradeAnnotation value has the

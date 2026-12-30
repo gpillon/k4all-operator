@@ -17,38 +17,42 @@ import (
 
 // nextStep is what to apply of spec now: the next version of its upgrade path
 // (intermediate), or spec itself. Not ok: nothing yet. The path cannot start,
-// or the component's hook refuses the step; rm says why, and the component
-// stays as it runs.
+// a newer version than the release's runs, or the component's hook refuses the
+// step; rm says why, and the component stays as it runs.
 //
 // A component at a step whose workloads were not seen rolled out gets that
 // step again (awaitedStep), not the next one, unless it reports a later
-// version (laterThanStep): then a person moved it on, or a status write was
-// lost, and the path goes on from there (pastStep).
+// version (laterThan): then a person moved it on, or a status write was lost,
+// and the path goes on from there (pastStep); found says so. While what it
+// runs cannot be read, the step is not applied over it (waitUnread).
 func (r *ReleaseReconciler) nextStep(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
 	spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	current k4allv1alpha1.ComponentStatus, allOK, stepsLeft *bool,
-) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool) {
+) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool, found string) {
+	mayGoDown := downgradeAllowed(rm.GetAnnotations()[AllowDowngradeAnnotation], name, spec.Version)
 	if step, atStep := awaitedStep(spec, current); atStep {
-		later, err := r.laterThanStep(ctx, name, step)
-		if later != "" {
+		later, unread := r.laterThan(ctx, name, step)
+		switch {
+		case !mayGoDown && newerVersion(later, spec.Version):
+			r.refuseNewer(rm, name, spec, current, later, allOK)
+			return toApply, false, false, ""
+		case later != "":
 			return r.pastStep(ctx, log, rm, name, spec, config, current, later, allOK, stepsLeft)
-		}
-		if err != nil && strings.HasPrefix(current.Message, pastStepPrefix) {
-			// It had gone past the step at the last look: one answer that does
-			// not come is no reason to put it back.
-			log.Error(err, "reading what the component runs failed", "name", name)
-			if current.State == k4allv1alpha1.ComponentStateFailed {
-				*allOK = false
-			} else {
-				*stepsLeft = true
-			}
-			return toApply, false, false
+		case unread != nil:
+			log.Error(unread, "reading what the component runs failed", "name", name)
+			r.waitUnread(rm, name, current, unread, spec.Version, allOK, stepsLeft)
+			return toApply, false, false, ""
 		}
 		refused := r.upgradeRefused(ctx, log, rm, name, step, current.InstalledVersion, config, current, allOK, stepsLeft)
-		return step, true, !refused
+		return step, true, !refused, ""
 	}
-	start, err := r.upgradePathStart(ctx, name, spec, current)
+	if later, _ := r.laterThan(ctx, name, spec); later != "" && !mayGoDown &&
+		(betweenSteps(current) || !r.versionPinned(ctx, name)) {
+		r.refuseNewer(rm, name, spec, current, later, allOK)
+		return toApply, false, false, ""
+	}
+	start, err := r.upgradePathStart(ctx, name, spec, current, mayGoDown)
 	var wait waitForStep
 	switch {
 	case goerrors.As(err, &wait):
@@ -60,7 +64,7 @@ func (r *ReleaseReconciler) nextStep(
 		}
 		current.Message = wait.reason
 		rm.Status.Components[name] = current
-		return toApply, false, false
+		return toApply, false, false, ""
 	case err != nil:
 		log.Error(err, "the upgrade path cannot start", "name", name)
 		*allOK = false
@@ -74,40 +78,91 @@ func (r *ReleaseReconciler) nextStep(
 			failed.InstalledVersion, failed.AppliedHash = current.InstalledVersion, nextStepHash
 		}
 		rm.Status.Components[name] = failed
-		return toApply, false, false
+		return toApply, false, false, ""
 	}
 	toApply, intermediate = engine.UpgradeStep(spec, start)
 	refused := r.upgradeRefused(ctx, log, rm, name, toApply, start, config, current, allOK, stepsLeft)
-	return toApply, intermediate, !refused
+	return toApply, intermediate, !refused, ""
 }
 
-// laterThanStep is the version that the component reports to run, or to roll
-// out, when it is later than the step's; "" when it is not, when nothing says
-// so, or when the answer cannot be read (the error).
-func (r *ReleaseReconciler) laterThanStep(
-	ctx context.Context, name string, step k4allv1alpha1.ComponentSpec,
+// laterThan is the version that the component reports to run, or to roll out,
+// when it is later than spec's; "" when it is not, when nothing says so, or
+// when that cannot be told (unread). A component whose operator has reported
+// no version yet runs none: that is an answer.
+func (r *ReleaseReconciler) laterThan(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec,
 ) (later string, unread error) {
-	reporter := r.versionReporter(name, step)
+	reporter := r.versionReporter(name, spec)
 	if reporter == nil {
 		return "", nil
 	}
+	isLater := func(version string, err error) bool {
+		if err == nil && version != "" {
+			if _, comparable := engine.CompareVersions(version, spec.Version); !comparable {
+				err = fmt.Errorf("%s reports %q, which cannot be compared with %s", name, version, spec.Version)
+			}
+		}
+		if err != nil {
+			if unread == nil && !goerrors.Is(err, engine.ErrNoVersionYet) {
+				unread = err
+			}
+			return false
+		}
+		return newerVersion(version, spec.Version)
+	}
 	if targets, ok := reporter.(engine.TargetReporter); ok {
-		target, err := targets.TargetVersion(ctx)
-		if err == nil && newerVersion(target, step.Version) {
+		if target, err := targets.TargetVersion(ctx); isLater(target, err) {
 			return target, nil
 		}
-		unread = err
 	}
-	running, _, err := reporter.RunningVersion(ctx)
-	if err == nil && newerVersion(running, step.Version) {
+	if running, _, err := reporter.RunningVersion(ctx); isLater(running, err) {
 		return running, nil
 	}
-	return "", goerrors.Join(unread, err)
+	return "", unread
 }
 
-// pastStepPrefix starts the message of a component that waits for a version
-// that is not of its path, which it got past a step.
-const pastStepPrefix = "moved on by hand from the step "
+// versionPinned tells whether a person pinned the version that the component
+// runs (engine.VersionPinner): no apply of the component changes it.
+func (r *ReleaseReconciler) versionPinned(ctx context.Context, name string) bool {
+	pinner, ok := r.hookReg.Get(name).(engine.VersionPinner)
+	return ok && pinner.VersionPinned(ctx)
+}
+
+// refuseNewer records in rm that the component runs, or rolls out, a newer
+// version than the release's, and is left at it: neither the release nor a
+// step of its path is applied over it. AllowDowngradeAnnotation allows it.
+func (r *ReleaseReconciler) refuseNewer(
+	rm *k4allv1alpha1.ReleaseManifest, name string, spec k4allv1alpha1.ComponentSpec,
+	current k4allv1alpha1.ComponentStatus, later string, allOK *bool,
+) {
+	*allOK = false
+	if betweenSteps(current) {
+		current.AppliedHash = nextStepHash
+	}
+	r.notNow(rm, name, current, k4allv1alpha1.ComponentStateFailed, newerThanRelease(name, later, spec.Version))
+}
+
+// newerThanRelease is the message of a component that refuseNewer left alone.
+func newerThanRelease(name, runs, release string) string {
+	return fmt.Sprintf("%s runs %s, newer than the release's %s: not downgrading it "+
+		"(to allow it, annotate the ReleaseManifest with %s: %s=%s)",
+		name, runs, release, AllowDowngradeAnnotation, name, release)
+}
+
+// The messages of a component at a step of its path that gets nothing applied
+// for now: pastStepPrefix and pastStepOf are around the version, not of its
+// path, that it got past the step to; unreadPrefix is before the step when
+// nothing tells what runs.
+const (
+	pastStepPrefix = "moved on by hand from the step "
+	pastStepOf     = ", which is not of the release: "
+	unreadPrefix   = "cannot tell what runs, not applying again the step "
+)
+
+// waitsAtStep tells whether message is one of these.
+func waitsAtStep(message string) bool {
+	return strings.HasPrefix(message, pastStepPrefix) || strings.HasPrefix(message, unreadPrefix)
+}
 
 // pastStep is nextStep for a component at a step of its path that has gone on
 // to the version later. Put back to the step it would be downgraded
@@ -117,46 +172,79 @@ const pastStepPrefix = "moved on by hand from the step "
 // moves nothing, and writes what an apply that failed has left out. Any other
 // version has to run first, for as long as a rollout may take; then the
 // component is Failed, and the path still goes on when it runs. A version
-// after the release's is left alone. The installedVersion stays the step's
-// until something is applied: the component is in the cluster.
+// after the release's comes here only when the downgrade is allowed. The
+// installedVersion stays the step's until something is applied: the component
+// is in the cluster.
 func (r *ReleaseReconciler) pastStep(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, name string,
 	spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	current k4allv1alpha1.ComponentStatus, later string, allOK, stepsLeft *bool,
-) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool) {
+) (toApply k4allv1alpha1.ComponentSpec, intermediate, ok bool, found string) {
 	toApply, intermediate = engine.StepAt(spec, later)
-	if c, valid := engine.CompareVersions(later, spec.Version); !intermediate && (!valid || c != 0) {
-		if newerVersion(later, spec.Version) {
-			r.notNow(rm, name, current, k4allv1alpha1.ComponentStateFailed,
-				fmt.Sprintf("%s runs %s, newer than the release's %s: not downgrading it", name, later, spec.Version))
-			*allOK = false
-			return toApply, false, false
-		}
+	if !intermediate && newerVersion(spec.Version, later) {
 		running, ready, err := r.versionReporter(name, spec).RunningVersion(ctx)
 		if err != nil || !ready || !atLeastVersion(running, later) {
 			r.waitPastStep(rm, name, current, later, spec.Version, allOK, stepsLeft)
-			return toApply, false, false
+			return toApply, false, false, ""
 		}
 		toApply, intermediate = engine.UpgradeStep(spec, later)
 	}
 	log.Info("the component has gone past the step of its path", "name", name, "step", current.InstalledVersion,
 		"runs", later, "version", toApply.Version)
 	refused := r.upgradeRefused(ctx, log, rm, name, toApply, later, config, current, allOK, stepsLeft)
-	return toApply, intermediate, !refused
+	return toApply, intermediate, !refused,
+		fmt.Sprintf("found at %s, past the step %s: going on from there", later, current.InstalledVersion)
 }
 
-// waitPastStep records in rm that the component waits until later runs:
-// Pending, and Failed once that took longer than a rollout may.
+// sayFound puts what pastStep found in front of the message of a component
+// that waits for its rollout; a hook that failed or waits comes first.
+func sayFound(st *k4allv1alpha1.ComponentStatus, found string) {
+	if found != "" && !hookUnfinished(st.Message) {
+		st.Message = found + workloadsSeparator + st.Message
+	}
+}
+
+// waitPastStep records in rm that the component waits until later runs.
 func (r *ReleaseReconciler) waitPastStep(
 	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, later, release string,
 	allOK, stepsLeft *bool,
 ) {
-	what := fmt.Sprintf("%s%s to %s, which is not of the release: ", pastStepPrefix, current.InstalledVersion, later)
+	r.waitAtStep(rm, name, current, pastStepPrefix+current.InstalledVersion+" to "+later+pastStepOf,
+		"waiting for it to run before going on towards "+release,
+		"it does not run after %d minutes. The upgrade to "+release+" goes on when it does", allOK, stepsLeft)
+}
+
+// waitUnread records in rm that the component waits until what it runs can be
+// read (unread says why not). One that waits for a version it got past the
+// step to (waitPastStep) goes on with that wait.
+func (r *ReleaseReconciler) waitUnread(
+	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, unread error, release string,
+	allOK, stepsLeft *bool,
+) {
+	if to, past := strings.CutPrefix(current.Message, pastStepPrefix+current.InstalledVersion+" to "); past {
+		later, _, _ := strings.Cut(to, pastStepOf)
+		r.waitPastStep(rm, name, current, later, release, allOK, stepsLeft)
+		return
+	}
+	why := strings.ReplaceAll(unread.Error(), "%", "%%")
+	r.waitAtStep(rm, name, current, unreadPrefix+current.InstalledVersion+": ",
+		"waiting for an answer before going on towards "+release+": "+unread.Error(),
+		"no answer after %d minutes. The upgrade to "+release+" goes on when there is one: "+why, allOK, stepsLeft)
+}
+
+// waitAtStep records in rm that nothing is applied to a component at a step
+// of its path, for the reason what: Pending with until, and Failed with late
+// (a format, of the minutes) once that took longer than a rollout may. Its
+// time counts from the first time that its message starts with what.
+func (r *ReleaseReconciler) waitAtStep(
+	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, what, until, late string,
+	allOK, stepsLeft *bool,
+) {
 	limit := r.rolloutLimit(name)
 	waited := strings.HasPrefix(current.Message, what)
 	if waited && (current.State == k4allv1alpha1.ComponentStateFailed || time.Since(current.LastTransitionTime.Time) > limit) {
 		*allOK = false
-		message := fmt.Sprintf("%sit does not run after %d minutes. The upgrade to %s goes on when it does", what, int(limit.Minutes()), release)
+		message := what + fmt.Sprintf(late, int(limit.Minutes()))
 		if current.State != k4allv1alpha1.ComponentStateFailed {
 			r.rolloutLate(rm, name, message)
 		}
@@ -167,7 +255,7 @@ func (r *ReleaseReconciler) waitPastStep(
 	if !waited {
 		current.State = "" // its time begins now
 	}
-	r.notNow(rm, name, current, k4allv1alpha1.ComponentStatePending, what+"waiting for it to run before going on towards "+release)
+	r.notNow(rm, name, current, k4allv1alpha1.ComponentStatePending, what+until)
 }
 
 // notNow records in rm why the component stays as it runs.

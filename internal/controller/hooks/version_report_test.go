@@ -290,3 +290,22 @@ func TestCDIHook_RolloutWaits(t *testing.T) {
 		t.Errorf("target and observed differ: %q", waits)
 	}
 }
+
+// A person pins KubeVirt in its CR: an apply does not change what runs.
+func TestVirtHook_VersionPinned(t *testing.T) {
+	pinned := kubeVirtCR("v1.8.0", "v1.8.0", nil).(*unstructured.Unstructured)
+	pinned.Object["spec"] = map[string]interface{}{"imageTag": "v1.8.0"}
+	for name, tc := range map[string]struct {
+		objects []client.Object
+		want    bool
+	}{
+		"pinned":      {[]client.Object{pinned}, true},
+		"not pinned":  {[]client.Object{kubeVirtCR("v1.8.0", "v1.8.0", nil)}, false},
+		"no KubeVirt": {nil, false},
+	} {
+		h := NewVirtHook(fake.NewClientBuilder().WithObjects(tc.objects...).Build(), logr.Discard())
+		if got := h.VersionPinned(context.Background()); got != tc.want {
+			t.Errorf("%s: %t, want %t", name, got, tc.want)
+		}
+	}
+}
