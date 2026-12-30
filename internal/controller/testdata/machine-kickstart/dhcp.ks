@@ -56,11 +56,12 @@ decode() { python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64dec
 decode > /tmp/k4all-ca.crt <<< '@CLOISTER_CA@'
 echo 'Authorization: Bearer @CLOISTER_TOKEN@' > /tmp/k4all-auth
 # k4all-report EVENT TEXT tells Cloister, without anything secret, and prints
-# the status of the answer: 000 for none.
+# the status of the answer: 000 for none. A key of the cluster's certificates is
+# hidden also when its end was cut off.
 cat > /tmp/k4all-report <<'REPORT'
 url='@CLOISTER_URL@'
 printf '%s' "$2" |
-  sed -E 's/[a-z0-9]{6}\.[a-z0-9]{16}/(hidden)/g; s/\$(y|5|6|2[aby])\$[^ "]+/(hidden)/g' |
+  sed -E 's/[a-z0-9]{6}\.[a-z0-9]{16}/(hidden)/g; s/[0-9a-f]{32,}/(hidden)/g; s/\$(y|5|6|2[aby])\$[^ "]+/(hidden)/g' |
   cut -c1-900 |
   curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --cacert /tmp/k4all-ca.crt \
     -H @/tmp/k4all-auth --data-binary @- "$url/installer/v1/$1"

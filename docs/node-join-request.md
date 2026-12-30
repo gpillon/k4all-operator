@@ -94,7 +94,7 @@ a password hash.
 ## A machine that waits in Cloister
 
 With `form: machine` a machine that started from a boot media of Cloister, and waits there, is installed with k4all and
-becomes a worker of the cluster that Cloister runs on. Nobody types anything on it. This needs Cloister's boot server, a
+becomes a worker or a control plane of the cluster that Cloister runs on. Nobody types anything on it. This needs Cloister's boot server, a
 Cloister that has the kind `NodeApproval`, and nodes with the OS image of k4all v2.8.6 or later.
 
 **The disk that the request names is erased**, all of it. One thing stays, as with every k4all installer: a volume group
@@ -106,8 +106,8 @@ kind: NodeJoinRequest
 metadata:
   name: worker-7
 spec:
-  role: worker                 # a control plane is not possible
-  ttl: 3h                      # at least 2h, see below
+  role: worker                 # or control, see "A control plane from a waiting machine"
+  ttl: 3h                      # at least 2h, for a control plane exactly 2h; see below
   form: machine
   machine:
     host: HOST                 # the name of the Host in cloister-system
@@ -139,7 +139,8 @@ others, so the request does not count any more.
 of this cluster, and whoever had the media in their hands can read them. Cloister refuses a media that was changed since it
 was made, one with SSH keys, and one with other kernel arguments than `console=`. A machine that started over the network, or
 through its baseboard controller (`startedFrom` of the Host), is refused too: nobody can tell whether somebody on the way
-changed what it runs. In a network that you trust, `machine.allowNetworkStart: true` accepts it.
+changed what it runs. In a network that you trust, `machine.allowNetworkStart: true` accepts it for a worker, and never for a
+control plane.
 
 When two disks of the machine have the same serial number and size, as two namespaces of one NVMe drive, only a `path` under
 `/dev/disk/by-path` counts: any other name can lead to the wrong one of the two after the next start.
@@ -179,6 +180,30 @@ A request that is deleted when its node has joined and is not Ready yet stays un
 at most: Cloister learns from it that the machine is a node. When the node takes longer, Cloister shows the machine as installed,
 without a node.
 
+### A control plane from a waiting machine
+
+`role: control` with `ttl: 2h`. The machine has half an hour to begin. A control plane gets the certificates of the cluster, so
+more has to be right than for a worker, and the operator looks at it before anything is erased:
+
+| What | When it is not so |
+|---|---|
+| The API has an address that the control planes share | `Failed` at once |
+| The machine started from a boot media that somebody downloaded (`startedFrom: Media`) | `Failed` at once, also with `allowNetworkStart: true` |
+| No other request for a control plane is open, of any form | `Pending` until it ends |
+| No upgrade of the cluster is under way or paused | `Pending` until it is over |
+| Each control plane has its member of etcd, and each member is Ready. An etcd outside the cluster is not looked at | `Pending` until it is so |
+
+`Pending` ends as `Expired` when the machine could not begin any more. The operator looks at the last two, and at the uploaded
+certificates, until the machine has its kickstart. When one of them is not right any more, it takes the approval back and the
+request is `Failed`, with nothing erased.
+
+The number of control planes is not checked. Have one or three: with two, the API stops when one of them is away.
+
+**The key of the certificates** is made when all of this is right, and the certificates are uploaded for it as for every
+[control plane](#a-control-plane). It is in a Secret of the operator's namespace and in the kickstart, and in no status, event, log or
+approval. The Secret with the kickstart goes when the machine has it. The key and the uploaded certificates go when the node joins,
+and when the request ends or is deleted. An operator that was away then does it when it starts.
+
 ### When the node goes
 
 The Host of the machine stays in Cloister as long as the node is in the cluster, so that nobody takes the machine for a free
@@ -197,6 +222,9 @@ Host yourself before you start the machine from its boot media again.
 | No such disk, another serial number, another size | Copy the disk from the Host again |
 | Another disk of the machine has the same serial number and size | Take the name under `/dev/disk/by-path` that the message has |
 | The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or allow a start from the network: `machine.allowNetworkStart` |
+| A control plane is taken only when it started from a boot media that you downloaded | Start the machine from one. There is no setting that allows another start |
+| Waits for another request to end; no control plane joins during an upgrade; a member of etcd is not Ready (`Pending`) | It goes on by itself. A node that is gone for good has to leave etcd, and its Node has to be deleted |
+| The cluster cannot take the machine as a control plane any more | The message has the reason. Make a new request when it is over |
 | No such network card; a gateway, address or name that cannot work | Correct it in a new request |
 | The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
 | The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub with `HTTPS_PROXY`, `NO_PROXY` and the CA certificates of its own Deployment |
@@ -213,7 +241,7 @@ The `NodeApproval` of a machine that got its data stays as a record, and goes wi
 | Phase | Meaning | What is in the cluster |
 |---|---|---|
 | `Pending` | The code is not there yet. The message says what the request waits for | no token |
-| `Ready` | The join is open until `expiresAt` | the token, and the Secret with the code and the volume; for a machine the `NodeApproval`, and the kickstart until the machine has it |
+| `Ready` | The join is open until `expiresAt` | the token, and the Secret with the code and the volume; for a machine the `NodeApproval`, and the kickstart until the machine has it; for a control plane also the uploaded certificates and their key |
 | `Joined` | The node `nodeName` used the code. `nodeReady` is true once its Node has been Ready, and for a control plane once its etcd and its API server are there | nothing |
 | `Expired` | No node used the code in time, or somebody deleted the token | nothing |
 | `Failed` | The message says why, and what to do | nothing |
@@ -259,6 +287,7 @@ time is over.
   Ready control plane runs `kubeadm init phase upload-certs` with it. This takes the place of an upload by
   `generate_join.sh control`, whose code then no longer works. The pod gets the key as a file from the Secret of the
   code.
+- A machine that waits in Cloister has [more conditions](#a-control-plane-from-a-waiting-machine).
 - The uploaded certificates (`kube-system/kubeadm-certs`) are deleted when the join is closed. The operator deletes only
   an upload that the request's key opens. The key is in the Secret of the code: when somebody deletes that Secret by hand, the
   uploaded certificates stay until kubeadm's own end, two hours after the upload.

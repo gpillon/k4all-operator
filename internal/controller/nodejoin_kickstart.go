@@ -43,12 +43,21 @@ var (
 	ksRequest   = regexp.MustCompile(`\A[a-z0-9.-]+\z`)
 	ksToken     = regexp.MustCompile(`\A[a-z0-9]{6}\.[a-z0-9]{16}\z`)
 	ksSerial    = regexp.MustCompile(`\A[^\x00-\x1f\x7f]*\z`)
+	ksCertKey   = regexp.MustCompile(`\A[0-9a-f]{64}\z`)
 	ksCAHash    = regexp.MustCompile(`\Asha256:[0-9a-f]{64}\z`)
 )
 
 // machineKickstart is the kickstart of a machine: image is the OS image of
-// the cluster by its digest, card the network card of a fixed address.
-func machineKickstart(request string, m *k4allv1alpha1.NodeJoinHost, image, card string, target joinTarget, token string, expires time.Time) ([]byte, error) {
+// the cluster by its digest, card the network card of a fixed address. A control
+// plane has a certificateKey, and a worker has none.
+func machineKickstart(request, role string, m *k4allv1alpha1.NodeJoinHost, image, card string, target joinTarget, token, certificateKey string,
+	expires time.Time) ([]byte, error) {
+	switch {
+	case role == k4allv1alpha1.NodeJoinWorker && certificateKey == "":
+	case role == k4allv1alpha1.NodeJoinControl && kickstartValue(certificateKey, ksCertKey):
+	default:
+		return nil, errors.New("the role and the key of the cluster's certificates do not fit")
+	}
 	network, err := kickstartNetwork(m, card)
 	if err != nil {
 		return nil, err
@@ -95,13 +104,13 @@ func machineKickstart(request string, m *k4allv1alpha1.NodeJoinHost, image, card
 	addon, err := json.MarshalIndent(map[string]any{
 		"networking": map[string]any{"firewalld": map[string]any{"enabled": false}},
 		"joinNode": map[string]any{"version": joinVolumeVersion, "join": joinVolumeJoin{Endpoint: target.endpoint, Token: token,
-			CACertHashes: target.caHashes, ExpiresAt: expires.UTC().Format(time.RFC3339)}},
+			CACertHashes: target.caHashes, CertificateKey: certificateKey, ExpiresAt: expires.UTC().Format(time.RFC3339)}},
 	}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	var out bytes.Buffer
-	err = machineKickstartTemplate.Execute(&out, map[string]any{"Request": request, "User": user, "SSHKeys": m.User.SSHKeys,
+	err = machineKickstartTemplate.Execute(&out, map[string]any{"Request": request, "Role": role, "User": user, "SSHKeys": m.User.SSHKeys,
 		"Network": network, "Image": image, "Disk": m.Disk.Path, "Bytes": m.Disk.Size.Value(),
 		// The machine named it: nothing of it is read by a shell.
 		"Serial": base64.StdEncoding.EncodeToString([]byte(m.Disk.Serial)), "Addon": string(addon)})

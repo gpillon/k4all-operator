@@ -165,6 +165,14 @@ func machineTimes(join *k4allv1alpha1.NodeJoinRequest, ttl time.Duration) (expir
 
 const nothingErased = " Nothing was erased."
 
+// ofTheDisk is nothingErased for a machine. Other requests have no disk.
+func ofTheDisk(join *k4allv1alpha1.NodeJoinRequest) string {
+	if join.Spec.Machine == nil {
+		return ""
+	}
+	return nothingErased
+}
+
 // openMachine makes the token, the approval and the kickstart of a request
 // for a machine. Each of them is looked for first: an operator that stopped
 // between two of them goes on with the next one.
@@ -195,7 +203,7 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinExpired, "The machine could not begin an hour and a half before the end of the request."+
 			nothingErased+" Make a new request.")
 	}
-	host, refusal, err := r.machineHost(ctx, join)
+	host, refusal, err := r.machineForRole(ctx, join)
 	if err != nil {
 		return 0, err
 	} else if refusal != "" {
@@ -218,13 +226,17 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 	} else if message != "" {
 		return fail(message)
 	}
+	certificateKey, wait, requeue, err := r.machineCertificateKey(ctx, join)
+	if wait || err != nil {
+		return requeue, err
+	}
 
 	wanted := nodeApprovalSpec{HostName: join.Spec.Machine.Host, Start: join.Spec.Machine.Start,
 		Disk: nodeApprovalDisk{Path: join.Spec.Machine.Disk.Path, Serial: join.Spec.Machine.Disk.Serial,
 			Bytes: join.Spec.Machine.Disk.Size.Value()},
 		Installer:       nodeApprovalInstaller{Release: list.release, ListURL: list.url, ListSHA256: list.sha256},
 		KernelArguments: arguments, KickstartSecretName: nodeJoinObject(join), ExpiresAt: begin,
-		AllowNetworkStart: join.Spec.Machine.AllowNetworkStart}
+		AllowNetworkStart: networkStartAllowed(join)}
 	if approval != nil && (token == "" || !equality.Semantic.DeepEqual(approval.Spec, wanted)) {
 		// Half made, for what is not true any more: from the beginning.
 		_, err := r.clean(ctx, join)
@@ -236,7 +248,7 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 		}
 	}
 	// Before anything is written, the token too.
-	kickstart, err := machineKickstart(join.Name, join.Spec.Machine, list.image, card, target, token, expires.Time)
+	kickstart, err := machineKickstart(join.Name, join.Spec.Role, join.Spec.Machine, list.image, card, target, token, certificateKey, expires.Time)
 	if err != nil {
 		return fail("The machine cannot be installed: " + err.Error() + ".")
 	}
@@ -373,10 +385,15 @@ func (r *NodeJoinReconciler) machineHost(ctx context.Context, join *k4allv1alpha
 	case host.Status.StartedFrom == "":
 		return nil, fmt.Sprintf("Cloister does not say how the machine %s started. Update Cloister, start the machine again from its boot media, "+
 			"look at it, and make a new request.", m.Host), nil
-	case host.Status.StartedFrom != startedFromMedia && !m.AllowNetworkStart:
+	case host.Status.StartedFrom != startedFromMedia && !networkStartAllowed(join):
 		how := "over the network"
 		if host.Status.StartedFrom == "Baseboard" {
 			how = "through its baseboard controller, which fetched the boot media over the network"
+		}
+		if join.Spec.Role == k4allv1alpha1.NodeJoinControl {
+			return nil, fmt.Sprintf("The machine %s started %s. Nobody can tell whether somebody on the way changed what it runs, and a control plane "+
+				"gets the certificates of this cluster. So it is taken only when it started from a boot media that you downloaded and wrote yourself, "+
+				"also when the request allows a start from the network. Start it from one and make a new request, or make it a worker.", m.Host, how), nil
 		}
 		return nil, fmt.Sprintf("The machine %s started %s. Nobody can tell whether somebody on the way changed what it runs, and it would get the "+
 			"join data of this cluster. Start it from a boot media that you downloaded and wrote yourself. If you trust that network, make a new "+
@@ -545,8 +562,12 @@ func wrongMachine(join *k4allv1alpha1.NodeJoinRequest, a *nodeApproval, node str
 	default:
 		return ""
 	}
+	more := ""
+	if join.Spec.Role == k4allv1alpha1.NodeJoinControl {
+		more = " The same data open the certificates of the cluster: whoever has those keeps control of it, also when the node is gone."
+	}
 	return fmt.Sprintf("The node %s used the join data of this request, and %s. So somebody else had them: take that machine off the network "+
-		"and delete its Node. Its certificate of the cluster stays valid.", node, why)
+		"and delete its Node. Its certificate of the cluster stays valid.%s", node, why, more)
 }
 
 // followMachine looks how far the machine of an open request is, while no
@@ -577,6 +598,18 @@ func (r *NodeJoinReconciler) followMachine(ctx context.Context, join *k4allv1alp
 	}
 	if len(tokens) == 0 {
 		return end(k4allv1alpha1.NodeJoinFailed, "The token of this join was deleted before the node used it, so the machine cannot join.")
+	}
+	if untouched && approval != nil && join.Spec.Role == k4allv1alpha1.NodeJoinControl {
+		if lost, err := r.controlPlaneLost(ctx, join); err != nil {
+			return 0, err
+		} else if lost != "" {
+			// Only the approval as it was read: a machine that began in this
+			// moment keeps its join data.
+			if left, err := r.takeBack(ctx, approval); err != nil || left {
+				return nodeJoinPoll, err
+			}
+			return end(k4allv1alpha1.NodeJoinFailed, "The cluster cannot take the machine as a control plane any more. "+lost)
+		}
 	}
 	if approval == nil || m.Phase == approvalRefused {
 		// Cloister looks again until the end. What cannot get better ends now.
@@ -651,6 +684,11 @@ func (r *NodeJoinReconciler) revokeApproval(ctx context.Context, join *k4allv1al
 	if err != nil || approval == nil || approval.begun() || !approval.DeletionTimestamp.IsZero() {
 		return false, err
 	}
+	return r.takeBack(ctx, approval)
+}
+
+// takeBack deletes an approval as it was read. left: it changed since.
+func (r *NodeJoinReconciler) takeBack(ctx context.Context, approval *nodeApproval) (left bool, err error) {
 	u := &unstructured.Unstructured{}
 	u.SetGroupVersionKind(nodeApprovalKind)
 	u.SetNamespace(cloisterNamespace)
