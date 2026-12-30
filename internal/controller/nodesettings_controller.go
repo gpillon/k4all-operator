@@ -346,7 +346,7 @@ func (r *NodeSettingsReconciler) clusterConfig(ctx context.Context) (*k4allv1alp
 func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (nodesettings.Input, *corev1.ConfigMap, error) {
 	log := logf.FromContext(ctx)
 	in := nodesettings.Input{Spec: config.Spec.Nodes, Now: r.now(), Generation: config.Generation, Pods: map[string][]drain.Pod{},
-		Previous: config.Status.Nodes}
+		Previous: config.Status.Nodes, ApprovedAt: fieldChangedAt(config, "spec", "nodes", "rollout", "approvals")}
 	if rules, err := readiness.Builtin(); err == nil {
 		in.Catalog = rules
 	}
