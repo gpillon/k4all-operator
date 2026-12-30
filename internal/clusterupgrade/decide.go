@@ -4,6 +4,7 @@
 package clusterupgrade
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -181,6 +182,10 @@ type Input struct {
 	// middle of a change (NetworkBusy): no node starts a hop and the cluster
 	// step does not start until it is over. "" when none is.
 	NetworkBusy string
+	// JoinBusy says which control plane joins the cluster: etcd takes a
+	// member, and that stops halfway when another control plane reboots. No
+	// node starts a hop and the cluster step does not start. "" when none does.
+	JoinBusy string
 	// Components are the components of the ReleaseManifest that roll out or
 	// are Failed (Components), sorted. The next node waits for the first
 	// kind, for a time (waitForComponents); the status names the others.
@@ -391,11 +396,11 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 		status.Message = hop + ": " + msg
 		return nil, ""
 	}
-	if in.NetworkBusy != "" {
+	if busy := cmp.Or(in.NetworkBusy, in.JoinBusy); busy != "" {
 		if i := nextPending(*status); i >= 0 {
-			status.Nodes[i].Message = cut(in.NetworkBusy)
+			status.Nodes[i].Message = cut(busy)
 		}
-		status.Message = hop + ": " + in.NetworkBusy
+		status.Message = hop + ": " + busy
 		return nil, ""
 	}
 	for _, wait := range []string{waitForAgents(in, *status), waitForLook(in, *status), waitForComponents(in), waitForCeph(in, *status)} {

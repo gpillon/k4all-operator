@@ -427,6 +427,9 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	if in.NetworkBusy, in.AgentRestart, err = r.networkBusy(ctx); err != nil {
 		return in, nil, err
 	}
+	if in.JoinBusy, err = controlPlaneJoins(ctx, r.reader(), r.Self.Namespace, nodeList.Items, in.Now); err != nil {
+		return in, nil, err
+	}
 	in.Drain = clusterupgrade.DrainSettings(k4allv1alpha1.ClusterUpgradeSpec{})
 	if cu != nil {
 		in.Drain = clusterupgrade.DrainSettings(cu.Spec)

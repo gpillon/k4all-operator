@@ -89,6 +89,9 @@ type NodeJoinReconciler struct {
 	APIReader client.Reader
 	Recorder  events.EventRecorder
 	Runner    *NodeRunner
+	// Lock is that of the ClusterUpgrade and the node settings: a control
+	// plane joins, or a node is in its step (certificateKey).
+	Lock *NodeLock
 	// Installers reads what a release says of its installer: from GitHub
 	// when nil.
 	Installers *InstallerLists
@@ -839,7 +842,11 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 	err = r.reader().Get(ctx, types.NamespacedName{Namespace: r.Runner.Namespace, Name: nodeJoinObject(join)}, pod)
 	switch {
 	case apierrors.IsNotFound(err) && !late && node != nil:
-		pod = r.Runner.podWithInput(r.Runner.pod(nodeJoinObject(join), node, uploadCertificatesScript, nil, int64(nodeJoinUpload.Seconds())),
+		script, err := r.uploadScript(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		pod = r.Runner.podWithInput(r.Runner.pod(nodeJoinObject(join), node, script, nil, int64(nodeJoinUpload.Seconds())),
 			mine.Name, nodeJoinCertificateKey)
 		if err := r.own(join, pod); err != nil {
 			return "", 0, err
@@ -851,10 +858,13 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 		return "", 0, err
 	case err == nil:
 		out := r.Runner.outcome(ctx, pod)
+		where := pod.Spec.NodeName
+		if held, requeue, err := r.heldByMember(ctx, join, out, where); held {
+			return "", requeue, err
+		}
 		var report struct {
 			Exit *int `json:"exit"`
 		}
-		where := pod.Spec.NodeName
 		switch {
 		case out.result != "" && json.Unmarshal([]byte(out.result), &report) == nil && report.Exit != nil && *report.Exit != 0:
 			return fail(fmt.Sprintf("kubeadm on %s could not upload the certificates of the cluster (exit status %d). Run there: "+
@@ -870,7 +880,8 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 		return fail(fmt.Sprintf("The certificates of the cluster were not uploaded in %s: no control plane could do it. "+
 			"Look whether the control planes are Ready, and make a new request.", nodeJoinUpload))
 	}
-	return pending("A control plane uploads the certificates of the cluster, encrypted, for the new one.", nodeJoinPoll)
+	stillUploads(join)
+	return "", nodeJoinPoll, nil
 }
 
 // uploadedCertificates is kubeadm's Secret of the cluster's certificates

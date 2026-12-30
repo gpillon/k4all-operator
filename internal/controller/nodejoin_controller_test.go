@@ -734,6 +734,37 @@ func TestNodeJoin_UploadScript(t *testing.T) {
 		!strings.Contains(config, "kubernetesVersion: v1.37.0") {
 		t.Error("the key is not in kubeadm's configuration, or it is in its arguments")
 	}
+
+	// etcd is asked first. What it says is that of etcd 3.5, the last member
+	// never started.
+	const cpA, cpB, noName = `{"ID":"443629905751424238","name":"cp-a","peerURLs":["https://10.0.0.1:2380"],"clientURLs":["https://10.0.0.1:2379"]}`,
+		`{"ID":"443629905751424239","name":"cp-b","peerURLs":["https://10.0.0.2:2380"]}`, `{"ID":"16889441523264044971","peerURLs":["https://10.0.0.5:2380"],"isLearner":true}`
+	manifests := t.TempDir()
+	if err := os.WriteFile(filepath.Join(manifests, "etcd.yaml"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.ReplaceAll(uploadCertificatesScript, "/etc/kubernetes/manifests", manifests)
+	for name, tc := range map[string]struct{ nodes, says, want string }{
+		"all have a node":  {"cp-a cp-b", `{"members":[` + cpA + "," + cpB + `]}`, `{"exit":0}`},
+		"one is left":      {"cp-a cp-bb", `{"members":[` + cpA + "," + cpB + `]}`, `{"exit":91,"left":[{"id":"443629905751424239","name":"cp-b","peer":"https://10.0.0.2:2380"}]}`},
+		"one never began":  {"cp-a", `{"members":[` + cpA + "," + noName + `]}`, `{"exit":91,"left":[{"id":"16889441523264044971","name":"","peer":"https://10.0.0.5:2380"}]}`},
+		"an error of etcd": {"cp-a", `{"error":"etcdserver: request timed out","code":14}`, `{"exit":91,"left":[]}`},
+		"silence":          {"cp-a", "", `{"exit":91,"left":[]}`},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\nprintf '%s' '"+tc.says+"'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(seen)
+		cmd := exec.Command("/bin/sh", "-c", "nodes="+shQuote(tc.nodes)+"\n"+script)
+		cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "KUBEADM_EXIT=0"}
+		cmd.Stdin = strings.NewReader(key)
+		if out, err := cmd.CombinedOutput(); err != nil || string(out) != "K4ALL-RESULT "+tc.want+"\n" {
+			t.Errorf("%s: %v, %q", name, err, bytes.ReplaceAll(out, []byte(key), []byte("KEY")))
+		}
+		if _, err := os.Stat(seen); (err == nil) != (tc.want == `{"exit":0}`) {
+			t.Errorf("%s: kubeadm uploaded: %v", name, err == nil)
+		}
+	}
 }
 
 // Whoever makes a request opens the cluster: no role of the operator's

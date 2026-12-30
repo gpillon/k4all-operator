@@ -6,7 +6,8 @@ import "sync"
 // ClusterUpgrade and the node-settings rollout. Neither starts a node while
 // the other has one in its step (they read that from the Node annotations),
 // and each holds the lock for a whole reconcile, reading the Nodes from the
-// API server, not the cache: the other's last write is always seen.
+// API server, not the cache: the other's last write is always seen. A request
+// for a control plane takes it for its first look at both (certificateKey).
 //
 // It also remembers that the operator evicted its own pod (k4all#97): the
 // process is about to end, and its last reconciles must start nothing that
