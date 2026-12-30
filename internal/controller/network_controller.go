@@ -394,10 +394,11 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	}
 	for i := range w.nodes {
 		node := &w.nodes[i]
-		if nncp := w.nncps[node.Name]; nncp == nil || !nncp.over() || !nodeReady(node) {
+		nncp, back := w.nncps[node.Name], readySince(node)
+		if nncp == nil || !nncp.over() || nncp.endedAt.IsZero() || !nodeReady(node) || !back.After(nncp.endedAt) || nncp.reportedSince(w.reportedAt[node.Name]) {
 			continue
 		}
-		if left := networkReportTime - now.Sub(readySince(node)); left > 0 {
+		if left := networkReportTime - now.Sub(back); left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}
