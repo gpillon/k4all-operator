@@ -43,7 +43,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="(self.form == 'profile') == has(self.profile)",message="profile: with the form profile, and only with it"
 // +kubebuilder:validation:XValidation:rule="(self.form == 'machine') == has(self.machine)",message="machine: with the form machine, and only with it"
 // +kubebuilder:validation:XValidation:rule="self.form != 'machine' || self.role == 'worker'",message="role: a machine that waits in Cloister becomes a worker"
-// +kubebuilder:validation:XValidation:rule="self.form != 'machine' || duration(self.ttl) >= duration('90m')",message="ttl: at least 1h30m for a machine: its last hour is kept for the installation"
+// +kubebuilder:validation:XValidation:rule="self.form != 'machine' || duration(self.ttl) >= duration('2h')",message="ttl: at least 2h for a machine: its last hour and a half is kept for the installation"
 // +kubebuilder:validation:XValidation:rule="self.role != 'control' || duration(self.ttl) <= duration('2h')",message="ttl: at most 2h for a control plane"
 type NodeJoinRequestSpec struct {
 	// What the new node is: worker or control (a control plane).
@@ -52,8 +52,8 @@ type NodeJoinRequestSpec struct {
 	// How long the join is open, from the moment the code is there: hours
 	// and minutes, such as 45m or 1h30m. 5m to 24h for a worker, at most 2h
 	// for a control plane. With the form machine it runs from the moment the
-	// request is made and is at least 1h30m: the machine has to begin an hour
-	// before the end.
+	// request is made and is at least 2h: the machine has to begin an hour
+	// and a half before the end.
 	// +optional
 	// +kubebuilder:default="30m"
 	// +kubebuilder:validation:MinLength=2
@@ -107,12 +107,19 @@ type NodeJoinHost struct {
 	Network *NodeProfileNetwork `json:"network,omitempty"`
 	// How an admin logs in to the node, as the user core.
 	User NodeProfileUser `json:"user"`
+	// Accept a machine that started over the network, or through its baseboard
+	// controller (the Host's status.startedFrom). Nobody can tell whether
+	// somebody on the way changed what such a machine runs, and it gets the
+	// join data of the cluster. Only for a network that you trust.
+	// +optional
+	AllowNetworkStart bool `json:"allowNetworkStart,omitempty"`
 }
 
 // NodeJoinDisk is one disk of the Host's status.inventory.disks. All three
 // must fit, so that no other disk is taken for it.
 type NodeJoinDisk struct {
-	// Its byID, or one of its aliases.
+	// Its byID, or one of its aliases. When another disk of the machine has
+	// the same serial and size, only a name under /dev/disk/by-path counts.
 	// +kubebuilder:validation:MaxLength=255
 	// +kubebuilder:validation:Pattern=`^/dev/disk/by-(id|path)/[A-Za-z0-9][A-Za-z0-9+=@_.:-]*$`
 	Path string `json:"path"`

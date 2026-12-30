@@ -153,7 +153,7 @@ func (l *machineLab) restart() {
 func (l *machineLab) host(change ...func(spec, status map[string]any)) {
 	l.t.Helper()
 	spec := map[string]any{}
-	status := map[string]any{"start": testMachine().Start, "inventory": map[string]any{"architecture": "amd64", "firmware": "UEFI",
+	status := map[string]any{"start": testMachine().Start, "startedFrom": "Media", "inventory": map[string]any{"architecture": "amd64", "firmware": "UEFI",
 		"disks": []any{
 			map[string]any{"name": "sda", "byID": "/dev/disk/by-id/wwn-0x1", "serial": "OTHER", "size": "500107862016"},
 			map[string]any{"name": "sdb", "byID": "/dev/disk/by-id/wwn-0x2", "aliases": []any{testDiskPath}, "serial": "EXAMPLE 1234", "size": "500107862016"},
@@ -162,19 +162,16 @@ func (l *machineLab) host(change ...func(spec, status map[string]any)) {
 	for _, c := range change {
 		c(spec, status)
 	}
-	u := l.cloister("Host", testMachine().Host)
+	u := l.cloisterHost(testMachine().Host)
 	u.Object["spec"] = spec
 	l.create(u)
 	u.Object["status"] = status
 	l.statusOf(u)
 }
 
-func (l *machineLab) cloister(kind, name string) *unstructured.Unstructured {
+func (l *machineLab) cloisterHost(name string) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{}}
 	u.SetGroupVersionKind(cloisterHostKind)
-	if kind != "Host" {
-		u.SetGroupVersionKind(nodeApprovalKind)
-	}
 	u.SetNamespace(cloisterNamespace)
 	u.SetName(name)
 	return u
@@ -274,8 +271,8 @@ func TestNodeJoinRequest_MachineSpec(t *testing.T) {
 		"no machine":          {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.Machine = nil }, "with the form machine"},
 		"another form":        {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.Form = "command" }, "with the form machine"},
 		"a control plane":     {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.Role = "control" }, "becomes a worker"},
-		"too short":           {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.TTL = "89m" }, "at least 1h30m"},
-		"the default time":    {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.TTL = "" }, "at least 1h30m"},
+		"too short":           {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.TTL = "119m" }, "at least 2h"},
+		"the default time":    {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.TTL = "" }, "at least 2h"},
 		"sda":                 {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.Machine.Disk.Path = "/dev/sda" }, "path"},
 		"no start":            {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.Machine.Start = "" }, "start"},
 		"a name of two lines": {func(s *k4allv1alpha1.NodeJoinRequestSpec) { s.Machine.Name = "a\nb" }, "name"},
@@ -312,7 +309,7 @@ func TestNodeJoinMachine_Approval(t *testing.T) {
 	if len(list) != 1 {
 		t.Fatalf("%d approvals", len(list))
 	}
-	begin := join.CreationTimestamp.Add(time.Hour).UTC().Format(time.RFC3339)
+	begin := join.CreationTimestamp.Add(30 * time.Minute).UTC().Format(time.RFC3339)
 	spec, _ := json.Marshal(list[0].Object["spec"])
 	want, _ := json.Marshal(map[string]any{"hostName": "machine-1", "start": testMachine().Start,
 		"disk": map[string]any{"path": testDiskPath, "serial": "EXAMPLE 1234", "bytes": 500107862016},
@@ -344,7 +341,7 @@ func TestNodeJoinMachine_FollowsCloister(t *testing.T) {
 	l.host()
 	join := l.ask("m")
 	token := l.token(join)
-	begin := join.CreationTimestamp.Add(time.Hour).UTC().Format(time.RFC3339)
+	begin := join.CreationTimestamp.Add(30 * time.Minute).UTC().Format(time.RFC3339)
 
 	// Cloister does not answer, refuses for now, accepts.
 	if join = l.reconcile("m"); !strings.Contains(join.Status.Message, "Waits for Cloister") {
@@ -464,6 +461,14 @@ func TestNodeJoinMachine_Refusals(t *testing.T) {
 		"another serial": {request: func(j *k4allv1alpha1.NodeJoinRequest) { j.Spec.Machine.Disk.Serial = "X" },
 			says: `has the serial number "EXAMPLE 1234" and not "X"`},
 		"a serial that the request has not": {request: func(j *k4allv1alpha1.NodeJoinRequest) { j.Spec.Machine.Disk.Serial = "" }, says: "serial number"},
+		"another disk has the same name": {host: func(_, s map[string]any) {
+			disks := s["inventory"].(map[string]any)["disks"].([]any)
+			disks[0].(map[string]any)["serial"] = "EXAMPLE 1234"
+			disks[1].(map[string]any)["aliases"] = []any{testDiskPath, "/dev/disk/by-path/pci-0000:00:1f.2-ata-2"}
+		}, says: "For this one it is /dev/disk/by-path/pci-0000:00:1f.2-ata-2."},
+		"over the network":            {host: func(_, s map[string]any) { s["startedFrom"] = "Network" }, says: "started over the network. Nobody can tell"},
+		"by its baseboard controller": {host: func(_, s map[string]any) { s["startedFrom"] = "Baseboard" }, says: "started through its baseboard controller"},
+		"nobody says how it started":  {host: func(_, s map[string]any) { delete(s, "startedFrom") }, says: "does not say how the machine machine-1 started"},
 		"another size": {request: func(j *k4allv1alpha1.NodeJoinRequest) { j.Spec.Machine.Disk.Size = resource.MustParse("500107862017") },
 			says: "has the size"},
 		"a wrong gateway": {request: func(j *k4allv1alpha1.NodeJoinRequest) {
@@ -625,7 +630,7 @@ func TestNodeJoinMachine_Ends(t *testing.T) {
 		}, "Failed", "stopped talking within 5 minutes. The join data are not valid", 1, true},
 		"refused for good": {func(l *machineLab, _ *k4allv1alpha1.NodeJoinRequest) {
 			l.says("Refused", "the machine started again", 0, false)
-			u := l.cloister("Host", "machine-1")
+			u := l.cloisterHost("machine-1")
 			if err := l.c.Get(context.Background(), client.ObjectKeyFromObject(u), u); err != nil {
 				l.t.Fatal(err)
 			}
@@ -746,4 +751,108 @@ func TestNodeJoinMachine_Restart(t *testing.T) {
 	if steps["open"] != 5 || steps["deleted"] != 4 || steps["expired"] != 4 {
 		t.Errorf("writes: %v", steps)
 	}
+}
+
+// What the person says about the start goes into the approval, and nothing
+// else changes. A disk with a twin is taken by its place.
+func TestNodeJoinMachine_WantedAllTheSame(t *testing.T) {
+	const place = "/dev/disk/by-path/pci-0000:00:1f.2-ata-2"
+	for _, wanted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wanted-%v", wanted), func(t *testing.T) {
+			l := newMachineLab(t)
+			l.host(func(_, s map[string]any) {
+				disks := s["inventory"].(map[string]any)["disks"].([]any)
+				disks[0].(map[string]any)["serial"] = "EXAMPLE 1234"
+				disks[1].(map[string]any)["aliases"] = []any{testDiskPath, place}
+				if wanted {
+					s["startedFrom"] = "Network"
+				}
+			})
+			join := l.ask("m", func(j *k4allv1alpha1.NodeJoinRequest) {
+				j.Spec.Machine.Disk.Path, j.Spec.Machine.AllowNetworkStart = place, wanted
+			})
+			if join.Status.Phase != k4allv1alpha1.NodeJoinReady {
+				t.Fatalf("wanted %v: %+v", wanted, join.Status)
+			}
+			spec := l.approvals()[0].Object["spec"].(map[string]any)
+			if said, _ := spec["allowNetworkStart"].(bool); said != wanted || spec["disk"].(map[string]any)["path"] != place {
+				t.Errorf("wanted %v: the approval %v", wanted, spec)
+			}
+			// Looked at again, it is the same approval.
+			if again := l.reconcile("m"); again.Status.Phase != k4allv1alpha1.NodeJoinReady || len(l.approvals()) != 1 {
+				t.Errorf("wanted %v: %+v", wanted, again.Status)
+			}
+			_ = l.c.Delete(context.Background(), join)
+			l.reconcile("m")
+		})
+	}
+}
+
+// The token lives longer than all that Cloister waits for (contract with
+// Cloister: 10 minutes to the first word, 20 of silence).
+func TestNodeJoinMachine_TokenOutlivesTheInstallation(t *testing.T) {
+	const firstWord, installation, silence = 10 * time.Minute, 30 * time.Minute, 20 * time.Minute
+	if spare := nodeJoinInstall - firstWord - installation - silence - nodeJoinFirstBoot; spare < 0 {
+		t.Errorf("the token ends %s too early", -spare)
+	}
+}
+
+// The Host of a machine goes when its Node is gone for good, and only then.
+func TestNodeJoinMachine_HostOfANodeThatIsGone(t *testing.T) {
+	l := newMachineLab(t)
+	ctx := context.Background()
+	taken := func(name, step, node string, since time.Time) {
+		u := l.cloisterHost(name)
+		l.create(u)
+		k := map[string]any{"approval": "a-" + name, "approvalUID": "u", "release": testRelease, "step": step, "since": since.UTC().Format(time.RFC3339)}
+		if node != "" {
+			k["nodeName"] = node
+		}
+		u.Object["status"] = map[string]any{"k4all": k}
+		l.statusOf(u)
+	}
+	start := time.Now()
+	taken("stays", "Joined", "first", start)
+	taken("replaced", "Joined", "first", start.Add(-24*time.Hour))
+	taken("gone", "Joined", "worker-8", start)
+	taken("comes-back", "Joined", "worker-9", start)
+	taken("waits", "Installed", "", start)
+	taken("nameless", "Joined", "", start)
+	l.create(l.cloisterHost("free"))
+	left := func() string {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(cloisterHostKind)
+		if err := l.c.List(ctx, list, client.InNamespace(cloisterNamespace)); err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, 0, len(list.Items))
+		for i := range list.Items {
+			names = append(names, list.Items[i].GetName())
+		}
+		return strings.Join(names, " ")
+	}
+	const all = "comes-back free gone nameless replaced stays waits"
+	gone := map[types.UID]time.Time{}
+	at := func(after time.Duration, want string) {
+		t.Helper()
+		l.skew = after
+		if err := l.r.releaseHosts(ctx, gone); err != nil {
+			t.Fatal(err)
+		}
+		if got := left(); got != want {
+			t.Errorf("after %s: %s, want %s", after, got, want)
+		}
+	}
+	at(0, all)
+	at(59*time.Minute, all)
+	back := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-9"}}
+	l.create(back)
+	at(61*time.Minute, "comes-back free nameless stays waits")
+	// Away once more: the time begins again.
+	if err := l.c.Delete(ctx, back); err != nil {
+		t.Fatal(err)
+	}
+	at(62*time.Minute, "comes-back free nameless stays waits")
+	at(121*time.Minute, "comes-back free nameless stays waits")
+	at(123*time.Minute, "free nameless stays waits")
 }

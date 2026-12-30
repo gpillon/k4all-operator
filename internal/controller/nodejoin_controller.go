@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -67,7 +68,7 @@ const (
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;update;delete
-// +kubebuilder:rbac:groups=cloister.magesgate.com,resources=hosts,verbs=get
+// +kubebuilder:rbac:groups=cloister.magesgate.com,resources=hosts,verbs=get;list;delete
 // +kubebuilder:rbac:groups=k4all.cloister.magesgate.com,resources=nodeapprovals,verbs=get;list;create;delete
 // +kubebuilder:rbac:groups=k4all.cloister.magesgate.com,resources=nodeapprovals/status,verbs=patch
 
@@ -94,6 +95,9 @@ func (r *NodeJoinReconciler) reader() client.Reader { return uncached(r.APIReade
 // SetupWithManager watches the requests, the certificates that new nodes
 // ask for with a request's token, and the Nodes.
 func (r *NodeJoinReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.Add(manager.RunnableFunc(r.keepHosts)); err != nil {
+		return err
+	}
 	requests := func(ctx context.Context, wanted func(*k4allv1alpha1.NodeJoinRequest) bool) []reconcile.Request {
 		all := &k4allv1alpha1.NodeJoinRequestList{}
 		if err := mgr.GetCache().List(ctx, all); err != nil {

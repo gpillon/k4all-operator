@@ -37,8 +37,11 @@ const (
 	nodeApprovalOwner = "k4all-operator-node-ready"
 
 	// nodeJoinInstall is what is left of the join when a machine may begin
-	// at the latest: a node that is installed must still be able to join.
-	nodeJoinInstall = time.Hour
+	// at the latest: a node that is installed must still be able to join. In
+	// it fit the 10 minutes that Cloister waits for the installer's first
+	// word, the installation, the 20 minutes that it may be silent, and the
+	// first boot.
+	nodeJoinInstall = 90 * time.Minute
 	// nodeJoinMachinePoll is how often an approval is looked at. It is not
 	// watched: its kind is there only with Cloister.
 	nodeJoinMachinePoll = 10 * time.Second
@@ -69,13 +72,16 @@ type cloisterHost struct {
 		Approved bool `json:"approved"`
 	} `json:"spec"`
 	Status struct {
-		Start     string `json:"start"`
-		ClaimedBy *struct {
+		Start       string `json:"start"`
+		StartedFrom string `json:"startedFrom"`
+		ClaimedBy   *struct {
 			Cluster string `json:"cluster"`
 		} `json:"claimedBy"`
 		K4all *struct {
-			Approval string `json:"approval"`
-			Step     string `json:"step"`
+			Approval string      `json:"approval"`
+			Step     string      `json:"step"`
+			NodeName string      `json:"nodeName"`
+			Since    metav1.Time `json:"since"`
 		} `json:"k4all"`
 		Inventory *struct {
 			Architecture string `json:"architecture"`
@@ -114,6 +120,7 @@ type nodeApprovalSpec struct {
 	KernelArguments     []string              `json:"kernelArguments,omitempty"`
 	KickstartSecretName string                `json:"kickstartSecretName"`
 	ExpiresAt           metav1.Time           `json:"expiresAt"`
+	AllowNetworkStart   bool                  `json:"allowNetworkStart,omitempty"`
 }
 
 type nodeApprovalDisk struct {
@@ -186,7 +193,7 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 		}
 	}
 	if !r.now().Before(begin.Time) {
-		return r.close(ctx, join, k4allv1alpha1.NodeJoinExpired, "The machine could not begin an hour before the end of the request."+
+		return r.close(ctx, join, k4allv1alpha1.NodeJoinExpired, "The machine could not begin an hour and a half before the end of the request."+
 			nothingErased+" Make a new request.")
 	}
 	host, refusal, err := r.machineHost(ctx, join)
@@ -217,7 +224,8 @@ func (r *NodeJoinReconciler) openMachine(ctx context.Context, join *k4allv1alpha
 		Disk: nodeApprovalDisk{Path: join.Spec.Machine.Disk.Path, Serial: join.Spec.Machine.Disk.Serial,
 			Bytes: join.Spec.Machine.Disk.Size.Value()},
 		Installer:       nodeApprovalInstaller{Release: list.release, ListURL: list.url, ListSHA256: list.sha256},
-		KernelArguments: arguments, KickstartSecretName: nodeJoinObject(join), ExpiresAt: begin}
+		KernelArguments: arguments, KickstartSecretName: nodeJoinObject(join), ExpiresAt: begin,
+		AllowNetworkStart: join.Spec.Machine.AllowNetworkStart}
 	if approval != nil && (token == "" || !equality.Semantic.DeepEqual(approval.Spec, wanted)) {
 		// Half made, for what is not true any more: from the beginning.
 		_, err := r.clean(ctx, join)
@@ -357,16 +365,34 @@ func (r *NodeJoinReconciler) machineHost(ctx context.Context, join *k4allv1alpha
 	case host.Status.Start != m.Start:
 		return nil, fmt.Sprintf("The machine %s started again since this request was written, so it can have other disks. "+
 			"Look at it and make a new request.", m.Host), nil
+	case host.Status.StartedFrom == "":
+		return nil, fmt.Sprintf("Cloister does not say how the machine %s started. Update Cloister, start the machine again from its boot media, "+
+			"look at it, and make a new request.", m.Host), nil
+	case host.Status.StartedFrom != startedFromMedia && !m.AllowNetworkStart:
+		how := "over the network"
+		if host.Status.StartedFrom == "Baseboard" {
+			how = "through its baseboard controller, which fetched the boot media over the network"
+		}
+		return nil, fmt.Sprintf("The machine %s started %s. Nobody can tell whether somebody on the way changed what it runs, and it would get the "+
+			"join data of this cluster. Start it from a boot media that you downloaded and wrote yourself. If you trust that network, say so in a new "+
+			"request: spec.machine.allowNetworkStart.", m.Host, how), nil
 	case host.Status.Inventory == nil:
 		return nil, fmt.Sprintf("The machine %s has not told Cloister its hardware.", m.Host), nil
 	}
 	return host, machineDisk(m, host), nil
 }
 
+const (
+	// startedFromMedia is the status.startedFrom of a machine that started
+	// from an ISO that somebody downloaded.
+	startedFromMedia = "Media"
+	diskByPath       = "/dev/disk/by-path/"
+)
+
 // machineDisk: the disk of the request is in the inventory, with the serial
-// number and the size of the request.
+// number and the size of the request, and by a name that leads to no other.
 func machineDisk(m *k4allv1alpha1.NodeJoinHost, host *cloisterHost) string {
-	for _, d := range host.Status.Inventory.Disks {
+	for i, d := range host.Status.Inventory.Disks {
 		if d.ByID != m.Disk.Path && !slices.Contains(d.Aliases, m.Disk.Path) {
 			continue
 		}
@@ -375,6 +401,22 @@ func machineDisk(m *k4allv1alpha1.NodeJoinHost, host *cloisterHost) string {
 		}
 		if d.Size.Cmp(m.Disk.Size) != 0 {
 			return fmt.Sprintf("The disk %s has the size %s and not %s: it is not the disk of the request.", m.Disk.Path, d.Size.String(), m.Disk.Size.String())
+		}
+		if strings.HasPrefix(m.Disk.Path, diskByPath) {
+			return ""
+		}
+		for j, other := range host.Status.Inventory.Disks {
+			if i == j || other.Serial != d.Serial || other.Size.Cmp(d.Size) != 0 {
+				continue
+			}
+			// udev makes the names under by-id of the model and the serial
+			// number, and lets the one name lead to one of the two disks.
+			name := "The machine has none for it"
+			if at := slices.IndexFunc(d.Aliases, func(a string) bool { return strings.HasPrefix(a, diskByPath) }); at >= 0 {
+				name = "For this one it is " + d.Aliases[at]
+			}
+			return fmt.Sprintf("Another disk of the machine has the same serial number and size as %s, so that name can lead to either of them after "+
+				"the next start. Name the disk by its place, under /dev/disk/by-path. %s.", m.Disk.Path, name)
 		}
 		return ""
 	}
@@ -516,7 +558,7 @@ func (r *NodeJoinReconciler) followMachine(ctx context.Context, join *k4allv1alp
 	}
 	switch {
 	case untouched && !r.now().Before(begin.Time):
-		return end(k4allv1alpha1.NodeJoinExpired, "The machine did not begin until "+begin.UTC().Format(time.RFC3339)+", an hour before the end of the join.")
+		return end(k4allv1alpha1.NodeJoinExpired, "The machine did not begin until "+begin.UTC().Format(time.RFC3339)+", an hour and a half before the end of the join.")
 	case !r.now().Before(join.Status.ExpiresAt.Time):
 		return end(k4allv1alpha1.NodeJoinExpired, "The machine got its data, and no node joined in time. Look at the screen of the machine.")
 	case m.Phase == approvalFailed:

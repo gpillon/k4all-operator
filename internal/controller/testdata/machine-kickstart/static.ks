@@ -50,17 +50,19 @@ umask 077
 rm -f /tmp/k4all-disk.ks
 disk='/dev/disk/by-id/ata-EXAMPLE_1234'
 bytes=500107862016
+serial=$(base64 -d <<< 'RVhBTVBMRSAxMjM0')
 
 base64 -d > /tmp/k4all-ca.crt <<< '@CLOISTER_CA@'
 echo 'Authorization: Bearer @CLOISTER_TOKEN@' > /tmp/k4all-auth
 # k4all-report EVENT TEXT tells Cloister, without anything secret, and prints
 # the status of the answer: 000 for none.
 cat > /tmp/k4all-report <<'REPORT'
+url='@CLOISTER_URL@'
 printf '%s' "$2" |
   sed -E 's/[a-z0-9]{6}\.[a-z0-9]{16}/(hidden)/g; s/\$(y|5|6|2[aby])\$[^ "]+/(hidden)/g' |
   cut -c1-900 |
   curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert /tmp/k4all-ca.crt \
-    -H @/tmp/k4all-auth --data-binary @- "@CLOISTER_URL@/installer/v1/$1"
+    -H @/tmp/k4all-auth --data-binary @- "$url/installer/v1/$1"
 REPORT
 
 stop() {
@@ -87,6 +89,16 @@ udevadm settle --timeout=30
 real=$(readlink -e "$disk") && [ -b "$real" ] || stop "The disk $disk is not in this machine."
 size=$(blockdev --getsize64 "$real")
 [ "$size" = "$bytes" ] || stop "The disk $disk has $size bytes and not $bytes: it is not the disk of the request."
+# The serial numbers of the disk, from the places where Cloister looks. Two disks
+# can have one name, and it can lead to the other one in this kernel.
+serials=$({
+  udevadm info --query=property --name="$real" | sed -nE 's/^(ID_SCSI_SERIAL|ID_SERIAL_SHORT)=//p'
+  for file in serial device/serial; do
+    cat "/sys/block/${real#/dev/}/$file" 2> /dev/null && echo
+  done
+} | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d')
+[ -z "$serial" ] || grep -qxF -e "$serial" <<< "$serials" ||
+  stop "The disk $disk has the serial number ${serials//$'\n'/ or } and not $serial: it is not the disk of the request."
 python3 /usr/share/anaconda/addons/com_k4all_installer/storage_layout.py \
   --output /tmp/k4all-layout.ks --disk "$real" --os-percent 80 > /dev/null 2> /tmp/k4all-layout.err ||
   stop "There is no layout for the disk $disk: $(tail -n 1 /tmp/k4all-layout.err)"

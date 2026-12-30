@@ -99,13 +99,13 @@ metadata:
   name: worker-7
 spec:
   role: worker                 # a control plane is not possible
-  ttl: 2h                      # at least 1h30m, see below
+  ttl: 3h                      # at least 2h, see below
   form: machine
   machine:
     host: HOST                 # the name of the Host in cloister-system
     start: START               # its status.start
     disk:                      # one of its status.inventory.disks, copied as it is there
-      path: /dev/disk/by-id/ata-EXAMPLE_1234     # its byID, or one of its aliases
+      path: /dev/disk/by-id/ata-EXAMPLE_1234     # its byID, or one of its aliases; see below for two equal disks
       serial: EXAMPLE1234      # left out only when the inventory has none
       size: "500107862016"
     name: worker-7             # optional
@@ -120,17 +120,28 @@ spec:
 
 ```bash
 kubectl -n cloister-system get hosts
-kubectl -n cloister-system get host HOST -o json | jq '.status | {start, disks: .inventory.disks, nics: .inventory.nics}'
+kubectl -n cloister-system get host HOST -o json | jq '.status | {start, startedFrom, disks: .inventory.disks, nics: .inventory.nics}'
 kubectl get nodejoinrequest worker-7 -w -o wide
 ```
 
 `start` names one start of the machine, the one that you looked at. When the machine starts again, its disks can be
-others, so the request does not count any more. A fixed address without an `interface` is for the card through which the
+others, so the request does not count any more.
+
+**Start the machine from a boot media that you made, downloaded and wrote yourself.** The live system on it gets the join data
+of this cluster, and whoever had the media in their hands can read them. Cloister refuses a media that was changed since it
+was made, one with SSH keys, and one with other kernel arguments than `console=`. A machine that started over the network, or
+through its baseboard controller (`startedFrom` of the Host), is refused too: nobody can tell whether somebody on the way
+changed what it runs. In a network that you trust, `machine.allowNetworkStart: true` accepts it.
+
+When two disks of the machine have the same serial number and size, as two namespaces of one NVMe drive, only a `path` under
+`/dev/disk/by-path` counts: any other name can lead to the wrong one of the two after the next start.
+
+A fixed address without an `interface` is for the card through which the
 machine reached Cloister.
 
-**The time runs from the moment the request is made**, and its last hour is kept for the installation. With `ttl: 2h` the
-machine has one hour to begin, and the node two hours to join. After the first hour nothing begins, so no disk is erased for
-a join that ends too early.
+**The time runs from the moment the request is made**, and its last hour and a half is kept for the installation. With
+`ttl: 3h` the machine has one hour and a half to begin, and the node three hours to join. After the time to begin nothing
+begins, so no disk is erased for a join that ends too early.
 
 ### What happens
 
@@ -142,7 +153,7 @@ a join that ends too early.
    `status.machine` has the phase of Cloister, what the installer says, its progress, and `fetchedAt`: until that time nothing
    was erased.
 4. The installer asks Cloister once more, and writes to the disk only after a yes. It also stops, with nothing written, when
-   the disk is not there, has another size, or when another disk has a `vg_data` of an earlier k4all.
+   the disk is not there, has another size or serial number, or when another disk has a `vg_data` of an earlier k4all.
 5. The machine starts from its disk and joins by itself. The phase is `Joined`, and `nodeReady` is true when the node is
    Ready. Cloister is told, and shows the machine as `Joined`.
 
@@ -151,7 +162,17 @@ under another name than `spec.machine.name`, or before the machine had the kicks
 else had the join data, and the message says what to do.
 
 To take a request back, delete it. Nothing begins after that. A machine that has its data already goes on to the end of the
-installation, but it cannot join: switch it off to stop it.
+installation, but it cannot join: switch it off to stop it. In the first minutes, while Cloister says that the machine
+*starts* the installer, its disk is still as it was: delete the **Host** (`kubectl -n cloister-system delete host HOST`), and
+the installer stops before it writes.
+
+### When the node goes
+
+The Host of the machine stays in Cloister as long as the node is in the cluster, so that nobody takes the machine for a free
+one. Administrators of Cloister cannot delete it. When you delete the Node for good, the operator deletes the Host an hour
+later: a Node that comes back within that hour keeps it. After that the machine is as any other: started from a boot media it
+waits for a new decision, and until then nothing erases it. When a machine was installed and no node ever joined, delete its
+Host yourself before you start the machine from its boot media again.
 
 ### When it does not go on
 
@@ -161,6 +182,8 @@ installation, but it cannot join: switch it off to stop it.
 | Cloister has no such machine; it started again; it did not say its start | Look at the list of machines, start the machine from its boot media if needed, and make a new request |
 | The machine belongs to, or is approved for, a hosted cluster; it is taken already; another request is for it | A machine has one destination. Take the other approval back, or delete the other request |
 | No such disk, another serial number, another size | Copy the disk from the Host again |
+| Another disk of the machine has the same serial number and size | Take the name under `/dev/disk/by-path` that the message has |
+| The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or accept it with `machine.allowNetworkStart` |
 | No such network card; a gateway, address or name that cannot work | Correct it in a new request |
 | The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
 | The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub with `HTTPS_PROXY`, `NO_PROXY` and the CA certificates of its own Deployment |
@@ -235,7 +258,7 @@ say who made it: the audit log of the API server does.
 
 ## What the operator may do for this
 
-Its role has `get` on the Hosts of Cloister, and `get`, `list`, `create` and `delete` on `nodeapprovals`, with `patch` on their
+Its role has `get`, `list` and `delete` on the Hosts of Cloister, and `get`, `list`, `create` and `delete` on `nodeapprovals`, with `patch` on their
 status. It reads and writes Secrets in three namespaces for a request: `kube-system` (the token), its own (the code) and
 `cloister-system` (the kickstart, by the label of the request).
 

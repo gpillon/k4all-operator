@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	_ "embed" // the kickstart
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ var (
 	ksImage     = regexp.MustCompile(`\A[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}\z`)
 	ksRequest   = regexp.MustCompile(`\A[a-z0-9.-]+\z`)
 	ksToken     = regexp.MustCompile(`\A[a-z0-9]{6}\.[a-z0-9]{16}\z`)
+	ksSerial    = regexp.MustCompile(`\A[^\x00-\x1f\x7f]*\z`)
 	ksCAHash    = regexp.MustCompile(`\Asha256:[0-9a-f]{64}\z`)
 )
 
@@ -63,6 +65,7 @@ func machineKickstart(request string, m *k4allv1alpha1.NodeJoinHost, image, card
 	}{
 		{"the name of the request", request, ksRequest},
 		{"spec.machine.disk.path", m.Disk.Path, ksDisk},
+		{"spec.machine.disk.serial", m.Disk.Serial, ksSerial},
 		{"spec.machine.user.passwordHash", m.User.PasswordHash, ksPassword},
 		{"the image of the release", image, ksImage},
 		{"the address of the API server", target.endpoint, joinEndpointPattern},
@@ -99,7 +102,9 @@ func machineKickstart(request string, m *k4allv1alpha1.NodeJoinHost, image, card
 	}
 	var out bytes.Buffer
 	err = machineKickstartTemplate.Execute(&out, map[string]any{"Request": request, "User": user, "SSHKeys": m.User.SSHKeys,
-		"Network": network, "Image": image, "Disk": m.Disk.Path, "Bytes": m.Disk.Size.Value(), "Addon": string(addon)})
+		"Network": network, "Image": image, "Disk": m.Disk.Path, "Bytes": m.Disk.Size.Value(),
+		// The machine named it: nothing of it is read by a shell.
+		"Serial": base64.StdEncoding.EncodeToString([]byte(m.Disk.Serial)), "Addon": string(addon)})
 	return out.Bytes(), err
 }
 

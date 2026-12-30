@@ -168,7 +168,7 @@ func newInstallerLab(t *testing.T) *installerLab {
 	}
 	l := &installerLab{t: t, dir: t.TempDir()}
 	l.ks = strings.NewReplacer("/tmp/", l.dir+"/", "/sys/class/tty/console/active", l.dir+"/consoles", "'"+testDiskPath+"'", l.dir+"/disk",
-		"/usr/share/anaconda/addons/com_k4all_installer", l.dir, "[ -b ", "[ -e ", "real#/dev/", "real#"+l.dir+"/", "-lt 155", "-lt $LIMIT",
+		"/usr/share/anaconda/addons/com_k4all_installer", l.dir, "/sys/block/", l.dir+"/block/", "[ -b ", "[ -e ", "real#/dev/", "real#"+l.dir+"/", "-lt 155", "-lt $LIMIT",
 		"@CLOISTER_CA@", "Q0EK", "@CLOISTER_TOKEN@", "ONETIME", "@CLOISTER_URL@", "https://192.0.2.5:30443").Replace(string(ks))
 	l.write("disk", "")
 	l.write("consoles", "")
@@ -183,7 +183,7 @@ echo "${url##*/v1/} $(/usr/bin/cat)" >> $LAB/said
 [ "$(/usr/bin/wc -l < $LAB/answers)" -le 1 ] || /usr/bin/sed -i 1d $LAB/answers`,
 		// The loop of the progress ends at once, a second try does not wait.
 		"sleep":      `[ "$1" != 30 ]`,
-		"udevadm":    `:`,
+		"udevadm":    `[ "$1" != info ] || echo "${UDEV-ID_SERIAL_SHORT=EXAMPLE 1234}"`,
 		"blockdev":   `echo "${SIZE:-500107862016}"`,
 		"mountpoint": `exit 1`,
 		"python3": `echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
@@ -248,6 +248,10 @@ func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
 		"no answer":                 {answers: "000\n", env: []string{"LIMIT=0"}, says: "answer 000"},
 		"the disk is away":          {noDisk: true, says: "is not in this machine"},
 		"another size":              {env: []string{"SIZE=4096"}, says: "has 4096 bytes"},
+		"another serial number":     {env: []string{"UDEV=ID_SCSI_SERIAL=OTHER\nID_SERIAL_SHORT=0x5"}, says: "has the serial number OTHER or 0x5 and not EXAMPLE 1234"},
+		"a part of the serial":      {env: []string{"UDEV=ID_SERIAL_SHORT=EXAMPLE 12345"}, says: "not the disk of the request"},
+		"the serial somewhere else": {env: []string{"UDEV=ID_SERIAL=EXAMPLE 1234"}, says: "not the disk of the request"},
+		"no serial number":          {env: []string{"UDEV="}, says: "not the disk of the request"},
 		"no layout":                 {env: []string{"NOLAYOUT=too small"}, says: "too small"},
 		"vg_data on another disk":   {layout: "ignoredisk --only-use=disk,sdb\nclearpart --all --drives=disk\n", says: "vg_data"},
 		"a layout for another disk": {layout: "ignoredisk --only-use=disk2\nclearpart --all --drives=disk2\n", says: "vg_data"},
@@ -272,6 +276,54 @@ func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
 		}
 		if said := l.read("said"); !strings.Contains(said, "failed ") || !strings.Contains(said, tc.says) || !strings.Contains(said, "Nothing was erased.") {
 			t.Errorf("%s: said %q, want %q", name, said, tc.says)
+		}
+	}
+}
+
+// The live system of Cloister and the installer read the serial number of a
+// disk from the same places, and udev fills not always the same ones.
+func TestMachineKickstart_SerialNumberOfTheDisk(t *testing.T) {
+	for name, change := range map[string]func(*installerLab) []string{
+		"udev": func(*installerLab) []string { return nil },
+		"udev, scsi": func(*installerLab) []string {
+			return []string{"UDEV=ID_SERIAL_SHORT=5000c500\nID_SCSI_SERIAL= EXAMPLE 1234 "}
+		},
+		"virtio": func(l *installerLab) []string { l.write("block/disk/serial", "EXAMPLE 1234"); return []string{"UDEV="} },
+		"NVMe": func(l *installerLab) []string {
+			l.write("block/disk/device/serial", "EXAMPLE 1234   \n")
+			return []string{"UDEV="}
+		},
+		"none to have": func(l *installerLab) []string {
+			l.ks = strings.Replace(l.ks, "RVhBTVBMRSAxMjM0", "", 1)
+			return []string{"UDEV="}
+		},
+	} {
+		l := newInstallerLab(t)
+		if !l.run(preSection, change(l)...) || l.read("k4all-disk.ks") == "" {
+			t.Errorf("%s: refused: %s", name, l.read("said"))
+		}
+	}
+	// It comes from the machine, and no shell reads it.
+	m := testMachine()
+	m.Disk.Serial = `$(touch x)'"; reboot #`
+	if ks, err := testKickstart(m, "link"); err != nil || strings.Contains(string(ks), "reboot #") {
+		t.Errorf("a serial number with signs of a shell: %v", err)
+	}
+	m.Disk.Serial = "A\nB"
+	if _, err := testKickstart(m, "link"); err == nil {
+		t.Error("a serial number of two lines")
+	}
+}
+
+// Cloister fills its address in. It stands between single quotes, once.
+func TestMachineKickstart_QuotesCloistersWords(t *testing.T) {
+	ks, err := testKickstart(testMachine(), "link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"\nurl='@CLOISTER_URL@'\n", "<<< '@CLOISTER_CA@'\n", "\necho 'Authorization: Bearer @CLOISTER_TOKEN@'"} {
+		if !strings.Contains(string(ks), want) {
+			t.Errorf("no %q", want)
 		}
 	}
 }

@@ -221,6 +221,7 @@ rules:
   resources:
   - hosts
   verbs:
+  - delete
   - get
   - list
 - apiGroups:
