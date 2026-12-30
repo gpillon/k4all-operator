@@ -3,6 +3,7 @@ package hooks
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -18,14 +19,15 @@ var pluginLists = []string{"initContainers", "volumes", "volumeMounts"}
 // featurePlugins are the plugins Headlamp gets only with their feature on,
 // or held (its components still installed): Hangar is the console of
 // KubeVirt, Cairn the console of Rook, Cellar the console of Velero,
-// Cloister the console of the hosted clusters. Galleria, the application
-// store, has a feature of its own and no component: it is never held.
-var featurePlugins = map[string]string{
-	"hangar-plugin":   engine.FeatureVirt,
-	"cairn-plugin":    engine.FeatureRook,
-	"cellar-plugin":   engine.FeatureVelero,
-	"cloister-plugin": engine.FeatureCloister,
-	"galleria-plugin": engine.FeatureGalleria,
+// Cloister the console of the hosted clusters and of the boot server's list of
+// hosts: one of the two is enough. Galleria, the application store, has a
+// feature of its own and no component: it is never held.
+var featurePlugins = map[string][]string{
+	"hangar-plugin":   {engine.FeatureVirt},
+	"cairn-plugin":    {engine.FeatureRook},
+	"cellar-plugin":   {engine.FeatureVelero},
+	"cloister-plugin": {engine.FeatureCloister, engine.FeatureCloisterBootServer},
+	"galleria-plugin": {engine.FeatureGalleria},
 }
 
 // MergeOverride gives Headlamp the plugins of the release whose feature is
@@ -81,8 +83,8 @@ func (h *HeadlampHook) MergeOverride(spec k4allv1alpha1.ComponentSpec, config k4
 func (h *HeadlampHook) HeldFeaturesUsed(held HeldFeatures) HeldFeatures {
 	var used HeldFeatures
 	for _, gate := range held {
-		for _, feature := range featurePlugins {
-			if gate == feature {
+		for _, features := range featurePlugins {
+			if slices.Contains(features, gate) {
 				used = append(used, gate)
 				break
 			}
@@ -136,11 +138,13 @@ func listKey(list string) string {
 	return "name"
 }
 
-// featureOff: the entry belongs to a plugin whose feature is off and not
-// held.
+// featureOff: the entry belongs to a plugin whose features are all off and
+// not held.
 func featureOff(name string, config k4allv1alpha1.ClusterConfigSpec, held HeldFeatures) bool {
-	feature, gated := featurePlugins[name]
-	return gated && !engine.FeatureEnabled(feature, config) && !held.Holds(feature)
+	features, gated := featurePlugins[name]
+	return gated && !slices.ContainsFunc(features, func(feature string) bool {
+		return engine.FeatureEnabled(feature, config) || held.Holds(feature)
+	})
 }
 
 // entryName is the name of an initContainer, a volume or a volume mount.
