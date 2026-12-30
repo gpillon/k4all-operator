@@ -325,7 +325,8 @@ func (v networkView) stillOn(node, key string, step rolloutStep) string {
 		return message + ". The node's next report, in a few minutes at most, tells whether " + what + " is still on this node"
 	case state.iface(name, kind) == nil:
 		return message
-	case addressed(state.iface(name, nmstateOVSInterface)) && kind == nmstateOVSBridge:
+	case kind == nmstateOVSBridge && len(addresses(state.iface(name, nmstateOVSInterface))) > 0:
+		// (With DHCP that gave it none, as without a link, nothing is lost.)
 		return message + ". " + strings.ToUpper(what[:1]) + what[1:] + " is still on this node, and nmstate does not try again by itself. " +
 			"It has addresses of the node: move them by hand, then remove it, and the object goes"
 	}
