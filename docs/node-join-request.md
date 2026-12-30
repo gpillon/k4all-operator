@@ -42,7 +42,7 @@ the certificates of the cluster: whoever has it can take the cluster over, for g
 |---|---|---|
 | `Pending` | The code is not there yet. The message says what the request waits for | no token |
 | `Ready` | The join is open until `expiresAt` | the token, the Secret with the code |
-| `Joined` | The node `nodeName` used the code. `nodeReady` is true once its Node has been Ready | nothing |
+| `Joined` | The node `nodeName` used the code. `nodeReady` is true once its Node has been Ready, and for a control plane once its etcd and its API server are there | nothing |
 | `Expired` | No node used the code in time, or somebody deleted the token | nothing |
 | `Failed` | The message says why, and what to do | nothing |
 
@@ -80,7 +80,8 @@ time is over.
   `generate_join.sh control`, whose code then no longer works. The pod gets the key as a file from the Secret of the
   code.
 - The uploaded certificates (`kube-system/kubeadm-certs`) are deleted when the join is closed. The operator deletes only
-  an upload that the request's key opens.
+  an upload that the request's key opens. The key is in the Secret of the code: when somebody deletes that Secret by hand, the
+  uploaded certificates stay until kubeadm's own end, two hours after the upload.
 
 ## Who may do it
 

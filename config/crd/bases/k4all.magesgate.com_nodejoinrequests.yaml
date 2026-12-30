@@ -120,7 +120,9 @@ spec:
                 description: The Node that joined.
                 type: string
               nodeReady:
-                description: The Node that joined has been Ready.
+                description: |-
+                  The Node that joined has been Ready; a control plane also has its
+                  etcd and its API server.
                 type: boolean
               otherNodeNames:
                 description: |-

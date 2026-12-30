@@ -77,7 +77,8 @@ type NodeJoinRequestStatus struct {
 	// +optional
 	// +listType=set
 	OtherNodeNames []string `json:"otherNodeNames,omitempty"`
-	// The Node that joined has been Ready.
+	// The Node that joined has been Ready; a control plane also has its
+	// etcd and its API server.
 	// +optional
 	NodeReady bool `json:"nodeReady,omitempty"`
 	// When the join was closed: Joined, Expired or Failed.

@@ -125,7 +125,7 @@ func (r *NodeJoinReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			UpdateFunc: func(e event.UpdateEvent) bool {
 				before, ok1 := e.ObjectOld.(*corev1.Node)
 				after, ok2 := e.ObjectNew.(*corev1.Node)
-				return ok1 && ok2 && nodeReady(before) != nodeReady(after)
+				return ok1 && ok2 && (nodeReady(before) != nodeReady(after) || isControlPlane(before) != isControlPlane(after))
 			},
 		})).
 		Named("nodejoin").
@@ -552,14 +552,25 @@ func (r *NodeJoinReconciler) lookAtNode(join *k4allv1alpha1.NodeJoinRequest, nod
 	if strings.Contains(join.Status.Message, inOldPlace) {
 		joined += inOldPlace
 	}
-	if nodeReady(node) {
+	// kubeadm labels a control plane when its etcd and its API server are
+	// there, at the very end.
+	half := join.Spec.Role == k4allv1alpha1.NodeJoinControl && !isControlPlane(node)
+	if nodeReady(node) && !half {
 		join.Status.NodeReady = true
 		join.Status.Message = joined + ". It is Ready."
 		return 0
 	}
 	if left := join.Status.CompletionTime.Add(nodeJoinSlow).Sub(r.now()); left > 0 {
 		join.Status.Message = joined + ". It is not Ready yet: its network pods start, which takes some minutes."
+		if half {
+			join.Status.Message = joined + ". It is no control plane yet: its etcd and its API server start, which takes some minutes."
+		}
 		return left + time.Second
+	}
+	if half {
+		join.Status.Message = joined + ", but did not become a control plane: look at the output of join_cluster.sh on it. " +
+			"To try again, reset it (kubeadm reset), delete its Node, and make a new request."
+		return 0
 	}
 	join.Status.Message = joined + fmt.Sprintf(". It is still not Ready: look at kubectl describe node %s, "+
 		"and at the kubelet on the machine (journalctl -u kubelet).", node.Name)
@@ -601,6 +612,12 @@ func (r *NodeJoinReconciler) clean(ctx context.Context, join *k4allv1alpha1.Node
 	return false, r.deleteSecrets(ctx, r.Runner.Namespace, join)
 }
 
+// isControlPlane tells whether a Node has kubeadm's label of one.
+func isControlPlane(n *corev1.Node) bool {
+	_, labelled := n.Labels["node-role.kubernetes.io/control-plane"]
+	return labelled
+}
+
 // firstControlPlane is the first Ready control plane by name.
 func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Node, error) {
 	nodes := &corev1.NodeList{}
@@ -611,8 +628,7 @@ func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Nod
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		role := n.Annotations[k4allv1alpha1.NodeTypeAnnotation]
-		_, labelled := n.Labels["node-role.kubernetes.io/control-plane"]
-		if (role == "bootstrap" || role == "control" || labelled) && nodeReady(n) && n.DeletionTimestamp.IsZero() &&
+		if (role == "bootstrap" || role == "control" || isControlPlane(n)) && nodeReady(n) && n.DeletionTimestamp.IsZero() &&
 			(first == nil || n.Name < first.Name) {
 			first = n
 		}

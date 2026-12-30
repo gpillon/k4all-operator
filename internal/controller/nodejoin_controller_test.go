@@ -597,12 +597,28 @@ func TestNodeJoin_Control(t *testing.T) {
 	}
 
 	l.issue(l.asks(join, "cp-d"))
-	l.create(labNode("cp-d", true))
+	l.create(labNode("cp-d", false))
+	setNodeReady(t, l.c, "cp-d", true, time.Now())
 	join = l.reconcile("c1")
 	l.gone(join, k4allv1alpha1.NodeJoinJoined)
+	if join.Status.NodeReady || !strings.Contains(join.Status.Message, "no control plane yet") {
+		t.Errorf("only its kubelet is there: %+v", join.Status)
+	}
 	node := &corev1.Node{}
 	if err := l.c.Get(context.Background(), types.NamespacedName{Name: "cp-d"}, node); err != nil {
 		t.Fatal(err)
+	}
+	l.skew = 16 * time.Minute
+	if join = l.reconcile("c1"); !strings.Contains(join.Status.Message, "did not become a control plane") {
+		t.Errorf("it stopped halfway: %+v", join.Status)
+	}
+	l.skew = 0
+	node.Labels["node-role.kubernetes.io/control-plane"] = ""
+	if err := l.c.Update(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	if join = l.reconcile("c1"); !join.Status.NodeReady {
+		t.Errorf("a control plane: %+v", join.Status)
 	}
 	if _, ok := node.Labels["node-role.kubernetes.io/worker"]; ok {
 		t.Error("a control plane with the label of a worker")
