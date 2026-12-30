@@ -180,6 +180,30 @@ func (l *joinLab) node(name, release string) {
 		Annotations: map[string]string{k4allv1alpha1.NodeReleaseAnnotation: release}}})
 }
 
+func (l *joinLab) release(name, release string) {
+	l.t.Helper()
+	node := &corev1.Node{}
+	if err := l.c.Get(context.Background(), types.NamespacedName{Name: name}, node); err != nil {
+		l.t.Fatal(err)
+	}
+	node.Annotations[k4allv1alpha1.NodeReleaseAnnotation] = release
+	if err := l.c.Update(context.Background(), node); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func (l *joinLab) ready(name string, ready corev1.ConditionStatus) {
+	l.t.Helper()
+	node := &corev1.Node{}
+	if err := l.c.Get(context.Background(), types.NamespacedName{Name: name}, node); err != nil {
+		l.t.Fatal(err)
+	}
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}
+	if err := l.c.Status().Update(context.Background(), node); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
 func TestNodeJoin_Volume(t *testing.T) {
 	lab := newJoinLab(t)
 	lab.node("volume-node-1", "v2.8.6")
@@ -204,6 +228,9 @@ func TestNodeJoin_Volume(t *testing.T) {
 		if !strings.Contains(join.Status.Message, says) {
 			t.Errorf("message %q has no %q", join.Status.Message, says)
 		}
+	}
+	if again := lab.reconcile("volume"); again.Status.Message != join.Status.Message {
+		t.Errorf("a minute later the message is %q", again.Status.Message)
 	}
 	if strings.Contains(join.Status.Message, volume.Join.Token) {
 		t.Error("the token is in the message")
@@ -230,21 +257,77 @@ func TestNodeJoin_VolumeNotNow(t *testing.T) {
 	// In the middle of an upgrade: it waits, and then it opens.
 	lab.node("mixed-2", "v2.8.7")
 	join = lab.profile("mixed", nil)
-	if join.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(join.Status.Message, "v2.8.6, v2.8.7") {
+	if join.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(join.Status.Message, "v2.8.6 (mixed-1), v2.8.7 (mixed-2)") {
 		t.Errorf("%s: %s", join.Status.Phase, join.Status.Message)
 	}
 	if n := len(lab.secrets(kubeSystemNamespace)); n != 0 {
 		t.Errorf("%d tokens while it waits", n)
 	}
-	node := &corev1.Node{}
-	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "mixed-1"}, node); err != nil {
-		t.Fatal(err)
-	}
-	node.Annotations[k4allv1alpha1.NodeReleaseAnnotation] = "v2.8.7"
-	if err := lab.c.Update(context.Background(), node); err != nil {
-		t.Fatal(err)
-	}
+	lab.release("mixed-1", "v2.8.7")
 	if join = lab.reconcile("mixed"); join.Status.Phase != k4allv1alpha1.NodeJoinReady {
 		t.Errorf("%s: %s", join.Status.Phase, join.Status.Message)
+	}
+}
+
+// An installer that does not know the volume erases another disk than the
+// one of the profile.
+func TestNodeJoin_VolumeNeedsAnInstallerThatKnowsIt(t *testing.T) {
+	lab := newJoinLab(t)
+	lab.node("old", "v2.8.5")
+	join := lab.profile("too-old", nil)
+	lab.gone(join, k4allv1alpha1.NodeJoinFailed)
+	if !strings.Contains(join.Status.Message, "k4all v2.8.5, and its installer does not know the join volume") {
+		t.Error(join.Status.Message)
+	}
+	lab.release("old", "v2.8.6-rc.1")
+	if join = lab.profile("candidate", nil); join.Status.Phase != k4allv1alpha1.NodeJoinReady {
+		t.Errorf("%s: %s", join.Status.Phase, join.Status.Message)
+	}
+}
+
+// kubeadm refuses the name of a Ready node when the disk is erased already.
+// The name of a node that is not Ready is that of a machine made anew.
+func TestNodeJoin_VolumeForANameThatIsTaken(t *testing.T) {
+	lab := newJoinLab(t)
+	name := testProfile().Name
+	lab.node(name, "v2.8.6")
+	lab.ready(name, corev1.ConditionTrue)
+	join := lab.profile("taken", nil)
+	lab.gone(join, k4allv1alpha1.NodeJoinFailed)
+	if !strings.Contains(join.Status.Message, "has a node "+name+" already, and it is Ready") {
+		t.Error(join.Status.Message)
+	}
+	lab.ready(name, corev1.ConditionUnknown)
+	if join = lab.profile("made-anew", nil); join.Status.Phase != k4allv1alpha1.NodeJoinReady {
+		t.Errorf("%s: %s", join.Status.Phase, join.Status.Message)
+	}
+}
+
+// A node that is gone for good on an older release does not stop the machine
+// that takes its place, but it counts while an upgrade is under way.
+func TestNodeJoin_VolumeBesideADeadNode(t *testing.T) {
+	lab := newJoinLab(t)
+	lab.node("alive", "v2.8.6")
+	lab.ready("alive", corev1.ConditionTrue)
+	lab.node("dead", "v2.8.5")
+	lab.ready("dead", corev1.ConditionUnknown)
+	ctx := context.Background()
+	upgrade := &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName},
+		Spec: k4allv1alpha1.ClusterUpgradeSpec{TargetRelease: "v2.8.6"}}
+	lab.create(upgrade)
+	upgrade.Status.Phase = k4allv1alpha1.ClusterUpgradeProgressing
+	if err := lab.c.Status().Update(ctx, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	join := lab.profile("place", nil)
+	if join.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(join.Status.Message, "v2.8.5 (dead), v2.8.6 (alive)") {
+		t.Errorf("in an upgrade: %s: %s", join.Status.Phase, join.Status.Message)
+	}
+	upgrade.Status.Phase = k4allv1alpha1.ClusterUpgradeFailed
+	if err := lab.c.Status().Update(ctx, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	if join = lab.reconcile("place"); join.Status.Phase != k4allv1alpha1.NodeJoinReady || !strings.Contains(join.Status.Message, "ISO of k4all v2.8.6") {
+		t.Errorf("no upgrade: %s: %s", join.Status.Phase, join.Status.Message)
 	}
 }

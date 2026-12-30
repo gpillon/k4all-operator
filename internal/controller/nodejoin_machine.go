@@ -323,14 +323,8 @@ func (r *NodeJoinReconciler) machineHost(ctx context.Context, join *k4allv1alpha
 	if message := checkAnswers(&k4allv1alpha1.NodeProfile{Name: m.Name, Disk: m.Disk.Path, Network: m.Network, User: m.User}, "spec.machine"); message != "" {
 		return nil, message + ".", nil
 	}
-	if m.Name != "" {
-		// kubeadm refuses the name of a Ready node, and the disk is erased then.
-		node := &corev1.Node{}
-		if err := r.reader().Get(ctx, types.NamespacedName{Name: m.Name}, node); client.IgnoreNotFound(err) != nil {
-			return nil, "", err
-		} else if err == nil && nodeReady(node) {
-			return nil, fmt.Sprintf("The cluster has a node %s already, and it is Ready: choose another name.", m.Name), nil
-		}
+	if refusal, err = r.nameTaken(ctx, m.Name); refusal != "" || err != nil {
+		return nil, refusal, err
 	}
 	u := &unstructured.Unstructured{}
 	u.SetGroupVersionKind(cloisterHostKind)
