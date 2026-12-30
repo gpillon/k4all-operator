@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -25,6 +26,7 @@ const (
 const (
 	NodeJoinCommand = "command"
 	NodeJoinProfile = "profile"
+	NodeJoinMachine = "machine"
 )
 
 // The keys of the Secret of status.secretRef.
@@ -39,6 +41,9 @@ const (
 // +kubebuilder:validation:XValidation:rule="duration(self.ttl) >= duration('5m')",message="ttl: at least 5m"
 // +kubebuilder:validation:XValidation:rule="duration(self.ttl) <= duration('24h')",message="ttl: at most 24h"
 // +kubebuilder:validation:XValidation:rule="(self.form == 'profile') == has(self.profile)",message="profile: with the form profile, and only with it"
+// +kubebuilder:validation:XValidation:rule="(self.form == 'machine') == has(self.machine)",message="machine: with the form machine, and only with it"
+// +kubebuilder:validation:XValidation:rule="self.form != 'machine' || self.role == 'worker'",message="role: a machine that waits in Cloister becomes a worker"
+// +kubebuilder:validation:XValidation:rule="self.form != 'machine' || duration(self.ttl) >= duration('2h')",message="ttl: at least 2h for a machine: its last hour and a half is kept for the installation"
 // +kubebuilder:validation:XValidation:rule="self.role != 'control' || duration(self.ttl) <= duration('2h')",message="ttl: at most 2h for a control plane"
 type NodeJoinRequestSpec struct {
 	// What the new node is: worker or control (a control plane).
@@ -46,7 +51,9 @@ type NodeJoinRequestSpec struct {
 	Role string `json:"role"`
 	// How long the join is open, from the moment the code is there: hours
 	// and minutes, such as 45m or 1h30m. 5m to 24h for a worker, at most 2h
-	// for a control plane.
+	// for a control plane. With the form machine it runs from the moment the
+	// request is made and is at least 2h: the machine has to begin an hour
+	// and a half before the end.
 	// +optional
 	// +kubebuilder:default="30m"
 	// +kubebuilder:validation:MinLength=2
@@ -56,13 +63,72 @@ type NodeJoinRequestSpec struct {
 	// How the new node gets the join. command: a code, which an admin gives
 	// to join_cluster.sh on the new node. profile: a join volume, with which
 	// the ISO of k4all installs the new node and joins it, and asks nothing.
+	// machine: a machine that waits in Cloister is installed and joined.
 	// +optional
 	// +kubebuilder:default=command
-	// +kubebuilder:validation:Enum=command;profile
+	// +kubebuilder:validation:Enum=command;profile;machine
 	Form string `json:"form,omitempty"`
 	// What the installer needs to know. Only with the form profile.
 	// +optional
 	Profile *NodeProfile `json:"profile,omitempty"`
+	// The machine, and what the installer needs to know. Only with the form
+	// machine.
+	// +optional
+	Machine *NodeJoinHost `json:"machine,omitempty"`
+}
+
+// NodeJoinHost is a machine that waits in Cloister, a Host in the namespace
+// cloister-system, and the answers of the installer for it. host, start and
+// disk are copies of what the Host says: when one of them is not true any
+// more, nothing is erased and the request fails.
+type NodeJoinHost struct {
+	// The name of the Host.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`
+	Host string `json:"host"`
+	// The Host's status.start, as the person who asks saw it. A machine that
+	// started again since is another case: somebody has to look at it again.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Start string `json:"start"`
+	// The disk that is ERASED and gets the system.
+	Disk NodeJoinDisk `json:"disk"`
+	// The name of the node. Without it k4all makes one, such as
+	// kube-worker-1a2b3.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
+	Name string `json:"name,omitempty"`
+	// The network. Without it, or without an address, DHCP. An address
+	// without an interface is for the card through which the machine reached
+	// Cloister.
+	// +optional
+	Network *NodeProfileNetwork `json:"network,omitempty"`
+	// How an admin logs in to the node, as the user core.
+	User NodeProfileUser `json:"user"`
+	// Accept a machine that started over the network, or through its baseboard
+	// controller (the Host's status.startedFrom). Nobody can tell whether
+	// somebody on the way changed what such a machine runs, and it gets the
+	// join data of the cluster. Only for a network that you trust.
+	// +optional
+	AllowNetworkStart bool `json:"allowNetworkStart,omitempty"`
+}
+
+// NodeJoinDisk is one disk of the Host's status.inventory.disks. All three
+// must fit, so that no other disk is taken for it.
+type NodeJoinDisk struct {
+	// Its byID, or one of its aliases. When another disk of the machine has
+	// the same serial and size, only a name under /dev/disk/by-path counts.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^/dev/disk/by-(id|path)/[A-Za-z0-9][A-Za-z0-9+=@_.:-]*$`
+	Path string `json:"path"`
+	// Its serial. Left out only when the inventory has none.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	Serial string `json:"serial,omitempty"`
+	// Its size, as the inventory writes it.
+	Size resource.Quantity `json:"size"`
 }
 
 // NodeProfile is the answers of the installer for one new node.
@@ -143,7 +209,7 @@ type NodeJoinRequestStatus struct {
 	// The Secret that has the code, under the key code, and with the form
 	// profile the join volume, under k4allnode.iso and as the file
 	// node.json. Only while the phase is Ready: the Secret is deleted when
-	// the join closes.
+	// the join closes. With the form machine there is none to read.
 	// +optional
 	SecretRef *NodeJoinSecretReference `json:"secretRef,omitempty"`
 	// The Node that joined.
@@ -159,9 +225,37 @@ type NodeJoinRequestStatus struct {
 	// etcd and its API server.
 	// +optional
 	NodeReady bool `json:"nodeReady,omitempty"`
+	// The machine of the form machine, as Cloister tells it.
+	// +optional
+	Machine *NodeJoinHostStatus `json:"machine,omitempty"`
 	// When the join was closed: Joined, Expired or Failed.
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
+}
+
+// NodeJoinHostStatus is how far the machine is.
+type NodeJoinHostStatus struct {
+	// The NodeApproval in the namespace cloister-system.
+	Approval string `json:"approval"`
+	// The release of k4all that is installed: the one of the nodes.
+	Release string `json:"release"`
+	// The approval's phase: Refused (nothing was given to the machine),
+	// Accepted, Installing (the machine has the join data), Installed (the
+	// disk is written) or Failed. Empty until Cloister has looked at it.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// What Cloister or the installer says.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// 0 to 100.
+	// +optional
+	Progress int32 `json:"progress,omitempty"`
+	// When the machine got the join data. Until then nothing was erased.
+	// +optional
+	FetchedAt *metav1.Time `json:"fetchedAt,omitempty"`
+	// When the operator saw that the disk is written.
+	// +optional
+	InstalledAt *metav1.Time `json:"installedAt,omitempty"`
 }
 
 // NodeJoinSecretReference names a Secret.

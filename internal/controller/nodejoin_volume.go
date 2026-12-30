@@ -77,11 +77,17 @@ func checkProfile(p *k4allv1alpha1.NodeProfile) string {
 	if p == nil {
 		return "spec.profile is missing"
 	}
+	return checkAnswers(p, "spec.profile")
+}
+
+// checkAnswers is checkProfile for the answers of the installer in the field
+// where.
+func checkAnswers(p *k4allv1alpha1.NodeProfile, where string) string {
 	if strings.Contains(p.Disk, "..") {
-		return "spec.profile.disk is no path of a disk"
+		return where + ".disk is no path of a disk"
 	}
 	if strings.HasPrefix(p.Name, "localhost") { // the installer refuses it too
-		return "spec.profile.name is the name that every machine has for itself"
+		return where + ".name is the name that every machine has for itself"
 	}
 	n := p.Network
 	if n == nil || (n.Address == "" && n.Gateway == "" && len(n.DNS) == 0) {
@@ -89,18 +95,18 @@ func checkProfile(p *k4allv1alpha1.NodeProfile) string {
 	}
 	address, err := netip.ParsePrefix(n.Address)
 	if err != nil || !address.Addr().Is4() || address.Bits() < 1 || address.Bits() > 30 || !isHostOf(address, address.Addr()) {
-		return "spec.profile.network.address is no IPv4 address of a machine with its prefix, such as 192.0.2.20/24"
+		return where + ".network.address is no IPv4 address of a machine with its prefix, such as 192.0.2.20/24"
 	}
 	gateway, err := netip.ParseAddr(n.Gateway)
 	if err != nil || !gateway.Is4() || !isHostOf(address, gateway) || gateway == address.Addr() {
-		return "spec.profile.network.gateway is no other address in the network of spec.profile.network.address"
+		return where + ".network.gateway is no other address in the network of " + where + ".network.address"
 	}
 	if len(n.DNS) == 0 {
-		return "spec.profile.network.dns has no server"
+		return where + ".network.dns has no server"
 	}
 	for _, server := range n.DNS {
 		if a, err := netip.ParseAddr(server); err != nil || !a.Is4() {
-			return "spec.profile.network.dns has something else than IPv4 addresses"
+			return where + ".network.dns has something else than IPv4 addresses"
 		}
 	}
 	return ""
@@ -143,13 +149,19 @@ func (r *NodeJoinReconciler) profileReady(ctx context.Context, join *k4allv1alph
 	if message = checkProfile(join.Spec.Profile); message != "" {
 		return "", message + ". Nothing was made: make a new request.", false, nil
 	}
+	return r.newNodeRelease(ctx)
+}
+
+// newNodeRelease is the release that a new node is installed with. A message
+// means that there is none: for good, or (wait) not yet.
+func (r *NodeJoinReconciler) newNodeRelease(ctx context.Context) (release, message string, wait bool, err error) {
 	release, releases, err := r.clusterOSRelease(ctx)
 	switch {
 	case err != nil || release != "":
 		return release, "", false, err
 	case len(releases) == 0:
 		return "", "No node says which release of k4all it runs (the annotation " + k4allv1alpha1.NodeReleaseAnnotation +
-			"), so the ISO for the new node is not known. Nothing was made.", false, nil
+			"), so the release for the new node is not known. Nothing was made.", false, nil
 	}
 	return "", "The nodes run more than one release (" + strings.Join(releases, ", ") +
 		"). Waits until the upgrade is over: a new node gets the release of the cluster.", true, nil

@@ -70,10 +70,128 @@ spec:
                   How the new node gets the join. command: a code, which an admin gives
                   to join_cluster.sh on the new node. profile: a join volume, with which
                   the ISO of k4all installs the new node and joins it, and asks nothing.
+                  machine: a machine that waits in Cloister is installed and joined.
                 enum:
                 - command
                 - profile
+                - machine
                 type: string
+              machine:
+                description: |-
+                  The machine, and what the installer needs to know. Only with the form
+                  machine.
+                properties:
+                  allowNetworkStart:
+                    description: |-
+                      Accept a machine that started over the network, or through its baseboard
+                      controller (the Host's status.startedFrom). Nobody can tell whether
+                      somebody on the way changed what such a machine runs, and it gets the
+                      join data of the cluster. Only for a network that you trust.
+                    type: boolean
+                  disk:
+                    description: The disk that is ERASED and gets the system.
+                    properties:
+                      path:
+                        description: |-
+                          Its byID, or one of its aliases. When another disk of the machine has
+                          the same serial and size, only a name under /dev/disk/by-path counts.
+                        maxLength: 255
+                        pattern: ^/dev/disk/by-(id|path)/[A-Za-z0-9][A-Za-z0-9+=@_.:-]*$
+                        type: string
+                      serial:
+                        description: Its serial. Left out only when the inventory
+                          has none.
+                        maxLength: 128
+                        type: string
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: Its size, as the inventory writes it.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    required:
+                    - path
+                    - size
+                    type: object
+                  host:
+                    description: The name of the Host.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
+                    type: string
+                  name:
+                    description: |-
+                      The name of the node. Without it k4all makes one, such as
+                      kube-worker-1a2b3.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                    type: string
+                  network:
+                    description: |-
+                      The network. Without it, or without an address, DHCP. An address
+                      without an interface is for the card through which the machine reached
+                      Cloister.
+                    properties:
+                      address:
+                        description: IPv4 with its prefix, such as 192.0.2.20/24.
+                        maxLength: 18
+                        type: string
+                      dns:
+                        items:
+                          maxLength: 15
+                          type: string
+                        maxItems: 3
+                        type: array
+                      gateway:
+                        maxLength: 15
+                        type: string
+                      interface:
+                        description: |-
+                          The card, by its name or its MAC address. Without it, the first one
+                          with a link.
+                        maxLength: 17
+                        pattern: ^([A-Za-z0-9][A-Za-z0-9_.-]{0,14}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})$
+                        type: string
+                    type: object
+                  start:
+                    description: |-
+                      The Host's status.start, as the person who asks saw it. A machine that
+                      started again since is another case: somebody has to look at it again.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  user:
+                    description: How an admin logs in to the node, as the user core.
+                    properties:
+                      passwordHash:
+                        description: |-
+                          The hash of a password, as `mkpasswd` or `openssl passwd -6` writes
+                          it, never the password. Who can read the request can read it: an SSH
+                          key is better.
+                        maxLength: 256
+                        pattern: ^\$(y|6|5|2[aby])\$[A-Za-z0-9./$=,]{20,200}$
+                        type: string
+                      sshKeys:
+                        description: Public SSH keys, one line each.
+                        items:
+                          maxLength: 2048
+                          pattern: ^(ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/]+={0,3}(
+                            [A-Za-z0-9@._+:/ -]*)?$
+                          type: string
+                        maxItems: 10
+                        type: array
+                    type: object
+                    x-kubernetes-validations:
+                    - message: 'user: an SSH key or a password hash, or nobody can
+                        log in'
+                      rule: size(self.sshKeys) > 0 || size(self.passwordHash) > 0
+                required:
+                - disk
+                - host
+                - start
+                - user
+                type: object
               profile:
                 description: What the installer needs to know. Only with the form
                   profile.
@@ -157,7 +275,9 @@ spec:
                 description: |-
                   How long the join is open, from the moment the code is there: hours
                   and minutes, such as 45m or 1h30m. 5m to 24h for a worker, at most 2h
-                  for a control plane.
+                  for a control plane. With the form machine it runs from the moment the
+                  request is made and is at least 2h: the machine has to begin an hour
+                  and a half before the end.
                 maxLength: 8
                 minLength: 2
                 pattern: ^([0-9]{1,2}h)?([0-9]{1,4}m)?$
@@ -174,6 +294,13 @@ spec:
               rule: duration(self.ttl) <= duration('24h')
             - message: 'profile: with the form profile, and only with it'
               rule: (self.form == 'profile') == has(self.profile)
+            - message: 'machine: with the form machine, and only with it'
+              rule: (self.form == 'machine') == has(self.machine)
+            - message: 'role: a machine that waits in Cloister becomes a worker'
+              rule: self.form != 'machine' || self.role == 'worker'
+            - message: 'ttl: at least 2h for a machine: its last hour and a half is
+                kept for the installation'
+              rule: self.form != 'machine' || duration(self.ttl) >= duration('2h')
             - message: 'ttl: at most 2h for a control plane'
               rule: self.role != 'control' || duration(self.ttl) <= duration('2h')
           status:
@@ -188,6 +315,42 @@ spec:
                 description: When the join closes by itself. Set with the phase Ready.
                 format: date-time
                 type: string
+              machine:
+                description: The machine of the form machine, as Cloister tells it.
+                properties:
+                  approval:
+                    description: The NodeApproval in the namespace cloister-system.
+                    type: string
+                  fetchedAt:
+                    description: When the machine got the join data. Until then nothing
+                      was erased.
+                    format: date-time
+                    type: string
+                  installedAt:
+                    description: When the operator saw that the disk is written.
+                    format: date-time
+                    type: string
+                  message:
+                    description: What Cloister or the installer says.
+                    type: string
+                  phase:
+                    description: |-
+                      The approval's phase: Refused (nothing was given to the machine),
+                      Accepted, Installing (the machine has the join data), Installed (the
+                      disk is written) or Failed. Empty until Cloister has looked at it.
+                    type: string
+                  progress:
+                    description: 0 to 100.
+                    format: int32
+                    type: integer
+                  release:
+                    description: 'The release of k4all that is installed: the one
+                      of the nodes.'
+                    type: string
+                required:
+                - approval
+                - release
+                type: object
               message:
                 description: What the request waits for, or why it failed and what
                   to do.
@@ -217,7 +380,7 @@ spec:
                   The Secret that has the code, under the key code, and with the form
                   profile the join volume, under k4allnode.iso and as the file
                   node.json. Only while the phase is Ready: the Secret is deleted when
-                  the join closes.
+                  the join closes. With the form machine there is none to read.
                 properties:
                   name:
                     type: string

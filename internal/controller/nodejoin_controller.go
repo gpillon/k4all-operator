@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -67,6 +68,9 @@ const (
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;update;delete
+// +kubebuilder:rbac:groups=cloister.magesgate.com,resources=hosts,verbs=get;list;delete
+// +kubebuilder:rbac:groups=k4all.cloister.magesgate.com,resources=nodeapprovals,verbs=get;list;create;delete
+// +kubebuilder:rbac:groups=k4all.cloister.magesgate.com,resources=nodeapprovals/status,verbs=patch
 
 // NodeJoinReconciler opens the cluster for one new node per
 // NodeJoinRequest, and closes it again. The request and the Secrets are its
@@ -77,6 +81,9 @@ type NodeJoinReconciler struct {
 	APIReader client.Reader
 	Recorder  events.EventRecorder
 	Runner    *NodeRunner
+	// Installers reads what a release says of its installer: from GitHub
+	// when nil.
+	Installers *InstallerLists
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
 }
@@ -88,6 +95,9 @@ func (r *NodeJoinReconciler) reader() client.Reader { return uncached(r.APIReade
 // SetupWithManager watches the requests, the certificates that new nodes
 // ask for with a request's token, and the Nodes.
 func (r *NodeJoinReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.Add(manager.RunnableFunc(r.keepHosts)); err != nil {
+		return err
+	}
 	requests := func(ctx context.Context, wanted func(*k4allv1alpha1.NodeJoinRequest) bool) []reconcile.Request {
 		all := &k4allv1alpha1.NodeJoinRequestList{}
 		if err := mgr.GetCache().List(ctx, all); err != nil {
@@ -184,6 +194,10 @@ func (r *NodeJoinReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	default:
 		requeue, err = r.open(ctx, join)
 	}
+	if err == nil && join.Spec.Machine != nil && join.Status.NodeReady && !before.NodeReady {
+		// Before the request says it: after that nobody looks again.
+		err = r.tellNodeReady(ctx, join)
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -242,6 +256,9 @@ func (r *NodeJoinReconciler) open(ctx context.Context, join *k4allv1alpha1.NodeJ
 			"A new node cannot find this cluster: %v. Nothing was made.", err))
 	} else if err != nil {
 		return 0, err
+	}
+	if join.Spec.Form == k4allv1alpha1.NodeJoinMachine {
+		return r.openMachine(ctx, join, target, ttl)
 	}
 	release := ""
 	if join.Spec.Form == k4allv1alpha1.NodeJoinProfile {
@@ -433,7 +450,19 @@ func (r *NodeJoinReconciler) wait(ctx context.Context, join *k4allv1alpha1.NodeJ
 	if len(use.names) > 1 {
 		return r.closeShared(ctx, join, use.names)
 	}
+	var approval *nodeApproval
+	if join.Spec.Machine != nil {
+		if approval, err = r.machineApproval(ctx, join); err != nil {
+			return 0, err
+		}
+	}
 	if len(use.names) == 1 {
+		if join.Spec.Machine != nil {
+			if why := wrongMachine(join, approval, use.names[0]); why != "" {
+				join.Status.NodeName = use.names[0]
+				return r.close(ctx, join, k4allv1alpha1.NodeJoinFailed, why)
+			}
+		}
 		// Not yet with the certificate: the kubelet reads it with the token.
 		csr, name := use.issued[0], use.names[0]
 		node := &corev1.Node{}
@@ -458,6 +487,9 @@ func (r *NodeJoinReconciler) wait(ctx context.Context, join *k4allv1alpha1.NodeJ
 		return nodeJoinPoll, nil
 	}
 
+	if join.Spec.Machine != nil {
+		return r.followMachine(ctx, join, approval)
+	}
 	left := join.Status.ExpiresAt.Sub(r.now())
 	if left <= 0 {
 		return r.close(ctx, join, k4allv1alpha1.NodeJoinExpired,
@@ -557,6 +589,12 @@ func (r *NodeJoinReconciler) lookBack(ctx context.Context, join *k4allv1alpha1.N
 	if len(names) == 0 || join.Status.NodeReady {
 		return 0, nil
 	}
+	if join.Spec.Machine != nil {
+		if why := wrongMachine(join, nil, names[0]); why != "" {
+			join.Status.Phase, join.Status.Message, join.Status.NodeName = k4allv1alpha1.NodeJoinFailed, why, names[0]
+			return 0, nil
+		}
+	}
 	node := &corev1.Node{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: names[0]}, node); apierrors.IsNotFound(err) {
 		if join.Status.Phase == k4allv1alpha1.NodeJoinJoined {
@@ -627,8 +665,17 @@ func (r *NodeJoinReconciler) deleteSecrets(ctx context.Context, namespace string
 
 // clean deletes everything a request made, the token first. left: the pod
 // that uploads the certificates still runs, and could upload them after
-// they are deleted; to be called again.
+// they are deleted; to be called again. The approval of a machine goes before
+// the token: a machine that begins without a token is erased for nothing.
 func (r *NodeJoinReconciler) clean(ctx context.Context, join *k4allv1alpha1.NodeJoinRequest) (left bool, err error) {
+	if join.Spec.Machine != nil {
+		if left, err := r.revokeApproval(ctx, join); err != nil || left {
+			return left, err
+		}
+		if err := r.deleteSecrets(ctx, cloisterNamespace, join); err != nil {
+			return false, err
+		}
+	}
 	if err := r.deleteSecrets(ctx, kubeSystemNamespace, join); err != nil {
 		return false, err
 	}

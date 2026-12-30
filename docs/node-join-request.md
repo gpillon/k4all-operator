@@ -16,6 +16,10 @@ spec:
 
 The spec cannot change. For another role or another time, delete the request and make a new one.
 
+`spec.form` says how the new node gets the join: `command` (the default) gives a code to type, `profile` makes a
+[volume for the ISO](#a-node-that-is-installed-and-joined-with-nothing-typed), and `machine` installs a
+[machine that waits in Cloister](#a-machine-that-waits-in-cloister).
+
 ## Join a node
 
 The code is in one Secret, under the key `code`. `status.secretRef` names the Secret while the phase is `Ready`:
@@ -79,12 +83,124 @@ The format of `node.json` belongs to k4all:
 and what is erased. The profile stands in the request, which every cluster admin can read: an SSH key is better there than
 a password hash.
 
+## A machine that waits in Cloister
+
+With `form: machine` a machine that started from a boot media of Cloister, and waits there, is installed with k4all and
+becomes a worker of the cluster that Cloister runs on. Nobody types anything on it. This needs Cloister's boot server, a
+Cloister that has the kind `NodeApproval`, and nodes with the OS image of k4all v2.8.6 or later.
+
+**The disk that the request names is erased**, all of it. One thing stays, as with every k4all installer: a volume group
+`vg_data` of an earlier k4all on that disk. No other disk is touched.
+
+```yaml
+apiVersion: k4all.magesgate.com/v1alpha1
+kind: NodeJoinRequest
+metadata:
+  name: worker-7
+spec:
+  role: worker                 # a control plane is not possible
+  ttl: 3h                      # at least 2h, see below
+  form: machine
+  machine:
+    host: HOST                 # the name of the Host in cloister-system
+    start: START               # its status.start
+    disk:                      # one of its status.inventory.disks, copied as it is there
+      path: /dev/disk/by-id/ata-EXAMPLE_1234     # its byID, or one of its aliases; see below for two equal disks
+      serial: EXAMPLE1234      # left out only when the inventory has none
+      size: "500107862016"
+    name: worker-7             # optional
+    network:                   # optional: DHCP without it, or without an address
+      interface: eno1          # optional: a name or a MAC address
+      address: 192.0.2.20/24
+      gateway: 192.0.2.1
+      dns: [192.0.2.1]
+    user:                      # the login core: SSH keys, a password hash, or both
+      sshKeys: ["ssh-ed25519 AAAA... admin@example"]
+```
+
+```bash
+kubectl -n cloister-system get hosts
+kubectl -n cloister-system get host HOST -o json | jq '.status | {start, startedFrom, disks: .inventory.disks, nics: .inventory.nics}'
+kubectl get nodejoinrequest worker-7 -w -o wide
+```
+
+`start` names one start of the machine, the one that you looked at. When the machine starts again, its disks can be
+others, so the request does not count any more.
+
+**Start the machine from a boot media that you made, downloaded and wrote yourself.** The live system on it gets the join data
+of this cluster, and whoever had the media in their hands can read them. Cloister refuses a media that was changed since it
+was made, one with SSH keys, and one with other kernel arguments than `console=`. A machine that started over the network, or
+through its baseboard controller (`startedFrom` of the Host), is refused too: nobody can tell whether somebody on the way
+changed what it runs. In a network that you trust, `machine.allowNetworkStart: true` accepts it.
+
+When two disks of the machine have the same serial number and size, as two namespaces of one NVMe drive, only a `path` under
+`/dev/disk/by-path` counts: any other name can lead to the wrong one of the two after the next start.
+
+A fixed address without an `interface` is for the card through which the
+machine reached Cloister.
+
+**The time runs from the moment the request is made**, and its last hour and a half is kept for the installation. With
+`ttl: 3h` the machine has one hour and a half to begin, and the node three hours to join. After the time to begin nothing
+begins, so no disk is erased for a join that ends too early.
+
+### What happens
+
+1. The operator checks the request. When something is wrong the request is `Failed` with the reason, and nothing was made
+   or erased.
+2. It makes a token, a `NodeApproval` for Cloister, and the kickstart in a Secret beside it. The phase is `Ready`. The
+   kickstart has the join data, the OS image of the cluster by its digest, and the one disk.
+3. Cloister keeps the machine for this request and gives it the kickstart, once. The operator deletes the Secret then.
+   `status.machine` has the phase of Cloister, what the installer says, its progress, and `fetchedAt`: until that time nothing
+   was erased.
+4. The installer asks Cloister once more, and writes to the disk only after a yes. It also stops, with nothing written, when
+   the disk is not there, has another size or serial number, or when another disk has a `vg_data` of an earlier k4all.
+5. The machine starts from its disk and joins by itself. The phase is `Joined`, and `nodeReady` is true when the node is
+   Ready. Cloister is told, and shows the machine as `Joined`.
+
+**The node of the request is the one that used its token**, which is in that kickstart alone. A node that uses the token
+under another name than `spec.machine.name`, or before the machine had the kickstart, makes the request `Failed`: somebody
+else had the join data, and the message says what to do.
+
+To take a request back, delete it. Nothing begins after that. A machine that has its data already goes on to the end of the
+installation, but it cannot join: switch it off to stop it. In the first minutes, while Cloister says that the machine
+*starts* the installer, its disk is still as it was: delete the **Host** (`kubectl -n cloister-system delete host HOST`), and
+the installer stops before it writes.
+
+### When the node goes
+
+The Host of the machine stays in Cloister as long as the node is in the cluster, so that nobody takes the machine for a free
+one. Administrators of Cloister cannot delete it. When you delete the Node for good, the operator deletes the Host an hour
+later: a Node that comes back within that hour keeps it. After that the machine is as any other: started from a boot media it
+waits for a new decision, and until then nothing erases it. When a machine was installed and no node ever joined, delete its
+Host yourself before you start the machine from its boot media again.
+
+### When it does not go on
+
+| `status.message` says | What to do |
+|---|---|
+| The cluster has no Cloister, or one that is too old | Turn on its boot server, or update it |
+| Cloister has no such machine; it started again; it did not say its start | Look at the list of machines, start the machine from its boot media if needed, and make a new request |
+| The machine belongs to, or is approved for, a hosted cluster; it is taken already; another request is for it | A machine has one destination. Take the other approval back, or delete the other request |
+| No such disk, another serial number, another size | Copy the disk from the Host again |
+| Another disk of the machine has the same serial number and size | Take the name under `/dev/disk/by-path` that the message has |
+| The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or accept it with `machine.allowNetworkStart` |
+| No such network card; a gateway, address or name that cannot work | Correct it in a new request |
+| The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
+| The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub with `HTTPS_PROXY`, `NO_PROXY` and the CA certificates of its own Deployment |
+| The nodes run more than one release (`Pending`) | It waits until the upgrade is over |
+| Cloister does not answer | `kubectl -n cloister-system get pods` |
+| Cloister does not give the machine yet | The message has Cloister's reason. Cloister looks again until the time to begin is over |
+| The installation failed | The message has the reason of the installer. The disk can be partly written, and the join data are not valid any more. Start the machine from its boot media, and make a new request |
+| The disk was written, and no node has asked to join | The machine does not start from its disk, or cannot reach the API server. Its login prompt says why, and so do `k4all-upgrade status` and `journalctl -u k4all-join` |
+
+The `NodeApproval` of a machine that got its data stays as a record, and goes with the request.
+
 ## Status
 
 | Phase | Meaning | What is in the cluster |
 |---|---|---|
 | `Pending` | The code is not there yet. The message says what the request waits for | no token |
-| `Ready` | The join is open until `expiresAt` | the token, the Secret with the code and the volume |
+| `Ready` | The join is open until `expiresAt` | the token, and the Secret with the code and the volume; for a machine the `NodeApproval`, and the kickstart until the machine has it |
 | `Joined` | The node `nodeName` used the code. `nodeReady` is true once its Node has been Ready, and for a control plane once its etcd and its API server are there | nothing |
 | `Expired` | No node used the code in time, or somebody deleted the token | nothing |
 | `Failed` | The message says why, and what to do | nothing |
@@ -135,6 +251,16 @@ A request opens the cluster, so only cluster admins have rights on this kind. Th
 none is added to the roles `edit` and `admin`. A user who may only create requests gets nothing from it: to read the code,
 one needs the right to read Secrets in the namespace of the operator. Whoever has that right gets every code while its
 join is open.
+
+For a machine that waits in Cloister the same right counts: whoever may create a request may erase one of its disks. No role
+of Cloister gives that right, and an administrator of Cloister cannot approve a machine for this cluster. The request does not
+say who made it: the audit log of the API server does.
+
+## What the operator may do for this
+
+Its role has `get`, `list` and `delete` on the Hosts of Cloister, and `get`, `list`, `create` and `delete` on `nodeapprovals`, with `patch` on their
+status. It reads and writes Secrets in three namespaces for a request: `kube-system` (the token), its own (the code) and
+`cloister-system` (the kickstart, by the label of the request).
 
 ## Before an older operator is installed
 
