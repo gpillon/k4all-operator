@@ -12,6 +12,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -1244,6 +1245,46 @@ func TestDecide_AnOlderKubernetesIsRefusedBeforeTheDrain(t *testing.T) {
 			if failed == nil || failed.Status != metav1.ConditionTrue || failed.Reason != "OlderKubernetes" {
 				t.Errorf("Failed = %+v, want True/OlderKubernetes", failed)
 			}
+		})
+	}
+}
+
+// An upgrade that has ended stays ended while the graph cannot be read (the
+// operator was restarted and the server does not answer): nothing is left to
+// do, and Progressing would hold the node settings and a new control plane.
+func TestDecide_AnEndedUpgradeStaysSucceededWithoutTheGraph(t *testing.T) {
+	noGraph := errors.New("no route to host")
+	started, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.4.0"), Graph: graph(t), Now: now, Generation: 3})
+	ended, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 3, Previous: started})
+	expectPhase(t, ended, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	in := Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), GraphErr: noGraph, Now: now, Generation: 3, Previous: ended}
+	for pass := 1; pass <= 2; pass++ {
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+		if !reflect.DeepEqual(hops(status.Path), hops(ended.Path)) || len(status.Path) == 0 {
+			t.Errorf("pass %d: path %v, want %v as it ended", pass, hops(status.Path), hops(ended.Path))
+		}
+		if c := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionGraphAvailable); c == nil || c.Status != metav1.ConditionFalse {
+			t.Errorf("pass %d: GraphAvailable %+v, want False", pass, c)
+		}
+		in.Previous = status
+	}
+
+	const unread = "cannot read the upgrade graph: no route to host"
+	pending := threeNodes("v2.6.0")
+	pending[0].Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation] = "the ReleaseManifest of v2.6.0 is not synced: its hop was abandoned"
+	for name, change := range map[string]func(*Input){
+		"a new node of an older release": func(in *Input) { in.Nodes = append(threeNodes("v2.6.0"), threeNodes("v2.5.0")[2]) },
+		"another target":                 func(in *Input) { in.Spec, in.Generation = target("v2.7.0"), 4 },
+		"the upgrade had not ended":      func(in *Input) { in.Previous = started },
+		"components not updated yet":     func(in *Input) { in.Nodes = pending },
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), GraphErr: noGraph, Now: now, Generation: 3, Previous: ended}
+			change(&in)
+			status, _ := Decide(in)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, unread)
 		})
 	}
 }
