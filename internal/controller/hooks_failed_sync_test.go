@@ -11,6 +11,8 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -61,6 +63,7 @@ func TestHooks_AFailedSyncChangesNoSpec(t *testing.T) {
 			},
 			ciliumPod("cilium-x", "k8s-app", "cilium"), ciliumPod("cilium-operator-x", "io.cilium/app", "operator"),
 		},
+		"headlamp": installedHeadlamp(),
 	}
 
 	var tested []string
@@ -123,9 +126,48 @@ func TestHooks_AFailedSyncChangesNoSpec(t *testing.T) {
 		})
 	}
 	slices.Sort(tested)
-	if want := []string{calicoCNI, ciliumCNI}; !slices.Equal(tested, want) {
+	if want := []string{calicoCNI, ciliumCNI, "headlamp"}; !slices.Equal(tested, want) {
 		t.Errorf("the hooks with a Sync and a PostInstall are %v, want %v: look at what the PostInstall of the others writes", tested, want)
 	}
+}
+
+// installedHeadlamp is what the hook of Headlamp made, on one node, with a
+// rule of the admin's on the dashboard's Ingress.
+func installedHeadlamp() []client.Object {
+	named := metav1.ObjectMeta{Name: "headlamp-admin", Namespace: "headlamp"}
+	login := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "k4all-headlamp-admin", Labels: map[string]string{"app.kubernetes.io/managed-by": "k4all-operator"}},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: named.Name, Namespace: named.Namespace}},
+	}
+	class := "nginx"
+	return []client.Object{
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "boot"},
+			Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.10"}}},
+		},
+		&corev1.ServiceAccount{ObjectMeta: named}, login,
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "headlamp-pod-admin"}, RoleRef: login.RoleRef},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "headlamp-admin-token", Namespace: named.Namespace}},
+		&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "headlamp", Namespace: named.Namespace,
+				Annotations: map[string]string{hooks.DashboardHostAnnotation: "dashboard.192.0.2.10.nip.io"}},
+			Spec: networkingv1.IngressSpec{IngressClassName: &class, Rules: []networkingv1.IngressRule{
+				{Host: "k4all.example.com"}, headlampRule("dashboard.192.0.2.10.nip.io"), headlampRule("dashboard.boot"),
+			}},
+		},
+	}
+}
+
+func headlampRule(host string) networkingv1.IngressRule {
+	prefix := networkingv1.PathTypePrefix
+	return networkingv1.IngressRule{Host: host, IngressRuleValue: networkingv1.IngressRuleValue{
+		HTTP: &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{
+			Path: "/", PathType: &prefix, Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{
+				Name: "headlamp", Port: networkingv1.ServiceBackendPort{Number: 4466},
+			}},
+		}}},
+	}}
 }
 
 // contents are the objects in the cluster without their metadata and status.
