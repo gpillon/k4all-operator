@@ -425,7 +425,7 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 			settled = settled && !moving
 		}
 		if undone(b, b.Status.Confirmation, &b.Spec) {
-			entry.Message = v.undoNote(node.Name, b.Name, entry.Phase, entry.Message)
+			entry.Message = v.undoNote(node.Name, b.Name, confirmedBase(b), entry.Phase, entry.Message)
 		}
 		status.Nodes = append(status.Nodes, entry)
 		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
@@ -568,7 +568,7 @@ func (v networkView) networkNodes(n *k4allv1alpha1.ClusterNetwork, status *k4all
 		}
 		settled = settled && !moving
 		if undone(n, n.Status.Confirmation, &n.Spec) {
-			entry.Message = v.undoNote(node.Name, name, entry.Phase, entry.Message)
+			entry.Message = v.undoNote(node.Name, name, confirmedBase(n), entry.Phase, entry.Message)
 		}
 		status.Nodes = append(status.Nodes, entry)
 		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
