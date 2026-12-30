@@ -408,6 +408,8 @@ func TestNodeJoin_TwoMachines(t *testing.T) {
 	if join = l.reconcile("two"); join.Status.Phase != k4allv1alpha1.NodeJoinReady {
 		t.Fatalf("one node: %+v", join.Status)
 	}
+	// Creation times are whole seconds, and the first machine is the older one.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
 	l.issue(l.asks(join, "kw-b"))
 	join = l.reconcile("two")
 	l.gone(join, k4allv1alpha1.NodeJoinFailed)
