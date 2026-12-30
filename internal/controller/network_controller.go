@@ -69,6 +69,12 @@ const (
 	// (when its handler starts), which asks for what the node has. An NNCP
 	// of an operator before this annotation never has it.
 	networkInFlightAnnotation = "network.k4all.magesgate.com/in-flight"
+	// networkUnconfirmedAnnotation on a node's NNCP names the bridges and the
+	// network interfaces that it changes with a change nobody had confirmed
+	// (JSON), each with the hash of the last confirmed spec of then
+	// (confirmedBase). It is written with the change, so the operator still
+	// knows of it when it stops before it writes the object's status.
+	networkUnconfirmedAnnotation = "network.k4all.magesgate.com/unconfirmed"
 	// networkParkedKey in the nodeSelector of a node's NNCP matches no node:
 	// the NNCP is parked (nncpParked).
 	networkParkedKey = "network.k4all.magesgate.com/parked"
@@ -256,6 +262,8 @@ type nodeNNCP struct {
 	// inFlight: k4all wrote it, and has not seen nmstate apply it since
 	// (networkInFlightAnnotation).
 	inFlight bool
+	// unconfirmed is networkUnconfirmedAnnotation.
+	unconfirmed map[string]string
 }
 
 // asked is what nmstate was asked for, while the node's state may be from the
@@ -540,6 +548,11 @@ type networkWorld struct {
 	nncps      map[string]*nodeNNCP
 	// undoPasses: an undo goes past what keeps the nodes busy now.
 	undoPasses bool
+	// stands: the rollout stands still behind what keeps the nodes busy, and
+	// that is no cluster patch in work, nor a hop still to start (hopToStart).
+	stands, hopToStart bool
+	// refused is the node whose NNCP the API server refused in this pass.
+	refused string
 	// orphans are the NNCPs of nodes that left the cluster.
 	orphans []*unstructured.Unstructured
 	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
@@ -641,7 +654,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	w.undoPasses = undoPasses
+	w.isBusy(busy, undoPasses)
 	decision, err := r.decide(ctx, w, plan, busy)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -659,21 +672,17 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 			return ctrl.Result{}, err
 		}
 	}
-	if err := r.act(ctx, w, plan, decision); err != nil {
-		if step := decision.nodes[decision.apply]; refusedByAPI(err) && step.step == rolloutApplying {
-			// It says Applying, and does until the node is written: also why
-			// it is not.
-			// (The error is returned, and so logged at each try.)
-			step.message, _ = r.refusalWords("NNCP "+decision.apply+" "+plan.nodes[decision.apply].hash, err)
-			decision.nodes[decision.apply] = step
-			err = errors.Join(err, r.sayApplying(ctx, view, true))
+	refused := r.act(ctx, w, plan, decision)
+	toLog := false
+	if refused != nil {
+		if toLog = r.sayRefused(w, plan, decision, refused); w.refused == "" {
+			return ctrl.Result{}, refused
 		}
-		return ctrl.Result{}, err
 	}
 
 	attachments, err := r.reconcileAttachments(ctx, w, plan)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(refused, err)
 	}
 	view.attachments = attachments
 	requeue, err := r.writeStatuses(ctx, view)
@@ -681,7 +690,10 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(refused, err)
+	}
+	if refused != nil {
+		return afterRefusal(ctx, w, refused, toLog, requeue)
 	}
 
 	if !watching {
@@ -701,6 +713,36 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// sayRefused puts why the API server refused the NNCP of the rollout's node into
+// the node's step, and names the node (networkWorld.refused): it says Applying,
+// and does until the node is written, also why it is not. The rest of the pass
+// goes on: the change may be on other nodes, where the time to confirm it runs,
+// or its undo. toLog is refusalWords'. An error that is no such refusal names no
+// node, and ends the pass.
+func (r *NetworkReconciler) sayRefused(w *networkWorld, plan networkPlan, d rolloutDecision, err error) (toLog bool) {
+	step := d.nodes[d.apply]
+	if !refusedByAPI(err) || step.step != rolloutApplying {
+		return false
+	}
+	step.message, toLog = r.refusalWords("NNCP "+d.apply+" "+plan.nodes[d.apply].hash, err)
+	d.nodes[d.apply], w.refused = step, d.apply
+	return toLog
+}
+
+// afterRefusal is how soon a write that the API server refused is tried again.
+// The pauses between the tries of an error, which is logged at each, grow past
+// the time that a change has to be confirmed or repaired (requeue), and past its
+// undo: then there is a pause of its own.
+func afterRefusal(ctx context.Context, w *networkWorld, refused error, toLog bool, requeue time.Duration) (ctrl.Result, error) {
+	if requeue == 0 && len(revertingInterfaces(w)) == 0 {
+		return ctrl.Result{}, refused
+	}
+	if toLog {
+		logf.FromContext(ctx).Error(refused, "write a node's network NNCP", "node", w.refused)
+	}
+	return ctrl.Result{RequeueAfter: sooner(requeue, nmstatePoll)}, nil
 }
 
 // decide is the rollout's next step. A node whose address moves with the
@@ -869,17 +911,17 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 }
 
 // revertingInterfaces are the bridges and the network interfaces of the
-// objects whose change nobody confirmed, and that go back to the nodes now:
-// their confirmation says Reverting.
+// objects whose change nobody confirmed, and that go back to the nodes now
+// (undoing): one that failed on a node still goes back on the others.
 func revertingInterfaces(w *networkWorld) map[string]bool {
 	out := map[string]bool{}
 	for i := range w.bridges {
-		if c := w.bridges[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+		if undoing(w.bridges[i].Status.Confirmation) {
 			out[w.bridges[i].Name] = true
 		}
 	}
 	for i := range w.networks {
-		if c := w.networks[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+		if undoing(w.networks[i].Status.Confirmation) {
 			out[networkInterfaceName(w.networks[i].Name)] = true
 		}
 	}
@@ -1084,6 +1126,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMTUAnnotation]), &nncp.mtus)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAnchoringAnnotation]), &nncp.anchoring)
+			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkUnconfirmedAnnotation]), &nncp.unconfirmed)
 			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
 				written := nodeIntent{}
 				if json.Unmarshal([]byte(raw), &written) == nil {
@@ -1362,7 +1405,7 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 // The world keeps the statuses from before the step, but for the objects'
 // versions: writeStatuses says what changed since, and writes the rest.
 func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, undo bool, err error) {
-	if err := r.sayApplying(ctx, v, false); err != nil {
+	if err := r.sayApplying(ctx, v); err != nil {
 		return "", false, err
 	}
 	nodes := &corev1.NodeList{}
@@ -1373,15 +1416,13 @@ func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy s
 }
 
 // sayApplying writes the status of the bridges and networks that say Applying
-// now and did not, or, with why, that say it with another message.
-func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why bool) error {
-	news := func(is, message, was, said string) bool {
-		return is == k4allv1alpha1.NetworkPhaseApplying && (was != is || (why && message != said))
-	}
+// now and did not.
+func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView) error {
+	news := func(is, was string) bool { return is == k4allv1alpha1.NetworkPhaseApplying && was != is }
 	for i := range v.world.bridges {
 		b := &v.world.bridges[i]
 		status, _, _ := v.bridgeStatus(b)
-		if !news(status.Phase, status.Message, b.Status.Phase, b.Status.Message) {
+		if !news(status.Phase, b.Status.Phase) {
 			continue
 		}
 		said := b.DeepCopy()
@@ -1394,7 +1435,7 @@ func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why 
 	for i := range v.world.networks {
 		n := &v.world.networks[i]
 		status, _, _ := v.networkStatus(n)
-		if !news(status.Phase, status.Message, n.Status.Phase, n.Status.Message) {
+		if !news(status.Phase, n.Status.Phase) {
 			continue
 		}
 		said := n.DeepCopy()
@@ -1514,6 +1555,8 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	intent, _ := json.Marshal(p.intent)
 	mtus, _ := json.Marshal(p.mtus)
 	anchoring, _ := json.Marshal(p.anchoring)
+	open := w.unconfirmedOn(d.apply, p)
+	unconfirmed, _ := json.Marshal(open)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(nncpGVK)
 	obj.SetName(networkNNCPName(d.apply))
@@ -1539,6 +1582,10 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		if len(p.anchoring) > 0 {
 			annotations[networkAnchoringAnnotation] = string(anchoring)
 		}
+		delete(annotations, networkUnconfirmedAnnotation)
+		if len(open) > 0 {
+			annotations[networkUnconfirmedAnnotation] = string(unconfirmed)
+		}
 		// Without a move of its own, one the VIP has not followed yet stays.
 		if p.vip != nil {
 			move, _ := json.Marshal(p.vip)
@@ -1560,7 +1607,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		applied = old.applied
 	}
 	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, mtus: p.mtus, written: &p.intent,
-		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring, inFlight: true}
+		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring, inFlight: true, unconfirmed: open}
 	return nil
 }
 

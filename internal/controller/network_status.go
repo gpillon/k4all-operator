@@ -404,7 +404,7 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	held := ""
 	if deleting {
 		held = inUseMessage(networks, v.world.inUse[b.Name])
-		if c := b.Status.Confirmation; held != "" && c != nil && c.State == confirmationReverting {
+		if held != "" && undoing(b.Status.Confirmation) {
 			held += heldRevertNote
 		}
 	}
@@ -423,6 +423,9 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 			moving := false
 			entry, moving = v.bridgeOn(b.Name, node.Name)
 			settled = settled && !moving
+		}
+		if undone(b, b.Status.Confirmation, &b.Spec) {
+			entry.Message = v.undoNote(node.Name, b.Name, entry.Phase, entry.Message)
 		}
 		status.Nodes = append(status.Nodes, entry)
 		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
@@ -487,7 +490,7 @@ func (v networkView) networkStatus(n *k4allv1alpha1.ClusterNetwork) (status k4al
 	held := ""
 	if !n.DeletionTimestamp.IsZero() {
 		held = networkInUseMessage(v.world.networkUse[n.Name])
-		if c := n.Status.Confirmation; held != "" && c != nil && c.State == confirmationReverting {
+		if held != "" && undoing(n.Status.Confirmation) {
 			held += heldNetworkRevertNote
 		}
 	}
@@ -564,6 +567,9 @@ func (v networkView) networkNodes(n *k4allv1alpha1.ClusterNetwork, status *k4all
 			left++
 		}
 		settled = settled && !moving
+		if undone(n, n.Status.Confirmation, &n.Spec) {
+			entry.Message = v.undoNote(node.Name, name, entry.Phase, entry.Message)
+		}
 		status.Nodes = append(status.Nodes, entry)
 		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
 	}
@@ -762,16 +768,19 @@ type changeReach struct {
 	// stopped says where the rollout of a change that is not there stopped,
 	// when it ended or waits.
 	stopped string
-	// waits: a node waits for Cilium, or for a request that another node does
-	// not answer, and none is at work: that may take an admin.
+	// waits: a node waits for Cilium, or for what else keeps the nodes busy,
+	// or the API server refuses its write, and none is at work: that may take
+	// an admin.
 	waits bool
 }
 
 // reachOf is how far a change has come, from what the object's status says of
-// the nodes; phase is the object's. unanswered: what keeps the nodes busy is a
-// request that its node had the time to read, and has not started
-// (undoPasses). The part of the change that is on the nodes may be why.
-func reachOf(nodes map[string]nodePhase, phase string, unanswered bool) changeReach {
+// the nodes; phase is the object's. stands: the rollout stands still behind
+// what keeps the nodes busy (networkWorld.stands), as a request that its node
+// had the time to read, and has not started (undoPasses). The part of the
+// change that is on the nodes may be why. refused is the node whose write the
+// API server refused, "" for none: nothing is at work there.
+func reachOf(nodes map[string]nodePhase, phase string, stands bool, refused string) changeReach {
 	r := changeReach{}
 	if len(nodes) == 0 && phase == k4allv1alpha1.NetworkPhaseFailed {
 		// A network that fails as a whole.
@@ -797,11 +806,11 @@ func reachOf(nodes map[string]nodePhase, phase string, unanswered bool) changeRe
 			if n.reason == k4allv1alpha1.NetworkReasonNotReady || n.reason == k4allv1alpha1.NetworkReasonUnreported {
 				r.away = append(r.away, name)
 			}
-			if waits == "" && (n.reason == k4allv1alpha1.NetworkReasonWaitsForCilium ||
-				unanswered && n.reason == k4allv1alpha1.NetworkReasonNodesBusy) {
+			if waits == "" && (n.reason == k4allv1alpha1.NetworkReasonWaitsForCilium || name == refused ||
+				stands && n.reason == k4allv1alpha1.NetworkReasonNodesBusy) {
 				waits = name
 			}
-			working = working || n.phase == k4allv1alpha1.NetworkPhaseApplying
+			working = working || (n.phase == k4allv1alpha1.NetworkPhaseApplying && name != refused)
 		}
 	}
 	r.there = len(failed) == 0 && len(pending) == len(r.away) && (r.has > 0 || r.of == 0)
@@ -817,17 +826,15 @@ func reachOf(nodes map[string]nodePhase, phase string, unanswered bool) changeRe
 	return r
 }
 
-// removing is the confirmation of an object being deleted: a new object
-// nobody confirmed is Reverting while the nodes still have it, and says
-// which.
-func removing(c *k4allv1alpha1.NetworkConfirmation, nodes string, gone bool) *k4allv1alpha1.NetworkConfirmation {
-	if c == nil || c.State != confirmationReverting || gone {
-		return c
+// removing is the confirmation's step for an object being deleted: a new
+// object nobody confirmed is Reverting while the nodes still have it, and says
+// which, or RevertFailed.
+func removing(in confirmInput, gone bool) confirmDecision {
+	d := confirmDecision{status: in.status}
+	if !undoing(in.status) || gone {
+		return d
 	}
-	base, _, _ := strings.Cut(c.Message, "; ")
-	out := c.DeepCopy()
-	out.Message = base + "; not removed from every node yet: " + nodes
-	return out
+	return d.undoState(in, "not removed from every node yet: ")
 }
 
 // invalidTimeoutEvent writes the Event of a confirm timeout that is no
@@ -854,8 +861,12 @@ type networkObject[S any] struct {
 	nodes, wasNodes      map[string]nodePhase
 	settled, gone, holds bool
 	// busy: something else changes a node now, and no NNCP is written.
-	// unanswered: that is a request nobody answers (undoPasses).
-	busy, unanswered bool
+	// stands and hopToStart are the networkWorld's; refused is its node.
+	busy, stands, hopToStart bool
+	refused                  string
+	// onNode: a node has the object's change, which nobody confirmed, by its
+	// NNCP (networkWorld.carries).
+	onNode bool
 	// inUse says what keeps a bridge or a network that is being deleted, ""
 	// when nothing does; wasInUse is what its status said before, and
 	// inUseReason the reason of the Event.
@@ -873,7 +884,8 @@ func (v networkView) bridgeObject(b *k4allv1alpha1.NetworkBridge) networkObject[
 	return networkObject[k4allv1alpha1.NetworkBridgeSpec]{obj: b, kind: "NetworkBridge", spec: &b.Spec,
 		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, bridgeNodePhase), wasNodes: nodePhases(before.Nodes, bridgeNodePhase),
-		settled: settled, gone: gone, busy: v.decision.busy != "", unanswered: v.world.undoPasses, inUse: inUseOf(status.Conditions),
+		settled: settled, gone: gone, busy: v.decision.busy != "", stands: v.world.stands, hopToStart: v.world.hopToStart,
+		refused: v.world.refused, onNode: v.world.carries(b.Name, b), inUse: inUseOf(status.Conditions),
 		wasInUse: inUseOf(before.Conditions), inUseReason: bridgeInUseReason,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
@@ -898,7 +910,8 @@ func (v networkView) networkObject(n *k4allv1alpha1.ClusterNetwork) networkObjec
 		confirmation: before.Confirmation, message: status.Message, wasMessage: before.Message, phase: status.Phase,
 		nodes: nodePhases(status.Nodes, networkNodePhase), wasNodes: nodePhases(before.Nodes, networkNodePhase),
 		settled: settled, gone: gone, holds: !n.DeletionTimestamp.IsZero() && v.attachments[n.Name].left > 0,
-		busy: v.decision.busy != "", unanswered: v.world.undoPasses, inUse: inUseOf(status.Conditions),
+		busy: v.decision.busy != "", stands: v.world.stands, hopToStart: v.world.hopToStart,
+		refused: v.world.refused, onNode: v.world.carries(networkInterfaceName(n.Name), n), inUse: inUseOf(status.Conditions),
 		wasInUse: inUseOf(before.Conditions), inUseReason: networkInUseReason, held: v.attachments[n.Name].held,
 		write: func(c *k4allv1alpha1.NetworkConfirmation) bool {
 			status.Confirmation = c
@@ -939,22 +952,26 @@ func (r *NetworkReconciler) writeStatuses(ctx context.Context, v networkView) (t
 // how soon to look again.
 func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObject[S]) (time.Duration, error) {
 	last := o.obj.GetAnnotations()[k4allv1alpha1.NetworkLastConfirmedSpecAnnotation]
+	deleted := !o.obj.GetDeletionTimestamp().IsZero()
+	in := confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(), status: o.confirmation,
+		nodes: o.message, undo: o.undoReach(deleted), now: r.now()}
 	var d confirmDecision
-	confirmation := removing(o.confirmation, o.message, o.gone)
-	if o.obj.GetDeletionTimestamp().IsZero() {
-		reach := reachOf(o.nodes, o.phase, o.unanswered)
-		d = decideConfirmation(confirmInput{generation: o.obj.GetGeneration(), annotations: o.obj.GetAnnotations(),
-			everConfirmed: last != "", sameAsConfirmed: sameSpec(last, o.spec), status: o.confirmation,
-			settled: o.settled, reach: reach, further: furtherNode(o.confirmation, reach, reachOf(o.wasNodes, "", false)), onNodes: o.settled && onEveryNode(o.nodes), nodes: o.message, now: r.now(),
-			waits: o.busy && o.phase != k4allv1alpha1.NetworkPhaseApplying && (!o.settled || !reach.there)})
+	if deleted {
+		d = removing(in, o.gone)
+	} else {
+		reach := reachOf(o.nodes, o.phase, o.stands, o.refused)
+		in.everConfirmed, in.sameAsConfirmed = last != "", sameSpec(last, o.spec)
+		in.settled, in.reach, in.further = o.settled, reach, furtherNode(o.confirmation, reach, reachOf(o.wasNodes, "", false, ""))
+		in.onNodes = o.settled && onEveryNode(o.nodes)
+		in.waits = o.busy && o.phase != k4allv1alpha1.NetworkPhaseApplying && (!o.settled || !reach.there) && (!o.onNode || o.hopToStart)
+		d = decideConfirmation(in)
 		if confirmAnnotations(o.obj, d, *o.spec) {
 			if err := r.Update(ctx, o.obj); err != nil {
 				return 0, err
 			}
 		}
-		confirmation = d.status
 	}
-	if o.write(confirmation) {
+	if o.write(d.status) {
 		if err := r.Status().Update(ctx, o.obj); err != nil {
 			return 0, err
 		}
@@ -968,7 +985,7 @@ func writeStatus[S any](ctx context.Context, r *NetworkReconciler, o networkObje
 		r.event(o.obj, true, attachmentInUseReason, o.held)
 	}
 	r.invalidTimeoutEvent(o.obj, o.wasMessage, o.message)
-	r.event(o.obj, d.reason == confirmationReverted || d.reason == rolloutStoppedReason, d.reason, d.note)
+	r.event(o.obj, d.reason == confirmationReverted || d.reason == rolloutStoppedReason || d.reason == revertFailedReason, d.reason, d.note)
 	acted, err := follow(ctx, r, o, d, last)
 	if acted && (d.requeue <= 0 || d.requeue > time.Second) {
 		return time.Second, err

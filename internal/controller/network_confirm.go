@@ -32,27 +32,39 @@ import (
 //     and again does not put it off. Once one more node has the change, it
 //     starts anew;
 //   - a rollout that waits for Cilium with no node done has no deadline:
-//     nothing has changed.
+//     nothing has changed;
+//   - a rollout that stands still with some nodes done, because the API server
+//     refuses the write of the next node or because something else changes a
+//     node (networkWorld.stands), counts as one that stopped.
 //
 // A change made while something else changes a node, as an upgrade's hop, waits
 // for that, and so does its confirmation: it begins with the rollout. A hop
 // waits for a confirmation, also on a node that was drained for it already,
-// and the two would wait for each other.
+// and the two would wait for each other. But a change that a node already has
+// (nodeNNCP.carries: its NNCP says so, whatever the status says) is confirmed
+// or undone whatever else is busy, unless a hop is still to start.
 //
 // It can be confirmed, or undone by hand, at any time.
 
 // The states of a NetworkConfirmation. A revert is Reverting from the
 // moment the spec is put back until every node has the last confirmed
-// configuration again: only then is it Reverted.
+// configuration again: only then is it Reverted. It is RevertFailed when a
+// node could not be taken back and none is at work (undoState): a node may
+// have a change that nobody confirmed, so an upgrade waits, until a person
+// repairs that or accepts it (acceptsNodes).
 const (
-	confirmationWaiting   = "Waiting"
-	confirmationConfirmed = "Confirmed"
-	confirmationReverting = "Reverting"
-	confirmationReverted  = "Reverted"
+	confirmationWaiting      = "Waiting"
+	confirmationConfirmed    = "Confirmed"
+	confirmationReverting    = "Reverting"
+	confirmationReverted     = "Reverted"
+	confirmationRevertFailed = "RevertFailed"
 )
 
-// The Event of a revert that reached every node.
-const revertedOnNodesReason = "RevertedOnNodes"
+// The Events of a revert that reached every node, and of one that did not.
+const (
+	revertedOnNodesReason = "RevertedOnNodes"
+	revertFailedReason    = "RevertFailed"
+)
 
 // The Events of a change whose rollout ended before every node has it, or
 // waits for Cilium with some nodes done.
@@ -95,7 +107,9 @@ type confirmInput struct {
 	// nodes says which do not, when some do not (the status' message).
 	onNodes bool
 	nodes   string
-	now     time.Time
+	// undo is where the undo of a change is on the nodes.
+	undo undoReach
+	now  time.Time
 }
 
 // confirmDecision is what the confirmation does with an object.
@@ -139,7 +153,7 @@ func decideChange(in confirmInput) confirmDecision {
 	d := confirmDecision{status: in.status.DeepCopy()}
 	text, asked := in.annotations[k4allv1alpha1.NetworkConfirmTimeoutAnnotation]
 	timeout, err := time.ParseDuration(text)
-	confirmed := in.annotations[k4allv1alpha1.NetworkConfirmedGenerationAnnotation] == strconv.FormatInt(in.generation, 10)
+	confirmed := acceptsNodes(in.annotations, in.generation)
 
 	switch {
 	case !asked:
@@ -169,7 +183,8 @@ func decideChange(in confirmInput) confirmDecision {
 		d = d.undo(in, timeout)
 		d.reason, d.note = "", ""
 		return d
-	case in.waits && (in.status == nil || in.status.State == confirmationConfirmed || in.status.State == confirmationReverted):
+	case in.waits && (in.status == nil || in.status.State == confirmationConfirmed || in.status.State == confirmationReverted ||
+		in.status.State == confirmationRevertFailed):
 		// No node gets the change before the rollout goes on, and the
 		// confirmation begins then. One that goes on already stays.
 		return d
@@ -264,10 +279,10 @@ func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 func (d confirmDecision) confirm(in confirmInput, asked bool) confirmDecision {
 	d.record = !in.sameAsConfirmed
 	d.dropTimeout = asked
-	// A spec the operator put back stays Reverting, then Reverted: that is
-	// what happened last, and the write made a new generation. A new
-	// change, confirmed, ends it.
-	if d.status != nil && (d.status.State == confirmationWaiting || (d.status.State == confirmationReverting && d.record)) {
+	// A spec the operator put back stays Reverting, then Reverted or
+	// RevertFailed: that is what happened last, and the write made a new
+	// generation. A new change, confirmed, ends it.
+	if d.status != nil && (d.status.State == confirmationWaiting || (undoing(d.status) && d.record)) {
 		d.status = &k4allv1alpha1.NetworkConfirmation{Generation: in.generation, State: confirmationConfirmed}
 	}
 	return d
@@ -276,22 +291,89 @@ func (d confirmDecision) confirm(in confirmInput, asked bool) confirmDecision {
 // followRevert follows a spec put back to the nodes: Reverting says which
 // nodes do not have it yet, and it is Reverted once they all have it.
 func (d confirmDecision) followRevert(in confirmInput) confirmDecision {
-	if d.status == nil || d.status.State != confirmationReverting || d.revert || d.remove || !in.sameAsConfirmed {
+	if !undoing(d.status) || d.revert || d.remove || !in.sameAsConfirmed {
 		return d
+	}
+	if !in.onNodes {
+		return d.undoState(in, "not on every node yet: ")
 	}
 	base, _, _ := strings.Cut(d.status.Message, "; ")
 	status := d.status.DeepCopy()
-	switch {
-	case in.onNodes:
-		status.State = confirmationReverted
-		status.Message = base + "; the nodes have the last confirmed configuration again"
-		d.reason = revertedOnNodesReason
-		d.note = fmt.Sprintf("the nodes have the configuration of before the change (generation %d) again", status.Generation)
-	case in.nodes != "":
-		status.Message = base + "; not on every node yet: " + in.nodes
-	}
+	status.State = confirmationReverted
+	status.Message = base + "; the nodes have the last confirmed configuration again"
+	d.reason = revertedOnNodesReason
+	d.note = fmt.Sprintf("the nodes have the configuration of before the change (generation %d) again", status.Generation)
 	d.status = status
 	return d
+}
+
+// undoing tells whether c is of a change that was undone, and that some nodes
+// may still have.
+func undoing(c *k4allv1alpha1.NetworkConfirmation) bool {
+	return c != nil && (c.State == confirmationReverting || c.State == confirmationRevertFailed)
+}
+
+// undoReach is where the undo of a change is on the nodes.
+type undoReach struct {
+	// failed: a node could not be taken back, and none is at work.
+	failed bool
+	// refused: the API server refuses the write that takes a node back.
+	refused bool
+	// working: a node is at work.
+	working bool
+	// deleted: the undo is the removal of a new object.
+	deleted bool
+}
+
+// acceptsNodes tells whether the annotation confirmed-generation names the
+// generation an object has now. When its undo failed, a person accepts the
+// nodes as they are with it, and an upgrade goes on.
+func acceptsNodes(annotations map[string]string, generation int64) bool {
+	return annotations[k4allv1alpha1.NetworkConfirmedGenerationAnnotation] == strconv.FormatInt(generation, 10)
+}
+
+// undoState says where the undo of a change is that some nodes may still have:
+// Reverting, with the nodes that are left, after the words left; or
+// RevertFailed once a node could not be taken back, until one is at work
+// again. A write the API server refuses is tried again and again, and may be
+// taken in a moment: that is a failure after the time that an apply has.
+func (d confirmDecision) undoState(in confirmInput, left string) confirmDecision {
+	was, u := d.status, in.undo
+	if u.refused && was.State == confirmationReverting && was.Deadline != nil {
+		if wait := was.Deadline.Add(networkApplyTimeout).Sub(in.now); wait > 0 {
+			u.refused, d.requeue = false, wait
+		}
+	}
+	base, _, _ := strings.Cut(was.Message, "; ")
+	d.status = was.DeepCopy()
+	if !u.failed && !u.refused && (was.State == confirmationReverting || u.working) {
+		d.status.State = confirmationReverting
+		if in.nodes != "" {
+			d.status.Message = base + "; " + left + in.nodes
+		}
+		return d
+	}
+	d.status.State = confirmationRevertFailed
+	d.status.Message = base + "; the undo failed: " + in.nodes + ". " + wayOut(in, u)
+	if was.State != confirmationRevertFailed {
+		d.reason = revertFailedReason
+		d.note = fmt.Sprintf("the undo of the change (generation %d) failed: %s. %s", was.Generation, in.nodes, wayOut(in, u))
+	}
+	return d
+}
+
+// wayOut is how a person goes on after an undo that failed.
+func wayOut(in confirmInput, u undoReach) string {
+	accept := fmt.Sprintf("accept the nodes as they are with the annotation %s=%d", k4allv1alpha1.NetworkConfirmedGenerationAnnotation, in.generation)
+	switch {
+	case u.refused:
+		return "k4all tries again by itself until the API server takes the write, and an upgrade waits until then"
+	case acceptsNodes(in.annotations, in.generation):
+		return "A person accepted the nodes as they are, and no upgrade waits for it"
+	case u.deleted:
+		return "An upgrade waits for a person: remove it from the node, and the object goes, or " + accept
+	}
+	return "An upgrade waits for a person: repair the node and change the spec, and the node is written again, or " + accept
 }
 
 // waitingWithDeadline tells whether the change of generation waits for its

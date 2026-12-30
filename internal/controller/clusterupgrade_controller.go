@@ -515,8 +515,9 @@ func liveNetworkObjects(ctx context.Context, live client.Reader) ([]clusterupgra
 // status.phase, status.confirmation.state, name, phase and reason of each
 // entry of status.nodes, and whether the status is of the spec as it is.
 func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alpha1.ClusterNetwork) []clusterupgrade.NetworkObject {
-	confirm := func(o *clusterupgrade.NetworkObject, c *k4allv1alpha1.NetworkConfirmation) {
+	confirm := func(o *clusterupgrade.NetworkObject, obj *metav1.ObjectMeta, c *k4allv1alpha1.NetworkConfirmation) {
 		if c != nil {
+			o.Generation, o.Accepted = obj.Generation, acceptsNodes(obj.Annotations, obj.Generation)
 			o.Confirmation, o.ConfirmationMessage = c.State, c.Message
 		}
 	}
@@ -525,7 +526,7 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 		b := &bridges[i]
 		o := clusterupgrade.NetworkObject{Kind: "NetworkBridge", Name: b.Name, Phase: b.Status.Phase,
 			Behind: b.Status.Phase == "" || b.Status.ObservedGeneration < b.Generation}
-		confirm(&o, b.Status.Confirmation)
+		confirm(&o, &b.ObjectMeta, b.Status.Confirmation)
 		for _, n := range b.Status.Nodes {
 			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason, Message: n.Message})
 		}
@@ -535,7 +536,7 @@ func networkObjects(bridges []k4allv1alpha1.NetworkBridge, networks []k4allv1alp
 		c := &networks[i]
 		o := clusterupgrade.NetworkObject{Kind: "ClusterNetwork", Name: c.Name, Phase: c.Status.Phase,
 			Behind: c.Status.Phase == "" || c.Status.ObservedGeneration < c.Generation}
-		confirm(&o, c.Status.Confirmation)
+		confirm(&o, &c.ObjectMeta, c.Status.Confirmation)
 		for _, n := range c.Status.Nodes {
 			o.Nodes = append(o.Nodes, clusterupgrade.NetworkObjectNode{Name: n.Name, Phase: n.Phase, Reason: n.Reason, Message: n.Message})
 		}

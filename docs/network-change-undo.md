@@ -1,0 +1,65 @@
+# A network change to confirm, and its undo
+
+A change of a NetworkBridge or a ClusterNetwork that is made with the annotation
+`network.k4all.magesgate.com/confirm-timeout` (a duration from `30s` to `30m`) is undone when nobody confirms it in
+time. It is confirmed with `network.k4all.magesgate.com/confirmed-generation`, set to the object's
+`metadata.generation`. `status.confirmation` says where the change is.
+
+| `state` | What it means | Does an upgrade wait? |
+|---|---|---|
+| `Waiting` | the change goes to the nodes, or is there and waits to be confirmed before `deadline` | yes |
+| `Confirmed` | the change stays | no |
+| `Reverting` | the spec is as last confirmed again (a new object is deleted), and the nodes are taken back one at a time; `message` says which are left | yes |
+| `Reverted` | every node has the last confirmed configuration again | no |
+| `RevertFailed` | a node could not be taken back, and no node is at work | yes, until a person acts |
+
+The node settings wait in the same states.
+
+## When the time runs
+
+The confirm timeout counts from the moment every node has the change. A rollout that stands still with the change on
+some of the nodes is left 15 minutes, or the confirm timeout when that is longer, and the change is undone after it. It
+stands still when:
+
+- a node failed the change;
+- a node waits for Cilium;
+- the API server refuses the write of the next node (a policy, a webhook that does not answer, a quota);
+- something else changes a node: a CNI switch, an upgrade's hop that has started, a step of the node settings. The undo
+  is decided meanwhile, and written once that is over; the message says what it waits for.
+
+A change that is on no node yet waits for an upgrade, and its time does not run.
+
+Which nodes have a change that nobody confirmed is also written on each node's NodeNetworkConfigurationPolicy
+(`network.k4all.magesgate.com/unconfirmed`), in the same write as the change. So a restart of the operator, or of the
+machine it runs on, at any moment does not leave such a change without its undo.
+
+## `RevertFailed`
+
+nmstate gave up on the configuration of before, its reports leave out the ports of the bridge for 10 minutes, the API
+VIP cannot follow the node's address, or the API server refuses the write for 10 minutes. The other nodes are taken
+back all the same. `status.confirmation.message`, and the node's entry in `status.nodes`, say:
+
+- which node it is, and why;
+- what the node has: the change that nobody confirmed, or the last confirmed configuration, as nmstate last applied it.
+  When nmstate has not answered, k4all cannot tell;
+- what to do.
+
+An upgrade waits, because a node that has a change nobody confirmed may not be reached any more after a reboot. There are
+two ways on:
+
+1. **Repair the node, then change the spec** (another MTU or uplink, not only the description): the nodes are written
+   again. nmstate does not try a configuration again that it gave up on. A bridge or a network that is being deleted
+   cannot be changed: remove it from the node, and the object goes.
+2. **Accept the nodes as they are**, with the generation that the message names:
+
+   ```
+   kubectl annotate networkbridge <name> network.k4all.magesgate.com/confirmed-generation=<generation> --overwrite
+   ```
+
+   Upgrades and node settings go on. The state stays `RevertFailed`, because the node is still not as the spec says,
+   and k4all takes it back when it can.
+
+What the API server refuses, k4all tries again by itself, at least once a minute. The object is `Applying` meanwhile, so
+an upgrade waits until the write is taken, also when the nodes were accepted.
+
+`k4all-upgrade`, when a person runs it on a node, does not wait for `RevertFailed`.
