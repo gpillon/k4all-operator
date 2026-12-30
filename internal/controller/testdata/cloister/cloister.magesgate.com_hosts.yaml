@@ -1,0 +1,406 @@
+# kalik1/cloister 7acecbf, charts/cloister/files/crds/cloister.magesgate.com_hosts.yaml, as it is there.
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: hosts.cloister.magesgate.com
+spec:
+  group: cloister.magesgate.com
+  names:
+    categories:
+    - cloister
+    kind: Host
+    listKind: HostList
+    plural: hosts
+    singular: host
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.claimedBy.cluster
+      name: Cluster
+      type: string
+    - jsonPath: .status.inventory.cpus
+      name: CPUs
+      type: integer
+    - jsonPath: .status.inventory.memory
+      name: Memory
+      type: string
+    - jsonPath: .status.lastSeen
+      name: Seen
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Host is a physical machine Cloister can install as a node. It has one destination: hosted clusters, for which
+          spec.approved stands, or the k4all cluster that Cloister runs on. The two rules below decide it in the API server,
+          so they hold for two writers at the same moment too.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              HostSpec is what people decide about a physical machine. Hosts live in cloister-system; a machine makes
+              its own Host when it boots a BootMedia.
+            properties:
+              approved:
+                description: |-
+                  Approved lets the host be installed. A host that enrolled itself waits for a person, unless its
+                  BootMedia approves hosts on its own.
+                type: boolean
+              bmc:
+                description: BMC turns the machine on and off and boots it from the
+                  network or from the boot ISO.
+                properties:
+                  address:
+                    description: Address, as https://bmc.example/redfish/v1/Systems/1.
+                    pattern: ^https?://
+                    type: string
+                  credentialsSecretName:
+                    description: CredentialsSecretName is a Secret of cloister-system
+                      with the keys username and password.
+                    type: string
+                  insecureSkipVerify:
+                    type: boolean
+                required:
+                - address
+                - credentialsSecretName
+                type: object
+              hostname:
+                description: 'Hostname the installed node takes. Empty: the Host''s
+                  name.'
+                maxLength: 63
+                type: string
+              installDisk:
+                description: |-
+                  InstallDisk is the disk to ERASE and install on, as /dev/disk/by-id/... or a name of status.inventory.
+                  Empty: the smallest empty disk of 20 GB or more that is not removable. A disk with data is only taken when it is the machine's only one.
+                type: string
+              maintenance:
+                description: Maintenance keeps the host out of new pools.
+                type: boolean
+              network:
+                description: HostNetwork is a static address. Without it the host
+                  uses DHCP.
+                properties:
+                  address:
+                    description: Address with its prefix, as 192.0.2.10/24.
+                    type: string
+                  dns:
+                    items:
+                      type: string
+                    type: array
+                  gateway:
+                    type: string
+                  interface:
+                    description: |-
+                      Interface name or MAC address. Empty on a Host: the card the machine reached Cloister with (the uplink in
+                      its inventory), or any card when Cloister does not know it. Empty on a BootMedia: any card.
+                    type: string
+                  vlan:
+                    format: int32
+                    type: integer
+                required:
+                - address
+                type: object
+              reservedFor:
+                description: ReservedFor keeps the host for one hosted cluster.
+                type: string
+              wipeOnRelease:
+                default: true
+                description: WipeOnRelease erases the disk's signatures when the host
+                  leaves its pool.
+                type: boolean
+            type: object
+          status:
+            description: HostStatus is what the machine's agent reports, and who uses
+              it.
+            properties:
+              bootMedia:
+                description: BootMedia it enrolled with.
+                type: string
+              claimedBy:
+                description: ClaimedBy is the CloisterMachine that uses the host.
+                properties:
+                  cluster:
+                    type: string
+                  machine:
+                    type: string
+                  namespace:
+                    type: string
+                  pool:
+                    type: string
+                required:
+                - cluster
+                - machine
+                - namespace
+                - pool
+                type: object
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              inventory:
+                description: HostInventory is the hardware.
+                properties:
+                  architecture:
+                    enum:
+                    - amd64
+                    - arm64
+                    type: string
+                  cpuModel:
+                    type: string
+                  cpus:
+                    format: int32
+                    type: integer
+                  disks:
+                    items:
+                      description: HostDisk is a disk.
+                      properties:
+                        aliases:
+                          description: |-
+                            Aliases are the other names of the same disk under /dev/disk/by-id and /dev/disk/by-path. installDisk may
+                            be any of them.
+                          items:
+                            type: string
+                          type: array
+                        byID:
+                          type: string
+                        hasData:
+                          description: 'HasData: the disk holds partitions or a file
+                            system now.'
+                          type: boolean
+                        kind:
+                          description: Kind is NVMe, SSD, HDD or Virtual.
+                          type: string
+                        model:
+                          type: string
+                        name:
+                          type: string
+                        removable:
+                          type: boolean
+                        serial:
+                          description: Serial number of the disk. Empty when it has
+                            none, as many disks of virtual machines.
+                          type: string
+                        size:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                      required:
+                      - name
+                      - size
+                      type: object
+                    type: array
+                  firmware:
+                    description: Firmware is UEFI or BIOS.
+                    type: string
+                  gpus:
+                    items:
+                      type: string
+                    type: array
+                  manufacturer:
+                    type: string
+                  memory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  nics:
+                    items:
+                      description: HostNIC is a network interface.
+                      properties:
+                        addresses:
+                          items:
+                            type: string
+                          type: array
+                        linkUp:
+                          type: boolean
+                        mac:
+                          type: string
+                        name:
+                          type: string
+                        speedMbps:
+                          format: int32
+                          type: integer
+                        uplink:
+                          description: 'Uplink: the machine reached Cloister through
+                            this card.'
+                          type: boolean
+                      required:
+                      - mac
+                      - name
+                      type: object
+                    type: array
+                  product:
+                    type: string
+                  serialNumber:
+                    type: string
+                  systemUUID:
+                    type: string
+                  virtual:
+                    type: boolean
+                type: object
+              k4all:
+                description: |-
+                  K4all is set while the machine belongs to the k4all cluster that Cloister runs on, from the moment a NodeApproval
+                  (k4all.cloister.magesgate.com) is accepted. No pool gets the host then.
+                properties:
+                  approval:
+                    description: Approval is the name of the NodeApproval in cloister-system.
+                    type: string
+                  approvalUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  message:
+                    type: string
+                  release:
+                    type: string
+                  since:
+                    description: Since is when the step began.
+                    format: date-time
+                    type: string
+                  step:
+                    description: K4allStep is how far a machine is on its way into
+                      the k4all cluster.
+                    enum:
+                    - Accepted
+                    - Fetched
+                    - Starting
+                    - Installing
+                    - Installed
+                    - Joined
+                    - Failed
+                    type: string
+                required:
+                - approval
+                - approvalUID
+                - release
+                - since
+                - step
+                type: object
+              lastSeen:
+                description: LastSeen is the agent's last report.
+                format: date-time
+                type: string
+              message:
+                type: string
+              phase:
+                description: HostPhase is the machine's state in one word.
+                enum:
+                - Discovered
+                - Available
+                - Claimed
+                - Installing
+                - Rebooting
+                - Joined
+                - Releasing
+                - Maintenance
+                - Offline
+                - Failed
+                type: string
+              poweredOn:
+                type: boolean
+              progress:
+                description: Progress of the installation, 0 to 100.
+                format: int32
+                type: integer
+              start:
+                description: Start names the machine's present start from a boot media.
+                  Every start has another one.
+                type: string
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: this machine is taken for the k4all cluster that Cloister runs
+            on, so it cannot be approved for hosted clusters
+          rule: '!has(self.status) || !has(self.status.k4all) || !has(self.spec) ||
+            !has(self.spec.approved) || !self.spec.approved'
+        - message: 'a machine has one destination: a hosted cluster or the k4all cluster
+            that Cloister runs on'
+          rule: '!has(self.status) || !has(self.status.k4all) || !has(self.status.claimedBy)'
+    served: true
+    storage: true
+    subresources:
+      status: {}

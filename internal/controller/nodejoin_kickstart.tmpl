@@ -1,0 +1,116 @@
+# Made by k4all-operator for the node join request {{.Request}}.
+# It has the data with which a machine joins the cluster: a secret.
+text --non-interactive
+
+lang en_US.UTF-8
+keyboard us
+timezone UTC --utc
+
+rootpw --lock
+{{.User}}
+{{- range .SSHKeys}}
+sshkey --username=core "{{.}}"
+{{- end}}
+
+{{.Network}}
+services --enabled=sshd
+
+ostreecontainer --url={{.Image}} --transport=registry
+
+# The one disk that the request names. The rest of the layout is in the file
+# that %pre writes after Cloister said yes. Without that file nothing begins.
+ignoredisk --only-use={{.Disk}}
+%include /tmp/k4all-disk.ks
+
+reboot
+
+%addon com_k4all_installer --role=worker
+{{.Addon}}
+%end
+
+%pre --interpreter=/bin/bash --erroronfail --log=/tmp/k4all-pre.log
+set -uo pipefail
+umask 077
+rm -f /tmp/k4all-disk.ks
+disk='{{.Disk}}'
+bytes={{.Bytes}}
+
+base64 -d > /tmp/k4all-ca.crt <<< '@CLOISTER_CA@'
+echo 'Authorization: Bearer @CLOISTER_TOKEN@' > /tmp/k4all-auth
+# k4all-report EVENT TEXT tells Cloister, without anything secret, and prints
+# the status of the answer: 000 for none.
+cat > /tmp/k4all-report <<'REPORT'
+printf '%s' "$2" |
+  sed -E 's/[a-z0-9]{6}\.[a-z0-9]{16}/(hidden)/g; s/\$(y|5|6|2[aby])\$[^ "]+/(hidden)/g' |
+  cut -c1-900 |
+  curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert /tmp/k4all-ca.crt \
+    -H @/tmp/k4all-auth --data-binary @- "@CLOISTER_URL@/installer/v1/$1"
+REPORT
+
+stop() {
+  rm -f /tmp/k4all-disk.ks
+  bash /tmp/k4all-report failed "$1 Nothing was erased." > /dev/null
+  echo "$1"
+  for console in $(cat /sys/class/tty/console/active); do
+    printf '\r\n\r\n K4ALL: THE INSTALLATION STOPPED\r\n %s\r\n Nothing was written to any disk.\r\n\r\n' "$1" > "/dev/$console"
+  done
+  exit 1
+}
+
+# Only the answer 200 allows a write to a disk.
+while :; do
+  code=$(bash /tmp/k4all-report started 'The installer runs.')
+  case $code in
+    000 | 5??) [ "$SECONDS" -lt 155 ] || break; sleep 5 ;;
+    *) break ;;
+  esac
+done
+[ "$code" = 200 ] || stop "Cloister did not let this installation begin (answer $code): the approval ended, the boot media was revoked, the host was deleted, or Cloister cannot be reached."
+
+udevadm settle --timeout=30
+real=$(readlink -e "$disk") && [ -b "$real" ] || stop "The disk $disk is not in this machine."
+size=$(blockdev --getsize64 "$real")
+[ "$size" = "$bytes" ] || stop "The disk $disk has $size bytes and not $bytes: it is not the disk of the request."
+python3 /usr/share/anaconda/addons/com_k4all_installer/storage_layout.py \
+  --output /tmp/k4all-layout.ks --disk "$real" --os-percent 80 > /dev/null 2> /tmp/k4all-layout.err ||
+  stop "There is no layout for the disk $disk: $(tail -n 1 /tmp/k4all-layout.err)"
+# It also names the disks with the vg_data of an earlier k4all.
+grep -qxF "ignoredisk --only-use=${real#/dev/}" /tmp/k4all-layout.ks ||
+  stop "Another disk of this machine has the volume group vg_data of an earlier k4all. Erase that disk or take it out."
+
+grep -v '^ignoredisk ' /tmp/k4all-layout.ks > /tmp/k4all-disk.ks || stop "The layout for the disk $disk is empty."
+
+(
+  while sleep 30; do
+    percent=5 text='The installer prepares the disk.'
+    if mountpoint -q /mnt/sysimage; then
+      mib=$(df -m --output=used /mnt/sysimage | tail -n 1 | tr -dc 0-9)
+      # An estimate: a node has about 8 GiB.
+      percent=$((15 + ${mib:-0} * 70 / 8192))
+      [ "$percent" -le 85 ] || percent=85
+      text="The system is written to the disk: ${mib:-0} MiB."
+    fi
+    [ "$(bash /tmp/k4all-report "progress?percent=$percent" "$text")" != 409 ] || break
+  done
+) < /dev/null > /dev/null 2>&1 &
+exit 0
+%end
+
+%onerror --interpreter=/bin/bash
+python3 /usr/share/anaconda/addons/com_k4all_installer/join_volume.py --failed
+why=$(grep -hE '\b(ERR|CRT)\b' /tmp/anaconda.log | tail -n 2 | cut -c1-400)
+bash /tmp/k4all-report failed "The installer stopped, and the disk can be partly written. ${why:-Look at the screen of the machine.}"
+%end
+
+%post --interpreter=/bin/bash --erroronfail
+echo "core ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/core
+%end
+
+%post --nochroot --interpreter=/bin/bash
+for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  case $(bash /tmp/k4all-report written 'The disk is written.') in
+    000 | 5??) sleep 5 ;;
+    *) break ;;
+  esac
+done
+%end

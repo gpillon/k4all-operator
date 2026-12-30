@@ -1,0 +1,243 @@
+# kalik1/cloister 7acecbf, charts/cloister/files/crds/k4all.cloister.magesgate.com_nodeapprovals.yaml, as it is there.
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: nodeapprovals.k4all.cloister.magesgate.com
+spec:
+  group: k4all.cloister.magesgate.com
+  names:
+    kind: NodeApproval
+    listKind: NodeApprovalList
+    plural: nodeapprovals
+    singular: nodeapproval
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.hostName
+      name: Host
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.installer.release
+      name: Release
+      type: string
+    - jsonPath: .spec.expiresAt
+      name: Expires
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NodeApproval approves one waiting machine as a node of the k4all cluster that Cloister runs on. Only k4all's operator
+          makes them.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: NodeApprovalSpec approves one waiting machine as a node of
+              the k4all cluster that Cloister runs on.
+            properties:
+              disk:
+                description: Disk to ERASE and install on. The kickstart names the
+                  same path.
+                properties:
+                  bytes:
+                    description: Bytes is the size of the disk in the inventory.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  path:
+                    description: Path is a name that lasts, of the disk's byID or
+                      aliases in the Host's inventory.
+                    pattern: ^/dev/disk/by-(id|path)/[a-zA-Z0-9][a-zA-Z0-9+=@#,_.:-]{0,250}$
+                    type: string
+                  serial:
+                    description: Serial of the disk in the inventory. Empty only when
+                      the inventory has none.
+                    maxLength: 128
+                    type: string
+                required:
+                - bytes
+                - path
+                type: object
+              expiresAt:
+                description: 'ExpiresAt ends the approval: after it the machine gets
+                  nothing, and starts no installer.'
+                format: date-time
+                type: string
+              hostName:
+                description: HostName is the Host in cloister-system.
+                maxLength: 253
+                minLength: 1
+                type: string
+              installer:
+                description: Installer names the release of k4all to install.
+                properties:
+                  listSHA256:
+                    description: ListSHA256 is the checksum of that list, which holds
+                      the checksums of the files.
+                    pattern: ^[0-9a-f]{64}$
+                    type: string
+                  listURL:
+                    description: ListURL is the address of the release's installer-files.json.
+                      The files are beside it.
+                    maxLength: 1024
+                    pattern: ^https://[!-~]+$
+                    type: string
+                  release:
+                    description: Release of k4all, as v2.8.6.
+                    maxLength: 64
+                    pattern: ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$
+                    type: string
+                required:
+                - listSHA256
+                - listURL
+                - release
+                type: object
+              kernelArguments:
+                description: |-
+                  KernelArguments of the installer beside Cloister's own, for a network without DHCP: ip=, nameserver=, vlan=.
+                  Every program on the machine can read them.
+                items:
+                  pattern: ^(ip|nameserver|vlan|ifname|bond|rd\.route)=[!-~]{1,250}$
+                  type: string
+                maxItems: 16
+                type: array
+              kickstartSecretName:
+                description: KickstartSecretName is a Secret of cloister-system with
+                  the finished kickstart under the key kickstart.
+                maxLength: 253
+                minLength: 1
+                type: string
+              start:
+                description: |-
+                  Start is the Host's status.start as the person who approves saw it. It names one start of the machine: when the
+                  machine started again since, somebody has to look at it again.
+                maxLength: 64
+                minLength: 1
+                type: string
+            required:
+            - disk
+            - expiresAt
+            - hostName
+            - installer
+            - kickstartSecretName
+            - start
+            type: object
+          status:
+            description: NodeApprovalStatus is what became of the approval. Cloister
+              writes it, but for the condition NodeReady.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              fetchedAt:
+                description: FetchedAt is when the machine got the kickstart. From
+                  then on the spec is fixed.
+                format: date-time
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: NodeApprovalPhase is how far a machine is.
+                enum:
+                - Refused
+                - Accepted
+                - Installing
+                - Installed
+                - Failed
+                type: string
+              progress:
+                description: Progress of the installation, 0 to 100.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: 'the machine has its join data already: the approval cannot be
+            changed any more'
+          rule: self.spec == oldSelf.spec || !has(oldSelf.status) || !has(oldSelf.status.fetchedAt)
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -1,0 +1,296 @@
+package controller
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+)
+
+const (
+	testDiskPath = "/dev/disk/by-id/ata-EXAMPLE_1234"
+	testImage    = "ghcr.io/gpillon/k4all-bootc@sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testToken    = "abcdef.0123456789abcdef"
+	testPassword = "$6$examplesalt$xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+)
+
+func testMachine() *k4allv1alpha1.NodeJoinHost {
+	return &k4allv1alpha1.NodeJoinHost{Host: "machine-1", Start: "0011223344556677", Name: "worker-7",
+		Disk: k4allv1alpha1.NodeJoinDisk{Path: testDiskPath, Serial: "EXAMPLE 1234", Size: resource.MustParse("500107862016")},
+		User: k4allv1alpha1.NodeProfileUser{SSHKeys: []string{testSSHKey}}}
+}
+
+func fixedNetwork() *k4allv1alpha1.NodeProfileNetwork {
+	return &k4allv1alpha1.NodeProfileNetwork{Address: "192.0.2.20/24", Gateway: "192.0.2.1", DNS: []string{"192.0.2.1", "192.0.2.2"}}
+}
+
+func testKickstart(m *k4allv1alpha1.NodeJoinHost, card string) ([]byte, error) {
+	target := joinTarget{endpoint: "192.0.2.10:6443", caHashes: []string{"sha256:" + strings.Repeat("a", 64)}}
+	return machineKickstart("new-worker", m, testImage, card, target, testToken, time.Date(2030, 1, 31, 12, 0, 0, 0, time.UTC))
+}
+
+// UPDATE_GOLDEN=1 writes the files anew: read the difference, each line of
+// it runs on a machine whose disk is erased.
+func TestMachineKickstart_Golden(t *testing.T) {
+	static := testMachine()
+	static.Name, static.Network = "", fixedNetwork()
+	static.User = k4allv1alpha1.NodeProfileUser{PasswordHash: testPassword, SSHKeys: []string{testSSHKey, testSSHKey + " 2"}}
+	for name, tc := range map[string]struct {
+		m    *k4allv1alpha1.NodeJoinHost
+		card string
+	}{"dhcp": {testMachine(), "link"}, "static": {static, "52:54:00:12:34:56"}} {
+		got, err := testKickstart(tc.m, tc.card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join("testdata", "machine-kickstart", name+".ks")
+		if os.Getenv("UPDATE_GOLDEN") != "" {
+			if err := os.WriteFile(path, got, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s:\n%s", name, got)
+		}
+		for _, word := range []string{"@CLOISTER_URL@", "@CLOISTER_CA@", "@CLOISTER_TOKEN@"} {
+			if bytes.Count(got, []byte(word)) != 1 {
+				t.Errorf("%s: %d times %s", name, bytes.Count(got, []byte(word)), word)
+			}
+		}
+		if strings.Contains(string(got), "--plaintext") || strings.Contains(string(got), "password=core") {
+			t.Errorf("%s: a plain password", name)
+		}
+	}
+}
+
+// What a person typed never adds a line to the kickstart, also when the CRD
+// let it through.
+func TestMachineKickstart_RefusesWhatIsNoValue(t *testing.T) {
+	const more = "\nclearpart --all"
+	for name, change := range map[string]func(*k4allv1alpha1.NodeJoinHost){
+		"name with a line":       func(m *k4allv1alpha1.NodeJoinHost) { m.Name = "worker-7" + more },
+		"name with a last line":  func(m *k4allv1alpha1.NodeJoinHost) { m.Name = "worker-7\n" },
+		"name with a quote":      func(m *k4allv1alpha1.NodeJoinHost) { m.Name = `worker"7` },
+		"name with an option":    func(m *k4allv1alpha1.NodeJoinHost) { m.Name = "worker-7 --device=x" },
+		"disk with a line":       func(m *k4allv1alpha1.NodeJoinHost) { m.Disk.Path += more },
+		"disk with a quote":      func(m *k4allv1alpha1.NodeJoinHost) { m.Disk.Path += "'; reboot; '" },
+		"disk with a second one": func(m *k4allv1alpha1.NodeJoinHost) { m.Disk.Path += ",sdb" },
+		"disk with a pattern":    func(m *k4allv1alpha1.NodeJoinHost) { m.Disk.Path = "/dev/disk/by-id/ata-*" },
+		"disk by its short name": func(m *k4allv1alpha1.NodeJoinHost) { m.Disk.Path = "/dev/sda" },
+		"no size":                func(m *k4allv1alpha1.NodeJoinHost) { m.Disk.Size = resource.Quantity{} },
+		"key with a line":        func(m *k4allv1alpha1.NodeJoinHost) { m.User.SSHKeys[0] += more },
+		"key with a quote":       func(m *k4allv1alpha1.NodeJoinHost) { m.User.SSHKeys[0] += `" --x="` },
+		"key with a backslash":   func(m *k4allv1alpha1.NodeJoinHost) { m.User.SSHKeys[0] += `\` },
+		"key with Cloister's token": func(m *k4allv1alpha1.NodeJoinHost) {
+			m.User.SSHKeys[0] = strings.Replace(testSSHKey, "admin@example", "@CLOISTER_TOKEN@", 1)
+		},
+		"password with a line":   func(m *k4allv1alpha1.NodeJoinHost) { m.User.PasswordHash = testPassword + more },
+		"a plain password":       func(m *k4allv1alpha1.NodeJoinHost) { m.User.PasswordHash = "core" },
+		"no login":               func(m *k4allv1alpha1.NodeJoinHost) { m.User.SSHKeys = nil },
+		"address with a line":    func(m *k4allv1alpha1.NodeJoinHost) { m.Network.Address += more },
+		"address with an option": func(m *k4allv1alpha1.NodeJoinHost) { m.Network.Address = "192.0.2.20 --x/24" },
+		"gateway with a line":    func(m *k4allv1alpha1.NodeJoinHost) { m.Network.Gateway += more },
+		"DNS server with a line": func(m *k4allv1alpha1.NodeJoinHost) { m.Network.DNS[0] += more },
+	} {
+		m := testMachine()
+		m.Network = fixedNetwork()
+		change(m)
+		if got, err := testKickstart(m, "eno1"); err == nil {
+			t.Errorf("%s: no error, and the kickstart has %d bytes", name, len(got))
+		} else if strings.ContainsAny(err.Error(), "\n") {
+			t.Errorf("%s: the message has the value: %v", name, err)
+		}
+	}
+	// The name of the card can come from the machine.
+	for _, card := range []string{"", "eno1" + more, "eno1 --x", `eno"1`, "@CLOISTER_TOKEN@"} {
+		if _, err := testKickstart(testMachine(), card); err == nil {
+			t.Errorf("the card %q: no error", card)
+		}
+		if _, err := installerNetwork(fixedNetwork(), card); err == nil {
+			t.Errorf("the card %q for the kernel: no error", card)
+		}
+	}
+}
+
+func TestInstallerNetwork(t *testing.T) {
+	got, err := installerNetwork(fixedNetwork(), "eno1")
+	if want := "[ip=192.0.2.20::192.0.2.1:255.255.255.0::eno1:none nameserver=192.0.2.1 nameserver=192.0.2.2]"; err != nil || fmt.Sprint(got) != want {
+		t.Errorf("%v %v, want %s", got, err, want)
+	}
+	if got, err := installerNetwork(nil, ""); err != nil || got != nil {
+		t.Errorf("DHCP: %v %v", got, err)
+	}
+}
+
+// kickstartSection is the script of one section of a kickstart.
+func kickstartSection(t *testing.T, kickstart, head string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(kickstart, "\n"+head)
+	if !ok {
+		t.Fatalf("no section %s", head)
+	}
+	_, rest, _ = strings.Cut(rest, "\n")
+	script, _, _ := strings.Cut(rest, "\n%end\n")
+	return script + "\n"
+}
+
+// installerLab runs the scripts of the kickstart as the installer does, in a
+// folder of its own: every path outside of it is replaced, and each command
+// that asks the machine or the network is a stand-in.
+type installerLab struct {
+	t   *testing.T
+	dir string
+	ks  string
+	env []string
+}
+
+func newInstallerLab(t *testing.T) *installerLab {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash here")
+	}
+	ks, err := testKickstart(testMachine(), "link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &installerLab{t: t, dir: t.TempDir()}
+	l.ks = strings.NewReplacer("/tmp/", l.dir+"/", "/sys/class/tty/console/active", l.dir+"/consoles", "'"+testDiskPath+"'", l.dir+"/disk",
+		"/usr/share/anaconda/addons/com_k4all_installer", l.dir, "[ -b ", "[ -e ", "real#/dev/", "real#"+l.dir+"/", "-lt 155", "-lt $LIMIT",
+		"@CLOISTER_CA@", "Q0EK", "@CLOISTER_TOKEN@", "ONETIME", "@CLOISTER_URL@", "https://192.0.2.5:30443").Replace(string(ks))
+	l.write("disk", "")
+	l.write("consoles", "")
+	l.write("answers", "200\n")
+	l.write("layout", "ignoredisk --only-use=disk\nclearpart --all --drives=disk\npart / --ondisk=disk\n")
+	for name, script := range map[string]string{
+		// Each call takes the next answer; the last one stays.
+		"curl": `for a; do url=$a; done
+case " $* " in *" -H @$LAB/k4all-auth "*) ;; *) echo "no token" >> $LAB/said ;; esac
+echo "${url##*/v1/} $(/usr/bin/cat)" >> $LAB/said
+/usr/bin/head -n 1 $LAB/answers | /usr/bin/tr -d '\n'
+[ "$(/usr/bin/wc -l < $LAB/answers)" -le 1 ] || /usr/bin/sed -i 1d $LAB/answers`,
+		// The loop of the progress ends at once, a second try does not wait.
+		"sleep":      `[ "$1" != 30 ]`,
+		"udevadm":    `:`,
+		"blockdev":   `echo "${SIZE:-500107862016}"`,
+		"mountpoint": `exit 1`,
+		"python3": `echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
+[ "${1##*/}" = storage_layout.py ] || exit 0
+[ -z "${NOLAYOUT:-}" ] || { echo "k4all storage layout: $NOLAYOUT" >&2; exit 1; }
+/usr/bin/cp $LAB/layout "$3"`,
+	} {
+		l.write("bin/"+name, "#!"+bash+"\n"+script+"\n")
+	}
+	l.env = []string{"LAB=" + l.dir, "LIMIT=155", "HOME=" + l.dir, "PATH=" + l.dir + "/bin:/usr/bin:/bin"}
+	return l
+}
+
+func (l *installerLab) write(name, text string) {
+	l.t.Helper()
+	path := filepath.Join(l.dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		l.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o755); err != nil { //nolint:gosec // the stand-ins run
+		l.t.Fatal(err)
+	}
+}
+
+func (l *installerLab) read(name string) string {
+	raw, _ := os.ReadFile(filepath.Join(l.dir, name))
+	return string(raw)
+}
+
+// run runs a section, and tells whether it ended well.
+func (l *installerLab) run(head string, env ...string) bool {
+	l.t.Helper()
+	cmd := exec.Command("bash", "--noprofile", "--norc", "-c", kickstartSection(l.t, l.ks, head))
+	cmd.Dir, cmd.Env = l.dir, append(append([]string{}, l.env...), env...)
+	out, err := cmd.CombinedOutput()
+	l.t.Logf("%s: %v\n%s", head, err, out)
+	return err == nil
+}
+
+const preSection, onErrorSection, writtenSection = "%pre ", "%onerror ", "%post --nochroot "
+
+func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
+	l := newInstallerLab(t)
+	l.write("answers", "000\n503\n200\n")
+	if !l.run(preSection) {
+		t.Fatal("the first script failed")
+	}
+	if got, want := l.read("k4all-disk.ks"), "clearpart --all --drives=disk\npart / --ondisk=disk\n"; got != want {
+		t.Errorf("the layout: %q, want %q", got, want)
+	}
+	if got := l.read("ran"); got != "python3 storage_layout.py "+strings.Repeat("started The installer runs.|", 3)+"\n" {
+		t.Errorf("the layout was made before the answer 200: %q", got)
+	}
+
+	for name, tc := range map[string]struct {
+		answers, layout, says string
+		env                   []string
+		noDisk                bool
+	}{
+		"the approval ended":        {answers: "409\n", says: "answer 409"},
+		"a yes that is none":        {answers: "204\n", says: "answer 204"},
+		"no answer":                 {answers: "000\n", env: []string{"LIMIT=0"}, says: "answer 000"},
+		"the disk is away":          {noDisk: true, says: "is not in this machine"},
+		"another size":              {env: []string{"SIZE=4096"}, says: "has 4096 bytes"},
+		"no layout":                 {env: []string{"NOLAYOUT=too small"}, says: "too small"},
+		"vg_data on another disk":   {layout: "ignoredisk --only-use=disk,sdb\nclearpart --all --drives=disk\n", says: "vg_data"},
+		"a layout for another disk": {layout: "ignoredisk --only-use=disk2\nclearpart --all --drives=disk2\n", says: "vg_data"},
+	} {
+		l := newInstallerLab(t)
+		// A file of an earlier try does not count either.
+		l.write("k4all-disk.ks", "clearpart --all\n")
+		if tc.answers != "" {
+			l.write("answers", tc.answers)
+		}
+		if tc.layout != "" {
+			l.write("layout", tc.layout)
+		}
+		if tc.noDisk {
+			_ = os.Remove(filepath.Join(l.dir, "disk"))
+		}
+		if l.run(preSection, tc.env...) {
+			t.Errorf("%s: %%pre ended well", name)
+		}
+		if _, err := os.Stat(filepath.Join(l.dir, "k4all-disk.ks")); !os.IsNotExist(err) {
+			t.Errorf("%s: the installer can go on: %v", name, err)
+		}
+		if said := l.read("said"); !strings.Contains(said, "failed ") || !strings.Contains(said, tc.says) || !strings.Contains(said, "Nothing was erased.") {
+			t.Errorf("%s: said %q, want %q", name, said, tc.says)
+		}
+	}
+}
+
+func TestMachineKickstart_Reports(t *testing.T) {
+	l := newInstallerLab(t)
+	if !l.run(preSection) {
+		t.Fatal("the first script failed")
+	}
+	l.write("said", "")
+	l.write("anaconda.log", "10:00 INF fine\n10:01 ERR storage: token "+testToken+" and "+testPassword+" in a line\n")
+	l.run(onErrorSection)
+	if said := l.read("said"); !strings.HasPrefix(said, "failed The installer stopped, and the disk can be partly written.") ||
+		!strings.Contains(said, "ERR storage: token (hidden) and (hidden) in a line") || strings.Contains(said, "no token") {
+		t.Errorf("%%onerror: %q", said)
+	}
+	l.write("said", "")
+	l.write("answers", "503\n200\n")
+	if !l.run(writtenSection) || l.read("said") != strings.Repeat("written The disk is written.\n", 2) {
+		t.Errorf("the last %%post: %q", l.read("said"))
+	}
+}
