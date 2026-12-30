@@ -1611,6 +1611,12 @@ func (r *nodeRender) leavesAdopted(doc *nmstateDoc, bridge string) bool {
 	return true
 }
 
+// onlyStuck tells whether the plan has nothing to write, and what should go
+// stays on the node.
+func (p *nodePlan) onlyStuck() bool {
+	return p.desired == nil && len(p.unsure) == 0 && len(p.stuck) > 0
+}
+
 // giveBack writes, for each bridge k4all made that goes and carries the
 // node's addresses, the addresses given back to its uplink, which then
 // stays (even a bond k4all made). A bridge with nowhere to give them back
