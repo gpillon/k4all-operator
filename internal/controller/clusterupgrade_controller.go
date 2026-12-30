@@ -800,6 +800,17 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			},
 			"spec": map[string]interface{}{"unschedulable": true},
 		})
+	case clusterupgrade.AskDownload, clusterupgrade.ForgetDownload:
+		var release interface{}
+		if a.Kind == clusterupgrade.AskDownload {
+			release = a.Release
+		}
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+				k4allv1alpha1.NodeUpgradeDownloadAnnotation:      release,
+				k4allv1alpha1.NodeUpgradeDownloadStateAnnotation: nil, // of an earlier request
+			}},
+		})
 	case clusterupgrade.Evict:
 		_, err := r.drainer().evict(ctx, a.Pods)
 		return err
@@ -817,6 +828,9 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
 				k4allv1alpha1.NodeUpgradeTargetAnnotation: a.Release,
 				k4allv1alpha1.NodeUpgradeAskedAnnotation:  clusterupgrade.Asked(a.Release, target),
+				// The hop takes over the image that is there.
+				k4allv1alpha1.NodeUpgradeDownloadAnnotation:      nil,
+				k4allv1alpha1.NodeUpgradeDownloadStateAnnotation: nil,
 			}},
 		})
 	case clusterupgrade.Finish:
@@ -828,6 +842,9 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			k4allv1alpha1.NodeUpgradeCordonedAnnotation: nil,
 			k4allv1alpha1.NodeUpgradeTargetAnnotation:   nil,
 			k4allv1alpha1.NodeUpgradeDoneAnnotation:     nil,
+			// Of a drain that a Stop ended.
+			k4allv1alpha1.NodeUpgradeDownloadAnnotation:      nil,
+			k4allv1alpha1.NodeUpgradeDownloadStateAnnotation: nil,
 		}
 		if !a.KeepAsked {
 			annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = nil

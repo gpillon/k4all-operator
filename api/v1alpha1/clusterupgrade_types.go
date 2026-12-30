@@ -46,12 +46,22 @@ const (
 	// applies a release manifest now; for the other nodes) or Stopped (no
 	// k4all-upgrade works on the hop; upgrade-message says what goes on with it).
 	NodeUpgradeReasonAnnotation = "k4all.magesgate.com/upgrade-reason"
+	// The answer to upgrade-download, from v2.8.6 on: "<release> Downloading",
+	// "<release> Done" or "<release> Failed: <why>". The
+	// operator removes it with the request.
+	NodeUpgradeDownloadStateAnnotation = "k4all.magesgate.com/upgrade-download-state"
 
 	// Written by the operator. On the sync node, and with no
 	// upgrade-cordoned, upgrade-target names a cluster patch: the manifest
 	// k4all-upgrade must sync, with no drain and no reboot.
 	NodeUpgradeTargetAnnotation   = "k4all.magesgate.com/upgrade-target"   // release of the hop the node must run
 	NodeUpgradeCordonedAnnotation = "k4all.magesgate.com/upgrade-cordoned" // the node is in its hop; values below
+	// The release whose image the node downloads now, before it is cordoned
+	// and drained for the hop to it (k4all#356). It starts no hop. It stays
+	// while the node drains, and goes with the patch that writes
+	// upgrade-target, or once nobody wants that hop any more: k4all-upgrade
+	// then removes the image.
+	NodeUpgradeDownloadAnnotation = "k4all.magesgate.com/upgrade-download"
 	// Written with upgrade-target, in one patch: "<release> for
 	// <targetRelease>". It stays when k4all-upgrade or a person removes
 	// upgrade-target before the step is done, so that a step which was given
@@ -314,7 +324,7 @@ const (
 // NodeUpgradeReason says, in a machine-readable way, why a node failed or
 // what the upgrade waits for on it. A reader shows a reason it does not know
 // with the node's message.
-// +kubebuilder:validation:Enum=DrainTimeout;HostHold;Abandoned;TargetRejected;RollbackRebooted;NodeNotReady;DrainBlocked;WaitingForApproval;Remediating;Restoring;RestoreFailed
+// +kubebuilder:validation:Enum=DrainTimeout;HostHold;Abandoned;TargetRejected;RollbackRebooted;NodeNotReady;Downloading;DownloadFailed;DrainBlocked;WaitingForApproval;Remediating;Restoring;RestoreFailed
 type NodeUpgradeReason string
 
 const (
@@ -330,6 +340,12 @@ const (
 	NodeReasonRollbackRebooted NodeUpgradeReason = "RollbackRebooted"
 	// Not failed: the upgrade waits for this node to be Ready.
 	NodeReasonNotReady NodeUpgradeReason = "NodeNotReady"
+	// Pending (not cordoned): the node downloads the image of its hop, and is
+	// drained once it is there.
+	NodeReasonDownloading NodeUpgradeReason = "Downloading"
+	// Pending (not cordoned): that download failed (message); the node tries
+	// again by itself.
+	NodeReasonDownloadFailed NodeUpgradeReason = "DownloadFailed"
 	// Pending (not cordoned), or Draining while an eviction is refused: a
 	// drain blocker holds the node; blockers names it.
 	NodeReasonDrainBlocked NodeUpgradeReason = "DrainBlocked"
@@ -407,6 +423,10 @@ type NodeUpgradeStatus struct {
 	// Why the node failed, or what the upgrade waits for on it.
 	// +optional
 	Reason NodeUpgradeReason `json:"reason,omitempty"`
+	// When the operator asked the node for the image of its next hop. Gone
+	// once the node is cordoned.
+	// +optional
+	DownloadStartedAt *metav1.Time `json:"downloadStartedAt,omitempty"`
 	// When the operator cordoned the node for the current hop. A retry
 	// starts it over.
 	// +optional

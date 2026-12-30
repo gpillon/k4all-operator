@@ -40,6 +40,10 @@ type Node struct {
 type ActionKind string
 
 const (
+	// AskDownload writes upgrade-download: Release, whose image the node
+	// downloads before its cordon. ForgetDownload takes it back.
+	AskDownload    ActionKind = "AskDownload"
+	ForgetDownload ActionKind = "ForgetDownload"
 	// Cordon the node, mark it upgrade-cordoned and label it draining.
 	Cordon ActionKind = "Cordon"
 	// Evict the pods the drain moves off the node.
@@ -82,7 +86,7 @@ const (
 type Action struct {
 	Kind    ActionKind
 	Node    string
-	Release string   // SetTarget and NoteAsked only
+	Release string   // SetTarget, NoteAsked and AskDownload only
 	Pods    []string // Evict and EvictSelf only: namespace/name
 	// KeepAsked, for a Finish: the node is let go, and the request that it
 	// gave up still stands.
@@ -282,7 +286,8 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, slices.Concat(askedNotes(in, nodes, status, actions), rm.actions(), actions), why
+	return status, slices.Concat(askedNotes(in, nodes, status, actions), forgetDownloads(in, nodes, status, hop, actions),
+		rm.actions(), actions), why
 }
 
 // outcome is what the conditions need besides the status: for a Failed
@@ -410,6 +415,12 @@ func advanceHop(in Input, nodes []Node, at flight, next nextStep, status *k4allv
 	if wait := rm.Gate(); wait != "" {
 		status.Message = hop + ": " + wait
 		return nil, ""
+	}
+	// Before the node's live check and the changes made for its drain: they
+	// are for a drain that comes next, not after a download of minutes.
+	if wait, ask := downloadFirst(in, nodes, status, hop); wait != "" {
+		status.Message = hop + ": " + wait
+		return ask, ""
 	}
 	if wait := holdNext(in, status, rm); wait != "" {
 		status.Message = hop + ": " + wait
@@ -541,7 +552,7 @@ const rulesValid = "Valid"
 // setBlocked sets the condition Blocked from the nodes' reasons: True while a
 // node waits on a blocker or an answer, with that reason. Pending nodes:
 // DrainBlocked before the cordon (CephNotHealthy when only Ceph holds it),
-// WaitingForApproval. A node Draining is DrainBlocked while an eviction is
+// WaitingForApproval, DownloadFailed. A node Draining is DrainBlocked while an eviction is
 // refused (NoteRefusedEvictions). The remediations (OP-06) add Remediating
 // (Pending), Restoring (Done) and RestoreFailed: a node whose restore failed
 // is Failed with reason RestoreFailed, the upgrade Failed, so that neither it
@@ -554,7 +565,8 @@ func setBlocked(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, stepWaits 
 	for _, n := range status.Nodes {
 		switch n.Reason {
 		case k4allv1alpha1.NodeReasonDrainBlocked, k4allv1alpha1.NodeReasonWaitingForApproval,
-			k4allv1alpha1.NodeReasonRemediating, k4allv1alpha1.NodeReasonRestoring, k4allv1alpha1.NodeReasonRestoreFailed:
+			k4allv1alpha1.NodeReasonRemediating, k4allv1alpha1.NodeReasonRestoring, k4allv1alpha1.NodeReasonRestoreFailed,
+			k4allv1alpha1.NodeReasonDownloadFailed:
 			on, reason = true, string(n.Reason)
 			if n.Reason == k4allv1alpha1.NodeReasonDrainBlocked && onlyCeph(n.Blockers) {
 				reason = k4allv1alpha1.ReasonCephNotHealthy
@@ -618,6 +630,8 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			HostPhase:   n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation],
 			StartedAt:   prev.StartedAt,
 			CompletedAt: completedAt(in, n, prev),
+			// Of a request that stands, whatever holds the upgrade meanwhile.
+			DownloadStartedAt: downloadStartedAt(n, prev),
 		})
 		if release != "" && (status.NodeRelease == "" || older(release, status.NodeRelease)) {
 			status.NodeRelease = release
@@ -1202,7 +1216,7 @@ func cordonNext(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, hop string
 	n := &status.Nodes[i]
 	n.Phase = k4allv1alpha1.NodeUpgradeDraining
 	started := metav1.NewTime(in.Now)
-	n.DrainStartedAt, n.StartedAt, n.CompletedAt = &started, &started, nil
+	n.DrainStartedAt, n.StartedAt, n.CompletedAt, n.DownloadStartedAt = &started, &started, nil, nil
 	actions := []Action{{Kind: Cordon, Node: n.Name}}
 	if len(in.Nodes) == 1 {
 		n.Phase = k4allv1alpha1.NodeUpgradeUpgrading
