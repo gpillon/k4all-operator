@@ -94,6 +94,11 @@ neither the token nor the code.
 
 A closed request stays as a record and can be deleted at any time. An open one closes when it is deleted.
 
+A request that Velero brings back from a backup is `Failed` and opens nothing: Velero restores it without its status, and
+the operator knows it by Velero's label `velero.io/restore-name`. Another backup tool that leaves out the status has no
+such mark, and each request it brings back opens the cluster for its `ttl`: delete closed requests, or leave the kind out
+of such a backup.
+
 ## When the operator closes a join
 
 It looks at the certificates that new nodes ask for (CertificateSigningRequests). The one that a machine asks for with a
