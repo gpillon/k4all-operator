@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -867,7 +868,8 @@ func (r *ClusterUpgradeReconciler) patchNode(ctx context.Context, name string, p
 
 // SetupWithManager sets up the controller with the Manager. Every Node
 // change reaches the ClusterUpgrade, as k4all-upgrade reports through the
-// Node annotations, and so does every change of a ReleaseManifest's spec.
+// Node annotations, and so does every change of a ReleaseManifest's spec, and
+// of the proxy that the graph is read through.
 func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toUpgrade := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}}}
@@ -884,6 +886,20 @@ func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The cluster's release is the ReleaseManifest's imageTag: a sync
 		// moves it, and the status follows at once.
 		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&k4allv1alpha1.ClusterConfig{}, toUpgrade, builder.WithPredicates(proxyChange)).
 		Named("clusterupgrade").
 		Complete(r)
+}
+
+// proxyChange passes a change of the ClusterConfig's proxy, and nothing else
+// of it: a graph that could not be read is read again at once.
+var proxyChange = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*k4allv1alpha1.ClusterConfig)
+		after, okAfter := e.ObjectNew.(*k4allv1alpha1.ClusterConfig)
+		return okBefore && okAfter && !equality.Semantic.DeepEqual(before.Spec.Proxy, after.Spec.Proxy)
+	},
 }

@@ -12,12 +12,14 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 )
 
 // VersionResolver resolves "latest" version strings by fetching versionUrl endpoints.
 type VersionResolver struct {
 	log    logr.Logger
 	client *http.Client
+	egress *egress.Source
 
 	mu    sync.RWMutex
 	cache map[string]cachedVersion
@@ -43,6 +45,11 @@ func NewVersionResolver(log logr.Logger) *VersionResolver {
 	}
 }
 
+// through sends the resolver's requests through the proxies of source.
+func (r *VersionResolver) through(source *egress.Source) {
+	r.egress, r.client.Transport = source, source.Transport()
+}
+
 // Resolve returns the concrete version string for a component.
 // If spec.Version is not "latest" (or empty), it is returned as-is.
 // Otherwise the version is fetched from spec.VersionURL.
@@ -64,7 +71,7 @@ func (r *VersionResolver) Resolve(ctx context.Context, spec k4allv1alpha1.Compon
 
 	resolved, err := r.fetchVersion(ctx, spec.VersionURL)
 	if err != nil {
-		return "", fmt.Errorf("resolve version from %s: %w", spec.VersionURL, err)
+		return "", fmt.Errorf("resolve version from %s: %w", spec.VersionURL, r.egress.Explain(ctx, spec.VersionURL, err))
 	}
 
 	r.mu.Lock()

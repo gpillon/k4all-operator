@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -26,6 +27,7 @@ type ManifestApplier struct {
 	client     client.Client
 	log        logr.Logger
 	httpClient *http.Client
+	egress     *egress.Source
 	retries    retries
 	kept       keptSources
 }
@@ -37,6 +39,11 @@ func NewManifestApplier(c client.Client, log logr.Logger) *ManifestApplier {
 		httpClient: &http.Client{Timeout: 2 * time.Minute},
 		retries:    downloadRetries,
 	}
+}
+
+// through sends the applier's downloads through the proxies of source.
+func (m *ManifestApplier) through(source *egress.Source) {
+	m.egress, m.httpClient.Transport = source, source.Transport()
 }
 
 // ObjectMutator changes objects of a manifest component before their
@@ -232,13 +239,14 @@ func (m *ManifestApplier) fetchAndDecode(ctx context.Context, url string) ([]uns
 	return decodeMultiDoc(body)
 }
 
-// fetch reads what is at url, with the applier's retries.
+// fetch reads what is at url, with the applier's retries. The error says
+// which way it went when a proxy is set.
 func (m *ManifestApplier) fetch(ctx context.Context, url string) (body []byte, err error) {
 	err = m.retries.do(ctx, func() error {
 		body, err = m.fetchOnce(ctx, url)
 		return err
 	})
-	return body, err
+	return body, m.egress.Explain(ctx, url, err)
 }
 
 func (m *ManifestApplier) fetchOnce(ctx context.Context, url string) ([]byte, error) {
@@ -332,7 +340,7 @@ func (m *ManifestApplier) serverSideApply(
 			if err := mutator.Mutate(ctx, spec, desired, live); err != nil {
 				return err
 			}
-		} else if err := keepLiveEntries(desired, live); err != nil {
+		} else if err := KeepLiveEntries(desired, live); err != nil {
 			return err
 		}
 		return m.apply(ctx, desired)

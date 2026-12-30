@@ -45,20 +45,26 @@ const (
 func takeoverRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	ch := takeoverChartFile(t)
-	if _, err := chartutil.Save(ch, dir); err != nil {
-		t.Fatal(err)
-	}
 	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
 	t.Cleanup(srv.Close)
-	index, err := repo.IndexDirectory(dir, srv.URL)
+	writeTakeoverRepo(t, dir, srv.URL)
+	return srv.URL
+}
+
+// writeTakeoverRepo writes the chart repository into dir, which is served at
+// url.
+func writeTakeoverRepo(t *testing.T, dir, url string) {
+	t.Helper()
+	if _, err := chartutil.Save(takeoverChartFile(t), dir); err != nil {
+		t.Fatal(err)
+	}
+	index, err := repo.IndexDirectory(dir, url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := index.WriteFile(filepath.Join(dir, "index.yaml"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return srv.URL
 }
 
 // takeoverChartFile is the probe chart: one ConfigMap, whose data are the
