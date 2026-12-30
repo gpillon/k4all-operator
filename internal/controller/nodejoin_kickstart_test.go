@@ -162,6 +162,10 @@ func newInstallerLab(t *testing.T) *installerLab {
 	if err != nil {
 		t.Skip("no bash here")
 	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3 here")
+	}
 	ks, err := testKickstart(testMachine(), "link")
 	if err != nil {
 		t.Fatal(err)
@@ -186,14 +190,26 @@ echo "${url##*/v1/} $(/usr/bin/cat)" >> $LAB/said
 		"udevadm":    `[ "$1" != info ] || echo "${UDEV-ID_SERIAL_SHORT=EXAMPLE 1234}"`,
 		"blockdev":   `echo "${SIZE:-500107862016}"`,
 		"mountpoint": `exit 1`,
-		"python3": `echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
+		"python3": `[ "$1" != -c ] || exec ` + python + ` "$@"
+echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
 [ "${1##*/}" = storage_layout.py ] || exit 0
 [ -z "${NOLAYOUT:-}" ] || { echo "k4all storage layout: $NOLAYOUT" >&2; exit 1; }
 /usr/bin/cp $LAB/layout "$3"`,
 	} {
 		l.write("bin/"+name, "#!"+bash+"\n"+script+"\n")
 	}
-	l.env = []string{"LAB=" + l.dir, "LIMIT=155", "HOME=" + l.dir, "PATH=" + l.dir + "/bin:/usr/bin:/bin"}
+	// The rest of what the scripts call. The system of the installer has these
+	// (install.img of k4all v2.8.0), and has no base64, timeout, xxd or clear.
+	for _, name := range []string{"bash", "cat", "cut", "df", "grep", "readlink", "rm", "sed", "tail", "tr"} {
+		path, err := exec.LookPath(name)
+		if err == nil {
+			err = os.Symlink(path, filepath.Join(l.dir, "bin", name))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.env = []string{"LAB=" + l.dir, "LIMIT=155", "HOME=" + l.dir, "PATH=" + l.dir + "/bin"}
 	return l
 }
 
@@ -240,6 +256,7 @@ func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		answers, layout, says string
+		serial                string // in base64
 		env                   []string
 		noDisk                bool
 	}{
@@ -252,6 +269,7 @@ func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
 		"a part of the serial":      {env: []string{"UDEV=ID_SERIAL_SHORT=EXAMPLE 12345"}, says: "not the disk of the request"},
 		"the serial somewhere else": {env: []string{"UDEV=ID_SERIAL=EXAMPLE 1234"}, says: "not the disk of the request"},
 		"no serial number":          {env: []string{"UDEV="}, says: "not the disk of the request"},
+		"a serial nobody can read":  {serial: "?", says: "The serial number of the disk cannot be read"},
 		"no layout":                 {env: []string{"NOLAYOUT=too small"}, says: "too small"},
 		"vg_data on another disk":   {layout: "ignoredisk --only-use=disk,sdb\nclearpart --all --drives=disk\n", says: "vg_data"},
 		"a layout for another disk": {layout: "ignoredisk --only-use=disk2\nclearpart --all --drives=disk2\n", says: "vg_data"},
@@ -264,6 +282,9 @@ func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
 		}
 		if tc.layout != "" {
 			l.write("layout", tc.layout)
+		}
+		if tc.serial != "" {
+			l.ks = strings.Replace(l.ks, "RVhBTVBMRSAxMjM0", tc.serial, 1)
 		}
 		if tc.noDisk {
 			_ = os.Remove(filepath.Join(l.dir, "disk"))

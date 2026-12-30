@@ -50,9 +50,11 @@ umask 077
 rm -f /tmp/k4all-disk.ks
 disk='/dev/disk/by-id/ata-EXAMPLE_1234'
 bytes=500107862016
-serial=$(base64 -d <<< 'RVhBTVBMRSAxMjM0')
 
-base64 -d > /tmp/k4all-ca.crt <<< '@CLOISTER_CA@'
+# The system of the installer has no command base64.
+decode() { python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read().strip(), validate=True))'; }
+
+decode > /tmp/k4all-ca.crt <<< '@CLOISTER_CA@'
 echo 'Authorization: Bearer @CLOISTER_TOKEN@' > /tmp/k4all-auth
 # k4all-report EVENT TEXT tells Cloister, without anything secret, and prints
 # the status of the answer: 000 for none.
@@ -61,7 +63,7 @@ url='@CLOISTER_URL@'
 printf '%s' "$2" |
   sed -E 's/[a-z0-9]{6}\.[a-z0-9]{16}/(hidden)/g; s/\$(y|5|6|2[aby])\$[^ "]+/(hidden)/g' |
   cut -c1-900 |
-  curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert /tmp/k4all-ca.crt \
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --cacert /tmp/k4all-ca.crt \
     -H @/tmp/k4all-auth --data-binary @- "$url/installer/v1/$1"
 REPORT
 
@@ -74,6 +76,9 @@ stop() {
   done
   exit 1
 }
+
+[ -s /tmp/k4all-ca.crt ] || stop 'The certificate of Cloister cannot be read.'
+serial=$(decode <<< 'RVhBTVBMRSAxMjM0') || stop 'The serial number of the disk cannot be read.'
 
 # Only the answer 200 allows a write to a disk.
 while :; do
