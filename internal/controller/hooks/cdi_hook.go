@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -89,6 +90,23 @@ func (h *CDIHook) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.Cluster
 // cdiImportProxyPath is where the CDI CR has the proxy of the pods that
 // import disk images; cdi-operator hands it on.
 var cdiImportProxyPath = []string{"spec", "config", "importProxy"}
+
+// Note implements Noter: who can read the user and password of the proxy
+// that the imports go through, k4all's (spec.proxy) or an admin's own.
+func (h *CDIHook) Note(ctx context.Context) string {
+	live, found, err := getOperatorCR(ctx, h.client, cdiAPIVersion, cdiKind, cdiKey)
+	if err != nil || !found {
+		return ""
+	}
+	proxies, _, _ := unstructured.NestedMap(live.Object, cdiImportProxyPath...)
+	for _, field := range []string{"HTTPProxy", "HTTPSProxy"} {
+		if address, _ := proxies[field].(string); strings.Contains(address, "@") {
+			return "The imports go through a proxy with a user and password (" + field + " of its importProxy), and every account of the " +
+				"cluster can read them in the CDIConfig, that of any pod too"
+		}
+	}
+	return ""
+}
 
 // MutatesManifest implements ManifestMutator: the CDI CR.
 func (h *CDIHook) MutatesManifest(obj *unstructured.Unstructured) bool {
