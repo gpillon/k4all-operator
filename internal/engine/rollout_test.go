@@ -580,22 +580,22 @@ func TestRolloutStatus_ADaemonSetDoesNotWaitForANodeThatIsDown(t *testing.T) {
 				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
 				agentPod("a", agentNew, true), agentPod("b", agentOld, true), agentPod("c", agentOld, false),
 				notTheAgents(agentPod("b", agentNew, true)),
-			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (down: c)"},
 		"one node down, the new pod of a node that is up is being deleted": {
 			agentDaemonSet(2, 1), []client.Object{
 				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
 				agentPod("a", agentNew, true), beingDeleted(agentPod("b", agentNew, true)), agentPod("c", agentOld, false),
-			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (down: c)"},
 		"one node down, a node that is up runs the old pod": {
 			agentDaemonSet(1, 2), []client.Object{
 				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
 				agentPod("a", agentNew, true), agentPod("b", agentOld, true), agentPod("c", agentOld, false),
-			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (down: c)"},
 		"one node down, the new pod of a node that is up is not ready": {
 			agentDaemonSet(2, 1), []client.Object{
 				clusterNode("a", up), clusterNode("b", up), clusterNode("c", down),
 				agentPod("a", agentNew, true), agentPod("b", agentNew, false), agentPod("c", agentOld, false),
-			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)"},
+			}, "daemonset probe/agent: 1 of 2 pods on the nodes that are up are updated and available (down: c)"},
 		// A first install: every node says it is not ready until the CNI's
 		// own DaemonSet runs on it. Those nodes are waited for.
 		"a node that says itself it is not ready is waited for": {

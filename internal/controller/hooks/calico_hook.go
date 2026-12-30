@@ -248,10 +248,15 @@ func (h *CalicoHook) RolloutWaits(ctx context.Context, c client.Reader, version 
 			}
 		}
 		return ""
-	}), false
+	}, false), false
 }
 
-func (h *CalicoHook) RolloutLimit() time.Duration { return 30 * time.Minute }
+// RolloutLimit is 30 minutes, and a minute more for each node over 20: the
+// pods are replaced one node after the other. It ends at the 45 minutes that
+// k4all-upgrade waits for all components (componentsTimeoutMinutes).
+func (h *CalicoHook) RolloutLimit(nodes int) time.Duration {
+	return min(30*time.Minute+time.Duration(max(nodes-20, 0))*time.Minute, 45*time.Minute)
+}
 
 // Cleanup removes Calico CRs so the Tigera operator can tear down child resources.
 func (h *CalicoHook) Cleanup(ctx context.Context, name string, config k4allv1alpha1.ClusterConfigSpec) error {

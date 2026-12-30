@@ -69,10 +69,10 @@ func (h *NMStateHook) RolloutWaits(ctx context.Context, c client.Reader, _ strin
 			}
 		}
 	}
-	return madeDaemonSetWaits(ctx, c, nmstateNamespace, nmstateHandler, wantsImage(image)), false
+	return madeDaemonSetWaits(ctx, c, nmstateNamespace, nmstateHandler, wantsImage(image), true), false
 }
 
-func (h *NMStateHook) RolloutLimit() time.Duration { return 10 * time.Minute }
+func (h *NMStateHook) RolloutLimit(int) time.Duration { return 10 * time.Minute }
 
 func (h *NMStateHook) Cleanup(ctx context.Context, name string, config k4allv1alpha1.ClusterConfigSpec) error {
 	h.log.Info("cleaning up nmstate resources")

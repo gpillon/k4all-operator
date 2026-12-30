@@ -29,6 +29,30 @@ func SomeNodeTakesPods(ctx context.Context, c client.Reader) bool {
 	return len(nodes.Items) == 0
 }
 
+// RunsOnNodesUp tells, while a node is down, whether every node that is up
+// and takes the pod of d has one of the last revision whose containers run
+// for as long as after at least. Such a pod need not be ready: what it needs
+// for that may be on the node that is down (calico-node, whose only BGP peer
+// is gone). One that crashes, or that is of the revision before, does not
+// run. false when no node is down.
+func RunsOnNodesUp(ctx context.Context, c client.Reader, d *appsv1.DaemonSet, after time.Duration) bool {
+	if d.Generation > d.Status.ObservedGeneration {
+		return false
+	}
+	runs, want, _ := podsOnNodesUp(ctx, c, d, &nodesUp{}, func(pod *corev1.Pod) bool { return podReady(pod) || runsFor(pod, after) })
+	return want > 0 && runs >= want
+}
+
+// runsFor tells whether every container of the pod runs since long enough.
+func runsFor(pod *corev1.Pod, after time.Duration) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Running == nil || time.Since(cs.State.Running.StartedAt.Time) < after {
+			return false
+		}
+	}
+	return len(pod.Status.ContainerStatuses) > 0
+}
+
 // OnlyVolumesMissing tells whether d has its last revision on every node, and
 // each of its pods that does not run, on a node that is up, has waited longer
 // than after for a volume: the node does not have what the pod mounts from

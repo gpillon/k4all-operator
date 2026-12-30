@@ -56,7 +56,8 @@ func madeSet(namespace, name, main, image string, desired, updated, available in
 func podOf(d *appsv1.DaemonSet, node, reason string) *corev1.Pod {
 	image := d.Spec.Template.Spec.Containers[0].Image
 	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: d.Namespace, Name: d.Name + "-" + node, Labels: d.Spec.Selector.MatchLabels,
+		ObjectMeta: metav1.ObjectMeta{Namespace: d.Namespace, Name: d.Name + "-" + node,
+			Labels:            map[string]string{"app": d.Name, appsv1.DefaultDaemonSetUniqueLabelKey: "new"},
 			CreationTimestamp: metav1.NewTime(time.Now().Add(-5 * time.Minute)),
 			OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))}},
 		Spec: corev1.PodSpec{NodeName: node},
@@ -69,6 +70,26 @@ func podOf(d *appsv1.DaemonSet, node, reason string) *corev1.Pod {
 		p.Status.Conditions[0].Status = corev1.ConditionFalse
 		p.Status.ContainerStatuses[0].State.Waiting = &corev1.ContainerStateWaiting{Reason: reason}
 	}
+	return p
+}
+
+// revisionOf is the last revision of d, the one of podOf's pods.
+func revisionOf(d *appsv1.DaemonSet) *appsv1.ControllerRevision {
+	return &appsv1.ControllerRevision{Revision: 2, ObjectMeta: metav1.ObjectMeta{Namespace: d.Namespace, Name: d.Name + "-new",
+		Labels:          map[string]string{"app": d.Name, appsv1.DefaultDaemonSetUniqueLabelKey: "new"},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("DaemonSet"))}}}
+}
+
+// before makes p a pod of the revision before.
+func before(p *corev1.Pod) *corev1.Pod {
+	p.Labels[appsv1.DefaultDaemonSetUniqueLabelKey] = "old"
+	return p
+}
+
+// notReady makes p a pod that runs for so long, and is not ready.
+func notReady(p *corev1.Pod, runs time.Duration) *corev1.Pod {
+	p.Status.Conditions[0].Status = corev1.ConditionFalse
+	p.Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now().Add(-runs))}
 	return p
 }
 
@@ -117,7 +138,7 @@ func TestCalicoHook_RolloutWaits(t *testing.T) {
 	node := func(image string, desired, updated, available int32) *appsv1.DaemonSet {
 		return madeSet("calico-system", "calico-node", "calico-node", image, desired, updated, available)
 	}
-	two := node(newImage, 2, 1, 1)
+	one, two, three := node(newImage, 1, 1, 0), node(newImage, 2, 1, 0), node(newImage, 3, 1, 2)
 	checkLooks(t, NewCalicoHook(nil, logr.Discard()), "v3.33.1", map[string]lookCase{
 		"no Installation": {objects: []client.Object{aNode("a")}},
 		"calico-node is not there yet": {objects: []client.Object{installation, aNode("a")},
@@ -132,11 +153,28 @@ func TestCalicoHook_RolloutWaits(t *testing.T) {
 		"one node that is cordoned": {objects: []client.Object{installation, aNode("a", cordoned), node(newImage, 1, 1, 1)}},
 		"an image by its digest":    {objects: []client.Object{installation, aNode("a"), node("calico/node@sha256:0f", 1, 1, 1)}},
 		// calico-node is not ready without a BGP peer, and the only one is away.
-		"the only other node is down": {
-			objects: []client.Object{installation, aNode("a"), aNode("b", away), two, podOf(two, "a", "PodInitializing")}},
+		"the only other node is down": {objects: []client.Object{installation, aNode("a"), aNode("b", away), two, revisionOf(two),
+			notReady(podOf(two, "a", ""), 5*time.Minute), before(podOf(two, "b", ""))}},
+		"the only other node is down and the new pod has just started": {
+			objects: []client.Object{installation, aNode("a"), aNode("b", away), two, revisionOf(two),
+				notReady(podOf(two, "a", ""), 20*time.Second), before(podOf(two, "b", ""))},
+			want: "0 of 1 pods on the nodes that are up are updated and available (down: b)"},
+		"the new pod crashes and a node is down": {
+			objects: []client.Object{installation, aNode("a"), aNode("b", away), two, revisionOf(two),
+				podOf(two, "a", "CrashLoopBackOff"), before(podOf(two, "b", ""))},
+			want: "container main: CrashLoopBackOff"},
+		"the nodes that are up have it": {
+			objects: []client.Object{installation, aNode("a"), aNode("b"), aNode("c", away), three, revisionOf(three),
+				podOf(three, "a", ""), notReady(podOf(three, "b", ""), 5*time.Minute), before(podOf(three, "c", ""))}},
 		// The pod of the node that is down is the one that may be unavailable.
-		"a node that is down stops the rollout": {
-			objects: []client.Object{installation, aNode("a"), aNode("b"), aNode("c", away), node(newImage, 3, 0, 2)}},
+		"a node that is down holds up the others": {
+			objects: []client.Object{installation, aNode("a"), aNode("b"), aNode("c", away), three, revisionOf(three),
+				podOf(three, "a", ""), before(podOf(three, "b", "")), before(podOf(three, "c", ""))},
+			want: "1 of 2 pods on the nodes that are up are updated and available (down: c). A node that is down can hold up"},
+		// Only the nmstate handler is allowed to miss a volume.
+		"a volume that is not there": {
+			objects: []client.Object{installation, aNode("a"), one, noVolume(podOf(one, "a", "ContainerCreating"))},
+			want:    "0 of 1 pods are available"},
 		"the image cannot be pulled": {
 			objects: []client.Object{installation, aNode("a"), aNode("b"), two, podOf(two, "a", "ImagePullBackOff")},
 			want:    "container main: ImagePullBackOff (image " + newImage + ")"},
@@ -144,6 +182,16 @@ func TestCalicoHook_RolloutWaits(t *testing.T) {
 			objects: []client.Object{installation, aNode("a"), aNode("b", away), two, podOf(two, "a", "ImagePullBackOff")},
 			want:    "container main: ImagePullBackOff (image " + newImage + ")"},
 	})
+}
+
+// One pod after the other: more nodes take longer, up to the time that
+// k4all-upgrade has for all components.
+func TestCalicoHook_RolloutLimitFollowsTheNodes(t *testing.T) {
+	for nodes, want := range map[int]time.Duration{1: 30, 20: 30, 30: 40, 35: 45, 200: 45} {
+		if got := NewCalicoHook(nil, logr.Discard()).RolloutLimit(nodes); got != want*time.Minute {
+			t.Errorf("%d nodes: %s, want %d minutes", nodes, got, want)
+		}
+	}
 }
 
 func TestNMStateHook_RolloutWaits(t *testing.T) {
@@ -165,7 +213,8 @@ func TestNMStateHook_RolloutWaits(t *testing.T) {
 		"an operator that names no image": {objects: []client.Object{cr, aNode("a"), handler(oldImage, 1, 1, 1)}},
 		"one node, all runs":              {objects: []client.Object{cr, operator, aNode("a"), handler(newImage, 1, 1, 1)}},
 		"one node that is cordoned":       {objects: []client.Object{cr, operator, aNode("a", cordoned), handler(newImage, 1, 1, 1)}},
-		"a node is down":                  {objects: []client.Object{cr, operator, aNode("a"), aNode("b", away), two, podOf(two, "a", "")}},
+		"a node is down": {objects: []client.Object{cr, operator, aNode("a"), aNode("b", away), two, revisionOf(two),
+			podOf(two, "a", ""), before(podOf(two, "b", ""))}},
 		"the image cannot be pulled": {objects: []client.Object{cr, operator, aNode("a"), one, podOf(one, "a", "ErrImagePull")},
 			want: "container main: ErrImagePull (image " + newImage + ")"},
 		"the handler crashes": {objects: []client.Object{cr, operator, aNode("a"), one, podOf(one, "a", "CrashLoopBackOff")},
@@ -230,7 +279,8 @@ func TestCephCSIDriversHook_RolloutWaits(t *testing.T) {
 		"every node is cordoned":         {objects: []client.Object{driver, set, aNode("a", cordoned), controller(newImage, 0), plugin(newImage, 1, 1, 1)}},
 		"an image set that is not there": {objects: []client.Object{driver, aNode("a"), controller(oldImage, 1), plugin(oldImage, 1, 1, 1)}},
 		"a node is down": {
-			objects: []client.Object{driver, set, aNode("a"), aNode("b", away), controller(newImage, 1), two, podOf(two, "a", "")}},
+			objects: []client.Object{driver, set, aNode("a"), aNode("b", away), controller(newImage, 1), two, revisionOf(two),
+				podOf(two, "a", ""), before(podOf(two, "b", ""))}},
 		"the image cannot be pulled": {
 			objects: []client.Object{driver, set, aNode("a"), controller(newImage, 1), bad, podOf(bad, "a", "ImagePullBackOff")},
 			want:    "container main: ImagePullBackOff (image " + newImage + ")"},

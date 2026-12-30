@@ -123,4 +123,4 @@ func kubeVirtRunsOnNodesUp(ctx context.Context, c client.Reader, version string)
 	return done
 }
 
-func (h *VirtHook) RolloutLimit() time.Duration { return 30 * time.Minute }
+func (h *VirtHook) RolloutLimit(int) time.Duration { return 30 * time.Minute }

@@ -134,7 +134,7 @@ func (r *ReleaseReconciler) pastStep(
 		}
 		running, ready, err := r.versionReporter(name, spec).RunningVersion(ctx)
 		if err != nil || !ready || !atLeastVersion(running, later) {
-			r.waitPastStep(rm, name, current, later, spec.Version, allOK, stepsLeft)
+			r.waitPastStep(ctx, rm, name, current, later, spec.Version, allOK, stepsLeft)
 			return toApply, false, false
 		}
 		toApply, intermediate = engine.UpgradeStep(spec, later)
@@ -148,11 +148,11 @@ func (r *ReleaseReconciler) pastStep(
 // waitPastStep records in rm that the component waits until later runs:
 // Pending, and Failed once that took longer than a rollout may.
 func (r *ReleaseReconciler) waitPastStep(
-	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, later, release string,
+	ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, later, release string,
 	allOK, stepsLeft *bool,
 ) {
 	what := fmt.Sprintf("%s%s to %s, which is not of the release: ", pastStepPrefix, current.InstalledVersion, later)
-	limit := r.rolloutLimit(name)
+	limit := r.rolloutLimit(ctx, name)
 	waited := strings.HasPrefix(current.Message, what)
 	if waited && (current.State == k4allv1alpha1.ComponentStateFailed || time.Since(current.LastTransitionTime.Time) > limit) {
 		*allOK = false
