@@ -6,6 +6,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
@@ -445,25 +446,27 @@ func TestRollout_ABarePodWithoutItsAcceptStays(t *testing.T) {
 	for name, tc := range map[string]struct {
 		decision k4allv1alpha1.ApprovalDecision
 		approved time.Time
+		uid      types.UID
 	}{
-		"left out":                     {"", now},
-		"Apply":                        {k4allv1alpha1.ApprovalApply, now},
-		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute)},
+		"left out":                     {"", now, ""},
+		"Apply":                        {k4allv1alpha1.ApprovalApply, now, ""},
+		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute), ""},
+		"with the uid of another":      {k4allv1alpha1.ApprovalAccept, now, "u-0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bare := barePod()
-			bare.Created = made
+			bare.Created, bare.UID = made, "u-1"
 			w := newWorld(t, spec, map[string][]readiness.Finding{w0: {bare}})
 			w.in.ApprovedAt = tc.approved
 			w.approve(k4allv1alpha1.NodeRolloutApproval{Remediation: readiness.AcknowledgeID, Target: bare.Object, Node: w0,
-				Decision: tc.decision, SettingsHash: FromSpec(spec).Hash()}).decide()
+				Decision: tc.decision, UID: tc.uid, SettingsHash: FromSpec(spec).Hash()}).decide()
 			expectKinds(t, w.r.Actions)
 			expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonDrainBlocked)
 
 			w.in.Readiness = nil // cordoned without a look at its pods
 			w.decide()
 			expectKinds(t, w.r.Actions, "Start w-0")
-			w.in.Pods = map[string][]drain.Pod{w0: {{Namespace: "default", Name: "debug-x", Created: made, NoController: true}}}
+			w.in.Pods = map[string][]drain.Pod{w0: {{Namespace: "default", Name: "debug-x", UID: "u-1", Created: made, NoController: true}}}
 			w.decide()
 			for _, a := range w.r.Actions {
 				if len(a.Pods) > 0 {

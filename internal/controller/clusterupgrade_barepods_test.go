@@ -7,8 +7,10 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/drain"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -119,6 +121,56 @@ func TestClusterUpgrade_AnAcceptIsForThatBarePod(t *testing.T) {
 	if !b.node("cu-cp").Spec.Unschedulable {
 		t.Fatal("cu-cp is not cordoned after an Accept of the pod that is there")
 	}
+	b.reconcile()
+	if !b.evicted(debug) {
+		t.Error("the drain did not evict the pod that was accepted")
+	}
+}
+
+// With the uid of the pod that the person saw, the Accept is for that pod even
+// when it is given after another one took the name: the write of a page that was
+// open for a while. And the eviction itself asks for the pod that was seen.
+func TestClusterUpgrade_AnAcceptWithAUIDIsForThatPodAlone(t *testing.T) {
+	ctx := context.Background()
+	b := newUpgradeTestbed(t,
+		upgradeNode("cu-cp", "bootstrap", "v2.5.0"),
+		upgradeNode("cu-w", "worker", "v2.5.0"))
+	b.reconcile()
+	b.targetNextRelease()
+	debug := b.barePod("debug-x")
+	b.reconcile()
+	accept := func(uid types.UID) k4allv1alpha1.ClusterUpgrade {
+		t.Helper()
+		cu := &k4allv1alpha1.ClusterUpgrade{}
+		if err := b.c.Get(ctx, client.ObjectKey{Name: k4allv1alpha1.ClusterUpgradeName}, cu); err != nil {
+			t.Fatal(err)
+		}
+		cu.Spec.Approvals = []k4allv1alpha1.RemediationApproval{{Remediation: readiness.AcknowledgeID, Release: nextRelease, UID: uid,
+			Target: k4allv1alpha1.ObjectRef{Kind: "Pod", Namespace: "default", Name: "debug-x"}, Decision: k4allv1alpha1.ApprovalAccept}}
+		if err := b.c.Update(ctx, cu); err != nil {
+			t.Fatal(err)
+		}
+		return b.reconcile()
+	}
+
+	cu := accept("the-one-before")
+	if b.node("cu-cp").Spec.Unschedulable {
+		t.Fatal("cu-cp is cordoned for a pod that nobody accepted to lose")
+	}
+	got := cu.Status.Nodes[0].Blockers
+	if len(got) != 1 || !strings.Contains(got[0].Message, "is for another pod, which had this name before") || got[0].UID != debug.UID {
+		t.Fatalf("blockers %+v, want one that says so, with the uid %s of the pod that is there", got, debug.UID)
+	}
+
+	d := drainer{Client: b.c}
+	if refused, err := d.evictions(ctx, []string{"default/debug-x"}, []drain.Pod{{Namespace: "default", Name: "debug-x", UID: "the-one-before"}}); err != nil || len(refused) != 0 {
+		t.Errorf("the eviction of a pod that is gone: refused %v, error %v; want none", refused, err)
+	}
+	if b.evicted(debug) {
+		t.Fatal("evicted another pod than the one that was seen")
+	}
+
+	accept(got[0].UID)
 	b.reconcile()
 	if !b.evicted(debug) {
 		t.Error("the drain did not evict the pod that was accepted")

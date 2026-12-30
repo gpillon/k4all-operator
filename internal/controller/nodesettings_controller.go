@@ -237,7 +237,7 @@ func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m re
 		case nodesettings.RestoreRemediation:
 			m.run(ctx, check, *a.Remediation, false, rolloutNotes{result}, in.Records)
 		case nodesettings.Evict:
-			refused, err := d.evictions(ctx, a.Pods)
+			refused, err := d.evictions(ctx, a.Pods, in.Pods[a.Node])
 			if err != nil {
 				return checks, false, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}

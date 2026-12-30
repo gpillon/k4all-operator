@@ -43,7 +43,7 @@ func (d drainer) pods(ctx context.Context, nodeName string) ([]drain.Pod, error)
 	}
 	out := make([]drain.Pod, 0, len(pods))
 	for _, p := range pods {
-		out = append(out, drain.Pod{Namespace: p.Namespace, Name: p.Name, Created: p.CreationTimestamp.Time,
+		out = append(out, drain.Pod{Namespace: p.Namespace, Name: p.Name, UID: p.UID, Created: p.CreationTimestamp.Time,
 			Terminating: p.DeletionTimestamp != nil, NoController: declaresNoController(p)})
 	}
 	return out, nil
@@ -211,22 +211,31 @@ func ownedByDaemonSet(p corev1.Pod) bool {
 // evict asks the API server to evict the pods Decide chose (namespace/name).
 // It returns why evictions were refused: a PodDisruptionBudget refusing one
 // (429) is retried at the next reconcile, until the drain timeout.
-func (d drainer) evict(ctx context.Context, pods []string) ([]string, error) {
-	refused, err := d.evictions(ctx, pods)
+func (d drainer) evict(ctx context.Context, pods []string, seen []drain.Pod) ([]string, error) {
+	refused, err := d.evictions(ctx, pods, seen)
 	return drain.Causes(refused), err
 }
 
 // evictions is evict, with each refusal: the pod, the answer, the budget.
-func (d drainer) evictions(ctx context.Context, pods []string) ([]drain.Refusal, error) {
+// seen are the pods as Decide saw them: one that has its name from another pod
+// since is not evicted (409), and the next reconcile looks at it.
+func (d drainer) evictions(ctx context.Context, pods []string, seen []drain.Pod) ([]drain.Refusal, error) {
 	log := logf.FromContext(ctx)
+	uids := map[string]types.UID{}
+	for _, p := range seen {
+		uids[p.String()] = p.UID
+	}
 	var refused []drain.Refusal
 	for _, key := range pods {
 		namespace, name, _ := strings.Cut(key, "/")
 		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
 		eviction := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+		if uid := uids[key]; uid != "" {
+			eviction.DeleteOptions = &metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(uid))}
+		}
 		err := d.SubResource("eviction").Create(ctx, p, eviction)
 		switch {
-		case err == nil, apierrors.IsNotFound(err):
+		case err == nil, apierrors.IsNotFound(err), apierrors.IsConflict(err):
 		case apierrors.IsTooManyRequests(err):
 			r := refusalOf(key, err)
 			log.Info("eviction refused for now", "pod", key, "reason", r.Why)
@@ -295,7 +304,7 @@ func (d drainer) unhealthyPDBs(ctx context.Context) ([]drain.PDB, error) {
 // on without it, and the operator goes down with the node, as before.
 func evictSelf(ctx context.Context, d drainer, pods []string) bool {
 	log := logf.FromContext(ctx)
-	refused, err := d.evict(ctx, pods)
+	refused, err := d.evict(ctx, pods, nil)
 	switch {
 	case err != nil:
 		log.Error(err, "cannot evict the operator's own pod: it stays on the node")
