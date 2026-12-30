@@ -214,7 +214,6 @@ rules:
   resources:
   - bootmedia
   - hostedclusters
-  - hosts
   verbs:
   - list
 - apiGroups:
@@ -224,6 +223,14 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - cloister.magesgate.com
+  resources:
+  - hosts
+  verbs:
+  - delete
+  - get
+  - list
 - apiGroups:
   - cluster.x-k8s.io
   resources:
@@ -250,7 +257,16 @@ rules:
   resources:
   - nodeapprovals
   verbs:
+  - create
+  - delete
+  - get
   - list
+- apiGroups:
+  - k4all.cloister.magesgate.com
+  resources:
+  - nodeapprovals/status
+  verbs:
+  - patch
 - apiGroups:
   - k4all.magesgate.com
   resources:

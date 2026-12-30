@@ -80,13 +80,19 @@ func joinVolumeFile(spec k4allv1alpha1.NodeJoinRequestSpec, release string, targ
 // exists. "" is good.
 func checkProfile(p *k4allv1alpha1.NodeProfile) string {
 	if p == nil {
-		return "spec.profile is missing"
+		return "The request has no answers for the installer"
 	}
+	return checkAnswers(p)
+}
+
+// checkAnswers is checkProfile for the answers of the installer in the field
+// where.
+func checkAnswers(p *k4allv1alpha1.NodeProfile) string {
 	if strings.Contains(p.Disk, "..") {
-		return "spec.profile.disk is no path of a disk"
+		return "The disk of the request is no path of a disk"
 	}
 	if strings.HasPrefix(p.Name, "localhost") { // the installer refuses it too
-		return "spec.profile.name is the name that every machine has for itself"
+		return "The name of the node is the one that every machine has for itself"
 	}
 	n := p.Network
 	if n == nil || (n.Address == "" && n.Gateway == "" && len(n.DNS) == 0) {
@@ -94,18 +100,18 @@ func checkProfile(p *k4allv1alpha1.NodeProfile) string {
 	}
 	address, err := netip.ParsePrefix(n.Address)
 	if err != nil || !address.Addr().Is4() || address.Bits() < 1 || address.Bits() > 30 || !isHostOf(address, address.Addr()) {
-		return "spec.profile.network.address is no IPv4 address of a machine with its prefix, such as 192.0.2.20/24"
+		return "The fixed address is no IPv4 address of a machine with its prefix, such as 192.0.2.20/24"
 	}
 	gateway, err := netip.ParseAddr(n.Gateway)
 	if err != nil || !gateway.Is4() || !isHostOf(address, gateway) || gateway == address.Addr() {
-		return "spec.profile.network.gateway is no other address in the network of spec.profile.network.address"
+		return "The gateway is no other address in the network of the fixed address"
 	}
 	if len(n.DNS) == 0 {
-		return "spec.profile.network.dns has no server"
+		return "A fixed address needs a DNS server"
 	}
 	for _, server := range n.DNS {
 		if a, err := netip.ParseAddr(server); err != nil || !a.Is4() {
-			return "spec.profile.network.dns has something else than IPv4 addresses"
+			return "The DNS servers have something else than IPv4 addresses"
 		}
 	}
 	return ""
