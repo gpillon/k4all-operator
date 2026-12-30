@@ -59,7 +59,7 @@ func TestAppliedHash_AnEditAppliesOnlyWhatItConcerns(t *testing.T) {
 		want string
 	}{
 		{"nothing", func(*k4allv1alpha1.ClusterConfigSpec) {}, ""},
-		{"features.ovsCni", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Features.OVSCNI.Enabled = true }, "cilium"},
+		{"features.ovsCni", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Features.OVSCNI.Enabled = true }, ""},
 		{"features.ovsBridge", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Features.OVSBridge.Enabled = true }, "cilium"},
 		{"features.argocd", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Features.ArgoCD.Enabled = true }, ""},
 		{"features.virt", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Features.Virt.Enabled = true }, "cilium headlamp velero"},

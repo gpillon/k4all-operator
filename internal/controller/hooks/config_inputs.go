@@ -31,14 +31,13 @@ type ConfigReader interface {
 const anyDedicatedIP = "any"
 
 // ConfigInputs implements ConfigReader: the Cilium settings, the features
-// that change its values, the pod network, and whether k4all runs MetalLB
+// that change its values (not ovsCni: BuildCiliumValues), the pod network, and whether k4all runs MetalLB
 // next to it (engine.MetalLBWanted), not at which address.
 func (h *CiliumHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
 	var in k4allv1alpha1.ClusterConfigSpec
 	in.Networking.CNI = config.Networking.CNI
 	in.Cluster.PodNetwork = config.Cluster.PodNetwork
 	in.Features.OVSBridge.Enabled = config.Features.OVSBridge.Enabled
-	in.Features.OVSCNI.Enabled = config.Features.OVSCNI.Enabled
 	in.Features.Virt.Enabled = config.Features.Virt.Enabled
 	if engine.MetalLBWanted(config) {
 		in.Ingress.Cilium.DedicatedIP = anyDedicatedIP
