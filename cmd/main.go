@@ -37,6 +37,7 @@ import (
 
 	"github.com/gpillon/k4all-operator/internal/controller"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"github.com/gpillon/k4all-operator/internal/operatorscheme"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 	// +kubebuilder:scaffold:imports
@@ -141,7 +142,13 @@ func main() {
 		})
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	// Every client of the API server is made from the manager's config.
+	restConfig, err := egress.WithoutProxy(ctrl.GetConfigOrDie())
+	if err != nil {
+		setupLog.Error(err, "unable to set up the client of the API server")
+		os.Exit(1)
+	}
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		NewClient:              controller.NewClient,
 		Metrics:                metricsServerOptions,
@@ -190,7 +197,7 @@ func main() {
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		APIReader: mgr.GetAPIReader(),
-		Graphs:    &upgradegraph.Fetcher{},
+		Graphs:    &upgradegraph.Fetcher{Egress: hooks.DownloadSource(mgr.GetClient())},
 		Self:      self,
 		Lock:      nodeLock,
 		Recorder:  mgr.GetEventRecorder("k4all-operator"),

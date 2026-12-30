@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 )
 
 // ManifestObjects lists the objects an apply of a manifest component writes,
@@ -19,9 +20,13 @@ import (
 // hook that removes its component itself and deletes only some of them (a
 // ManifestRemover). Any source or inline manifest that cannot be read fails
 // the whole list (ErrManifestsUnread): a partial one must not pass for what
-// the component has.
-func ManifestObjects(ctx context.Context, spec k4allv1alpha1.ComponentSpec) ([]unstructured.Unstructured, error) {
-	objects, err := NewManifestApplier(nil, logr.Discard()).objectsOf(ctx, spec, nil)
+// the component has. The sources are read through the proxies of source.
+func ManifestObjects(
+	ctx context.Context, source *egress.Source, spec k4allv1alpha1.ComponentSpec,
+) ([]unstructured.Unstructured, error) {
+	m := NewManifestApplier(nil, logr.Discard())
+	m.through(source)
+	objects, err := m.objectsOf(ctx, spec, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrManifestsUnread, err)
 	}

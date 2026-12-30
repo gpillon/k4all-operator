@@ -139,7 +139,7 @@ func (h *CloisterHook) RemovesByManifests() {}
 // again. The reconciler calls it once UninstallBlocked lets the uninstall go
 // on.
 func (h *CloisterHook) Remove(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
-	objects, err := engine.ManifestObjects(ctx, spec)
+	objects, err := engine.ManifestObjects(ctx, DownloadSource(h.client), spec)
 	if err != nil {
 		return fmt.Errorf("read the component's manifest: %w", err)
 	}

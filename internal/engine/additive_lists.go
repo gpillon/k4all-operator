@@ -64,13 +64,13 @@ func additiveListsOf(obj *unstructured.Unstructured) []additiveList {
 	return lists
 }
 
-// keepLiveEntries sets each additive list of obj, the object about to be
+// KeepLiveEntries sets each additive list of obj, the object about to be
 // applied, to the union of live's list and its own (MergeSharedList, owning
 // no entry). With no live object (a fresh install) obj is left as it is. A
 // list the cluster has and upstream's manifest stopped setting is still
 // written: the operator owns it since its last apply, and the API server
 // deletes a field its owner leaves out of an apply.
-func keepLiveEntries(obj, live *unstructured.Unstructured) error {
+func KeepLiveEntries(obj, live *unstructured.Unstructured) error {
 	if live == nil {
 		return nil
 	}

@@ -24,6 +24,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"github.com/gpillon/k4all-operator/internal/engine"
 	"github.com/gpillon/k4all-operator/internal/migrations"
 	corev1 "k8s.io/api/core/v1"
@@ -258,7 +260,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	restartRolloutsAfterPause(rm, time.Now())
 
 	if r.engine == nil {
-		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
+		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage,
+			engine.Through(hooks.DownloadSource(r.Client)))
 	}
 	if r.hookReg == nil {
 		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
@@ -690,7 +693,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 	for _, name := range order {
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
-		hash, v06, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
+		hash, older, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
 		if inputsErr != nil {
 			// The values cannot be told from the cluster now: nothing is
 			// applied, and the reconcile comes back soon.
@@ -698,7 +701,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			stepsLeft = true
 			continue
 		}
-		adoptV06Hash(&currentStatus, hash, v06)
+		adoptOlderHash(&currentStatus, hash, older)
 
 		if leftAlone(name, &currentStatus, hash) {
 			rm.Status.Components[name] = currentStatus
@@ -762,7 +765,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		toApply, intermediate, ok := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
 		// After nextStep: a step that a hook refuses is asked at every
 		// reconcile. A workload that is gone has a pause of its own (again).
-		if !ok || r.retryNotDue(rm, name, hash, currentStatus, again != nil, &allOK) {
+		if !ok || r.retryNotDue(rm, name, hash+proxyInputs(config.Proxy), currentStatus, again != nil, &allOK) {
 			continue
 		}
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
@@ -855,7 +858,8 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 // its Sync, when the hook is a Syncer. It returns how soon Sync wants to run
 // again (0: at the periodic reconcile). The first failure, or wait
 // (hooks.Waiting), goes into st's message; when neither fails nor waits, an
-// installed component's earlier hook failure or wait is cleared.
+// installed component's earlier hook failure or wait is cleared, and a Noter
+// has its say.
 func (r *ReleaseReconciler) runHooks(
 	ctx context.Context, log logr.Logger, name string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, st *k4allv1alpha1.ComponentStatus, postInstall bool,
@@ -891,8 +895,14 @@ func (r *ReleaseReconciler) runHooks(
 	switch {
 	case unfinished != nil:
 		st.Message = hookMessage(unfinished)
-	case st.State == k4allv1alpha1.ComponentStateInstalled && hookUnfinished(st.Message):
+	case st.State == k4allv1alpha1.ComponentStateInstalled &&
+		(hookUnfinished(st.Message) || strings.HasPrefix(st.Message, engine.InstalledMessage)):
 		st.Message = engine.InstalledMessage
+		if noter, ok := hook.(hooks.Noter); ok {
+			if note := noter.Note(ctx); note != "" {
+				st.Message += ". " + note
+			}
+		}
 	}
 	return after
 }
@@ -1834,7 +1844,10 @@ func (r *ReleaseReconciler) appliedHash(
 // hashed per component; spec.upgrades says how the drains treat what they
 // find, and spec.nodes.rollout drives the node-settings rollout (paused,
 // approvals): a remediation mode, an approval or a paused rollout applies
-// no component again.
+// no component again. spec.proxy says how the operator downloads, not what:
+// a proxy leaves it out. CDI, whose object has the proxy, adds it with its
+// ClusterInputs. Without a proxy it stays as it is, absent or with its fields
+// empty: the hash is then the one that operator v0.8.x wrote.
 func hookedConfig(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
 	config.ComponentOverrides = nil
 	config.Upgrades = nil
@@ -1843,30 +1856,52 @@ func hookedConfig(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterC
 		nodes.Rollout = nil
 		config.Nodes = &nodes
 	}
+	if egress.IsSet(config.Proxy) {
+		config.Proxy = nil
+	}
 	return config
 }
 
-// v06HookedConfig is the spec a hooked component's appliedHash covered up
-// to operator v0.6.x, which hashed spec.nodes.rollout too (and knew no
-// spec.upgrades); false when that is hookedConfig's (no rollout set), so
-// there is no older hash to read.
-func v06HookedConfig(config k4allv1alpha1.ClusterConfigSpec) (k4allv1alpha1.ClusterConfigSpec, bool) {
-	if config.Nodes == nil || config.Nodes.Rollout == nil {
-		return k4allv1alpha1.ClusterConfigSpec{}, false
+// olderHookedConfigs are the specs that say the same as hookedConfig's, itself
+// among them: a component that was applied from one of them needs no apply.
+//   - The proxy in each form: absent, empty, and as it is, which operators up
+//     to v0.8.x hashed. So no change from one to the other applies anything.
+//   - Each of these with spec.nodes.rollout, when it is set: operators up to
+//     v0.6.x hashed it too (and knew no spec.upgrades).
+func olderHookedConfigs(config k4allv1alpha1.ClusterConfigSpec) []k4allv1alpha1.ClusterConfigSpec {
+	forms := []k4allv1alpha1.ClusterConfigSpec{hookedConfig(config)}
+	if config.Nodes != nil && config.Nodes.Rollout != nil {
+		withRollout := forms[0]
+		withRollout.Nodes = config.Nodes
+		forms = append(forms, withRollout)
 	}
-	config.ComponentOverrides = nil
-	config.Upgrades = nil
-	return config, true
+	older := make([]k4allv1alpha1.ClusterConfigSpec, 0, 3*len(forms))
+	for _, form := range forms {
+		for _, proxy := range []*k4allv1alpha1.ProxyConfig{nil, {}, config.Proxy} {
+			form.Proxy = proxy
+			older = append(older, form)
+		}
+	}
+	return older
 }
 
-// adoptV06Hash records hash for a component operator v0.6.x applied from
-// the same inputs (its appliedHash is v06, which hashed spec.nodes.rollout
-// too): the same apply, under the hash that leaves the rollout out, so the
-// upgrade from v0.6.x applies nothing again.
-func adoptV06Hash(st *k4allv1alpha1.ComponentStatus, hash, v06 string) {
-	if v06 != "" && st.AppliedHash == v06 {
+// adoptOlderHash records hash for a component that was applied from the same
+// inputs under an older hash (olderHookedConfigs): the same apply, so the
+// upgrade from the operator that wrote it applies nothing again, and neither
+// does a proxy that is set, changed or removed.
+func adoptOlderHash(st *k4allv1alpha1.ComponentStatus, hash string, older []string) {
+	if slices.Contains(older, st.AppliedHash) {
 		st.AppliedHash = hash
 	}
+}
+
+// proxyInputs is what a failed try depended on besides its hash: with another
+// proxy the next one comes at once (retryNotDue). It is kept in memory only.
+func proxyInputs(proxy *k4allv1alpha1.ProxyConfig) string {
+	if !egress.IsSet(proxy) {
+		return ""
+	}
+	return fmt.Sprintf(" %q", *proxy)
 }
 
 // hashInputs is appliedHash with hookConfig as the hooked config.
@@ -1908,34 +1943,35 @@ func (r *ReleaseReconciler) hashInputs(
 
 // appliedHashWithInputs is appliedHash with, for a hook that is a
 // hooks.ClusterInputs, what its values follow in the cluster: a change there
-// applies the component again. v06 is the same hash as operator v0.6.x
-// computed it (v06HookedConfig), "" when it is hash: a component v0.6.x
-// applied from the same inputs adopts hash without being applied again. An
-// error: the inputs cannot be read now.
+// applies the component again. older are the hashes that stand for the same
+// inputs (olderHookedConfigs): a component with one of them adopts hash
+// without being applied again. An error: the inputs cannot be read now.
 func (r *ReleaseReconciler) appliedHashWithInputs(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	held hooks.HeldFeatures,
-) (hash, v06 string, err error) {
+) (hash string, older []string, err error) {
 	hash = r.appliedHash(name, spec, config, held)
-	if older, ok := v06HookedConfig(config); ok && r.hookReg.Get(name) != nil {
-		v06 = r.hashInputs(name, spec, config, held, older)
+	if r.hookReg.Get(name) != nil {
+		for _, same := range olderHookedConfigs(config) {
+			older = append(older, r.hashInputs(name, spec, config, held, same))
+		}
 	}
 	reader, ok := r.hookReg.Get(name).(hooks.ClusterInputs)
 	if !ok {
-		return hash, v06, nil
+		return hash, older, nil
 	}
 	inputs, err := reader.ClusterInputs(ctx, spec, config)
 	if err != nil || inputs == "" {
-		return hash, v06, err
+		return hash, older, err
 	}
 	mix := func(h string) string {
-		if h == "" {
-			return ""
-		}
 		sum := sha256.Sum256([]byte(h + "\n" + inputs))
 		return hex.EncodeToString(sum[:])
 	}
-	return mix(hash), mix(v06), nil
+	for i := range older {
+		older[i] = mix(older[i])
+	}
+	return mix(hash), older, nil
 }
 
 // valuesFailed is the status of a component whose values cannot be prepared.
