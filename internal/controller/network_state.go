@@ -105,13 +105,16 @@ func (s *networkState) controllerOf(name string) string {
 	return ""
 }
 
-// ifacePorts are the ports of a bond or of a bridge.
+// ifacePorts are the ports of a bond or of a bridge. The NICs that Open vSwitch
+// bonds are ports of their bridge too.
 func ifacePorts(i map[string]interface{}) []string {
 	switch str(i, "type") {
 	case nmstateBond:
 		ports, _, _ := unstructured.NestedStringSlice(i, "link-aggregation", "port")
 		return ports
-	case nmstateOVSBridge, nmstateLinuxBridge:
+	case nmstateOVSBridge:
+		return append(bridgePorts(i), ovsBondNICs(i)...)
+	case nmstateLinuxBridge:
 		return bridgePorts(i)
 	}
 	return nil
