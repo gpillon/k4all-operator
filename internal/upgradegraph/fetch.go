@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/gpillon/k4all-operator/internal/egress"
 )
 
 // maxGraphBytes bounds what is read from the graph URL.
@@ -16,13 +18,15 @@ const maxGraphBytes = 4 << 20
 // URL, and sooner when asked to (Reread). When a read fails it returns the
 // last graph it read from that URL.
 type Fetcher struct {
-	Client  *http.Client     // http.Client with a 30 s timeout when nil
+	Client  *http.Client     // one with a 30 s timeout, through Egress, when nil
+	Egress  *egress.Source   // the proxies of the reads; the environment's when nil
 	Refresh time.Duration    // 10 minutes when zero
 	Now     func() time.Time // time.Now when nil
 	// RereadEvery spaces the reads of Reread for each URL: 1 minute when zero.
 	RereadEvery time.Duration
 
 	mu    sync.Mutex
+	own   *http.Client // what stands in for Client
 	cache map[string]cached
 	// rereads is when Reread last read each URL, whether the read worked.
 	rereads map[string]time.Time
@@ -100,26 +104,34 @@ func (f *Fetcher) update(ctx context.Context, url string) (*Graph, error) {
 	return g, nil
 }
 
-func (f *Fetcher) read(ctx context.Context, url string) (*Graph, error) {
-	c := f.Client
-	if c == nil {
-		c = &http.Client{Timeout: 30 * time.Second}
+func (f *Fetcher) client() *http.Client {
+	if f.Client != nil {
+		return f.Client
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.own == nil {
+		f.own = &http.Client{Timeout: 30 * time.Second, Transport: f.Egress.Transport()}
+	}
+	return f.own
+}
+
+func (f *Fetcher) read(ctx context.Context, url string) (*Graph, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.Do(req)
+	resp, err := f.client().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", url, err)
+		return nil, fmt.Errorf("GET %s: %w", url, f.Egress.Explain(ctx, url, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
+		return nil, f.Egress.Explain(ctx, url, fmt.Errorf("GET %s: %s", url, resp.Status))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGraphBytes))
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", url, err)
+		return nil, fmt.Errorf("GET %s: %w", url, f.Egress.Explain(ctx, url, err))
 	}
 	return Parse(data)
 }

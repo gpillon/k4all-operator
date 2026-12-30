@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -194,7 +195,7 @@ func TestPodNetworkOverlap_PoolHoldsIngressAndTheVIP(t *testing.T) {
 // there: alone it is a note, not an overlap.
 func TestPodNetworkOverlap_PoolHoldingTheServiceNetworkIsANote(t *testing.T) {
 	var config k4allv1alpha1.ClusterConfigSpec
-	config.Cluster.ServiceNetwork = defaultServiceNetwork
+	config.Cluster.ServiceNetwork = hooks.DefaultServiceNetwork
 	cl := newCiliumCluster(t, config,
 		ciliumConfigMap("10.0.0.0/8", "24"),
 		lanNode("k1", "192.168.1.11"), lanNode("k2", "192.168.1.12"),
@@ -206,7 +207,7 @@ func TestPodNetworkOverlap_PoolHoldingTheServiceNetworkIsANote(t *testing.T) {
 // A node that holds a pod CIDR in the service network is an overlap.
 func TestPodNetworkOverlap_NodePodCIDRInTheServiceNetwork(t *testing.T) {
 	var config k4allv1alpha1.ClusterConfigSpec
-	config.Cluster.ServiceNetwork = defaultServiceNetwork
+	config.Cluster.ServiceNetwork = hooks.DefaultServiceNetwork
 	cl := newCiliumCluster(t, config, ciliumConfigMap("10.0.0.0/8", "24"), ciliumNode("k9", "10.96.0.0/24"))
 
 	expectOverlap(t, cl.overlapCondition(), "pod CIDR 10.96.0.0/24 of node k9 overlaps the service network 10.96.0.0/16")
@@ -217,7 +218,7 @@ func TestPodNetworkOverlap_NodePodCIDRInTheServiceNetwork(t *testing.T) {
 func TestPodNetworkOverlap_DefaultsOverlapNothing(t *testing.T) {
 	config := virtConfig()
 	config.Cluster.PodNetwork = defaultPodNetwork
-	config.Cluster.ServiceNetwork = defaultServiceNetwork
+	config.Cluster.ServiceNetwork = hooks.DefaultServiceNetwork
 	cl := newCiliumCluster(t, config, lanNode("k1", "192.168.1.11"), ciliumNode("k1", "10.100.0.0/24"))
 
 	expectNoOverlap(t, cl.overlapCondition(), "Cilium pool 10.100.0.0/18")

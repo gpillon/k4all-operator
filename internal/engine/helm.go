@@ -2,16 +2,20 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	goerrors "errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
@@ -25,6 +29,7 @@ import (
 	"helm.sh/helm/v3/pkg/storage/driver"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/rest"
+	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
 // HelmInstaller manages Helm chart installations using the Helm Go SDK.
@@ -33,6 +38,7 @@ type HelmInstaller struct {
 	log        logr.Logger
 	cacheDir   string
 	retries    retries
+	egress     *egress.Source // the environment's proxies when nil
 	// configFor builds the Helm action configuration of a namespace.
 	configFor func(namespace string) (*action.Configuration, error)
 	// fieldManager is the field manager of this operator's Helm writes, and
@@ -297,7 +303,11 @@ func (h *HelmInstaller) pullFromRepo(ctx context.Context, spec k4allv1alpha1.Com
 	settings := cli.New()
 	settings.RepositoryCache = h.cacheDir
 	settings.RepositoryConfig = filepath.Join(h.cacheDir, "repositories.yaml")
-	getters := h.retries.getters(ctx, getter.All(settings))
+	// Helm's own transport, but for the proxy. A chart must arrive as it is
+	// packed: with compression Go would unpack it on the way.
+	transport := h.egress.Follow(&http.Transport{DisableCompression: true})
+	defer transport.CloseIdleConnections()
+	getters := h.retries.getters(ctx, getter.All(settings, getter.WithTransport(transport)), h.egress)
 
 	chartURL, err := repo.FindChartInRepoURL(spec.Repo, spec.Chart, spec.Version, "", "", "", getters)
 	if err != nil {
@@ -334,6 +344,9 @@ func (h *HelmInstaller) pullOCI(ctx context.Context, spec k4allv1alpha1.Componen
 
 	registryClient, err := registry.NewClient(
 		registry.ClientOptEnableCache(true),
+		// What Helm makes itself, but for the proxy.
+		registry.ClientOptHTTPClient(&http.Client{
+			Transport: &plainFallback{base: retry.NewTransport(h.egress.Transport())}}),
 	)
 	if err != nil {
 		return "", fmt.Errorf("create OCI registry client: %w", err)
@@ -359,10 +372,32 @@ func (h *HelmInstaller) pullOCI(ctx context.Context, spec k4allv1alpha1.Componen
 		return err
 	})
 	if err != nil {
-		return "", fmt.Errorf("pull OCI chart %s: %w", ref, err)
+		return "", fmt.Errorf("pull OCI chart %s: %w", ref, h.egress.Explain(ctx, ref, err))
 	}
 
 	return chartDir, nil
+}
+
+// plainFallback asks a registry that answers without TLS over http, as Helm's
+// own transport does, which is not exported (registry.fallbackTransport).
+type plainFallback struct {
+	base  http.RoundTripper
+	plain atomic.Bool
+}
+
+func (f *plainFallback) RoundTrip(r *http.Request) (*http.Response, error) {
+	if f.plain.Load() {
+		r.URL.Scheme = "http"
+		return f.base.RoundTrip(r)
+	}
+	answer, err := f.base.RoundTrip(r)
+	var noTLS tls.RecordHeaderError
+	if r.URL.Scheme == "https" && goerrors.As(err, &noTLS) && string(noTLS.RecordHeader[:]) == "HTTP/" {
+		f.plain.Store(true)
+		r.URL.Scheme = "http"
+		return f.base.RoundTrip(r)
+	}
+	return answer, err
 }
 
 func (h *HelmInstaller) actionConfig(namespace string) (*action.Configuration, error) {
