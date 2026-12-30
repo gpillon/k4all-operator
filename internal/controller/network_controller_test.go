@@ -12,7 +12,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -20,12 +19,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/testcrd"
 )
 
 // serveCRDs makes the shared envtest serve the CRDs of a testdata/crds
@@ -34,28 +33,15 @@ import (
 func serveCRDs(t *testing.T, file string) {
 	t.Helper()
 	cfg := envtestConfig(t)
-	crds, err := envtest.InstallCRDs(cfg, envtest.CRDInstallOptions{Paths: []string{"testdata/crds/" + file}, ErrorIfPathMissing: true})
-	if err != nil {
+	opts := envtest.CRDInstallOptions{Paths: []string{"testdata/crds/" + file}, ErrorIfPathMissing: true}
+	if _, err := envtest.InstallCRDs(cfg, opts); err != nil {
 		t.Fatalf("install %s: %v", file, err)
 	}
 	t.Cleanup(func() {
-		c := envtestClient(t)
-		ctx := context.Background()
-		for _, crd := range crds {
-			if err := c.Delete(ctx, crd); client.IgnoreNotFound(err) != nil {
-				t.Errorf("delete CRD %s: %v", crd.Name, err)
-			}
-		}
-		err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
-			for _, crd := range crds {
-				if err := c.Get(ctx, client.ObjectKeyFromObject(crd), &apiextensionsv1.CustomResourceDefinition{}); !apierrors.IsNotFound(err) {
-					return false, client.IgnoreNotFound(err)
-				}
-			}
-			return true, nil
-		})
-		if err != nil {
-			t.Errorf("the CRDs of %s are still there: %v", file, err)
+		// It ends as soon as the CRDs are gone. The limit is for a machine
+		// that stands still.
+		if err := testcrd.Uninstall(t, cfg, opts, 2*time.Minute); err != nil {
+			t.Errorf("the CRDs of %s: %v", file, err)
 		}
 	})
 }
