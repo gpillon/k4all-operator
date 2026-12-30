@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -418,28 +420,48 @@ func nodeDown(node *corev1.Node) bool {
 // When the node comes back with its old pod, the DaemonSet controller
 // replaces it. Nobody looks at that: the component is Installed by then.
 func daemonSetWaitsOnNodesUp(ctx context.Context, c client.Reader, d *appsv1.DaemonSet, nodes *nodesUp, strict string) string {
+	now := time.Now()
+	runs, want, down := podsOnNodesUp(ctx, c, d, nodes, func(pod *corev1.Pod) bool {
+		return podAvailable(pod, d.Spec.MinReadySeconds, now)
+	})
+	switch {
+	case want <= 0:
+		return strict
+	case runs >= want:
+		return ""
+	}
+	return fmt.Sprintf("%d of %d pods on the nodes that are up are updated and available (down: %s)", runs, want, someNames(down))
+}
+
+// podsOnNodesUp counts, while a node that takes the pod of d is down, the
+// nodes that are up and take it (want), and those of them with a pod of the
+// last revision that runs, as podRuns says it. down are the names of the
+// nodes that are down. want 0: the nodes do not explain what the counts of d
+// say.
+func podsOnNodesUp(
+	ctx context.Context, c client.Reader, d *appsv1.DaemonSet, nodes *nodesUp, podRuns func(*corev1.Pod) bool,
+) (runs, want int, down []string) {
 	up, someDown, err := nodes.get(ctx, c)
 	// A pod on a node that should not run it: the counts do not say which
 	// nodes they are about.
 	if err != nil || !someDown || d.Status.NumberMisscheduled > 0 {
-		return strict
+		return 0, 0, nil
 	}
 	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
 	if err != nil || selector.Empty() {
-		return strict
+		return 0, 0, nil
 	}
 	revision := ""
 	if d.Spec.UpdateStrategy.Type != appsv1.OnDeleteDaemonSetStrategyType {
 		if revision = daemonSetRevision(ctx, c, d, selector); revision == "" {
-			return strict
+			return 0, 0, nil
 		}
 	}
 	pods := &corev1.PodList{}
 	if err := c.List(ctx, pods, client.InNamespace(d.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return strict
+		return 0, 0, nil
 	}
-	now := time.Now()
-	rolledOut, down := map[string]bool{}, map[string]bool{}
+	rolledOut, isDown := map[string]bool{}, map[string]bool{}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		node := pod.Spec.NodeName
@@ -448,22 +470,25 @@ func daemonSetWaitsOnNodesUp(ctx context.Context, c client.Reader, d *appsv1.Dae
 		case !metav1.IsControlledBy(pod, d) || !known:
 			// Not its pod, or a pod of a node that is gone.
 		case !isUp:
-			down[node] = true
-		case pod.DeletionTimestamp == nil && podAvailable(pod, d.Spec.MinReadySeconds, now) &&
+			isDown[node] = true
+		case pod.DeletionTimestamp == nil && podRuns(pod) &&
 			(revision == "" || pod.Labels[appsv1.DefaultDaemonSetUniqueLabelKey] == revision):
 			rolledOut[node] = true
 		}
 	}
-	// The nodes that take the pod and are up. None: nothing runs it.
-	want := int(d.Status.DesiredNumberScheduled) - len(down)
-	switch {
-	case len(down) == 0 || want <= 0:
-		return strict
-	case len(rolledOut) >= want:
-		return ""
+	if len(isDown) == 0 {
+		return 0, 0, nil
 	}
-	return fmt.Sprintf("%d of %d pods on the nodes that are up are updated and available (nodes that are down: %d)",
-		len(rolledOut), want, len(down))
+	// The nodes that take the pod and are up. None: nothing runs it.
+	return len(rolledOut), int(d.Status.DesiredNumberScheduled) - len(isDown), slices.Sorted(maps.Keys(isDown))
+}
+
+// someNames is names in one line, the first three of them.
+func someNames(names []string) string {
+	if len(names) > 3 {
+		return fmt.Sprintf("%s and %d more", strings.Join(names[:3], ", "), len(names)-3)
+	}
+	return strings.Join(names, ", ")
 }
 
 // daemonSetRevision is the controller-revision-hash label of the pods of

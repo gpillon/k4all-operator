@@ -562,7 +562,7 @@ func (h *operatorHook) RolloutWaits(_ context.Context, _ client.Reader, version 
 	return h.waits, false
 }
 
-func (*operatorHook) RolloutLimit() time.Duration { return 30 * time.Minute }
+func (*operatorHook) RolloutLimit(int) time.Duration { return 30 * time.Minute }
 
 // A component that is an operator (KubeVirt, CDI) is not Installed when that
 // operator runs, but when what it rolls out runs too (hooks.RolloutReporter,

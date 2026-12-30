@@ -103,10 +103,10 @@ type RolloutSkipper interface {
 // the operator reads is no longer in the cluster, so that only an apply
 // brings it back. c reads the API server, not a cache. RolloutLimit is how
 // long after the apply the whole rollout may take before the component is
-// Failed, its own workloads included.
+// Failed, its own workloads included, on a cluster of nodes nodes.
 type RolloutReporter interface {
 	RolloutWaits(ctx context.Context, c client.Reader, version string) (waits string, gone bool)
-	RolloutLimit() time.Duration
+	RolloutLimit(nodes int) time.Duration
 }
 
 // OtherOperatorsRollout is a RolloutReporter whose component applies no

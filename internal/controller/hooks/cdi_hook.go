@@ -65,7 +65,7 @@ func (h *CDIHook) RolloutWaits(ctx context.Context, c client.Reader, version str
 	return operatorCRWaits(ctx, c, cdiAPIVersion, cdiKind, cdiKey, "observedVersion", "targetVersion", version)
 }
 
-func (h *CDIHook) RolloutLimit() time.Duration { return 15 * time.Minute }
+func (h *CDIHook) RolloutLimit(int) time.Duration { return 15 * time.Minute }
 
 // Sync implements Syncer: at every reconcile of the installed CDI it keeps
 // the upload proxy published (syncUploadRoute), so a cluster where CDI was

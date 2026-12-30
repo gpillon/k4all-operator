@@ -139,6 +139,21 @@ pool in it stays, and so does another pool that you moved the pods to.
 change of a feature, and the other pools were deleted. There set `calico` to `Unmanaged` in the ReleaseManifest before
 you add a pool, and to `Managed` again only after the update.
 
+### How long a new version of Calico takes
+
+The tigera operator replaces `calico-node` on one node after the other, and the component `calico` is `Installed` when
+the last one runs the new version. A node takes 10 seconds to a minute. The component is `Failed` after 30 minutes, and
+after one minute more for each node over 20, 45 minutes at most; it is `Installed` by itself when the rollout ends.
+
+`k4all-upgrade` waits 45 minutes for all components of a cluster patch or a hop (`componentsTimeoutMinutes`), and then
+stops in HOLD. At a minute for each node that is enough **up to about 40 nodes**, and up to about 20 when the release
+has a step for Calico (`upgradePath`), because then every node is replaced twice. On a larger cluster, or with a slow
+registry, raise `componentsTimeoutMinutes` on the nodes first.
+
+A node that is down is left out: the component waits for the nodes that are up. But that node is also the one pod that
+may be missing, so the others can stop where they are. The message of the component names it. Bring the node back, or
+delete its Node when it is gone for good, and the rollout goes on.
+
 ### Calico's address of a node
 
 Calico keeps one address for each node, and the pods' traffic between nodes goes there. From v0.8.2 the operator

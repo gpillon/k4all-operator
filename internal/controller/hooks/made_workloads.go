@@ -25,6 +25,11 @@ import (
 // the node counts as one that does not have them.
 const volumeWait = 2 * time.Minute
 
+// runWait is how long the containers of a pod that is not ready must run,
+// while a node is down, before the pod counts as one that runs: longer than
+// one that its liveness probe ends lives.
+const runWait = 90 * time.Second
+
 // stalePods says what the pods of a workload still have of the version
 // before, "" when they are of the one that was applied.
 type stalePods func(corev1.PodSpec) string
@@ -32,27 +37,32 @@ type stalePods func(corev1.PodSpec) string
 // madeDaemonSetWaits says what a DaemonSet that a component's operator makes
 // still waits for, "" when nothing.
 //
-// Two things are allowed that keep pods from being available:
-//   - a node that is down. It can hold up the whole rollout (it is the one pod
-//     that may be unavailable), and keep the pod of another node from being
-//     ready (calico-node, whose only BGP peer is gone). What is asked then is
-//     that the nodes that are up get the images (engine.ImagesWait);
-//   - a node that does not have what the pod mounts from it.
-func madeDaemonSetWaits(ctx context.Context, c client.Reader, namespace, name string, stale stalePods) string {
+// While a node is down, its pod is left out, and the pods of the nodes that
+// are up have to run, ready or not (engine.RunsOnNodesUp). A node that is
+// down can still hold up the others: it is the one pod that may be
+// unavailable, and no other one is replaced. The component is then late, and
+// Failed after its limit, until the node is back or its Node is deleted.
+//
+// volumesMayMiss: a node that does not have what the pod mounts from it is
+// allowed (engine.OnlyVolumesMissing).
+func madeDaemonSetWaits(ctx context.Context, c client.Reader, namespace, name string, stale stalePods, volumesMayMiss bool) string {
 	d := &appsv1.DaemonSet{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, d)
 	waits := madeWaits(ctx, c, engine.DaemonSetKind, namespace, name, err, d.Spec.Template.Spec, stale)
-	if waits.what == "" || !waits.rollsOut {
+	switch {
+	case waits.what == "" || !waits.rollsOut:
 		return waits.what
+	case engine.RunsOnNodesUp(ctx, c, d, runWait), volumesMayMiss && engine.OnlyVolumesMissing(ctx, c, d, volumeWait):
+		return ""
 	}
 	if down, err := engine.SomeNodeDown(ctx, c); err == nil && down {
-		return engine.ImagesWait(ctx, c, []appsv1.DaemonSet{*d})
-	}
-	if engine.OnlyVolumesMissing(ctx, c, d, volumeWait) {
-		return ""
+		return waits.what + downNote
 	}
 	return waits.what
 }
+
+// downNote ends the message of a rollout that waits while a node is down.
+const downNote = ". A node that is down can hold up the pods of the others: bring it back, or delete its Node if it is gone for good"
 
 // madeDeploymentWaits is madeDaemonSetWaits of a Deployment. While every node
 // is cordoned no pod of it can be replaced, and it is not waited for.

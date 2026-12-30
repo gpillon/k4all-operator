@@ -41,7 +41,7 @@ func (r *ReleaseReconciler) nextStep(
 			return r.pastStep(ctx, log, rm, name, spec, config, current, later, allOK, stepsLeft)
 		case unread != nil:
 			log.Error(unread, "reading what the component runs failed", "name", name)
-			r.waitUnread(rm, name, current, unread, spec.Version, allOK, stepsLeft)
+			r.waitUnread(ctx, rm, name, current, unread, spec.Version, allOK, stepsLeft)
 			return toApply, false, false, ""
 		}
 		refused := r.upgradeRefused(ctx, log, rm, name, step, current.InstalledVersion, config, current, allOK, stepsLeft)
@@ -184,7 +184,7 @@ func (r *ReleaseReconciler) pastStep(
 	if !intermediate && newerVersion(spec.Version, later) {
 		running, ready, err := r.versionReporter(name, spec).RunningVersion(ctx)
 		if err != nil || !ready || !atLeastVersion(running, later) {
-			r.waitPastStep(rm, name, current, later, spec.Version, allOK, stepsLeft)
+			r.waitPastStep(ctx, rm, name, current, later, spec.Version, allOK, stepsLeft)
 			return toApply, false, false, ""
 		}
 		toApply, intermediate = engine.UpgradeStep(spec, later)
@@ -206,10 +206,10 @@ func sayFound(st *k4allv1alpha1.ComponentStatus, found string) {
 
 // waitPastStep records in rm that the component waits until later runs.
 func (r *ReleaseReconciler) waitPastStep(
-	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, later, release string,
+	ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, later, release string,
 	allOK, stepsLeft *bool,
 ) {
-	r.waitAtStep(rm, name, current, pastStepPrefix+current.InstalledVersion+" to "+later+pastStepOf,
+	r.waitAtStep(ctx, rm, name, current, pastStepPrefix+current.InstalledVersion+" to "+later+pastStepOf,
 		"waiting for it to run before going on towards "+release,
 		"it does not run after %d minutes. The upgrade to "+release+" goes on when it does", allOK, stepsLeft)
 }
@@ -218,16 +218,16 @@ func (r *ReleaseReconciler) waitPastStep(
 // read (unread says why not). One that waits for a version it got past the
 // step to (waitPastStep) goes on with that wait.
 func (r *ReleaseReconciler) waitUnread(
-	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, unread error, release string,
+	ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, unread error, release string,
 	allOK, stepsLeft *bool,
 ) {
 	if to, past := strings.CutPrefix(current.Message, pastStepPrefix+current.InstalledVersion+" to "); past {
 		later, _, _ := strings.Cut(to, pastStepOf)
-		r.waitPastStep(rm, name, current, later, release, allOK, stepsLeft)
+		r.waitPastStep(ctx, rm, name, current, later, release, allOK, stepsLeft)
 		return
 	}
 	why := strings.ReplaceAll(unread.Error(), "%", "%%")
-	r.waitAtStep(rm, name, current, unreadPrefix+current.InstalledVersion+": ",
+	r.waitAtStep(ctx, rm, name, current, unreadPrefix+current.InstalledVersion+": ",
 		"waiting for an answer before going on towards "+release+": "+unread.Error(),
 		"no answer after %d minutes. The upgrade to "+release+" goes on when there is one: "+why, allOK, stepsLeft)
 }
@@ -237,10 +237,10 @@ func (r *ReleaseReconciler) waitUnread(
 // (a format, of the minutes) once that took longer than a rollout may. Its
 // time counts from the first time that its message starts with what.
 func (r *ReleaseReconciler) waitAtStep(
-	rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, what, until, late string,
+	ctx context.Context, rm *k4allv1alpha1.ReleaseManifest, name string, current k4allv1alpha1.ComponentStatus, what, until, late string,
 	allOK, stepsLeft *bool,
 ) {
-	limit := r.rolloutLimit(name)
+	limit := r.rolloutLimit(ctx, name)
 	waited := strings.HasPrefix(current.Message, what)
 	if waited && (current.State == k4allv1alpha1.ComponentStateFailed || time.Since(current.LastTransitionTime.Time) > limit) {
 		*allOK = false

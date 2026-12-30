@@ -45,14 +45,14 @@ func (h *CephCSIDriversHook) RolloutWaits(ctx context.Context, c client.Reader, 
 		if waits := madeDeploymentWaits(ctx, c, namespace, name+"-ctrlplugin", wantsImage(image)); waits != "" {
 			return waits, false
 		}
-		if waits := madeDaemonSetWaits(ctx, c, namespace, name+"-nodeplugin", wantsImage(image)); waits != "" {
+		if waits := madeDaemonSetWaits(ctx, c, namespace, name+"-nodeplugin", wantsImage(image), false); waits != "" {
 			return waits, false
 		}
 	}
 	return "", false
 }
 
-func (h *CephCSIDriversHook) RolloutLimit() time.Duration { return 15 * time.Minute }
+func (h *CephCSIDriversHook) RolloutLimit(int) time.Duration { return 15 * time.Minute }
 
 // AwaitsOtherOperator implements OtherOperatorsRollout.
 func (h *CephCSIDriversHook) AwaitsOtherOperator() bool { return true }
