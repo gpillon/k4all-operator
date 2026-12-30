@@ -480,6 +480,62 @@ func TestNodeJoinMachine_TwoControlPlanes(t *testing.T) {
 	}
 }
 
+// A request ends when its node has a Node. Its member of etcd comes after that:
+// until then the next request does not open, or it would fail as soon as the
+// new member is seen and is not Ready.
+func TestNodeJoin_TheNextControlPlaneWaitsForTheOneThatJoined(t *testing.T) {
+	l := newControlLab(t)
+	ctx := context.Background()
+	l.ask("m1", control)
+	join := l.opened("m1")
+	l.says("Installed", "", 100, true)
+	l.issue(l.asks(join, "worker-7"))
+	l.create(labNode("worker-7", false))
+	if join = l.reconcile("m1"); join.Status.Phase != k4allv1alpha1.NodeJoinJoined {
+		t.Fatalf("%+v", join.Status)
+	}
+
+	const waits = "One control plane joins at a time, and worker-7 is none yet"
+	next := l.request("c", "control")
+	if next.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(next.Status.Message, waits) || l.key() != "" {
+		t.Fatalf("no member of etcd yet: %+v", next.Status)
+	}
+	forAPerson(t, next.Status.Message)
+	l.member("worker-7", false)
+	if next = l.reconcile("c"); !strings.Contains(next.Status.Message, waits) {
+		t.Errorf("its member starts: %+v", next.Status)
+	}
+	node := &corev1.Node{}
+	if err := l.c.Get(ctx, types.NamespacedName{Name: "worker-7"}, node); err != nil {
+		t.Fatal(err)
+	}
+	node.Labels["node-role.kubernetes.io/control-plane"] = ""
+	if err := l.c.Update(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	l.member("worker-7", true)
+	if next = l.reconcile("c"); !strings.Contains(next.Status.Message, "uploads the certificates") {
+		t.Errorf("it is a control plane: %+v", next.Status)
+	}
+
+	// One that stopped halfway holds nobody for ever.
+	l.podEnds(uploadWorked)
+	_ = l.c.Delete(ctx, machineRequest("c"))
+	l.reconcile("c")
+	l.noMember("worker-7")
+	delete(node.Labels, "node-role.kubernetes.io/control-plane")
+	if err := l.c.Update(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	if next = l.request("c2", "control"); !strings.Contains(next.Status.Message, waits) {
+		t.Errorf("halfway: %+v", next.Status)
+	}
+	l.skew = 16 * time.Minute
+	if next = l.reconcile("c2"); strings.Contains(next.Status.Message, waits) {
+		t.Errorf("after a quarter of an hour: %+v", next.Status)
+	}
+}
+
 // An open request ends when the cluster cannot take its machine any more, as
 // long as the machine has nothing.
 func TestNodeJoinMachine_ControlLost(t *testing.T) {

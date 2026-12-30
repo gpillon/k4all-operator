@@ -81,6 +81,13 @@ func (r *NodeJoinReconciler) controlPlaneHolds(ctx context.Context) (string, err
 	if busy := upgradeBusy(upgrade, nodes.Items); busy != "" {
 		return "No control plane joins during an upgrade: " + busy + ".", nil
 	}
+	joins := &k4allv1alpha1.NodeJoinRequestList{}
+	if err := r.reader().List(ctx, joins); err != nil {
+		return "", err
+	}
+	if half := r.halfControlPlane(joins.Items, nodes.Items); half != "" {
+		return fmt.Sprintf("One control plane joins at a time, and %s is none yet: its member of etcd starts.", half), nil
+	}
 	pods := &corev1.PodList{}
 	if err := r.reader().List(ctx, pods, client.InNamespace(kubeSystemNamespace), client.MatchingLabels{"component": "etcd"}); err != nil {
 		return "", err
@@ -90,6 +97,24 @@ func (r *NodeJoinReconciler) controlPlaneHolds(ctx context.Context) (string, err
 			"Ready. If that node is gone for good, take it out of etcd and delete its Node.", strings.Join(away, ", ")), nil
 	}
 	return "", nil
+}
+
+// halfControlPlane is a node that joined for a control plane and that kubeadm
+// has not labelled as one yet, "" for none. Its request has ended with its Node,
+// and its member of etcd comes after that: until it has a pod, etcdMembersAway
+// does not see it. Not for ever: a join that stopped halfway stays like that.
+func (r *NodeJoinReconciler) halfControlPlane(joins []k4allv1alpha1.NodeJoinRequest, nodes []corev1.Node) string {
+	for i := range joins {
+		j := &joins[i]
+		if j.Spec.Role != k4allv1alpha1.NodeJoinControl || j.Status.Phase != k4allv1alpha1.NodeJoinJoined || j.Status.CompletionTime == nil ||
+			!r.now().Before(j.Status.CompletionTime.Add(nodeJoinSlow)) {
+			continue
+		}
+		if slices.ContainsFunc(nodes, func(n corev1.Node) bool { return n.Name == j.Status.NodeName && !isControlPlane(&n) }) {
+			return j.Status.NodeName
+		}
+	}
+	return ""
 }
 
 // etcdMembersAway are the nodes whose member of etcd is not Ready, or not there.

@@ -223,7 +223,7 @@ Host yourself before you start the machine from its boot media again.
 | Another disk of the machine has the same serial number and size | Take the name under `/dev/disk/by-path` that the message has |
 | The machine started over the network, or through its baseboard controller | Start it from a boot media that you downloaded, or allow a start from the network: `machine.allowNetworkStart` |
 | A control plane is taken only when it started from a boot media that you downloaded | Start the machine from one. There is no setting that allows another start |
-| Waits for another request to end; no control plane joins during an upgrade; a member of etcd is not Ready (`Pending`) | It goes on by itself. A node that is gone for good has to leave etcd, and its Node has to be deleted |
+| Waits for another request to end; one control plane joins at a time; no control plane joins during an upgrade; a member of etcd is not Ready (`Pending`) | It goes on by itself. A node that is gone for good has to leave etcd, and its Node has to be deleted |
 | The cluster cannot take the machine as a control plane any more | The message has the reason. Make a new request when it is over |
 | No such network card; a gateway, address or name that cannot work | Correct it in a new request |
 | The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
@@ -282,7 +282,9 @@ time is over.
 
 - The cluster needs an API address that its control planes share: kube-vip, or a load balancer (kubeadm's
   `controlPlaneEndpoint`). Without one the request is `Failed` at once, and nothing was made.
-- One request for a control plane is open at a time, whatever its form. The next one stays `Pending` until it ends.
+- One request for a control plane is open at a time, whatever its form. The next one stays `Pending` until it ends and its
+  node is a control plane, which comes some seconds after its Node. A join that stopped halfway holds the next one for 15
+  minutes, or until its Node is deleted.
 - A request also stays `Pending` while an upgrade of the cluster is under way or paused, and while a member of etcd is not
   Ready or a control plane has none: etcd takes a new member only when all of its members are there. An etcd outside the
   cluster is not looked at. The message has the reason, and the request goes on by itself. A node that is gone for good
