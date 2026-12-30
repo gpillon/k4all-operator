@@ -856,9 +856,17 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 }
 
 // arrived is the end of an upgrade whose nodes all run release: Succeeded, or
-// Failed while the sync of its manifest is not done.
+// Failed while the sync of its manifest is not done. A node that applies it
+// now (a hop by hand has no node in flight) is at work: nobody has to run it.
 func arrived(in Input, release string) nextStep {
 	if why := notSynced(in, release); why != "" {
+		for _, n := range sortedNodes(in.Nodes, "") {
+			if n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostSync && !stoppedByItself(n) {
+				return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: fmt.Sprintf(
+					"every node runs %s, and %s applies its release manifest (%s). If that does not end, look there: sudo k4all-upgrade status",
+					release, n.Name, hostSync)}
+			}
+		}
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: why, reason: reasonNotSynced}
 	}
 	return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
