@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -30,6 +31,10 @@ const (
 	// CordonNone: a restart, without a cordon.
 	CordonNone = "none"
 )
+
+// ReasonNodeRolledBack: a node says that it does not run with the kernel
+// arguments of its settings, and waits for a person.
+const ReasonNodeRolledBack = "NodeRolledBack"
 
 // Step is a node's rollout step, kept in its StepAnnotation from the start
 // to the end: the settings it gets, what it does for them, who cordoned it
@@ -107,6 +112,10 @@ const (
 	// node-settings-target back to Target (removed when empty) and removes
 	// node-settings-message: the next step starts from the new settings.
 	LetGo ActionKind = "LetGo"
+	// TryAgain forgets that the Node applied its settings, which it does not
+	// run with (otherKargs): it removes its target and message, and it gets
+	// the settings in a step of its own.
+	TryAgain ActionKind = "TryAgain"
 )
 
 // Action is one change.
@@ -157,7 +166,8 @@ type Input struct {
 	ApprovedAt time.Time
 	// Retry is the retry annotation of the ClusterConfig: every fix whose
 	// apply failed is applied again. RetryRecords are the records the
-	// retry-remediation annotation names: those only (ledger.Input).
+	// retry-remediation annotation names: those only (ledger.Input). Retry
+	// also gives the nodes held as NodeRolledBack their settings again.
 	Retry        bool
 	RetryRecords []string
 	// Previous is the last status.nodes written, nil when none: the
@@ -234,6 +244,9 @@ func Decide(in Input) Result {
 	}
 	d.nodes = ordered(in.Nodes, self)
 	d.status.SettingsHash = d.hash
+	if in.Retry {
+		d.tryAgain()
+	}
 	d.observe()
 	d.rm = d.newLedger()
 	d.run()
@@ -287,6 +300,44 @@ func applied(n Node) string {
 	return emptyHash
 }
 
+// otherKargs tells whether node n says that it does not run with the kernel
+// arguments of the settings it has applied.
+func otherKargs(n Node) bool {
+	return strings.HasPrefix(n.Annotations[MessageAnnotation], otherKargsPrefix)
+}
+
+// rolledBack tells whether node n has applied the desired settings and does
+// not run with their kernel arguments. They can be why a person rolled it
+// back, so it gets them again only when asked (Input.Retry), and no other node
+// gets them meanwhile.
+func (d *decision) rolledBack(n Node) bool {
+	return applied(n) == d.hash && otherKargs(n)
+}
+
+// tryAgain makes the rolled back nodes ones that lack the settings.
+func (d *decision) tryAgain() {
+	for i, n := range d.nodes {
+		if !d.rolledBack(n) {
+			continue
+		}
+		d.actions = append(d.actions, Action{Kind: TryAgain, Node: n.Name})
+		n.Annotations = maps.Clone(n.Annotations)
+		n.Annotations[AppliedAnnotation] = AppliedUnknown
+		delete(n.Annotations, TargetAnnotation)
+		delete(n.Annotations, MessageAnnotation)
+		d.nodes[i] = n
+	}
+}
+
+// has is what node n has of the settings, false when nobody knows.
+func (d *decision) has(n Node) (Settings, bool) {
+	if otherKargs(n) {
+		return Settings{}, false
+	}
+	s, ok := d.known[applied(n)]
+	return s, ok
+}
+
 // eligible tells whether the node runs an agent that applies node settings,
 // and otherwise why not.
 func eligible(n Node) (bool, string) {
@@ -306,6 +357,8 @@ func (d *decision) observe() {
 		ps := k4allv1alpha1.NodeSettingsStatus{Name: n.Name, AppliedHash: n.Annotations[AppliedAnnotation]}
 		ok, why := eligible(n)
 		switch {
+		case d.rolledBack(n):
+			ps.Phase, ps.Message = PhasePending, strings.TrimPrefix(n.Annotations[MessageAnnotation], waitingPrefix+": ")
 		case applied(n) == d.hash:
 			ps.Phase = PhaseDone
 		case !ok:
@@ -318,9 +371,10 @@ func (d *decision) observe() {
 }
 
 // classOf is what node n does to get the desired settings, from the ones it
-// has. A hash the record no longer knows could be anything: the heaviest.
+// has. A hash the record no longer knows could be anything: the heaviest. So
+// are other kernel arguments than those of its hash.
 func (d *decision) classOf(n Node) Class {
-	from, ok := d.known[applied(n)]
+	from, ok := d.has(n)
 	if !ok {
 		return DrainReboot
 	}
@@ -350,20 +404,29 @@ func (d *decision) run() {
 		d.block("KubeletConfigUnreadable", "kube-system/kubelet-config: "+err.Error())
 		return
 	}
-	var pending, skipped []int
+	var pending, skipped, held []int
 	for i, ps := range d.status.PerNode {
-		switch ps.Phase {
-		case PhasePending:
+		switch {
+		case d.rolledBack(d.nodes[i]):
+			held = append(held, i)
+		case ps.Phase == PhasePending:
 			pending = append(pending, i)
-		case PhaseSkipped:
+		case ps.Phase == PhaseSkipped:
 			skipped = append(skipped, i)
 		}
 	}
-	if len(pending) == 0 {
+	if len(pending) == 0 || len(held) > 0 {
 		// Owned fields edited by hand come back, but not during an upgrade:
 		// its kubeadm would give them to nodes without their step.
 		if write != nil && d.in.UpgradeBusy == "" {
 			d.actions = append(d.actions, *write)
+		}
+		if len(held) > 0 {
+			d.block(ReasonNodeRolledBack, fmt.Sprintf("%s: %s. k4all does not change that by itself: somebody can have rolled "+
+				"the node back because of these arguments. To give it its settings again, annotate the ClusterConfig with "+
+				"%s=now. A change of spec.nodes reaches it too, with all of the settings. Both drain and reboot it",
+				d.names(held), d.status.PerNode[held[0]].Message, k4allv1alpha1.ClusterUpgradeRetryAnnotation))
+			return
 		}
 		if len(skipped) > 0 {
 			d.block("NodesSkipped", fmt.Sprintf("waiting for %s to reach k4all %s: %s", d.names(skipped), MinRelease,

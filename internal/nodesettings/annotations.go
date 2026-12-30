@@ -27,6 +27,15 @@ const (
 // waitingPrefix starts a message of the agent that is not a refusal.
 const waitingPrefix = "waiting"
 
+// otherKargsPrefix starts the message of a node that has other kernel
+// arguments than the settings it has applied, from k4all v2.8.6 on: it was
+// rolled back by hand, say (OTHER_KARGS in k4all-upgrade, k4all#489).
+const otherKargsPrefix = "waiting: other kernel arguments than its settings: "
+
+// AppliedUnknown is the AppliedAnnotation of a node that gets settings it had
+// applied once more: no hash, so its step drains and reboots it.
+const AppliedUnknown = "unknown"
+
 // StepRunning tells whether a Node, by its annotations, is in a
 // node-settings step: cordoned for it, or applying a target. A ClusterUpgrade
 // starts no node meanwhile.

@@ -121,7 +121,8 @@ func checkCPUs(reserved string, n Node, load Load, pods string) []string {
 func (d *decision) checkMemory(n Node, load Load, pods string) []string {
 	var problems []string
 	var more, have int64
-	had := d.known[applied(n)].Hugepages
+	has, _ := d.has(n)
+	had := has.Hugepages
 	for _, size := range []string{"1Gi", "2Mi"} {
 		if d.desired.Hugepages[size] == had[size] {
 			continue // the kernel may have reserved fewer than asked for: that stays too

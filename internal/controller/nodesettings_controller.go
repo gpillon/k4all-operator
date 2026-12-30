@@ -542,6 +542,10 @@ func nodePatch(a nodesettings.Action) map[string]interface{} {
 		}
 	case nodesettings.SetTarget:
 		annotations[nodesettings.TargetAnnotation] = a.Hash
+	case nodesettings.TryAgain:
+		annotations[nodesettings.TargetAnnotation] = nil
+		annotations[nodesettings.AppliedAnnotation] = nodesettings.AppliedUnknown
+		annotations[nodesettings.MessageAnnotation] = nil
 	case nodesettings.Finish, nodesettings.LetGo:
 		annotations[nodesettings.StepAnnotation] = nil
 		if a.Step.Class.Drains() {
