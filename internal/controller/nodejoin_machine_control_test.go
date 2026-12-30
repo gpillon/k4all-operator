@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
 
 const uploadWorked = `K4ALL-RESULT {"exit":0}`
@@ -263,6 +264,18 @@ func TestNodeJoinMachine_ControlWaits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	step := func(value string) {
+		node := &corev1.Node{}
+		if err := l.c.Get(ctx, types.NamespacedName{Name: "cp-b"}, node); err != nil {
+			t.Fatal(err)
+		}
+		if delete(node.Annotations, nodesettings.StepAnnotation); value != "" {
+			node.Annotations = map[string]string{nodesettings.StepAnnotation: value}
+		}
+		if err := l.c.Update(ctx, node); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for name, tc := range map[string]struct {
 		begins, ends func()
 		says         string
@@ -270,7 +283,8 @@ func TestNodeJoinMachine_ControlWaits(t *testing.T) {
 		"a member that is not Ready": {func() { l.member("cp-a", false) }, func() { l.member("cp-a", true) }, "the one on cp-a is not Ready"},
 		"a control plane without a member": {func() { l.noMember("cp-c") }, func() { l.member("cp-c", true) },
 			"the one on cp-c is not Ready"},
-		"a node in its hop": {func() { hop("v2.8.7") }, func() { hop("") }, "during an upgrade: node cp-b runs the hop"},
+		"a node in its hop":          {func() { hop("v2.8.7") }, func() { hop("") }, "during an upgrade: node cp-b runs the hop"},
+		"a node that takes settings": {func() { step(`{}`) }, func() { step("") }, "takes new settings, which can restart it: cp-b does"},
 		"an upgrade": {func() {
 			u := upgrade()
 			l.create(u)
@@ -296,11 +310,19 @@ func TestNodeJoinMachine_ControlWaits(t *testing.T) {
 			if join := l.reconcile("m"); !strings.Contains(join.Status.Message, "uploads the certificates") || l.key() == "" {
 				t.Errorf("over: %+v", join.Status)
 			}
-			// It comes back while the certificates are uploaded: the key goes.
+			// It comes back while the certificates are uploaded: the key goes. An
+			// upgrade without a node in its hop waits for the request now.
 			tc.begins()
-			l.podEnds(uploadWorked)
-			l.reconcile("m")
-			waits(l.reconcile("m"))
+			if name == "an upgrade" {
+				if join := l.reconcile("m"); !strings.Contains(join.Status.Message, "uploads the certificates") || l.key() == "" {
+					t.Errorf("the upgrade waits, and so does the request: %+v", join.Status)
+				}
+				l.podEnds("")
+			} else {
+				l.podEnds(uploadWorked)
+				l.reconcile("m")
+				waits(l.reconcile("m"))
+			}
 			_ = l.c.Delete(ctx, machineRequest("m"))
 			l.reconcile("m")
 
