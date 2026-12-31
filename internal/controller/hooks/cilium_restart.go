@@ -26,7 +26,7 @@ import (
 // address once the new agent is ready. An agent that starts takes all of
 // cilium-config, so k4all restarts one only when all it has not read is the
 // bridges k4all itself put there (ciliumBridgeKey), and cni-exclusive turned
-// off, which is k4all's own on every cluster (withoutExclusiveOff): any other
+// off, which is k4all's own on every cluster (withoutOwnValues): any other
 // change is activated by who made it, and the bridge waits meanwhile. Nor does it
 // restart an agent that is not ready, that is of a DaemonSet being rolled
 // out, or of a node that is registered with a pod address: one that could
@@ -159,7 +159,7 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 			"and goes on once it is ready", a.namespace, pod.Name))
 	}
 	bridges, others := a.changes.notReadBy(a.started[node])
-	others, _ = withoutExclusiveOff(a.config, others)
+	others, _ = withoutOwnValues(a.config, others)
 	switch {
 	case len(others) > 0:
 		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
@@ -220,7 +220,7 @@ func (a *CiliumAgents) RemovalWait(node string) CiliumWait {
 			a.namespace, pod.Name))
 	}
 	_, others := a.changes.notReadBy(read)
-	others, _ = withoutExclusiveOff(a.config, others)
+	others, _ = withoutOwnValues(a.config, others)
 	switch {
 	case len(others) > 0:
 		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+

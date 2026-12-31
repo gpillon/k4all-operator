@@ -467,7 +467,7 @@ func TestReconcile_TheReleaseIsNotAppliedOverANewerVersion(t *testing.T) {
 			r.hookReg = hooks.NewRegistry(c, logr.Discard())
 			r.hookReg.Register("probe", &tc.running)
 			if tc.pinned {
-				r.hookReg.Register("probe", &pinnedProbe{tc.running})
+				r.hookReg.Replace("probe", &pinnedProbe{tc.running})
 			}
 			setWebImage(t, c, byHandImage)
 			rm := releaseOf(t, c)
@@ -638,7 +638,7 @@ func TestReconcile_WhatFailsBetweenTwoStepsIsStillInstalled(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			probe := &guardedRunning{runningProbe: runningProbe{version: webFrom, ready: true}}
 			c, r := awaitedStepOnEnvtest(t, &probe.runningProbe)
-			r.hookReg.Register("probe", probe)
+			r.hookReg.Replace("probe", probe)
 			probe.runningProbe = tc.running
 			rollOut(t, c, webKey)
 			seenTwice(t, c, r)

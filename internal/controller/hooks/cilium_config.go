@@ -351,7 +351,7 @@ func (h *CiliumHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec,
 // restarts those itself (CiliumAgents.RemovalWait). An agent not running yet
 // takes the new one when it starts. multus: k4all runs Multus here, and the
 // agents that have not read cni-exclusive turned off are to restart, their
-// nodes named; without Multus nothing asks for that (withoutExclusiveOff).
+// nodes named; without Multus nothing asks for that (withoutOwnValues).
 // The pods of cilium-operator count too: they read the configuration when
 // they start, and a restart of the agents alone leaves them on the one from
 // before.
@@ -378,7 +378,7 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 			continue
 		}
 		bridges, others := changes.notReadBy(read)
-		others, renames := withoutExclusiveOff(cm, others)
+		others, renames := withoutOwnValues(cm, others)
 		renames = renames && multus
 		if renames {
 			renaming = append(renaming, pods.Items[i].Spec.NodeName)
@@ -415,7 +415,7 @@ func (h *CiliumHook) staleMessage(ctx context.Context, spec k4allv1alpha1.Compon
 // staleOperators counts the pods of cilium-operator, and those that started
 // before a change that is not only of the bridges among the devices, which
 // cilium-operator does not use. Nor does it use cni-exclusive, with Multus or
-// without (withoutExclusiveOff). Who serves LoadBalancer Services is not
+// without (withoutOwnValues). Who serves LoadBalancer Services is not
 // counted either: k4all restarts cilium-operator for it
 // (restartOperatorForLBIPAM). A pod that does not run is not behind.
 func (h *CiliumHook) staleOperators(
@@ -436,7 +436,7 @@ func (h *CiliumHook) staleOperators(
 				continue
 			}
 			_, others := changes.notReadBy(c.State.Running.StartedAt.Time)
-			if others, _ = withoutExclusiveOff(cm, others); len(others) > 0 {
+			if others, _ = withoutOwnValues(cm, others); len(others) > 0 {
 				behind++
 			}
 		}

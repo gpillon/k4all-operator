@@ -97,7 +97,7 @@ func (h *VirtHook) RolloutWaits(ctx context.Context, c client.Reader, version st
 var kubeVirtWorkloads = []k4allv1alpha1.WorkloadReference{
 	{Kind: "Deployment", Namespace: kubeVirtKey.Namespace, Name: "virt-api"},
 	{Kind: "Deployment", Namespace: kubeVirtKey.Namespace, Name: "virt-controller"},
-	{Kind: "DaemonSet", Namespace: kubeVirtKey.Namespace, Name: "virt-handler"},
+	{Kind: daemonSetKind, Namespace: kubeVirtKey.Namespace, Name: "virt-handler"},
 }
 
 // The annotations virt-operator writes on each workload: the version it is

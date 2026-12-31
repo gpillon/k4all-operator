@@ -67,13 +67,21 @@ const (
 	multusContainer  = "kube-multus"
 )
 
-// withoutExclusiveOff takes cni-exclusive turned off out of the keys of
-// cilium-config that an agent has not read. It is k4all's own value, and
-// nothing but Multus needs it (renames: the agent still renames Multus's
-// configuration): no agent has to restart for it on a cluster without Multus,
-// and one that restarts for something else may take it. Turned on, which only
-// componentOverrides.cilium does, it is a change like the others.
-func withoutExclusiveOff(cm *corev1.ConfigMap, unread []string) (others []string, renames bool) {
+// withoutOwnValues takes two values of k4all's own out of the keys of
+// cilium-config that an agent has not read: they ask for no restart.
+//
+// The rate at which an agent makes new endpoints (ciliumEndpointRate) is for
+// the boot of a node, and an agent that boots with it has read it.
+//
+// cni-exclusive turned off: nothing but Multus needs it (renames: the agent
+// still renames Multus's configuration). No agent has to restart for it on a
+// cluster without Multus, and one that restarts for something else may take
+// it. Turned on, which only componentOverrides.cilium does, it is a change
+// like the others, and so is a rate of the user's.
+func withoutOwnValues(cm *corev1.ConfigMap, unread []string) (others []string, renames bool) {
+	if cm != nil && cm.Data[ciliumRateLimitKey] == ciliumEndpointRate {
+		unread = slices.DeleteFunc(slices.Clone(unread), func(key string) bool { return key == ciliumRateLimitKey })
+	}
 	if cm == nil || cm.Data[ciliumExclusiveKey] != ciliumExclusiveOff || !slices.Contains(unread, ciliumExclusiveKey) {
 		return unread, false
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -433,17 +434,104 @@ func TestMultusRemoval_MarkedRemoved(t *testing.T) {
 	})
 }
 
-// The hook has no part in the apply: a cluster that comes to an operator with
-// it applies nothing again, whatever its ClusterConfig says.
+// The removal has no part in the apply. For OVS CNI a cluster that comes to an
+// operator with it applies nothing again, whatever its ClusterConfig says, and
+// Multus's hash is the one of what its apply needs.
 func TestMultusHook_KeepsTheAppliedHash(t *testing.T) {
-	spec := secondaryRelease()[multusComponent]
 	config := k4allv1alpha1.ClusterConfigSpec{Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: calicoCNI}}}
-	without := &ReleaseReconciler{hookReg: hooks.NewRegistry(nil, (&ReleaseReconciler{}).Log)}
-	with := &ReleaseReconciler{hookReg: hooks.NewRegistry(nil, (&ReleaseReconciler{}).Log)}
-	with.registerMultusHooks()
-	if a, b := without.appliedHash(multusComponent, spec, config, nil), with.appliedHash(multusComponent, spec, config, nil); a != b {
-		t.Errorf("the hash without the hook is %s, with it %s", a, b)
+	without := &ReleaseReconciler{hookReg: hooks.NewRegistry(nil, logr.Discard())}
+	without.hookReg.Register(multusComponent, hooks.NewMultusHook(nil, logr.Discard()))
+	with := &ReleaseReconciler{hookReg: operatorHooks(nil)}
+	for _, name := range []string{multusComponent, ovsCNIComponent} {
+		spec := secondaryRelease()[name]
+		if a, b := without.appliedHash(name, spec, config, nil), with.appliedHash(name, spec, config, nil); a != b {
+			t.Errorf("%s: the hash without the removal is %s, with it %s", name, a, b)
+		}
 	}
+}
+
+// Multus has one hook, which does both: the apply gives it the API server's
+// own endpoint while there is one control plane, again when that changes, and
+// features.ovsCni off takes it off each node first. Each change of the answer
+// is one new generation of the DaemonSet, and a control plane that is not Ready
+// is none.
+func TestMultusHook_GivesTheEndpointAndLeavesTheNodes(t *testing.T) {
+	ctx := context.Background()
+	c := envtestClient(t)
+	kubeadm := func(endpoint string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceSystem, Name: "kubeadm-config"},
+			Data: map[string]string{"ClusterConfiguration": "controlPlaneEndpoint: " + endpoint + "\n"}}
+	}
+	if err := c.Create(ctx, kubeadm("192.0.2.9:6443")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Delete(ctx, kubeadm("")) })
+	l := newRemovalLab(t, "n1", "n2")
+	control := func(name string, on bool) {
+		t.Helper()
+		node := &corev1.Node{}
+		if err := c.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
+			t.Fatal(err)
+		}
+		delete(node.Labels, hooks.ControlPlaneLabel)
+		if on {
+			node.Labels = map[string]string{hooks.ControlPlaneLabel: ""}
+		}
+		if err := c.Update(ctx, node); err != nil {
+			t.Fatal(err)
+		}
+		l.step()
+	}
+	wantEnv := func(want ...corev1.EnvVar) {
+		t.Helper()
+		if env := l.multus().Spec.Template.Spec.Containers[0].Env; !slices.Equal(env, want) {
+			t.Errorf("Multus's environment is %v, want %v", env, want)
+		}
+	}
+	wantEndpoint := func(host, port string) {
+		t.Helper()
+		wantEnv(corev1.EnvVar{Name: "KUBERNETES_SERVICE_HOST", Value: host}, corev1.EnvVar{Name: "KUBERNETES_SERVICE_PORT", Value: port})
+	}
+	generation := l.multus().Generation
+	wantRolled := func(when string, times int64) {
+		t.Helper()
+		if got := l.multus().Generation; got != generation+times {
+			t.Errorf("%s: %d new generations of Multus's DaemonSet, want %d", when, got-generation, times)
+		}
+		generation = l.multus().Generation
+	}
+	wantEnv() // no node is known as a control plane
+	control("n1", true)
+	wantEndpoint("192.0.2.9", "6443")
+	wantRolled("one control plane", 1)
+	control("n2", true)
+	wantEnv()
+	wantRolled("a second one", 1)
+	l.ready("n2", false)
+	l.step()
+	wantEnv()
+	wantRolled("the second one is not Ready", 0)
+	l.ready("n2", true)
+	control("n2", false)
+	wantEndpoint("192.0.2.9", "6443")
+	wantRolled("back to one", 1)
+	if err := c.Update(ctx, kubeadm("192.0.2.8:8443")); err != nil {
+		t.Fatal(err)
+	}
+	l.step()
+	wantEndpoint("192.0.2.8", "8443")
+
+	l.set(false)
+	l.until("the end", func() bool {
+		return l.removed(k4allv1alpha1.ComponentStateSkipped, k4allv1alpha1.ComponentStateSkipped)
+	})
+	want := []string{"take-off/n1", "try-pod/n1", "take-off/n2", "try-pod/n2", "last-look/n1", "last-look/n2"}
+	if !slices.Equal(l.steps, want) {
+		t.Errorf("steps %v, want %v", l.steps, want)
+	}
+	l.set(true)
+	l.until("Multus is back", l.back)
+	wantEndpoint("192.0.2.8", "8443")
 }
 
 // What holds Multus, and what does not.

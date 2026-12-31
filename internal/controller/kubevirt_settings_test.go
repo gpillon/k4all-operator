@@ -282,7 +282,7 @@ func TestReconcile_KubeVirtReappliedOnceAfterTheUpgradeFromV057(t *testing.T) {
 	setVirt(t, c, nil)
 
 	previous.hookReg = hooks.NewRegistry(c, logr.Discard())
-	previous.hookReg.Register("kubevirt", v057Hook{previous.hookReg.Get("kubevirt")})
+	previous.hookReg.Replace("kubevirt", v057Hook{previous.hookReg.Get("kubevirt")})
 	reconcileKubeVirt(t, c, previous)
 	// The CR as v0.5.7 left it: its apply, empty fields and all.
 	cr := &unstructured.Unstructured{}

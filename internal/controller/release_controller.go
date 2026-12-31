@@ -2199,8 +2199,10 @@ func (r *ReleaseReconciler) allReleaseManifests(ctx context.Context, _ client.Ob
 
 // cephCSINodeChange passes the Node events the cephcsi image rule follows
 // (gpillon/k4all#121): a node added or removed, its x86-64 level, its
-// architecture, its Ready condition turning. Not the status updates in
-// between, which come every few minutes per node.
+// architecture, its Ready condition turning; and a node that becomes a control
+// plane, or is none any more: kubeadm labels it after it was added
+// (hooks.MultusHook counts them). Not the status updates in between, which come
+// every few minutes per node.
 var cephCSINodeChange = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return true },
 	DeleteFunc:  func(event.DeleteEvent) bool { return true },
@@ -2211,7 +2213,10 @@ var cephCSINodeChange = predicate.Funcs{
 		if !okBefore || !okAfter {
 			return false
 		}
-		return before.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] != after.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] ||
+		_, controlBefore := before.Labels[hooks.ControlPlaneLabel]
+		_, controlAfter := after.Labels[hooks.ControlPlaneLabel]
+		return controlBefore != controlAfter ||
+			before.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] != after.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] ||
 			before.Labels[corev1.LabelArchStable] != after.Labels[corev1.LabelArchStable] ||
 			readyTurn(before) != readyTurn(after)
 	},

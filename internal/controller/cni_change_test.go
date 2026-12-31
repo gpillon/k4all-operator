@@ -125,7 +125,7 @@ func (l *cniLab) restart() {
 	l.probes = map[string]*cniProbe{}
 	for name := range cniRelease() {
 		l.probes[name] = &cniProbe{}
-		l.r.hookReg.Register(name, l.probes[name])
+		l.r.hookReg.Replace(name, l.probes[name])
 	}
 }
 

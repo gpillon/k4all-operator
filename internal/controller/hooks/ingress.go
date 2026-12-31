@@ -22,10 +22,10 @@ const (
 	serviceTypeLoadBalancer = string(corev1.ServiceTypeLoadBalancer)
 )
 
-// controlPlaneLabel marks the control-plane nodes: the k4all Traefik
+// ControlPlaneLabel marks the control-plane nodes: the k4all Traefik
 // DaemonSet runs there (its nodeSelector in the release), so only their own
 // ports answer for the ingress controller.
-const controlPlaneLabel = "node-role.kubernetes.io/control-plane"
+const ControlPlaneLabel = "node-role.kubernetes.io/control-plane"
 
 // errNoIngressNode: no node the ingress controller runs on has an
 // InternalIP.
@@ -84,7 +84,7 @@ func chooseIngressNode(nodes []corev1.Node) ingressNodes {
 		if n.DeletionTimestamp != nil {
 			continue
 		}
-		_, control := n.Labels[controlPlaneLabel]
+		_, control := n.Labels[ControlPlaneLabel]
 		controlPlanes = controlPlanes || control
 		if ip := internalIP(n); ip != "" {
 			all = append(all, candidate{name: n.Name, ip: ip, control: control,
