@@ -86,7 +86,7 @@ func TestAppliedHash_AnEditAppliesOnlyWhatItConcerns(t *testing.T) {
 			c.Storage = &k4allv1alpha1.StorageConfig{DefaultClass: "ceph-rbd"}
 		}, "topolvm"},
 		{"cluster.podNetwork", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Cluster.PodNetwork = "10.64.0.0/16" }, "calico cilium"},
-		{"cluster.ha", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Cluster.HA.Type = "kubevip" }, "ingress-nginx metallb traefik"},
+		{"cluster.ha", func(c *k4allv1alpha1.ClusterConfigSpec) { c.Cluster.HA.Type = "kubevip" }, "metallb traefik"},
 		{"networking.loadBalancer", func(c *k4allv1alpha1.ClusterConfigSpec) {
 			c.Networking.LoadBalancer = &k4allv1alpha1.LoadBalancerConfig{AnnounceFromControlPlane: &yes}
 		}, "metallb"},
@@ -289,7 +289,7 @@ func TestConfigInputs_AreAllThatAnApplyReads(t *testing.T) {
 	full.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: true}
 	full.Cluster.HA.Type = "kubevip"
 	full.Ingress.Traefik = &k4allv1alpha1.TraefikIngressConfig{IsDefault: true, DedicatedIP: "192.0.2.80"}
-	full.Ingress.Nginx = &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.0.2.81"}
+	full.Ingress.Cilium.DedicatedIP = "192.0.2.81"
 	bases["full"] = full
 
 	for _, name := range allHooked {

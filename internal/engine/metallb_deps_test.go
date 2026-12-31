@@ -6,9 +6,8 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
-// A cluster installed with k4all v2.6.0 or later has ingress.traefik and no
-// nginx key. On Cilium, MetalLB only comes up for dedicated ingress IPs, and
-// Traefik's is one of them.
+// On Cilium, MetalLB only comes up for dedicated ingress IPs, and Traefik's is
+// one of them.
 func TestFilterActiveComponents_MetalLBForTraefikDedicatedIP(t *testing.T) {
 	components := map[string]k4allv1alpha1.ComponentSpec{
 		"metallb": {Type: k4allv1alpha1.ComponentTypeManifest, Version: "v0.16.2"},

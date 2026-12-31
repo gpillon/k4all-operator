@@ -33,7 +33,6 @@ func TestClusterConfig_IngressIsDefault(t *testing.T) {
 				"cluster":    map[string]interface{}{},
 				"features":   map[string]interface{}{},
 				"ingress": map[string]interface{}{
-					"nginx":   map[string]interface{}{},
 					"traefik": map[string]interface{}{},
 				},
 			},
@@ -47,9 +46,6 @@ func TestClusterConfig_IngressIsDefault(t *testing.T) {
 		if err := c.Get(ctx, types.NamespacedName{Name: "isdefault-left-out"}, got); err != nil {
 			t.Fatal(err)
 		}
-		if !got.Spec.Ingress.Nginx.IsDefault {
-			t.Error("ingress.nginx: {} reads isDefault false, want true")
-		}
 		if got.Spec.Ingress.Traefik == nil || !got.Spec.Ingress.Traefik.IsDefault {
 			t.Errorf("ingress.traefik: {} reads %+v, want isDefault true", got.Spec.Ingress.Traefik)
 		}
@@ -61,7 +57,6 @@ func TestClusterConfig_IngressIsDefault(t *testing.T) {
 			Spec: k4allv1alpha1.ClusterConfigSpec{
 				Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: "calico"}},
 				Ingress: k4allv1alpha1.IngressConfig{
-					Nginx:   &k4allv1alpha1.NginxIngressConfig{IsDefault: true},
 					Traefik: &k4allv1alpha1.TraefikIngressConfig{IsDefault: true},
 				},
 			},
@@ -71,7 +66,6 @@ func TestClusterConfig_IngressIsDefault(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = c.Delete(context.Background(), cc) })
 
-		cc.Spec.Ingress.Nginx.IsDefault = false
 		cc.Spec.Ingress.Traefik.IsDefault = false
 		if err := c.Update(ctx, cc); err != nil {
 			t.Fatal(err)
@@ -81,9 +75,8 @@ func TestClusterConfig_IngressIsDefault(t *testing.T) {
 		if err := c.Get(ctx, types.NamespacedName{Name: "isdefault-false"}, got); err != nil {
 			t.Fatal(err)
 		}
-		if got.Spec.Ingress.Nginx.IsDefault || got.Spec.Ingress.Traefik.IsDefault {
-			t.Errorf("after setting both to false: nginx %t, traefik %t, want false and false",
-				got.Spec.Ingress.Nginx.IsDefault, got.Spec.Ingress.Traefik.IsDefault)
+		if got.Spec.Ingress.Traefik.IsDefault {
+			t.Error("ingress.traefik.isDefault set to false reads true")
 		}
 	})
 }
