@@ -10,6 +10,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
 	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
@@ -282,6 +283,9 @@ func applied(n Node) string {
 // eligible tells whether the node runs an agent that applies node settings,
 // and otherwise why not.
 func eligible(n Node) (bool, string) {
+	if n.External {
+		return false, external.LeftAlone
+	}
 	release := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]
 	if release == "" {
 		return false, fmt.Sprintf("no %s annotation: the node settings need k4all %s or later", k4allv1alpha1.NodeReleaseAnnotation, MinRelease)
@@ -298,7 +302,7 @@ func (d *decision) observe() {
 		ps := k4allv1alpha1.NodeSettingsStatus{Name: n.Name, AppliedHash: n.Annotations[AppliedAnnotation]}
 		ok, why := eligible(n)
 		switch {
-		case applied(n) == d.hash:
+		case applied(n) == d.hash && !n.External:
 			ps.Phase = PhaseDone
 		case !ok:
 			ps.Phase, ps.Message = PhaseSkipped, why
@@ -325,6 +329,12 @@ func (d *decision) classOf(n Node) Class {
 func (d *decision) run() {
 	for i, n := range d.nodes {
 		if text, ok := n.Annotations[StepAnnotation]; ok {
+			if n.External {
+				// Nobody applies them there.
+				d.letGo(i, parseStep(text))
+				d.status.PerNode[i].Phase, d.status.PerNode[i].Message = PhaseSkipped, external.LeftAlone
+				return
+			}
 			d.moveStep(i, parseStep(text))
 			return
 		}
@@ -348,7 +358,9 @@ func (d *decision) run() {
 		case PhasePending:
 			pending = append(pending, i)
 		case PhaseSkipped:
-			skipped = append(skipped, i)
+			if !d.nodes[i].External {
+				skipped = append(skipped, i)
+			}
 		}
 	}
 	if len(pending) == 0 {

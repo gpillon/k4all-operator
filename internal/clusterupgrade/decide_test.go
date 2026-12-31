@@ -584,7 +584,9 @@ func TestDecide_NodeWithoutAnnotationsStopsTheUpgrade(t *testing.T) {
 
 	expectActions(t, actions)
 	expectPhase(t, status, k4allv1alpha1.ClusterUpgradeFailed,
-		"w-0 has no k4all.magesgate.com/node-type annotation: is k4all-upgrade v2.4.0 or later running there?")
+		"w-0 has no k4all.magesgate.com/node-type annotation: is k4all-upgrade v2.4.0 or later running there? "+
+			"If it was not installed with k4all, say so, and its operating system is left alone: "+
+			"kubectl annotate node w-0 k4all.magesgate.com/external=true")
 }
 
 func TestDecide_WaitsForEveryNodeToBeReady(t *testing.T) {

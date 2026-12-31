@@ -34,6 +34,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
 
@@ -540,7 +541,11 @@ type networkWorld struct {
 	nncps      map[string]*nodeNNCP
 	// undoPasses: an undo goes past what keeps the nodes busy now.
 	undoPasses bool
-	// orphans are the NNCPs of nodes that left the cluster.
+	// external are the nodes whose operating system is not k4all's: nothing
+	// is planned or written for them. nodes has the others.
+	external []corev1.Node
+	// orphans are the NNCPs of nodes that left the cluster, and of external
+	// nodes: a node keeps the network it has when its NNCP goes.
 	orphans []*unstructured.Unstructured
 	// cilium is what the Cilium agents run with, when Cilium is the CNI: a
 	// bridge takes a node's addresses once its agent knows it.
@@ -1011,7 +1016,8 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 	if err := r.reader().List(ctx, nodes); err != nil {
 		return nil, fmt.Errorf("list Nodes: %w", err)
 	}
-	w.bridges, w.networks, w.nodes = bridges.Items, networks.Items, nodes.Items
+	w.bridges, w.networks = bridges.Items, networks.Items
+	w.nodes, w.external = external.Split(nodes.Items)
 	sort.Slice(w.nodes, func(a, b int) bool { return w.nodes[a].Name < w.nodes[b].Name })
 	config, err := r.readClusterConfig(ctx)
 	if err != nil {

@@ -18,6 +18,8 @@ type Options struct {
 	// and reboots every node.
 	Release string
 	Hops    int32
+	// The Kubernetes version of Release, "" when not known.
+	Kubernetes string
 	// The nodes to check, in upgrade order. Empty: every node not in Done,
 	// bootstrap, control planes, workers, then the others, the node that
 	// runs the operator last among its role's, then by name (as the
@@ -275,7 +277,7 @@ func osdHosts(st *state) int {
 const acknowledgeSyncSummary = "changes nothing; the disruption happens as reported"
 
 // clusterFindings are the findings about the whole cluster: nodes not
-// Ready, budgets short of healthy pods, Ceph's health and pools. For a
+// Ready, the kubelets of external nodes, budgets short of healthy pods, Ceph's health and pools. For a
 // cluster patch alone (Options.ClusterOnly) a budget short of healthy pods
 // is no finding, since no node waits for it, and Ceph's findings say what a
 // sync does: it reboots no node, and it can restart Ceph's daemons. The
@@ -289,6 +291,7 @@ func (c *checker) clusterFindings() []Finding {
 				"node "+name+" is not Ready: the upgrade waits for it"))
 		}
 	}
+	out = append(out, externalKubelets(c.st.snap.Nodes, c.o.Kubernetes)...)
 	for _, b := range c.st.budgets {
 		p := b.pdb
 		if !c.o.ClusterOnly && b.observed() && p.Status.CurrentHealthy < p.Status.DesiredHealthy {

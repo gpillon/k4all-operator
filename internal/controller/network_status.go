@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/external"
 )
 
 // networkView is what one reconcile found and decided: the statuses of the
@@ -427,6 +428,12 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 		status.Nodes = append(status.Nodes, entry)
 		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
 	}
+	for _, node := range v.world.external {
+		if !deleting {
+			status.Nodes = append(status.Nodes, k4allv1alpha1.BridgeNodeStatus{Name: node.Name, Phase: k4allv1alpha1.NetworkPhaseSkipped,
+				Reason: k4allv1alpha1.NetworkReasonOutsideSelector, Message: external.LeftAlone})
+		}
+	}
 	status.Phase = networkPhaseOf(phases)
 	status.Message = summary(status.Phase, names, phases, messages)
 	if status.Phase == k4allv1alpha1.NetworkPhaseReady {
@@ -566,6 +573,12 @@ func (v networkView) networkNodes(n *k4allv1alpha1.ClusterNetwork, status *k4all
 		settled = settled && !moving
 		status.Nodes = append(status.Nodes, entry)
 		names, phases, messages = append(names, entry.Name), append(phases, entry.Phase), append(messages, entry.Message)
+	}
+	for _, node := range v.world.external {
+		if !deleting {
+			status.Nodes = append(status.Nodes, k4allv1alpha1.NetworkNodeStatus{Name: node.Name, Phase: k4allv1alpha1.NetworkPhaseSkipped,
+				Reason: k4allv1alpha1.NetworkReasonOutsideSelector, Message: external.LeftAlone})
+		}
 	}
 	status.Phase = networkPhaseOf(phases)
 	status.Message = summary(status.Phase, names, phases, messages)

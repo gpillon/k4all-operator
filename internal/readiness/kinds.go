@@ -59,6 +59,10 @@ const (
 	KindRookUpdateStalls = "RookUpdateStalls"
 	// Blocks (cluster): a node is not Ready.
 	KindNodeNotReady = "NodeNotReady"
+	// Cluster: the kubelet of an external node, which k4all does not update.
+	// Blocks when it is too old for the API server of the release, Disrupts
+	// when it is newer than the API server.
+	KindExternalKubelet = "ExternalKubelet"
 	// Info (cluster): a budget is short of healthy pods; the next node
 	// waits for it (the settle gate).
 	KindPDBShort = "PDBShort"
@@ -76,7 +80,7 @@ var builtinKinds = map[string]bool{
 	KindCapacity: true, KindAllReplicasHere: true, KindEmptyDir: true,
 	KindStopsAtReboot: true, KindSingleNodeShortStop: true, KindOperatorHere: true,
 	KindEtcdMemberAway: true, KindCephNotHealthy: true, KindCephHealthy: true, KindCephBelowMinSize: true,
-	KindCephNoRedundancy: true, KindRookUpdateStalls: true, KindNodeNotReady: true, KindPDBShort: true,
+	KindCephNoRedundancy: true, KindRookUpdateStalls: true, KindNodeNotReady: true, KindPDBShort: true, KindExternalKubelet: true,
 	KindEvictionRefused: true, KindRemediationFailed: true,
 }
 
