@@ -20,9 +20,8 @@ func TestClusterUpgrade_ExternalNode(t *testing.T) {
 	ext := upgradeNode("ex-ext", "", "")
 	ext.Annotations = nil
 	ext.Status.NodeInfo.OSImage, ext.Status.NodeInfo.KubeletVersion = "CachyOS", "v1.36.2"
-	b := newUpgradeTestbed(t, upgradeNode("ex-cp", "bootstrap", imageRelease), upgradeNode("ex-w", "worker", imageRelease), ext)
-	b.r.Graphs = staticGraph{clusterPatchGraph(t)}
-	rm := b.releaseManifest(imageRelease)
+	b, rm := clusterStepBed(t, "ex")
+	newUpgradeTestbed(t, ext)
 	mark := func(name string) [2]string {
 		a := b.node(name).Annotations
 		return [2]string{a[k4allv1alpha1.NodeTypeAnnotation], a[k4allv1alpha1.NodeReleaseAnnotation]}

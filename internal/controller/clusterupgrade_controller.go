@@ -231,13 +231,8 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	status, actions := clusterupgrade.Decide(in)
-	// Before a node is asked for a cluster patch: its k4all-upgrade looks for
-	// the release on every Node.
-	if err := r.markExternal(ctx, nodeList.Items, status.NodeRelease); err != nil {
-		return ctrl.Result{}, err
-	}
 	// Actions first: the status must never claim a step the Nodes do not show.
-	more, err := r.runActions(ctx, d, m, in, plan, report, &status, actions)
+	more, err := r.runActions(ctx, d, m, in, nodeList.Items, plan, report, &status, actions)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -281,9 +276,14 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 // (NetworkReconciler.announce). Decide then answers again, with that. A change
 // that waits to be confirmed holds the sync on the node, and the request holds
 // the change on the other nodes: asked for then, neither would end.
-func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input,
+func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input, nodes []corev1.Node,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
+	// Before a node is asked for a cluster patch: its k4all-upgrade looks for
+	// the release on every Node.
+	if err := r.markExternal(ctx, nodes, status.NodeRelease); err != nil {
+		return nil, err
+	}
 	log := logf.FromContext(ctx)
 	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool {
 		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget
