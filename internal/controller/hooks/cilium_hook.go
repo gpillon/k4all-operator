@@ -56,8 +56,9 @@ func NewCiliumHook(c client.Client, log logr.Logger) *CiliumHook {
 // new cluster. 4: k8sServiceHost/k8sServicePort with kubeProxyReplacement,
 // also next to kube-proxy (gpillon/k4all-operator#91). 5: with MetalLB,
 // defaultLBServiceIPAM none (gpillon/k4all#176). 6: cni.exclusive off on
-// every cluster (gpillon/k4all-operator#180).
-const ciliumValuesRevision = "6"
+// every cluster (gpillon/k4all-operator#180). 7: apiRateLimit
+// (gpillon/k4all#377).
+const ciliumValuesRevision = "7"
 
 // ValuesRevision implements ValuesRevisioner.
 func (h *CiliumHook) ValuesRevision() string { return ciliumValuesRevision }
@@ -149,6 +150,24 @@ const ciliumAgentNotReadyTaint = "node.cilium.io/agent-not-ready"
 // ovsBridgeDevice is the bridge created on every node when features.ovsBridge is enabled.
 const ovsBridgeDevice = "ovs-bridge"
 
+// The agent makes the networks of new pods (endpoints) at a limited rate. It
+// starts at Cilium's 0.5 a second and follows how long the last ten took,
+// against the 2 seconds that Cilium expects. After a boot the first ones take
+// 4 to 9 seconds each, because the agent compiles its programs for them, so
+// the rate falls to one in 3 to 6 seconds while all pods of the node wait. A
+// pod that would have to wait more than 60 seconds is refused (429
+// putEndpointIdTooManyRequests), and its next try comes later still
+// (gpillon/k4all#377). With 10 a second the slow first ones leave about 3.
+// How many the agent makes at the same time, which is what bounds its load,
+// stays Cilium's.
+//
+// ciliumRateLimitKey is the value's key in cilium-config.
+const (
+	ciliumRateLimitValue = "apiRateLimit"
+	ciliumRateLimitKey   = "api-rate-limit"
+	ciliumEndpointRate   = "endpoint-create=rate-limit:10/s"
+)
+
 // BuildCiliumValues computes Helm values for Cilium based on ClusterConfig.
 func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interface{} {
 	cilium := config.Networking.CNI.Cilium
@@ -162,6 +181,8 @@ func BuildCiliumValues(config k4allv1alpha1.ClusterConfigSpec) map[string]interf
 		// configuration of a Multus that comes later (cilium_multus.go).
 		// Off from the start, features.ovsCni needs no restart of the agents.
 		"cni": map[string]interface{}{"exclusive": false},
+		// The new pods of a node that boots (ciliumEndpointRate).
+		ciliumRateLimitValue: ciliumEndpointRate,
 	}
 
 	if cilium.L2Announcements {

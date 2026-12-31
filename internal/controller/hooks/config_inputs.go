@@ -173,6 +173,11 @@ func (h *CDIHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alp
 }
 
 // ConfigInputs implements ConfigReader: nothing.
+func (h *MultusHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
+	return none
+}
+
+// ConfigInputs implements ConfigReader: nothing.
 func (h *NMStateHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
 	return none
 }

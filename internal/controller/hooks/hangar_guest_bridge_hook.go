@@ -108,7 +108,7 @@ func (h *HangarGuestBridgeHook) Remove(ctx context.Context, spec k4allv1alpha1.C
 			continue
 		case apiServiceGVK.Kind:
 			continue // deleted first
-		case "DaemonSet":
+		case daemonSetKind:
 			if !slices.Contains(bridgeNamespaces, obj.GetNamespace()) {
 				bridgeNamespaces = append(bridgeNamespaces, obj.GetNamespace())
 			}
