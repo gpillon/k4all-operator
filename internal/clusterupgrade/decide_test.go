@@ -891,6 +891,19 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 			phase:   k4allv1alpha1.ClusterUpgradeFailed,
 			message: "cp-0: drain timed out after 30 minutes, 1 pods left: default/app-0",
 		},
+		"a person retries after the drain took too long": {
+			change: func(in *Input, _ map[string]string) {
+				in.Pods, in.Now, in.Retry = map[string][]Pod{"cp-0": appPods(1, now)}, now.Add(31*time.Minute), true
+				for i := range in.Previous.Nodes {
+					if n := &in.Previous.Nodes[i]; n.Name == "cp-0" {
+						n.Phase, n.Reason = k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonDrainTimeout
+					}
+				}
+			},
+			want:    []Action{{Kind: Evict, Node: "cp-0", Pods: []string{"default/app-0"}}},
+			phase:   k4allv1alpha1.ClusterUpgradeProgressing,
+			message: "v2.6.0: draining cp-0, 1 pods left: default/app-0" + unread,
+		},
 		"the node is past its reboot": {
 			change: func(_ *Input, cp0 map[string]string) {
 				cp0[k4allv1alpha1.NodeUpgradeTargetAnnotation], cp0[k4allv1alpha1.NodeUpgradePhaseAnnotation] = firstHop, hostSync
