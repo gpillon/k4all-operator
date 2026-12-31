@@ -183,12 +183,13 @@ func TestHeadlampHook_DashboardOnTraefik(t *testing.T) {
 	}
 }
 
-// Before Traefik's IngressClass nothing answers on Traefik's dedicated IP:
-// the dashboard host names the node.
-func TestHeadlampHook_DashboardNotOnTraefiksIPBeforeTraefik(t *testing.T) {
+// An ingress-nginx that still serves (a cluster restored from 1.x) had its
+// dedicated IP in ingress.nginx, which moved to ingress.traefik (#267): the
+// dashboard host names it also before Traefik's IngressClass.
+func TestHeadlampHook_DashboardOnTheDedicatedIPBeforeTraefik(t *testing.T) {
 	ing := dashboard(t, traefikOn("10.11.12.13"), releaseManifest("ingress-nginx"))
 
-	if want := []string{"dashboard." + dashboardNodeIP + ".nip.io", dashboardNode}; !reflect.DeepEqual(hosts(ing), want) {
+	if want := []string{"dashboard.10.11.12.13.nip.io", dashboardNode}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)
 	}
 }

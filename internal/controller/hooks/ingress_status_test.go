@@ -49,11 +49,12 @@ func ingressCases() []ingressCase {
 		},
 		{
 			// A cluster restored from 1.x: no IngressClass of Traefik's
-			// controller yet (#65), so nothing answers on Traefik's IP.
-			name:   "not Traefik's dedicated IP before Traefik's IngressClass",
+			// controller yet (#65). ingress-nginx serves on the address that
+			// moved from ingress.nginx to ingress.traefik (#267).
+			name:   "the dedicated IP before Traefik's IngressClass",
 			config: traefikOn("198.51.100.40"),
 			objs:   append(labNodes(), ingressClass("nginx", "k8s.io/ingress-nginx")),
-			want:   &k4allv1alpha1.IngressStatus{IP: "192.0.2.10", Domain: "192.0.2.10.nip.io", ClassName: "nginx"},
+			want:   &k4allv1alpha1.IngressStatus{IP: "198.51.100.40", Domain: "198.51.100.40.nip.io", ClassName: "nginx"},
 		},
 		{
 			name:   "the bootstrap node before Traefik's IngressClass",

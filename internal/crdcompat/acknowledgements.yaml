@@ -26,7 +26,7 @@
 # and the tests of every pull request are red until then.
 acknowledgements:
   - crd: clusterconfigs.k4all.magesgate.com
-    release: v0.9.0
+    release: v0.10.0
     change: 'v1alpha1 .spec.ingress.nginx: the field is removed'
     reason: >-
       Deprecated since k4all v2.4.0, a stop no cluster skips, where the operator

@@ -18,7 +18,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
-// #267: up to operator v0.8.x a ClusterConfig with ingress.nginx and no
+// #267: up to operator v0.9.x a ClusterConfig with ingress.nginx and no
 // ingress.traefik gave Traefik the settings of the old key. The CRD without
 // that key takes them away at the moment it is applied: the API server drops
 // ingress.nginx from the stored object at every read, whichever operator runs,
@@ -48,7 +48,7 @@ func TestClusterConfigCRD_WithoutIngressNginxDropsTheStoredSettings(t *testing.T
 	now.Name, now.Spec.Group = now.Spec.Names.Plural+"."+group, group
 	version := now.Spec.Versions[0].Name
 
-	// The CRD of operator v0.8.x, as far as the ingress goes.
+	// The CRD of operator v0.9.x, as far as the ingress goes.
 	before := now.DeepCopy()
 	ingress := before.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["ingress"].Properties
 	if _, there := ingress["nginx"]; there {
