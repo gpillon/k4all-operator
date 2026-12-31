@@ -2677,7 +2677,7 @@ func (in *OperatorStatus) DeepCopyInto(out *OperatorStatus) {
 	*out = *in
 	if in.Entry != nil {
 		in, out := &in.Entry, &out.Entry
-		*out = new(ComponentSpec)
+		*out = new(v1.JSON)
 		(*in).DeepCopyInto(*out)
 	}
 	if in.WentBack != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -88,6 +89,34 @@ type ownUpdate struct {
 	rm  *k4allv1alpha1.ReleaseManifest
 	// config is the ClusterConfig's spec: the operator's override is in it.
 	config k4allv1alpha1.ClusterConfigSpec
+}
+
+// leftAlone tells whether nothing is applied for the component name, whatever
+// its workloads do: leftAlone, and for the operator itself what stays says.
+// allOK is false for an entry of the operator that is refused.
+func (r ownUpdate) leftAlone(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, hash string,
+	st *k4allv1alpha1.ComponentStatus, allOK *bool) bool {
+	if name != operatorComponent || !r.stays(ctx, spec, hash, st) {
+		return leftAlone(name, st, hash)
+	}
+	*allOK = *allOK && st.State != k4allv1alpha1.ComponentStateFailed
+	return true
+}
+
+// awaitWorkloads is ReleaseReconciler.awaitWorkloads, after which the
+// operator's own rollout may go back.
+func (r ownUpdate) awaitWorkloads(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, hash string,
+	st *k4allv1alpha1.ComponentStatus, flags *reconcileFlags) (waits bool, again *goneRollout) {
+	wereOK := flags.allOK
+	waits, again = r.ReleaseReconciler.awaitWorkloads(ctx, r.log, r.rm, name, spec, r.config, hash, st, flags)
+	if waits && name == operatorComponent {
+		// Written on the way, before anything is changed.
+		r.rm.Status.Components[name] = *st
+		if r.goesBack(ctx, spec, hash, st) {
+			flags.allOK = wereOK && st.State != k4allv1alpha1.ComponentStateFailed
+		}
+	}
+	return waits, again
 }
 
 // stays tells whether there is nothing to apply for the operator's own entry
@@ -169,7 +198,7 @@ func (r ownUpdate) goesBack(
 		"%s is not tried again by itself; a newer version is. To try it again, once the cause is gone: "+
 		"kubectl annotate releasemanifest %s %s=%s, and then ask for the release again (k4all-upgrade resume)",
 		spec.Version, runs, why, spec.Version, rm.Name, RetryOperatorAnnotation, spec.Version)
-	rm.Status.Operator = &k4allv1alpha1.OperatorStatus{Entry: old, WentBack: &k4allv1alpha1.OperatorWentBack{
+	rm.Status.Operator = &k4allv1alpha1.OperatorStatus{Entry: entryJSON(old), WentBack: &k4allv1alpha1.OperatorWentBack{
 		Version: spec.Version, Hash: hash, At: metav1.Now(), Message: message}}
 	meta.SetStatusCondition(&rm.Status.Conditions, metav1.Condition{
 		Type: k4allv1alpha1.ConditionOperatorWentBack, Status: metav1.ConditionTrue, ObservedGeneration: rm.Generation,
@@ -210,8 +239,8 @@ func (r ownUpdate) finish(ctx context.Context, hash string, st *k4allv1alpha1.Co
 		log.Info("the operator's pod template of before is back", "replicaset", own.Name)
 	}
 	asksForFailed := hash == operator.WentBack.Hash
-	if asksForFailed && operator.Entry != nil {
-		switch err := r.putEntryBack(ctx, *operator.Entry); {
+	if old := notedEntry(rm); asksForFailed && old != nil {
+		switch err := r.putEntryBack(ctx, *old); {
 		case errors.IsInvalid(err):
 			// Another version was asked for meanwhile, which the next
 			// reconcile reads; or the entry is refused, and stays.
@@ -220,7 +249,7 @@ func (r ownUpdate) finish(ctx context.Context, hash string, st *k4allv1alpha1.Co
 			return unfinished("putting the entry of before into the ReleaseManifest", err)
 		default:
 			asksForFailed = false
-			log.Info("the operator's entry of before is back", "version", operator.Entry.Version)
+			log.Info("the operator's entry of before is back", "version", old.Version)
 		}
 	}
 	operator.WentBack.DoneAt = ptr.To(metav1.Now())
@@ -238,7 +267,7 @@ func (r ownUpdate) finish(ctx context.Context, hash string, st *k4allv1alpha1.Co
 func (r ownUpdate) asBefore(message string) k4allv1alpha1.ComponentStatus {
 	st := k4allv1alpha1.ComponentStatus{
 		State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: r.Version, Message: message, LastTransitionTime: metav1.Now()}
-	if old := r.rm.Status.Operator.Entry; old != nil {
+	if old := notedEntry(r.rm); old != nil {
 		st.InstalledVersion, st.AppliedHash = old.Version, r.hash(*old)
 	}
 	return st
@@ -251,7 +280,7 @@ func (r ownUpdate) hash(entry k4allv1alpha1.ComponentSpec) string {
 }
 
 func (r ownUpdate) isOldEntry(spec k4allv1alpha1.ComponentSpec) bool {
-	old := r.rm.Status.Operator.Entry
+	old := notedEntry(r.rm)
 	return old != nil && r.hash(*old) == r.hash(spec)
 }
 
@@ -260,9 +289,9 @@ func (r ownUpdate) isOldEntry(spec k4allv1alpha1.ComponentSpec) bool {
 // this binary's version, when the version is all that its addresses differ
 // in. Nil when that cannot be told either.
 func (r ownUpdate) workingEntry(failed k4allv1alpha1.ComponentSpec) *k4allv1alpha1.ComponentSpec {
-	if noted := r.rm.Status.Operator; noted != nil && noted.Entry != nil && noted.Entry.Version != "latest" &&
-		(r.Version == "" || version.Same(noted.Entry.Version, r.Version)) {
-		return noted.Entry
+	if noted := notedEntry(r.rm); noted != nil && noted.Version != "latest" &&
+		(r.Version == "" || version.Same(noted.Version, r.Version)) {
+		return noted
 	}
 	sources := failed.Sources
 	if len(sources) == 0 {
@@ -297,12 +326,36 @@ func (r ownUpdate) note() {
 		operator = &k4allv1alpha1.OperatorStatus{}
 		rm.Status.Operator = operator
 	}
-	if operator.WentBack != nil && (operator.Entry == nil || !version.Same(operator.Entry.Version, spec.Version)) {
+	noted := notedEntry(rm)
+	if operator.WentBack != nil && (noted == nil || !version.Same(noted.Version, spec.Version)) {
 		forgetWayBack(rm)
 	}
-	if !equality.Semantic.DeepEqual(operator.Entry, &spec) {
-		operator.Entry = spec.DeepCopy()
+	if !equality.Semantic.DeepEqual(noted, &spec) {
+		operator.Entry = entryJSON(&spec)
 	}
+}
+
+// notedEntry is status.operator.entry, nil when there is none that can be read.
+func notedEntry(rm *k4allv1alpha1.ReleaseManifest) *k4allv1alpha1.ComponentSpec {
+	if rm.Status.Operator == nil || rm.Status.Operator.Entry == nil {
+		return nil
+	}
+	entry := &k4allv1alpha1.ComponentSpec{}
+	if err := json.Unmarshal(rm.Status.Operator.Entry.Raw, entry); err != nil || entry.Version == "" {
+		return nil
+	}
+	return entry
+}
+
+func entryJSON(entry *k4allv1alpha1.ComponentSpec) *apiextensionsv1.JSON {
+	if entry == nil {
+		return nil
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return nil
+	}
+	return &apiextensionsv1.JSON{Raw: raw}
 }
 
 // forgetWayBack takes back what a way back says.

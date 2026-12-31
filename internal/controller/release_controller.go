@@ -746,12 +746,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			stepsLeft = true
 			continue
 		}
-		if name == operatorComponent && own.stays(ctx, spec, hash, &currentStatus) {
-			rm.Status.Components[name] = currentStatus
-			allOK = allOK && currentStatus.State != k4allv1alpha1.ComponentStateFailed
-			continue
-		}
-		if leftAlone(name, &currentStatus, hash) {
+		if own.leftAlone(ctx, name, spec, hash, &currentStatus, &allOK) {
 			rm.Status.Components[name] = currentStatus
 			continue
 		}
@@ -773,17 +768,12 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// (component_workloads.go). Other inputs are applied below, whatever
 		// the rollout of the ones before does, and so is a component one of
 		// whose workloads is gone (again).
-		wereOK := allOK
 		flags := reconcileFlags{allOK: allOK, stepsLeft: stepsLeft, hookRequeue: hookRequeue}
 		wasRefused := uninstallWasRefused(currentStatus.Message)
-		waits, again := r.awaitWorkloads(ctx, log, rm, name, spec, config, hash, &currentStatus, &flags)
+		waits, again := own.awaitWorkloads(ctx, name, spec, hash, &currentStatus, &flags)
 		allOK, stepsLeft, hookRequeue = flags.allOK, flags.stepsLeft, flags.hookRequeue
 		if waits {
 			rm.Status.Components[name] = currentStatus
-			if name == operatorComponent && own.goesBack(ctx, spec, hash, &currentStatus) {
-				rm.Status.Components[name] = currentStatus
-				allOK = wereOK && currentStatus.State != k4allv1alpha1.ComponentStateFailed
-			}
 			continue
 		}
 		if r.engine.IsInstalled(ctx, name, spec, &currentStatus) &&

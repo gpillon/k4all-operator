@@ -218,7 +218,8 @@ type OperatorStatus struct {
 	// version was last seen Installed. The operator puts it back when a new
 	// version does not get Ready.
 	// +optional
-	Entry *ComponentSpec `json:"entry,omitempty"`
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Entry *apiextensionsv1.JSON `json:"entry,omitempty"`
 	// The last version that did not get Ready. It is removed when another
 	// version is Installed, or when a person allows another try.
 	// +optional

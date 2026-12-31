@@ -69,7 +69,7 @@ func (cl *cluster) checker(t *testing.T) *Checker {
 	t.Helper()
 	s := operatorscheme.New()
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{k4allv1alpha1.GroupVersion})
-	var objects []client.Object
+	objects := make([]client.Object, 0, len(cl.crds))
 	for kind, crd := range cl.crds {
 		mapper.AddSpecific(k4allv1alpha1.GroupVersion.WithKind(kind), k4allv1alpha1.GroupVersion.WithResource(crd.Spec.Names.Plural),
 			k4allv1alpha1.GroupVersion.WithResource(crd.Spec.Names.Singular), meta.RESTScopeRoot)
