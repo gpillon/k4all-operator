@@ -131,7 +131,7 @@ func (l *passLab) hook(name string, hook hooks.Hook) {
 	if l.r.hookReg == nil {
 		l.r.hookReg = hooks.NewRegistry(l.c, logr.Discard())
 	}
-	l.r.hookReg.Register(name, hook)
+	l.r.hookReg.Replace(name, hook)
 }
 
 func (l *passLab) release() *k4allv1alpha1.ReleaseManifest {
