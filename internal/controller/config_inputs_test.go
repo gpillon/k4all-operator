@@ -31,7 +31,7 @@ import (
 
 // allHooked are all the components with a hook.
 var allHooked = append(slices.Clone(hookedComponents), hooks.CephCSIDriversComponent, hooks.NFSComponent,
-	hooks.VeleroComponent, hooks.CloisterEngineComponent, hooks.CloisterComponent, hooks.MetadataComponent)
+	hooks.VeleroComponent, hooks.CloisterEngineComponent, hooks.CloisterComponent, hooks.MetadataComponent, hooks.MultusComponent)
 
 // concernedBy are the hooked components whose appliedHash differs between
 // two ClusterConfigs, sorted.

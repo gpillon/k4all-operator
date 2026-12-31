@@ -388,6 +388,7 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r.hooks["metallb"] = NewMetalLBHook(c, log.WithName("hook-metallb"))
 	r.hooks["topolvm"] = NewTopolvmHook(c, log.WithName("hook-topolvm"))
 	r.hooks["calico"] = NewCalicoHook(c, log.WithName("hook-calico"))
+	r.hooks[MultusComponent] = NewMultusHook(c, log.WithName("hook-multus"))
 	r.hooks["nmstate"] = NewNMStateHook(c, log.WithName("hook-nmstate"))
 	kvm := NewKubevirtManagerHook(c, log.WithName("hook-kubevirt-manager"))
 	kvm.restConfig = o.restConfig
