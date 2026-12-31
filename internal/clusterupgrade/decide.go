@@ -198,6 +198,10 @@ type Input struct {
 	// not looked again since (ManifestPausedReason): Components are from
 	// before that hop.
 	ManifestPaused bool
+	// OperatorWentBack is why the k4all-operator runs the version before the
+	// one that a release asked for (the ReleaseManifest's condition
+	// OperatorWentBack), "" when it does not: sayOperatorWentBack.
+	OperatorWentBack string
 	// Ceph is what Rook does with Ceph's daemons, nil without a Ceph of
 	// Rook's, and while it does not matter (ReadsCeph): the next node waits
 	// for it, for a time (waitForCeph).
@@ -249,8 +253,38 @@ func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 	} else if reportIsOver(in, status) {
 		status.Readiness = nil
 	}
+	if sayOperatorWentBack(in, &status) {
+		why.failed = k4allv1alpha1.ConditionOperatorWentBack
+	}
 	setConditions(in, &status, why)
 	return status, actions
+}
+
+// sayOperatorWentBack says in the status that the update of the k4all-operator
+// was taken back, and tells whether the upgrade is Failed for it: with no
+// upgrade asked for here, and while a node syncs the release that asked for
+// that version. k4all-upgrade on that node goes on waiting for the version, up
+// to its own time limit, and then stops in HOLD, which says the same. The
+// request stays on the node until then, as for every sync that runs.
+//
+// An upgrade that Succeeded stays so, since its target was reached; one that
+// is under way for something else says how that goes.
+func sayOperatorWentBack(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) bool {
+	if in.OperatorWentBack == "" {
+		return false
+	}
+	syncs := slices.ContainsFunc(in.Nodes, func(n Node) bool {
+		return n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostSync
+	})
+	switch {
+	case status.Phase == k4allv1alpha1.ClusterUpgradeIdle,
+		status.Phase == k4allv1alpha1.ClusterUpgradeProgressing && syncs:
+		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, in.OperatorWentBack
+		return true
+	case status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded:
+		status.Message = strings.TrimPrefix(status.Message+"; "+in.OperatorWentBack, "; ")
+	}
+	return false
 }
 
 // decide returns the status, the actions and what the conditions need

@@ -153,6 +153,8 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           push: true
           provenance: false
+          # Only the operator's Dockerfile reads it (internal/version).
+          build-args: ${{ matrix.image == 'operator' && format('VERSION={0}', steps.version.outputs.version) || '' }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:${{ steps.version.outputs.version }}-${{ matrix.arch }}
           labels: |

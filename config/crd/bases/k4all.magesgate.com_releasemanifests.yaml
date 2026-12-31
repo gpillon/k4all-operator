@@ -403,6 +403,232 @@ spec:
                   - type
                   type: object
                 type: array
+              operator:
+                description: What the operator notes for the update of itself.
+                properties:
+                  entry:
+                    description: |-
+                      The operator's own entry of spec.components, as it was when that
+                      version was last seen Installed. The operator puts it back when a new
+                      version does not get Ready.
+                    properties:
+                      chart:
+                        description: Helm chart name
+                        type: string
+                      custom:
+                        additionalProperties:
+                          type: string
+                        description: User-customizable key-value pairs preserved across
+                          upgrades
+                        type: object
+                      dependsOn:
+                        description: Components that must be installed before this
+                          one
+                        items:
+                          type: string
+                        type: array
+                      featureGate:
+                        description: If set, this component is only installed when
+                          the named feature is enabled in ClusterConfig
+                        type: string
+                      helmArgs:
+                        description: Extra Helm CLI-style arguments (e.g. "--set installCRDs=true")
+                        items:
+                          type: string
+                        type: array
+                      image:
+                        description: Container image reference (for static-pod type,
+                          supports {{ version }})
+                        type: string
+                      inlineManifests:
+                        description: |-
+                          Raw YAML manifests to apply inline (for manifest-type components).
+                          Applied after URL-sourced manifests, with retry for CRD availability.
+                        items:
+                          type: string
+                        type: array
+                      installPath:
+                        description: Host filesystem path for binary installation
+                        type: string
+                      management:
+                        default: Managed
+                        description: 'Lifecycle management policy: Managed (default),
+                          Removed, or Unmanaged'
+                        enum:
+                        - Managed
+                        - Removed
+                        - Unmanaged
+                        type: string
+                      namespace:
+                        description: Target namespace for the component
+                        type: string
+                      patches:
+                        description: Post-install patches to apply to cluster resources
+                        items:
+                          properties:
+                            patch:
+                              description: Raw patch content (JSON or YAML)
+                              type: string
+                            target:
+                              description: Target resource to patch
+                              properties:
+                                apiVersion:
+                                  description: API version of the target resource
+                                  type: string
+                                kind:
+                                  description: Kind of the target resource
+                                  type: string
+                                name:
+                                  description: Name of the target resource
+                                  type: string
+                                namespace:
+                                  description: Namespace of the target resource; empty
+                                    for cluster-scoped
+                                  type: string
+                              required:
+                              - kind
+                              - name
+                              type: object
+                            type:
+                              description: Patch strategy
+                              enum:
+                              - merge
+                              - strategic
+                              - json
+                              type: string
+                          required:
+                          - patch
+                          - target
+                          - type
+                          type: object
+                        type: array
+                      repo:
+                        description: Helm repository URL (for type helm) or OCI reference
+                          (for type helm-oci)
+                        type: string
+                      source:
+                        description: Single manifest URL (supports {{ version }} and
+                          {{ arch }} templates)
+                        type: string
+                      sources:
+                        description: Multiple manifest URLs, applied in order
+                        items:
+                          type: string
+                        type: array
+                      type:
+                        description: |-
+                          Type of component installation strategy. static-pod is deprecated: its
+                          manifest has only an image, and the operator leaves alone a manifest
+                          it did not write.
+                        enum:
+                        - helm
+                        - helm-oci
+                        - manifest
+                        - binary
+                        - static-pod
+                        type: string
+                      upgradePath:
+                        description: |-
+                          Intermediate versions the component must pass through, one per
+                          reconcile, when upgrading from an older installed version to version
+                          (e.g. cert-manager one minor at a time). Only versions strictly between
+                          the installed version and version are applied; fresh installs go
+                          straight to version.
+                        items:
+                          description: UpgradeStep is one intermediate version of
+                            a component's upgradePath.
+                          properties:
+                            helmArgs:
+                              description: Helm arguments for this step; when set
+                                they replace the component's helmArgs
+                              items:
+                                type: string
+                              type: array
+                            values:
+                              description: Inline Helm values for this step; when
+                                set they replace the component's values
+                              x-kubernetes-preserve-unknown-fields: true
+                            version:
+                              description: Version to install at this step, in the
+                                same format as the component version
+                              type: string
+                          required:
+                          - version
+                          type: object
+                        type: array
+                      values:
+                        description: Inline Helm values (arbitrary YAML)
+                        x-kubernetes-preserve-unknown-fields: true
+                      valuesFrom:
+                        description: References to ConfigMaps containing Helm values
+                        items:
+                          properties:
+                            kind:
+                              description: Kind of the reference (ConfigMap or Secret)
+                              enum:
+                              - ConfigMap
+                              - Secret
+                              type: string
+                            name:
+                              description: Name of the ConfigMap or Secret
+                              type: string
+                            namespace:
+                              description: Namespace of the ConfigMap or Secret; defaults
+                                to the release namespace
+                              type: string
+                            valuesKey:
+                              description: Key in the ConfigMap/Secret data; defaults
+                                to "values.yaml"
+                              type: string
+                          required:
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                      version:
+                        description: Desired version; "latest" triggers resolution
+                          via VersionURL
+                        type: string
+                      versionUrl:
+                        description: URL to fetch the latest version string (for "latest"
+                          resolution)
+                        type: string
+                    required:
+                    - type
+                    - version
+                    type: object
+                  wentBack:
+                    description: |-
+                      The last version that did not get Ready. It is removed when another
+                      version is Installed, or when a person allows another try.
+                    properties:
+                      at:
+                        description: When the operator gave it up.
+                        format: date-time
+                        type: string
+                      doneAt:
+                        description: |-
+                          When the pod template and the entry of before were in place again. An
+                          operator that restarts in between goes on from here.
+                        format: date-time
+                        type: string
+                      hash:
+                        description: |-
+                          The hash of the entry that asked for it (as appliedHash of a
+                          component): the same entry is not applied again.
+                        type: string
+                      message:
+                        description: Why, and how it is tried again.
+                        type: string
+                      version:
+                        description: The version that did not get Ready.
+                        type: string
+                    required:
+                    - at
+                    - hash
+                    - version
+                    type: object
+                type: object
               resolvedOSImageTag:
                 description: Resolved OS image tag (stamped by CI)
                 type: string

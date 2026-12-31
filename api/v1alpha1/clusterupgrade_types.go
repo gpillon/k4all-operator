@@ -676,7 +676,7 @@ type ClusterUpgradeStatus struct {
 	// Progressing, Succeeded, Failed, True in the phase of the same name.
 	// Their reason is machine-readable: the phase, a NodeUpgradeReason, or
 	// for Failed without a node NoPath, Downgrade, OlderKubernetes,
-	// NodeNotReported, NotSynced.
+	// NodeNotReported, NotSynced, OperatorWentBack.
 	// Blocked: True while the next node waits on a blocker or an answer.
 	// RulesInvalid: True while a readiness rule does not compile or fails.
 	// +optional

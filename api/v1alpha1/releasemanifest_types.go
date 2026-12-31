@@ -202,6 +202,45 @@ type ReleaseManifestStatus struct {
 	// Resolved OS image tag (stamped by CI)
 	// +optional
 	ResolvedOSImageTag string `json:"resolvedOSImageTag,omitempty"`
+	// What the operator notes for the update of itself.
+	// +optional
+	Operator *OperatorStatus `json:"operator,omitempty"`
+}
+
+// ConditionOperatorWentBack, on the ReleaseManifest, is True while the
+// operator runs the version before, because the one that the release asked for
+// did not get Ready.
+const ConditionOperatorWentBack = "OperatorWentBack"
+
+// OperatorStatus is what the operator notes for the update of itself.
+type OperatorStatus struct {
+	// The operator's own entry of spec.components, as it was when that
+	// version was last seen Installed. The operator puts it back when a new
+	// version does not get Ready.
+	// +optional
+	Entry *ComponentSpec `json:"entry,omitempty"`
+	// The last version that did not get Ready. It is removed when another
+	// version is Installed, or when a person allows another try.
+	// +optional
+	WentBack *OperatorWentBack `json:"wentBack,omitempty"`
+}
+
+// OperatorWentBack is an update of the operator that was taken back.
+type OperatorWentBack struct {
+	// The version that did not get Ready.
+	Version string `json:"version"`
+	// The hash of the entry that asked for it (as appliedHash of a
+	// component): the same entry is not applied again.
+	Hash string `json:"hash"`
+	// When the operator gave it up.
+	At metav1.Time `json:"at"`
+	// When the pod template and the entry of before were in place again. An
+	// operator that restarts in between goes on from here.
+	// +optional
+	DoneAt *metav1.Time `json:"doneAt,omitempty"`
+	// Why, and how it is tried again.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // UpgradeStep is one intermediate version of a component's upgradePath.

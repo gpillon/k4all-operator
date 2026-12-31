@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -661,6 +662,9 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil {
 		in.ManifestPaused = c.Status == metav1.ConditionFalse && c.Reason == clusterupgrade.ManifestPausedReason
 	}
+	if c := meta.FindStatusCondition(first.Status.Conditions, k4allv1alpha1.ConditionOperatorWentBack); c != nil && c.Status == metav1.ConditionTrue {
+		in.OperatorWentBack = c.Message
+	}
 	in.ManifestRelease = first.Spec.OSImage.ImageTag
 	in.Components = clusterupgrade.Components(first.Status.Components)
 	return nil
@@ -915,11 +919,32 @@ func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			UpdateFunc: func(e event.UpdateEvent) bool { return !onlyDrainReadinessChanged(e.ObjectOld, e.ObjectNew) },
 		})).
 		// The cluster's release is the ReleaseManifest's imageTag: a sync
-		// moves it, and the status follows at once.
-		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// moves it, and the status follows at once. So it does when the
+		// operator's own update is taken back.
+		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(
+			predicate.Or(predicate.GenerationChangedPredicate{}, wentBackChange))).
 		Watches(&k4allv1alpha1.ClusterConfig{}, toUpgrade, builder.WithPredicates(proxyChange)).
 		Named("clusterupgrade").
 		Complete(r)
+}
+
+// wentBackChange passes a change of what the ReleaseManifest says of a way
+// back of the operator's own update.
+var wentBackChange = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		said := func(obj client.Object) string {
+			rm, ok := obj.(*k4allv1alpha1.ReleaseManifest)
+			if !ok {
+				return ""
+			}
+			c := meta.FindStatusCondition(rm.Status.Conditions, k4allv1alpha1.ConditionOperatorWentBack)
+			return ptr.Deref(c, metav1.Condition{}).Message
+		}
+		return said(e.ObjectOld) != said(e.ObjectNew)
+	},
 }
 
 // proxyChange passes a change of the ClusterConfig's proxy, and nothing else
