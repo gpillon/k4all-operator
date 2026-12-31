@@ -131,6 +131,13 @@ func (r ownUpdate) stays(
 		return false
 	}
 	back := rm.Status.Operator.WentBack
+	if r.Version != "" && version.Same(r.Version, back.Version) {
+		// The new operator leads: it got Ready while the old one gave it up,
+		// or a person applied its install.yaml.
+		log.Info("this operator is the version that an older one gave up: there is no way back any more", "version", r.Version)
+		forgetWayBack(rm)
+		return false
+	}
 	if back.DoneAt == nil {
 		return r.finish(ctx, hash, st)
 	}

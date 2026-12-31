@@ -334,6 +334,22 @@ func TestReconcile_WhatIsNoReasonToGoBack(t *testing.T) {
 	if webImage(t, u.c) != webImageAt(opBad) || u.condition() != nil {
 		t.Errorf("the new operator went back: image %s, condition %+v", webImage(t, u.c), u.condition())
 	}
+
+	// Nor does it when the old one had begun to: it got Ready just then.
+	rm := releaseOf(t, u.c)
+	rm.Status.Operator.WentBack = &k4allv1alpha1.OperatorWentBack{
+		Version: opBad, Hash: rm.Status.Components[operatorComponent].AppliedHash, At: metav1.Now(), Message: "given up"}
+	if err := u.c.Status().Update(context.Background(), rm); err != nil {
+		t.Fatal(err)
+	}
+	rollOut(t, u.c, webKey)
+	seenTwice(t, u.c, u.r)
+	rm = releaseOf(t, u.c)
+	if st := rm.Status.Components[operatorComponent]; rm.Spec.Components[operatorComponent].Version != opBad || webImage(t, u.c) != webImageAt(opBad) ||
+		st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != opBad || rm.Status.Operator.WentBack != nil {
+		t.Errorf("the new operator, given up and Ready: entry %s, %s %s (%s), %+v", rm.Spec.Components[operatorComponent].Version,
+			st.State, st.InstalledVersion, st.Message, rm.Status.Operator.WentBack)
+	}
 }
 
 // A pod that runs and does not get Ready is asked why.
