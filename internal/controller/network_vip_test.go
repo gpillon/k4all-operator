@@ -2,10 +2,12 @@ package controller
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,8 +22,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -162,7 +166,9 @@ esac`)
 	h.tool("systemctl", `[ "$*" = "-q is-active k4all-upgrade-agent.timer" ] && [ ! -e D/no-agent ]`)
 	// vip_interface of a manifest on stdin.
 	h.tool("yq", `sed -n 's/^vip_interface=//p'`)
-	h.tool("curl", `[ ! -e D/dead ]`)
+	// An API server that is not ready answers all the same: only -f tells.
+	h.tool("curl", `case "$1" in *f*) [ ! -e D/sick ] || exit 22 ;; esac
+[ ! -e D/dead ]`)
 	h.tool("sleep", `exec /bin/sleep 0.02`)
 	// The tool of v2.7.6: ha.* of the ClusterConfig, of the node's own file
 	// when the API does not answer.
@@ -241,6 +247,7 @@ func (h *vipHost) script(v *apiVIP, m *vipMove, resume bool) string {
 		"ASIDE=/etc/kubernetes/kube-vip.yaml.k4all-aside":  "ASIDE=" + h.dir + "/aside",
 		"LOCK=/var/lib/k4all/upgrade/lock":                 "LOCK=" + h.dir + "/lock",
 		"GIVE_SECONDS=15":                                  "GIVE_SECONDS=2",
+		"BACK_SECONDS=45":                                  "BACK_SECONDS=2",
 		"flock -w 20 9":                                    "flock -w 1 9",
 		`export PATH="`:                                    `export PATH="` + h.dir + ":",
 	} {
@@ -428,6 +435,64 @@ func TestVIPScript_GivesTheVIPAway(t *testing.T) {
 		}
 		h.inPlace(labNIC)
 	})
+	// answersAgain: the VIP answers until the manifest is away, and again after
+	// some tries once it is back.
+	answersAgain := func(h *vipHost, tries int) {
+		h.gives = true
+		h.tool("curl", fmt.Sprintf(`[ -e D/was-away ] || exit 0
+[ -e D/manifest ] || exit 7
+echo try >>D/tries
+[ "$(grep -c . D/tries)" -gt %d ]`, tries))
+	}
+	t.Run("no other node takes it, and it comes back later", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		answersAgain(h, 2)
+		h.run(v, m, false, func() {
+			if n := fileLines(t, filepath.Join(h.dir, "tries")); n < 3 {
+				t.Errorf("ready with the VIP on no node, after %d tries", n)
+			}
+		}, ready)
+		h.inPlace(labNIC)
+	})
+	t.Run("no other node takes it, and it does not come back", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		answersAgain(h, 1000000)
+		if rep := h.run(v, m, false, nil, ready); rep.State != vipRefused || !strings.Contains(rep.Why, "on no node") || !strings.Contains(rep.Why, kubeVIPLease) {
+			t.Errorf("%+v", rep)
+		}
+		h.inPlace(labNIC)
+	})
+	t.Run("an API server that is not ready has not taken it", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		h.gives = true
+		h.file("others", "")
+		h.file("sick", "")
+		if rep := h.run(v, m, false, nil, ready); rep.State != vipRefused || !strings.Contains(rep.Gave, "no: it answered on no other node") {
+			t.Errorf("%+v", rep)
+		}
+	})
+	t.Run("a manifest that does not go back", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		h.gives = true
+		h.file("others", "")
+		h.tool("mv", `[ "$1" != -n ] || { echo "mv: read-only" >&2; exit 1; }
+exec /bin/mv "$@"`)
+		if rep := h.run(v, m, false, nil, ready); rep.State != vipRefused || !strings.Contains(rep.Why, "move "+h.dir+"/aside to ") || !strings.Contains(rep.Why, "read-only") {
+			t.Errorf("%+v", rep)
+		}
+	})
+	t.Run("a hop that gives it away while a pod only checks", func(t *testing.T) {
+		h := newVIPHost(t, labNIC, labNIC)
+		h.run(v, m, false, func() {
+			h.lock()
+			if err := os.Rename(filepath.Join(h.dir, "manifest"), filepath.Join(h.dir, "aside")); err != nil {
+				t.Fatal(err)
+			}
+		}, func(r vipReport) bool { return r.Interface == "" && r.Answers })
+		if h.has("manifest") || h.has("writes") {
+			t.Error("the pod wrote the manifest that the hop has aside")
+		}
+	})
 	for _, tt := range []struct {
 		name  string
 		spoil func(h *vipHost)
@@ -507,7 +572,8 @@ func TestVIPScript_EndedWhileItGivesTheVIPAway(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.lock()
-		if rep := h.run(v, m, false, nil, func(vipReport) bool { return true }); rep.State != vipRefused || !h.has("aside") || h.has("manifest") {
+		if rep := h.run(v, m, false, nil, func(vipReport) bool { return true }); rep.State != vipRefused || !strings.Contains(rep.Why, "an upgrade of k4all is at work") ||
+			!h.has("aside") || h.has("manifest") {
 			t.Errorf("%+v, aside: %t", rep, h.has("aside"))
 		}
 	})
@@ -1291,10 +1357,41 @@ func TestNetwork_TheVIPIsGivenAwayFirst(t *testing.T) {
 	if lab.nncp(vipCP) != nil {
 		t.Fatal("the address moved before the VIP was given away")
 	}
-	// Also when no other node took it: the holder is as it was.
+	// Ready, it gave the VIP away, or has it as before: it answers either way.
+	// The API server refuses the NNCP for longer than a pod is good for: the
+	// next one does not give the VIP away again.
+	taken := lab.r.Client
+	lab.r.Client = hookedClient{Client: taken, do: func(obj client.Object) error {
+		if obj != nil && obj.GetObjectKind().GroupVersionKind() == nncpGVK {
+			return apierrors.NewForbidden(schema.GroupResource{Resource: "nncps"}, obj.GetName(), errors.New("a policy says no"))
+		}
+		return nil
+	}}
+	refused := func() {
+		t.Helper()
+		if _, err := lab.r.Reconcile(context.Background(), networkRequest); !apierrors.IsForbidden(err) || lab.nncp(vipCP) != nil {
+			t.Fatalf("the refused NNCP: %v", err)
+		}
+	}
 	lab.say(vipReady, labNIC, labNIC, true, "")
+	refused()
+	lab.now = lab.now.Add(vipReadyFor + time.Minute)
 	lab.reconcile()
-	if lab.nncp(vipCP) == nil || !gives(vipCP) {
+	if lab.pod(vipCP) != nil {
+		t.Fatal("a pod that is too old for the NNCP stays")
+	}
+	lab.gone()
+	delete(lab.says, vipCP)
+	lab.now = time.Now() // the API server's, for the new pod
+	lab.reconcile()
+	if gives(vipCP) {
+		t.Fatal("the VIP is given away again for the NNCP that was refused")
+	}
+	lab.say(vipReady, labNIC, labNIC, true, "")
+	refused()
+	lab.r.Client = taken
+	lab.reconcile()
+	if lab.nncp(vipCP) == nil || gives(vipCP) {
 		t.Fatal("ready, and the address does not move")
 	}
 }
@@ -1319,7 +1416,11 @@ func TestNetwork_GivesVIP(t *testing.T) {
 		runs    map[string]bool
 		pods    map[string]*corev1.Pod
 		address string
-		want    bool
+		// iface is ha.interface; moved has its default route on the bridge, and
+		// silent has no report of nmstate.
+		iface         string
+		moved, silent string
+		want          bool
 	}{
 		{name: "another one can take it", nodes: []*corev1.Node{cp, cp2}, holder: vipCP, runs: map[string]bool{vipCP2: true}, want: true},
 		{name: "another node has it", nodes: []*corev1.Node{cp, cp2}, holder: vipCP2, runs: map[string]bool{vipCP2: true}},
@@ -1331,6 +1432,9 @@ func TestNetwork_GivesVIP(t *testing.T) {
 		{name: "the other one gives it away itself", nodes: []*corev1.Node{cp, cp2}, holder: vipCP, runs: map[string]bool{vipCP2: true}, pods: giving},
 		{name: "a third one can", nodes: []*corev1.Node{cp, cp2, third}, holder: vipCP, runs: map[string]bool{vipCP2: true, cp3: true}, pods: giving, want: true},
 		{name: "a VIP that is a name", nodes: []*corev1.Node{cp, cp2}, holder: vipCP, runs: map[string]bool{vipCP2: true}, address: "api.example.com"},
+		{name: "its kube-vip is not where its address is", nodes: []*corev1.Node{cp, cp2}, holder: vipCP, runs: map[string]bool{vipCP2: true}, moved: vipCP2},
+		{name: "nothing tells where its address is", nodes: []*corev1.Node{cp, cp2}, holder: vipCP, runs: map[string]bool{vipCP2: true}, silent: vipCP2},
+		{name: "ha.interface is set by hand", nodes: []*corev1.Node{cp, cp2}, holder: vipCP, runs: map[string]bool{vipCP2: true}, iface: labNIC, moved: vipCP2, want: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			objects := []client.Object{}
@@ -1348,13 +1452,20 @@ func TestNetwork_GivesVIP(t *testing.T) {
 					Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}}})
 			}
 			c := fake.NewClientBuilder().WithObjects(objects...).Build()
-			ha := haOf(haKubeVIP, "auto")
+			ha := haOf(haKubeVIP, cmp.Or(tt.iface, "auto"))
 			if tt.address != "" {
 				ha.ApiControlEndpoint = tt.address
 			}
-			w := &networkWorld{vip: apiVIPOf(ha), vipPods: tt.pods}
+			w := &networkWorld{vip: apiVIPOf(ha), vipPods: tt.pods, states: map[string]*networkState{}}
 			for _, n := range tt.nodes {
 				w.nodes = append(w.nodes, *n)
+				switch n.Name {
+				case tt.silent:
+				case tt.moved:
+					w.states[n.Name] = &networkState{current: currentState(nil, []interface{}{defaultRoute(labBridge, "192.0.2.1")}, nil, nil)}
+				default:
+					w.states[n.Name] = plainNode()
+				}
 			}
 			r := &NetworkReconciler{Client: c, APIReader: c, Runner: &NodeRunner{Client: c}}
 			if got, err := r.givesVIP(context.Background(), w, vipCP); err != nil || got != tt.want {

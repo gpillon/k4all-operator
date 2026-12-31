@@ -877,7 +877,8 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 		}
 	}
 	if p.vip != nil {
-		ready, err := r.armVIP(ctx, w, d.apply, p.vip, wait == "")
+		_, refused := r.refusals[nncpWrite(d.apply, p.hash)]
+		ready, err := r.armVIP(ctx, w, d.apply, p.vip, wait == "" && !refused)
 		if err != nil {
 			return rolloutDecision{}, err
 		}

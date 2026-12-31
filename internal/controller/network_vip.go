@@ -62,12 +62,14 @@ import (
 // node, or after GIVE_SECONDS, the manifest goes back as it was, all of that
 // BEFORE the NNCP is written: kube-vip is there again, without the lease,
 // whatever becomes of the network, of the pod or of the operator. Only then
-// the pod is ready. It needs nothing of the API server for it. A manifest
-// that a killed pod or a reboot leaves aside is put back by k4all-upgrade on
-// the node, whose file and lock these are (Upgrader.give_api_address does the
-// same before a reboot): its agent looks every minute. A node whose
-// k4all-upgrade does not know the file yet keeps the VIP and its lease, and
-// so does one with nobody to take it (givesVIP).
+// the pod is ready; when no other node took the VIP, only once it answers
+// again, and without that in BACK_SECONDS the network does not change. It
+// needs nothing of the API server for it. A manifest that a killed pod or a
+// reboot leaves aside is put back by k4all-upgrade on the node, whose file
+// and lock these are (Upgrader.give_api_address does the same before a
+// reboot): its agent looks every minute. A node whose k4all-upgrade does not
+// know the file yet keeps the VIP and its lease, and so does one with nobody
+// to take it (givesVIP).
 //
 // The tool reads ha.* from the ClusterConfig, and from the node's
 // /etc/k4all-config.yaml when the API does not answer. On a control plane
@@ -438,6 +440,7 @@ SCRATCH=/tmp
 ASIDE=/etc/kubernetes/kube-vip.yaml.k4all-aside
 LOCK=/var/lib/k4all/upgrade/lock
 GIVE_SECONDS=15
+BACK_SECONDS=45
 last=""
 gave=""
 
@@ -456,6 +459,9 @@ refuse() {
 	exit 0
 }
 
+# An API server that is ready answers on the VIP, as the host's tool wants it.
+serves() { curl -skf -o /dev/null --max-time 3 "https://$VIP:6443/readyz"; }
+
 # The interface of the default route, as the host's tool takes it.
 route() { ip -o route show default 2>/dev/null | sed -n 's/.*[[:space:]]dev[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1; }
 
@@ -464,7 +470,8 @@ vip_interface() { yq e '.spec.containers[].env[] | select(.name == "vip_interfac
 # The interface that announces the VIP.
 held() { vip_interface <"$MANIFEST" 2>/dev/null; }
 
-# Without an address to ask, nothing can tell.
+# The VIP is within reach: also with an API server behind it that is not well,
+# which is not the network's. Without an address to ask, nothing can tell.
 answers() { [ -z "$VIP" ] || curl -sk -o /dev/null --max-time 3 "https://$VIP:6443/healthz"; }
 
 # with_ha HOW ARGS...: the host's tool, where $CONFIG has the ha settings of
@@ -503,8 +510,9 @@ preflight() {
 	[ "$dev" = "$FROM" ] || refuse "the node's default route goes through ${dev:-no interface}, and not through $FROM"
 	command -v curl >/dev/null 2>&1 || refuse "the node has no curl to tell whether the VIP answers"
 	command -v yq >/dev/null 2>&1 || refuse "the node has no yq to read kube-vip's manifest"
-	[ -f "$MANIFEST" ] || refuse "the node has no $MANIFEST: run k4all-upgrade kube-vip-manifest --write on it"
 	now=$(held)
+	[ -n "$now" ] || [ ! -e "$ASIDE" ] || refuse "an upgrade of k4all is at work on the node, and has kube-vip's manifest aside until the VIP is on another node"
+	[ -f "$MANIFEST" ] || refuse "the node has no $MANIFEST: run k4all-upgrade kube-vip-manifest --write on it"
 	if [ "$FOLLOW" = 1 ]; then
 		[ -x "$TOOL" ] || refuse "the node has no k4all-upgrade: upgrade k4all on it first"
 		command -v unshare >/dev/null 2>&1 || refuse "the node has no unshare to run k4all-upgrade with the settings of the ClusterConfig"
@@ -537,12 +545,24 @@ alone() {
 
 # kube-vip's manifest back in its place; one written there meanwhile stays.
 put_back() {
-	mv -n "$ASIDE" "$MANIFEST" 2>/dev/null
-	[ ! -e "$MANIFEST" ] || rm -f "$ASIDE"
+	out=$(mv -n "$ASIDE" "$MANIFEST" 2>&1)
+	[ -e "$MANIFEST" ] || refuse "kube-vip is off on the node, its manifest does not go back: move $ASIDE to $MANIFEST there ($out)"
+	rm -f "$ASIDE"
 }
 
 # Another node has the VIP: it is on no interface here, and answers.
-elsewhere() { here=$(ip -o addr show to "$ADDRESS" 2>/dev/null) && [ -z "$here" ] && answers; }
+elsewhere() { here=$(ip -o addr show to "$ADDRESS" 2>/dev/null) && [ -z "$here" ] && serves; }
+
+# No other node took the VIP: it is on none until a kube-vip has it again,
+# this node's or another one's.
+comes_back() {
+	end=$(($(uptime_seconds) + BACK_SECONDS))
+	until serves; do
+		[ "$(uptime_seconds)" -lt "$end" ] ||
+			refuse "this node gave the API address up, and for $BACK_SECONDS s it has been on no node since: look at kube-vip on the node that holds the lease plndr-cp-lock in kube-system"
+		sleep 0.5
+	done
+}
 
 uptime_seconds() { cut -d. -f1 /proc/uptime; }
 
@@ -574,6 +594,7 @@ give() {
 		done
 		put_back
 		trap - EXIT TERM INT HUP
+		case "$gave" in no:*) comes_back ;; esac
 	fi
 	exec 9>&-
 }
@@ -592,7 +613,8 @@ why=""
 while :; do
 	dev=$(route)
 	now=$(held)
-	if [ "$FOLLOW" = 1 ] && [ "$dev" != "$now" ] && { [ "$dev" = "$FROM" ] || [ "$dev" = "$TO" ]; }; then
+	# Aside, the manifest is a hop's: it goes back by itself, as it was.
+	if [ "$FOLLOW" = 1 ] && [ ! -e "$ASIDE" ] && [ "$dev" != "$now" ] && { [ "$dev" = "$FROM" ] || [ "$dev" = "$TO" ]; }; then
 		say ready "$dev" "$now" false "$why"
 		why=""
 		out=$(with_ha online --write 2>&1) || out=$("$TOOL" kube-vip-manifest --write 2>&1) || why="k4all-upgrade kube-vip-manifest: $(printf '%s\n' "$out" | tail -n 1)"
@@ -795,7 +817,7 @@ func (r *NetworkReconciler) pendingVIP(ctx context.Context, w *networkWorld, pla
 func kubeVIPPod(node string) string { return "kube-vip-" + node }
 
 // kubeVIPRuns tells whether kube-vip runs on a node with the manifest that has
-// the VIP on iface ("" for any). The kubelet deletes the static pod's object and makes it
+// the VIP on iface. The kubelet deletes the static pod's object and makes it
 // again when the manifest changes, so one of before may still be there, or
 // none.
 func (r *NetworkReconciler) kubeVIPRuns(ctx context.Context, node, iface string) (bool, error) {
@@ -808,7 +830,7 @@ func (r *NetworkReconciler) kubeVIPRuns(ctx context.Context, node, iface string)
 		return false, fmt.Errorf("read the kube-vip pod of node %s: %w", node, err)
 	}
 	onIface := slices.ContainsFunc(pod.Spec.Containers, func(c corev1.Container) bool {
-		return slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "vip_interface" && (iface == "" || e.Value == iface) })
+		return slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "vip_interface" && e.Value == iface })
 	})
 	ready := slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
 		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
@@ -868,8 +890,9 @@ func (r *NetworkReconciler) refusal(ctx context.Context, pod *corev1.Pod) string
 
 // givesVIP tells whether a node is to give the VIP to another control plane
 // before its address moves: it holds the VIP, and another one is ready and
-// runs kube-vip, which can take it. Not one where a pod gives the VIP away
-// itself: kube-vip may be about to stop there.
+// runs kube-vip on the interface that has its address, so it can take it. Not
+// one where a pod gives the VIP away itself: kube-vip may be about to stop
+// there.
 func (r *NetworkReconciler) givesVIP(ctx context.Context, w *networkWorld, node string) (bool, error) {
 	if w.vip == nil || w.vip.kind != haKubeVIP {
 		return false, nil
@@ -897,7 +920,14 @@ func (r *NetworkReconciler) givesVIP(ctx context.Context, w *networkWorld, node 
 				continue
 			}
 		}
-		if runs, err := r.kubeVIPRuns(ctx, other.Name, ""); err != nil || runs {
+		iface := w.vip.iface
+		if state := w.states[other.Name]; iface == "" && state != nil {
+			iface = state.defaultRouteInterface()
+		}
+		if iface == "" {
+			continue // nothing tells where its kube-vip has to be
+		}
+		if runs, err := r.kubeVIPRuns(ctx, other.Name, iface); err != nil || runs {
 			return runs, err
 		}
 	}
@@ -907,7 +937,8 @@ func (r *NetworkReconciler) givesVIP(ctx context.Context, w *networkWorld, node 
 // armVIP makes sure that the VIP follows the move of a node's plan, before
 // the NNCP that moves the address is written, and that another control plane
 // has the VIP by then, when one can. last: all else is ready for the NNCP, so
-// the VIP can be given away now. ready: it can be written now.
+// the VIP can be given away now; not for one that the API server refused
+// already, which had its try. ready: it can be written now.
 func (r *NetworkReconciler) armVIP(ctx context.Context, w *networkWorld, node string, move *vipMove, last bool) (ready bool, err error) {
 	pod := w.vipPods[node]
 	if pod == nil {
