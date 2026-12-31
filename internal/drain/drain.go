@@ -1,7 +1,8 @@
 // Package drain holds the node drain the operator runs before a node is
 // changed: a ClusterUpgrade hop and a node-settings rollout step. Like
 // kubectl drain, it evicts the pods a node had when its drain started, and
-// neither evicts nor waits for the ones put back on it since. It does no
+// neither evicts nor waits for the ones put back on it since, nor on the only
+// control plane for the ones that no other node can take (Pod.Stays). It does no
 // I/O: the controllers list the pods and run the evictions.
 package drain
 
@@ -31,6 +32,11 @@ type Pod struct {
 	// recreates it once evicted. The drain leaves it to the admin, as
 	// `kubectl drain` without --force does (k4all#99).
 	NoController bool
+	// Stays is why the drain leaves the pod on the node, which stops it at its
+	// reboot: on the only control plane, a pod that no other node can take
+	// (readiness.Stay). "" for a pod that the drain moves. The drain neither
+	// evicts it nor waits for it, so no budget is asked for it.
+	Stays string
 }
 
 func (p Pod) String() string { return p.Namespace + "/" + p.Name }
@@ -91,6 +97,8 @@ type Progress struct {
 	Left []Pod
 	// The pods put back on the node since the drain started.
 	Back []Pod
+	// The pods that stay on the node until its reboot (Pod.Stays).
+	Stay []Pod
 	// The pods to evict now (namespace/name): Left, less the terminating
 	// and those that declare no controller (Pod.NoController).
 	Evict []string
@@ -106,8 +114,9 @@ const acceptLoss = "accept that each is lost: approve acknowledge for it with de
 // pods the drain moves that are on the node now. A single node is not
 // drained: its workloads stop with its reboot.
 func Drain(pods []Pod, started, now time.Time, s Settings, single bool) Progress {
+	pods, stay := staying(pods, single)
 	left, back := Split(pods, started)
-	p := Progress{Outcome: Drained, Left: left, Back: back}
+	p := Progress{Outcome: Drained, Left: left, Back: back, Stay: stay}
 	if len(left) == 0 || single {
 		return p
 	}
@@ -127,6 +136,9 @@ func Drain(pods []Pod, started, now time.Time, s Settings, single bool) Progress
 			p.Message += "; not evicted, they declare no controller: " + nameSome(bare) +
 				" (delete them, recreate them under a controller, or " + acceptLoss + ")"
 		}
+		if len(stay) > 0 {
+			p.Message += fmt.Sprintf("; %d stay until the reboot", len(stay))
+		}
 		return p
 	}
 	if s.ContinueOnTimeout {
@@ -136,6 +148,22 @@ func Drain(pods []Pod, started, now time.Time, s Settings, single bool) Progress
 	p.Message = fmt.Sprintf("drain timed out after %d minutes, %d pods left: %s",
 		int(s.Timeout/time.Minute), len(left), Names(left))
 	return p
+}
+
+// staying takes the pods that stay on the node out of pods. One that is
+// terminating goes, whatever was decided for it: the drain waits for its end.
+func staying(pods []Pod, single bool) (rest, stay []Pod) {
+	if single {
+		return pods, nil
+	}
+	for _, p := range pods {
+		if p.Stays != "" && !p.Terminating {
+			stay = append(stay, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+	return rest, stay
 }
 
 // Split sorts the pods of a node being drained: the ones it had when the
@@ -226,7 +254,9 @@ type Self struct {
 // once every other pod has left the node that runs it, the operator evicts
 // itself, and the Deployment's next pod, the next leader, starts on another
 // node and goes on; otherwise the leader would go down with the node's reboot
-// and nothing would drive the rollout until the node is back.
+// and nothing would drive the rollout until the node is back. On the only
+// control plane it stays (Pod.Stays): no operator can do anything while the API
+// is away, and one on another node may not find the way back to it.
 type SelfEviction struct {
 	// The node drained, every other pod gone.
 	Node string
@@ -246,6 +276,6 @@ type SelfEviction struct {
 // Now tells whether to evict the operator's own pod now. A pod created after
 // the drain started is one put back on the node: it is never evicted again.
 func (s SelfEviction) Now() bool {
-	return s.Self != nil && s.Self.Node == s.Node && !s.Single && s.Elsewhere && !s.Tried &&
+	return s.Self != nil && s.Self.Stays == "" && s.Self.Node == s.Node && !s.Single && s.Elsewhere && !s.Tried &&
 		!s.Self.Created.After(s.Started)
 }

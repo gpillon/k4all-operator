@@ -126,21 +126,24 @@ func (b *upgradeTestbed) pod(name string, owners ...metav1.OwnerReference) *core
 	if len(owners) == 0 {
 		owners = []metav1.OwnerReference{replicaSet}
 	}
-	return b.createPod(name, owners)
+	return b.createPod(name, owners, nil)
 }
 
-// barePod creates a pod on cu-cp that declares no controller, as `kubectl
-// run` does.
+// barePod creates a pod on cu-cp that declares no controller and does not start
+// again after a reboot, as `kubectl debug` does.
 func (b *upgradeTestbed) barePod(name string) *corev1.Pod {
 	b.t.Helper()
-	return b.createPod(name, nil)
+	return b.createPod(name, nil, func(p *corev1.Pod) { p.Spec.RestartPolicy = corev1.RestartPolicyNever })
 }
 
-func (b *upgradeTestbed) createPod(name string, owners []metav1.OwnerReference) *corev1.Pod {
+func (b *upgradeTestbed) createPod(name string, owners []metav1.OwnerReference, change func(*corev1.Pod)) *corev1.Pod {
 	b.t.Helper()
 	p := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, OwnerReferences: owners},
 		Spec:       corev1.PodSpec{NodeName: "cu-cp", Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+	}
+	if change != nil {
+		change(p)
 	}
 	if err := b.c.Create(context.Background(), p); err != nil {
 		b.t.Fatal(err)
@@ -202,7 +205,7 @@ func TestClusterUpgrade_CreatedWithTheClusterRelease(t *testing.T) {
 func TestClusterUpgrade_DrainsTheNodeThenAsksForTheHop(t *testing.T) {
 	b := newUpgradeTestbed(t,
 		upgradeNode("cu-cp", "bootstrap", "v2.5.0"),
-		upgradeNode("cu-w", "worker", "v2.5.0"))
+		upgradeNode("cu-w", "control", "v2.5.0"))
 	b.reconcile()
 	app := b.pod("app")
 	ds := b.pod("ds", metav1.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "ds", UID: "ds-uid"})

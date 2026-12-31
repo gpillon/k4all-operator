@@ -190,6 +190,14 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	if in.Self = d.self(ctx); in.Self != nil {
 		in.SelfNode = in.Self.Node
+		if readiness.OnlyControlPlane(nodeList.Items, in.SelfNode) {
+			in.Self.Stays = "the API is on this node alone"
+		}
+	}
+	if inFlight != "" {
+		if err := d.markStaying(ctx, nodeList.Items, inFlight, in.Pods[inFlight], in.Now); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if r.selfEvictTried != inFlight {
 		r.selfEvictTried = ""
@@ -303,7 +311,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 				// budget's pods there, for PDBRelax) from a check of it.
 				var err error
 				if live, err = d.check(ctx, nil, readiness.Options{Release: plan.Release, Hops: plan.Hops,
-					Order: []string{a.Node}, Now: in.Now}); err != nil {
+					Order: []string{a.Node}, Now: in.Now, Stay: true}); err != nil {
 					return checks, err
 				}
 				checks = append(checks, live)
@@ -322,7 +330,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 				live := report
 				if live == nil || live.res.Node(a.Node) == nil {
 					if live, err = d.check(ctx, nil, readiness.Options{Release: plan.Release, Hops: plan.Hops,
-						Order: []string{a.Node}, Now: in.Now}); err != nil {
+						Order: []string{a.Node}, Now: in.Now, Stay: true}); err != nil {
 						return checks, err
 					}
 					checks = append(checks, live)
@@ -429,7 +437,7 @@ func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer
 		return nil, nil
 	}
 	return d.check(ctx, dryRun, readiness.Options{Release: plan.Release, Hops: plan.Hops, Done: plan.Done, Now: in.Now,
-		ClusterOnly: clusterOnly})
+		ClusterOnly: clusterOnly, Stay: true})
 }
 
 // upgradeBlockers are the blockers of status, by node.

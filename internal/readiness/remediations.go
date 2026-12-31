@@ -226,7 +226,7 @@ func (r *Result) TargetFacts(target k4allv1alpha1.ObjectRef, node string, done b
 		out = Facts{
 			"pod": map[string]any{}, "owner": obj, "workload": map[string]any{}, "pdbs": []any{},
 			"volumes": []any{}, "vmi": map[string]any{}, "vm": vm,
-			"placement":      map[string]any{"restartTargets": []any{}, "pinned": false},
+			"placement":      map[string]any{"restartTargets": []any{}, "pinned": false, "stays": false},
 			"namespacePods":  r.namespacePodsAsRead(target.Namespace),
 			"cluster":        c.clusterFacts(node),
 			"evictionDryRun": map[string]any{},

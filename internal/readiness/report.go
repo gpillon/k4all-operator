@@ -2,6 +2,7 @@ package readiness
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -153,6 +154,10 @@ func fold(fs []Finding, node string, which func(Finding) bool) []Finding {
 		}
 		folded.Count = count
 		folded.Message = cutMessage(foldMessage(kind, g[0].Message, names, count))
+		if kind == KindStopsAtReboot && slices.ContainsFunc(g, func(f Finding) bool { return f.Stays }) {
+			folded.Message = cutMessage(plural(count, "pod stays on the node and stops", "pods stay on the node and stop") +
+				" at its reboot (DaemonSets, static pods, and what no other node can take): " + nameSome(names))
+		}
 		out = append(out, folded)
 	}
 	return out

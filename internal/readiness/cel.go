@@ -31,7 +31,8 @@ import (
 //	                 migrationTargets, restartTargets, runStrategy,
 //	                 gracePeriodSeconds, migrates}
 //	vm              the VirtualMachine; {} when there is none
-//	placement       {restartTargets, pinned}
+//	placement       {restartTargets, pinned, stays: the drain leaves the pod on
+//	                 the node, and it stops at the reboot}
 //	namespacePods   [{metadata: {name, labels}, node, ready}]
 //	node            {name, role, single, ready, done}
 //	cluster         {nodes, schedulableOthers, kubevirt: {installed,

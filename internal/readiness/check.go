@@ -2,6 +2,7 @@ package readiness
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -50,6 +51,8 @@ type plan struct {
 	canMigrate, migrates             bool
 	// The budgets that select it, with this node's arithmetic.
 	budgets []*nodeBudget
+	// Why the drain leaves it on the node (Stay); "" when it moves it.
+	stays string
 }
 
 // nodeBudget is a budget's arithmetic for one node's drain.
@@ -57,6 +60,9 @@ type nodeBudget struct {
 	b *budget
 	// The pods here the eviction API checks the budget for.
 	here []*simPod
+	// Its healthy pods here that the drain leaves on the node: no eviction asks
+	// the budget for them, and the reboot stops them together.
+	stay []*simPod
 	// The pods it expects, but the terminating ones (budget.expected).
 	expected int32
 	// The budget allows no disruption although every pod it expects is
@@ -67,6 +73,8 @@ type nodeBudget struct {
 	exhausted bool
 	// More pods here than it allows at once, all coming back elsewhere.
 	sequential bool
+	// More pods stay here than it allows to be away.
+	overrun bool
 	// Pods here that come back only on this node.
 	stuck int
 }
@@ -90,9 +98,14 @@ func (c *checker) node(name string) NodeResult {
 			moving = append(moving, p)
 		}
 	}
+	var kept map[string]string
+	if c.o.Stay && OnlyControlPlane(c.st.snap.Nodes, name) {
+		kept = c.st.staying(name, checkedAt(c.o).Time)
+	}
 	plans := map[*simPod]*plan{}
 	for _, p := range moving {
 		plans[p] = c.plan(p, name)
+		plans[p].stays = kept[p.key]
 	}
 	budgets := c.budgets(moving, plans)
 	var found []Finding
@@ -104,15 +117,28 @@ func (c *checker) node(name string) NodeResult {
 		if _, ok := c.facts[p.key]; !ok {
 			c.facts[p.key] = f
 		}
-		found = append(found, c.podFindings(p, pl, name, f)...)
+		if pl.stays != "" && c.o.NoReboot {
+			continue // it runs on
+		}
+		about := c.podFindings(p, pl, name, f)
+		if pl.stays != "" {
+			about = append(about, c.stayFindings(p, f)...)
+		}
 		ruleFindings, sup := c.applyRules(p, f, name)
-		found = append(found, ruleFindings...)
+		about = append(about, ruleFindings...)
+		for i := range about {
+			about[i].Stays = pl.stays != ""
+		}
+		found = append(found, about...)
 		if len(sup) > 0 {
 			superseded[p.key] = sup
 		}
 	}
 	found = append(found, c.budgetFindings(budgets, name)...)
 	found = append(found, c.etcdAway(name)...)
+	if kept != nil && !c.o.NoReboot {
+		found = append(found, c.dnsElsewhere(name)...)
+	}
 	drained := c.drain(name, moving, plans, &res)
 	found = append(found, drained...)
 	if len(stays) > 0 && !c.o.NoReboot {
@@ -190,7 +216,13 @@ func (c *checker) budgets(moving []*simPod, plans map[*simPod]*plan) []*nodeBudg
 		}
 		nb := &nodeBudget{b: b}
 		for _, p := range moving {
-			if b.selects(p) && b.gated(p) && !p.self {
+			switch {
+			case !b.selects(p) || p.self:
+			case plans[p].stays != "":
+				if p.running() && p.ready() && !c.o.NoReboot {
+					nb.stay = append(nb.stay, p)
+				}
+			case b.gated(p):
 				nb.here = append(nb.here, p)
 				if !plans[p].comesBackElsewhere() {
 					nb.stuck++
@@ -202,12 +234,13 @@ func (c *checker) budgets(moving []*simPod, plans map[*simPod]*plan) []*nodeBudg
 				plans[p].budgets = append(plans[p].budgets, nb)
 			}
 		}
-		if len(nb.here) == 0 {
+		if len(nb.here) == 0 && len(nb.stay) == 0 {
 			continue
 		}
 		s := b.pdb.Status
 		k := int32(len(nb.here))
 		nb.expected = b.expected(c.st.pods)
+		nb.overrun = int32(len(nb.stay)) > s.DisruptionsAllowed
 		switch {
 		case s.DisruptionsAllowed == 0 && s.CurrentHealthy >= nb.expected:
 			nb.neverAllows = true
@@ -255,8 +288,87 @@ func (c *checker) budgetFindings(budgets []*nodeBudget, node string) []Finding {
 			f.Pods = keys
 			out = append(out, f)
 		}
+		if nb.overrun {
+			out = append(out, c.overrun(nb, node)...)
+		}
 	}
 	return out
+}
+
+// overrun are the findings about a budget that allows fewer pods away than stay
+// on the node. No eviction asks it for them and the drain ends, but the reboot
+// stops them all together, and whoever set the budget said that they may not be
+// away: the node waits for an answer, as for a budget that holds up a drain. One
+// that is short of healthy pods lets go by itself once they are back.
+func (c *checker) overrun(nb *nodeBudget, node string) []Finding {
+	s, ref := nb.b.pdb.Status, nb.b.key().ref()
+	about := func(kind string, pods []*simPod, msg string) Finding {
+		f := finding(k4allv1alpha1.FindingBlocks, kind, ref, msg)
+		for _, p := range pods {
+			f.Pods = append(f.Pods, p.key)
+		}
+		f.Stays = true
+		f.Remediations = c.offers(kind, nil, c.cur[pods[0].key], pods[0], ref)
+		return f
+	}
+	if !nb.neverAllows {
+		return []Finding{about(KindPDBExhausted, nb.stay, fmt.Sprintf(
+			"%s on %s and %s at its reboot, and it allows %d away now (%d healthy, %d needed)",
+			plural(int32(len(nb.stay)), "of its pods stays", "of its pods stay"), node, verb(len(nb.stay), "stops", "stop together"),
+			s.DisruptionsAllowed, s.CurrentHealthy, s.DesiredHealthy))}
+	}
+	var out []Finding
+	for _, p := range nb.stay {
+		out = append(out, about(KindPDBNeverAllows, []*simPod{p}, fmt.Sprintf(
+			"allows no disruption of pod %s (%d of %d pods healthy, %d needed), which stays on %s and stops at its reboot",
+			p.key, s.CurrentHealthy, nb.expected, s.DesiredHealthy, node)))
+	}
+	return out
+}
+
+// stayFindings are what a pod that the drain leaves on the node adds to
+// podFindings: it stops at the reboot, and perhaps with less time than it asks.
+func (c *checker) stayFindings(p *simPod, f Facts) []Finding {
+	stops := finding(k4allv1alpha1.FindingInfo, KindStopsAtReboot, podKey(p.pod).ref(), "stays on the node and stops at its reboot")
+	stops.Pods = []string{p.key}
+	out := []Finding{stops}
+	if g, limit := grace(p.pod), c.o.PodStopMaxSeconds; g > limit {
+		out = append(out, c.shortStop(p, f, g, limit))
+	}
+	return out
+}
+
+// shortStop says that a pod which stops at the reboot asks for more time (g, in
+// seconds) than the reboot gives it (limit).
+func (c *checker) shortStop(p *simPod, facts Facts, g, limit int64) Finding {
+	ref, msg := podKey(p.pod).ref(), "the pod asks %d s to stop; at the reboot it gets %d s"
+	if p.vm != nil {
+		ref, msg = p.vm.key.ref(), "the VM asks %d s to shut down (its grace period and KubeVirt's margin); at the reboot it gets %d s"
+	}
+	f := finding(k4allv1alpha1.FindingDisrupts, KindSingleNodeShortStop, ref, fmt.Sprintf(msg, g, limit))
+	f.Pods = []string{p.key}
+	f.Remediations = c.offers(KindSingleNodeShortStop, nil, facts, p, ref)
+	return f
+}
+
+// dnsElsewhere says that the only control plane has no Ready pod of the
+// cluster's DNS to keep, when the cluster has one elsewhere.
+func (c *checker) dnsElsewhere(node string) []Finding {
+	elsewhere := false
+	for _, p := range c.st.pods {
+		if !p.isDNS() || !p.scheduled() || !p.ready() {
+			continue
+		}
+		if p.node == node {
+			return nil
+		}
+		elsewhere = true
+	}
+	if !elsewhere {
+		return nil
+	}
+	return []Finding{finding(k4allv1alpha1.FindingInfo, KindDNSElsewhere, nodeRef(node),
+		"no Ready pod of the cluster's DNS is on this node: after its reboot its pods find no name until another node answers")}
 }
 
 // podFindings are the built-in findings of a pod the drain moves, but for
@@ -270,9 +382,14 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 		return out
 	}
 	switch {
+	case p.self && pl.stays != "":
+		return []Finding{one(k4allv1alpha1.FindingInfo, KindOperatorHere, podKey(p.pod).ref(),
+			"the operator's own pod: it stays, since it can do nothing without the API of this node, and goes on when the node is back")}
 	case p.self:
 		return []Finding{one(k4allv1alpha1.FindingInfo, KindOperatorHere, podKey(p.pod).ref(),
 			"the operator's own pod: it drains this node last and moves itself last")}
+	case p.bare && pl.stays != "":
+		return nil // the kubelet starts it again
 	case p.bare:
 		f := one(k4allv1alpha1.FindingBlocks, KindBarePod, podKey(p.pod).ref(),
 			"declares no controller: a drain would delete it for good, and nothing recreates it; "+
@@ -282,8 +399,11 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 	case p.vm != nil:
 		v := p.vm
 		if (v.strategy == strategyLiveMigrate || v.strategy == strategyExternal) && !pl.canMigrate {
-			msg := fmt.Sprintf("eviction strategy %s, but it cannot migrate live: %s; KubeVirt refuses its eviction for ever",
-				v.strategy, c.whyNoMigration(pl))
+			then := "KubeVirt refuses its eviction for ever"
+			if pl.stays != "" {
+				then = "it stays on " + node + " and shuts down at its reboot"
+			}
+			msg := fmt.Sprintf("eviction strategy %s, but it cannot migrate live: %s; %s", v.strategy, c.whyNoMigration(pl), then)
 			if v.lost() {
 				msg += ", and nothing makes it again once it stops"
 			}
@@ -298,9 +418,11 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 	}
 	for _, v := range pl.bound {
 		ref := k4allv1alpha1.ObjectRef{Kind: "PersistentVolumeClaim", Namespace: p.pod.Namespace, Name: v.claim}
-		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindNodeBoundVolume, ref, fmt.Sprintf(
-			"pod %s waits for its volume until %s is back: the volume (%s) admits only this node",
-			p.key, node, volumeWhat(v))))
+		msg := "pod %s waits for its volume until %s is back: the volume (%s) admits only this node"
+		if pl.stays != "" {
+			msg = "pod %s stays on %s and is down for its reboot: the volume (%s) admits only this node"
+		}
+		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindNodeBoundVolume, ref, fmt.Sprintf(msg, p.key, node, volumeWhat(v))))
 	}
 	allHere := c.allReplicasHere(p, node) && len(st.budgetsOf(p)) == 0
 	switch {
@@ -308,6 +430,7 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 	case pl.pinned:
 		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindPinnedToNode, ownerRef, fmt.Sprintf(
 			"pod %s is pinned to %s (node selector or required affinity): it is down until the node is back", p.key, node)))
+	case pl.stays != "" && (len(pl.targets) > 0 || !allHere): // stayFindings says so
 	case len(pl.targets) == 0 && allHere:
 		out = append(out, one(k4allv1alpha1.FindingDisrupts, KindNoRoomElsewhere, ownerRef, fmt.Sprintf(
 			"every replica is on %s and no other node fits pod %s (%s): it is down until the node is back",
@@ -317,7 +440,7 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 			"every replica is here and no budget covers it: down while it restarts elsewhere"))
 	}
 	for _, v := range p.volumes {
-		if v.emptyDir {
+		if v.emptyDir && pl.stays == "" {
 			out = append(out, one(k4allv1alpha1.FindingInfo, KindEmptyDir, podKey(p.pod).ref(),
 				"its emptyDir volumes are lost with the eviction"))
 			break
@@ -367,19 +490,19 @@ func (c *checker) drain(node string, moving []*simPod, plans map[*simPod]*plan, 
 		}
 		return order[i].key < order[j].key
 	})
-	out := c.preemptions(order, plans)
+	out := c.preemptions(slices.DeleteFunc(slices.Clone(order), func(p *simPod) bool { return plans[p].stays != "" }), plans)
 	var short []*simPod
 	asked := corev1.ResourceList{}
 	for _, p := range order {
 		pl := plans[p]
 		switch {
-		case p.bare:
+		case p.bare || pl.stays != "" && c.o.NoReboot:
 			continue
 		case p.vm != nil:
 			out = append(out, c.drainVM(p, pl, node, res)...)
 			continue
 		}
-		if len(pl.bound) > 0 || len(pl.targets) == 0 {
+		if pl.stays != "" || len(pl.bound) > 0 || len(pl.targets) == 0 {
 			continue
 		}
 		add(asked, p.requests)
@@ -408,7 +531,11 @@ func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []F
 		return nil // VMNotMigratable: the drain cannot move it
 	}
 	p.shutdowns++
-	msg := "the drain shuts the VM down"
+	what := "the drain"
+	if pl.stays != "" {
+		what = "the reboot"
+	}
+	msg := what + " shuts the VM down"
 	if p.shutdowns > 1 {
 		msg += fmt.Sprintf(" for the %s time in this hop", ordinal(p.shutdowns))
 	}
@@ -421,7 +548,7 @@ func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []F
 	case v.vm == nil:
 		msg += "; it stays off: no VirtualMachine starts it again"
 		if ref := metav1.GetControllerOfNoCopy(v.vmi); ref != nil && ref.Kind != VirtualMachineGVK.Kind {
-			msg = "the drain shuts the VM down, and its " + ref.Kind + " makes another"
+			msg = what + " shuts the VM down, and its " + ref.Kind + " makes another"
 		}
 		if v.lost() {
 			severity, msg = k4allv1alpha1.FindingBlocks, c.lostMessage(pl)
@@ -432,6 +559,9 @@ func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []F
 		msg += "; it stays off (runStrategy " + v.runStrategy + ")"
 		st.leave(p)
 		p.gone = true
+	case pl.stays != "":
+		msg += "; it starts again when " + node + " is back"
+		res.VMsDownUntilNodeBack = append(res.VMsDownUntilNodeBack, v.key.String())
 	default:
 		if t := st.restartTargets(p); len(t) > 0 {
 			msg += "; it starts again at once on " + t[0]
@@ -453,7 +583,10 @@ func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []F
 // lostMessage says that the drain loses the VM for good, and what to do
 // instead: k4all migrates the VMs of a VirtualMachine only.
 func (c *checker) lostMessage(pl *plan) string {
-	const lost = "a drain would shut the VM down for good: no VirtualMachine and no other controller makes it again; "
+	lost := "a drain would shut the VM down for good: no VirtualMachine and no other controller makes it again; "
+	if pl.stays != "" {
+		lost = "the reboot would shut the VM down for good: no VirtualMachine and no other controller makes it again; "
+	}
 	if pl.canMigrate {
 		return lost + "migrate it live, stop it yourself, or accept that it is lost"
 	}
@@ -570,20 +703,12 @@ func (c *checker) singleNode(name string) NodeResult {
 			f.Remediations = c.offers(KindVMShutdown, nil, facts, p, v.key.ref())
 			vms = append(vms, f)
 			if g > limit {
-				f := finding(k4allv1alpha1.FindingDisrupts, KindSingleNodeShortStop, v.key.ref(), fmt.Sprintf(
-					"the VM asks %d s to shut down (its grace period and KubeVirt's margin); at the reboot it gets %d s", g, limit))
-				f.Pods = []string{p.key}
-				f.Remediations = c.offers(KindSingleNodeShortStop, nil, facts, p, v.key.ref())
-				vms = append(vms, f)
+				vms = append(vms, c.shortStop(p, facts, g, limit))
 			}
 			continue
 		}
 		if g > limit {
-			f := finding(k4allv1alpha1.FindingDisrupts, KindSingleNodeShortStop, podKey(p.pod).ref(), fmt.Sprintf(
-				"the pod asks %d s to stop; at the reboot it gets %d s", g, limit))
-			f.Pods = []string{p.key}
-			f.Remediations = c.offers(KindSingleNodeShortStop, nil, facts, p, podKey(p.pod).ref())
-			pods = append(pods, f)
+			pods = append(pods, c.shortStop(p, facts, g, limit))
 		}
 	}
 	res.Findings = append(vms, pods...)

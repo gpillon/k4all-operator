@@ -49,6 +49,25 @@ func (d drainer) pods(ctx context.Context, nodeName string) ([]drain.Pod, error)
 	return out, nil
 }
 
+// markStaying marks the pods of nodeName that its drain leaves there
+// (readiness.Stay): on the only control plane of several nodes, those that no
+// other node can take. It reads the cluster again at each look, so a pod whose
+// last other node is lost while the node is drained stays from then on.
+func (d drainer) markStaying(ctx context.Context, nodes []corev1.Node, nodeName string, pods []drain.Pod, now time.Time) error {
+	if !readiness.OnlyControlPlane(nodes, nodeName) || len(pods) == 0 {
+		return nil
+	}
+	snap, err := readiness.CollectPlacement(ctx, d.APIReader)
+	if err != nil {
+		return fmt.Errorf("which pods stay on %s: %w", nodeName, err)
+	}
+	stay := readiness.Stay(snap, nodeName, now)
+	for i := range pods {
+		pods[i].Stays = stay[pods[i].String()]
+	}
+	return nil
+}
+
 // self is the operator's own pod and its node; nil when Self is not set or
 // the pod cannot be read (it is then never evicted).
 func (d drainer) self(ctx context.Context) *drain.Self {

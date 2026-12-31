@@ -147,3 +147,53 @@ func TestSettingsFrom_DefaultsAsClusterUpgrade(t *testing.T) {
 		t.Errorf("settings = %+v", s)
 	}
 }
+
+// The pods that stay (Pod.Stays) are neither evicted nor waited for: the drain
+// ends without them, also when nothing else was ever there.
+func TestDrain_LeavesThePodsThatStay(t *testing.T) {
+	old := start.Add(-time.Hour)
+	stays := func(name string) Pod {
+		p := pod(name, old)
+		p.Stays = "no other node takes it"
+		return p
+	}
+	ending := stays("ending")
+	ending.Terminating = true
+	bare := stays("bare")
+	bare.NoController = true
+	for name, tc := range map[string]struct {
+		pods    []Pod
+		single  bool
+		after   time.Duration
+		outcome Outcome
+		evict   []string
+		stay    int
+		message string
+	}{
+		"with one that goes": {pods: []Pod{stays("db"), pod("web", old), stays("dns")}, outcome: Evicting, evict: []string{"ns/web"}, stay: 2,
+			message: "1 pods left: ns/web; 2 stay until the reboot"},
+		"all of them":                   {pods: []Pod{stays("db"), bare}, outcome: Drained, stay: 2},
+		"also after the drain's time":   {pods: []Pod{stays("db")}, after: time.Hour, outcome: Drained, stay: 1},
+		"one that was evicted already":  {pods: []Pod{ending}, outcome: Evicting, message: "1 pods left: ns/ending"},
+		"a single node evicts nothing":  {pods: []Pod{pod("web", old)}, single: true, outcome: Drained},
+		"one that goes and is not gone": {pods: []Pod{stays("db"), pod("web", old)}, after: time.Hour, outcome: TimedOut, stay: 1, message: "drain timed out after 30 minutes, 1 pods left: ns/web"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := Drain(tc.pods, start, start.Add(tc.after), Settings{Timeout: 30 * time.Minute}, tc.single)
+			if p.Outcome != tc.outcome || !reflect.DeepEqual(p.Evict, tc.evict) || len(p.Stay) != tc.stay || p.Message != tc.message {
+				t.Errorf("%+v, want %+v", p, tc)
+			}
+		})
+	}
+}
+
+func TestSelfEviction_StaysOnTheOnlyControlPlane(t *testing.T) {
+	self := &Self{Node: "cp", Pod: pod("operator", start.Add(-time.Hour))}
+	e := SelfEviction{Node: "cp", Self: self, Started: start, Elsewhere: true}
+	if !e.Now() {
+		t.Fatal("the operator does not leave a node that it can leave")
+	}
+	if self.Stays = "the API is on this node alone"; e.Now() {
+		t.Error("the operator leaves the only control plane")
+	}
+}

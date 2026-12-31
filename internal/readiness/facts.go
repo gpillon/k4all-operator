@@ -20,7 +20,7 @@ func (c *checker) podFacts(p *simPod, pl *plan, node string) Facts {
 		"volumes":        volumeFacts(p, pl),
 		"vmi":            map[string]any{},
 		"vm":             map[string]any{},
-		"placement":      map[string]any{"restartTargets": strings2any(pl.targets), "pinned": pl.pinned},
+		"placement":      map[string]any{"restartTargets": strings2any(pl.targets), "pinned": pl.pinned, "stays": pl.stays != ""},
 		"namespacePods":  c.namespacePods(p.pod.Namespace),
 		"node":           c.nodeFacts(node),
 		"cluster":        c.clusterFacts(node),
@@ -46,7 +46,7 @@ func (c *checker) podFacts(p *simPod, pl *plan, node string) Facts {
 			"gracePeriodSeconds":   v.grace,
 			"migrates":             pl.migrates,
 		}
-		f["placement"] = map[string]any{"restartTargets": strings2any(pl.restartTargets), "pinned": pl.pinned}
+		f["placement"] = map[string]any{"restartTargets": strings2any(pl.restartTargets), "pinned": pl.pinned, "stays": pl.stays != ""}
 		if v.vm != nil {
 			f["vm"] = v.vm.Object
 		}
@@ -130,8 +130,8 @@ func pdbFacts(pl *plan) []any {
 		s := nb.b.pdb.Status
 		out = append(out, map[string]any{
 			"name": nb.b.pdb.Name, "allowed": int64(s.DisruptionsAllowed), "healthy": int64(s.CurrentHealthy),
-			"expected": int64(s.ExpectedPods), "desired": int64(s.DesiredHealthy), "here": int64(len(nb.here)),
-			"neverAllows": nb.neverAllows, "exhausted": nb.exhausted, "owner": nb.b.owner,
+			"expected": int64(s.ExpectedPods), "desired": int64(s.DesiredHealthy), "here": int64(len(nb.here) + len(nb.stay)),
+			"neverAllows": nb.neverAllows, "exhausted": nb.exhausted || (nb.overrun && !nb.neverAllows), "owner": nb.b.owner,
 			"rook": nb.b.rook, "allowedWithOneMore": allowedWithOneMore(nb.b.pdb),
 		})
 	}
