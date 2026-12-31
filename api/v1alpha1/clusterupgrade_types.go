@@ -47,6 +47,11 @@ const (
 	// applies a release manifest now; for the other nodes) or Stopped (no
 	// k4all-upgrade works on the hop; upgrade-message says what goes on with it).
 	NodeUpgradeReasonAnnotation = "k4all.magesgate.com/upgrade-reason"
+	// From v2.9.0 on: the release of the hop, on the control plane that has the
+	// turn. One control plane at a time has it, from the end of its PREFLIGHT to
+	// its COMMIT, and next to a HOLD once something changed. The nodes settle it
+	// among themselves, with no operator.
+	NodeUpgradeTurnAnnotation = "k4all.magesgate.com/upgrade-turn"
 	// The answer to upgrade-download, from v2.8.6 on: "<release> Downloading",
 	// "<release> Done" or "<release> Failed: <why>". The
 	// operator removes it with the request.
@@ -417,8 +422,8 @@ type ReleaseInfo struct {
 // NodeUpgradeStatus is one node's part in the upgrade.
 type NodeUpgradeStatus struct {
 	Name string `json:"name"`
-	// bootstrap, control or worker (the node-type annotation). Nodes are
-	// upgraded in this order, one at a time.
+	// bootstrap, control or worker (the node-type annotation). The control
+	// planes are upgraded before the workers, one node at a time.
 	Role string `json:"role,omitempty"`
 	// Release the node runs (the release annotation).
 	Release string           `json:"release,omitempty"`

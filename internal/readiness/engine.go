@@ -19,9 +19,8 @@ type Options struct {
 	Release string
 	Hops    int32
 	// The nodes to check, in upgrade order. Empty: every node not in Done,
-	// bootstrap, control planes, workers, then the others, the node that
-	// runs the operator last among its role's, then by name (as the
-	// ClusterUpgrade goes).
+	// in the order of UpgradeRank, the node that runs the operator last among
+	// those of its place, then by name (as the ClusterUpgrade goes).
 	Order []string
 	// The nodes done with the current hop (node.done in the facts).
 	Done []string
@@ -211,10 +210,6 @@ func Evaluate(s *Snapshot, rs *RuleSet, o Options) *Result {
 	return res
 }
 
-// roleOrder is the order of the roles in an upgrade (the node-type
-// annotation); other nodes go after.
-var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
-
 // order is o.Order, or every node not done in upgrade order.
 func (c *checker) order() []string {
 	if len(c.o.Order) > 0 {
@@ -230,12 +225,12 @@ func (c *checker) order() []string {
 	if p := c.st.byKey[c.o.Self]; p != nil {
 		selfNode = p.node
 	}
-	rank := func(n string) int {
-		if r, ok := roleOrder[c.st.nodes[n].Annotations[k4allv1alpha1.NodeTypeAnnotation]]; ok {
-			return r
-		}
-		return len(roleOrder)
+	annotations := make([]map[string]string, 0, len(c.st.nodes))
+	for _, n := range c.st.nodes {
+		annotations = append(annotations, n.Annotations)
 	}
+	place := UpgradeRank(annotations)
+	rank := func(n string) int { return place(c.st.nodes[n].Annotations) }
 	var out []string
 	for _, n := range c.st.nodeNames {
 		if !c.done[n] {

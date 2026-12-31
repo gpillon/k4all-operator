@@ -540,8 +540,8 @@ spec:
                       type: string
                     role:
                       description: |-
-                        bootstrap, control or worker (the node-type annotation). Nodes are
-                        upgraded in this order, one at a time.
+                        bootstrap, control or worker (the node-type annotation). The control
+                        planes are upgraded before the workers, one node at a time.
                       type: string
                     startedAt:
                       description: When the operator started the node's latest hop
