@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -200,11 +201,20 @@ func sanitizeJobName(name string) string {
 }
 
 // keepOffExternal is the affinity of a job that changes files of a control
-// plane's host: not on an external node (internal/external).
+// plane's host: not on an external node (internal/external). With external
+// control planes only the job would wait for a node until its timeout, so it
+// is refused.
 func keepOffExternal(ctx context.Context, c client.Reader) (*corev1.Affinity, error) {
 	nodes := &corev1.NodeList{}
 	if err := c.List(ctx, nodes); err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	controlPlanes := slices.DeleteFunc(slices.Clone(nodes.Items), func(n corev1.Node) bool {
+		_, is := n.Labels["node-role.kubernetes.io/control-plane"]
+		return !is
+	})
+	if k4all, others := external.Split(controlPlanes); len(k4all) == 0 && len(others) > 0 {
+		return nil, fmt.Errorf("nothing is installed on the host of node %s: %s", others[0].Name, external.LeftAlone)
 	}
 	return external.KeepOff(nodes.Items), nil
 }

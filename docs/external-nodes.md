@@ -56,4 +56,5 @@ release of the external node, and nothing reads it as that.
 ## A cluster of external nodes only
 
 ClusterUpgrade does not support it: `k4all-upgrade` on a control plane fetches and applies a release, and no node has it.
-The upgrade fails at once and says so.
+The upgrade fails at once and says so. So does a component that is installed on the host of a control plane, such as a
+command line tool: turn it off, or set it `Unmanaged`.
