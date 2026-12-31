@@ -271,20 +271,6 @@ Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI, and appli
 Cilium or with Calico. It is the same with every field of the ClusterConfig: an edit applies the components that read
 the field, in the order of their dependencies, and the others stay `Installed` as they are.
 
-### After a boot
-
-Multus asks the API server for each new pod. The operator gives it the API server's own endpoint, the one the Cilium
-agents use: the `controlPlaneEndpoint` of `kube-system/kubeadm-config`, or the address of the only control plane. The
-address of the `kubernetes` Service, Multus's default, answers only once kube-proxy or Cilium runs, and the pods of a
-node that boots do not wait for that. `KUBERNETES_SERVICE_HOST` on the container `kube-multus` of `ds/kube-multus-ds`
-shows the endpoint. Multus keeps the Service when the cluster has several control planes and no `controlPlaneEndpoint`.
-
-With Cilium, the operator also sets the Helm value `apiRateLimit: endpoint-create=rate-limit:10/s`, which is
-`api-rate-limit` in `cilium-config`: the rate at which an agent starts to make the networks of new pods. With Cilium's
-own, 0.5 a second, the pods of a node that boots wait for each other, and an agent refuses the ones that would wait more
-than 60 seconds (`429 putEndpointIdTooManyRequests`). `componentOverrides.cilium` can set another value. An agent reads
-it when it starts, and k4all asks for no restart for it.
-
 ### Cilium leaves other CNI configurations alone
 
 Multus works through a CNI configuration of its own, `/etc/cni/net.d/00-multus.conflist`. By default Cilium renames

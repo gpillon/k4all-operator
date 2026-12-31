@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -69,28 +68,6 @@ func TestBuildCiliumValues_CiliumIsNotExclusiveWithMultusOrWithout(t *testing.T)
 		if err != nil || !reflect.DeepEqual(values["cni"], want) {
 			t.Errorf("componentOverrides %s: cni = %v, %v, want %v", raw, values["cni"], err, want)
 		}
-	}
-}
-
-// After a boot the agent makes the networks of the node's pods at 10 a second,
-// not at Cilium's 0.5, at which they waited 30 seconds more, and can be refused
-// (k4all#377). A rate of the user's wins. A cluster that had none gets it:
-// with the revision of an earlier operator it would keep its applied hash.
-func TestBuildCiliumValues_ANodeThatBootsMakesItsPodNetworksFaster(t *testing.T) {
-	const rate = "endpoint-create=rate-limit:10/s"
-	values := BuildCiliumValues(ciliumConfig(false, false))
-	if values["apiRateLimit"] != rate {
-		t.Errorf("apiRateLimit = %v, want %s", values["apiRateLimit"], rate)
-	}
-	expectSchemasTake(t, "cilium", values)
-	const own = "endpoint-create=rate-limit:1/s"
-	values, err := engine.ApplyOverride(values, k4allv1alpha1.ComponentOverride{
-		Values: &apiextensionsv1.JSON{Raw: []byte(`{"apiRateLimit":"` + own + `"}`)}})
-	if err != nil || values["apiRateLimit"] != own {
-		t.Errorf("with an override apiRateLimit = %v, %v, want %s", values["apiRateLimit"], err, own)
-	}
-	if revision := NewCiliumHook(nil, logr.Discard()).ValuesRevision(); slices.Contains([]string{"", "1", "2", "3", "4", "5", "6"}, revision) {
-		t.Errorf("values revision %q: an operator without the rate had it already", revision)
 	}
 }
 

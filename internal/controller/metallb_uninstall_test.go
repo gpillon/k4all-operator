@@ -63,7 +63,7 @@ func newMetalLBLab(t *testing.T, cni, dedicatedIP string) *cniLab {
 	lab.editMetalLB(func(spec *k4allv1alpha1.ComponentSpec) {
 		spec.InlineManifests = append(spec.InlineManifests, metalLBDeployment, string(crds))
 	})
-	lab.r.hookReg.Replace(metallbComponent, hooks.NewMetalLBHook(lab.c, logr.Discard()))
+	lab.r.hookReg.Register(metallbComponent, hooks.NewMetalLBHook(lab.c, logr.Discard()))
 	lab.setDedicatedIP(dedicatedIP)
 	lab.installMetalLB()
 	return lab

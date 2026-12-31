@@ -519,28 +519,6 @@ func TestCiliumHook_CNIExclusiveOffAsksForNoRestartWithoutMultus(t *testing.T) {
 	}
 }
 
-// The rate at which an agent makes new endpoints asks for no restart: it is
-// for the boot of a node, and an agent that boots reads it. A rate of the
-// user's does, as any other key.
-func TestCiliumHook_TheEndpointRateAsksForNoRestart(t *testing.T) {
-	const atChange = `"2026-11-28T10:30:00Z"`
-	for name, tc := range map[string]struct{ rate, keys, want string }{
-		"k4all's": {"endpoint-create=rate-limit:10/s", `{"api-rate-limit":` + atChange + `,"cni-exclusive":` + atChange + `}`, ""},
-		"k4all's with another key": {
-			"endpoint-create=rate-limit:10/s", `{"api-rate-limit":` + atChange + `,"enable-hubble":` + atChange + `}`, staleTwoOfTwo},
-		"the user's": {"endpoint-create=rate-limit:1/s", `{"api-rate-limit":` + atChange + `}`, staleTwoOfTwo},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cm := exclusiveConfig("false", tc.keys)
-			cm.Data["api-rate-limit"] = tc.rate
-			h, _, _ := ciliumConfigHook(cm, agentOn("n1", "a", agentsStart), agentOn("n2", "b", agentsStart))
-			if got := syncReason(t, h, ciliumConfig(false, false)); got != tc.want {
-				t.Errorf("reason %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 // The apply that turns cni-exclusive off on a cluster that exists records the
 // key by its name. Its Event asks for a restart only where Multus runs.
 func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffIsRecorded(t *testing.T) {

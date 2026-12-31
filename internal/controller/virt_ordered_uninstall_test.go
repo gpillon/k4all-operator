@@ -522,7 +522,7 @@ func TestReconcile_KubeVirtAndCDIAreAppliedOnceAfterTheOperatorUpgrade(t *testin
 			// The previous operator installed it; the admins changed it since,
 			// and its CR has no uninstallStrategy.
 			previous.hookReg = hooks.NewRegistry(c, logr.Discard())
-			previous.hookReg.Replace(tc.name, previousOperatorHook{previous.hookReg.Get(tc.name)})
+			previous.hookReg.Register(tc.name, previousOperatorHook{previous.hookReg.Get(tc.name)})
 			reconcileProbe(t, previous)
 			if st := componentStatus(t, c, tc.name); st.State != k4allv1alpha1.ComponentStateInstalled {
 				t.Fatalf("previous operator: %s is %s (%s), want Installed", tc.name, st.State, st.Message)

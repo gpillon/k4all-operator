@@ -519,7 +519,7 @@ func TestReconcile_VeleroReadySaysInstallingBeforeHelmRuns(t *testing.T) {
 			}
 			probe := &installProbe{c: cl.c}
 			cl.r.hookReg = hooks.NewRegistry(cl.c, logr.Discard())
-			cl.r.hookReg.Replace("velero", probe)
+			cl.r.hookReg.Register("velero", probe)
 
 			cl.reconcile()
 
@@ -574,7 +574,7 @@ func TestReconcile_VeleroReadySaysUninstallingBeforeItGoes(t *testing.T) {
 			}
 			probe := &uninstallProbe{installProbe: installProbe{c: cl.c}, fails: fails}
 			cl.r.hookReg = hooks.NewRegistry(cl.c, logr.Discard())
-			cl.r.hookReg.Replace("velero", probe)
+			cl.r.hookReg.Register("velero", probe)
 
 			cl.reconcile()
 

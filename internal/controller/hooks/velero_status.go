@@ -31,7 +31,7 @@ func ReadVelero(ctx context.Context, c client.Client, namespace string) (VeleroS
 	if state.Server, err = getUnstructured(ctx, c, "apps/v1", "Deployment", namespace, VeleroServerDeployment); err != nil {
 		return state, err
 	}
-	if state.NodeAgent, err = getUnstructured(ctx, c, "apps/v1", daemonSetKind, namespace, VeleroNodeAgentDaemonSet); err != nil {
+	if state.NodeAgent, err = getUnstructured(ctx, c, "apps/v1", "DaemonSet", namespace, VeleroNodeAgentDaemonSet); err != nil {
 		return state, err
 	}
 	state.StorageLocations, err = ReadVeleroLocations(ctx, c, namespace)

@@ -211,32 +211,12 @@ func namesOf(objects []unstructured.Unstructured, match func(*unstructured.Unstr
 	return out
 }
 
-// multusHook is the hook of multus-cni: what its apply needs
-// (hooks.MultusHook), and its removal.
+// multusHook removes Multus from the nodes before the engine removes it from
+// the cluster, whatever asked for the removal, and brings its files back when
+// the removal is taken back. It is the hook of multus-cni and of ovs-cni,
+// which goes once the nodes are done.
 type multusHook struct {
-	*hooks.MultusHook
-	*multusRemoval
-}
-
-// ovsCNIHook is the hook of ovs-cni: the same removal, and nothing for the
-// apply.
-type ovsCNIHook struct {
-	uninstallOnly
-	*multusRemoval
-}
-
-// uninstallOnly is a hook without a part in the apply.
-type uninstallOnly struct{ hooks.BaseHook }
-
-// UninstallOnly implements hooks.UninstallOnly: an apply of the component is
-// the same with its hook and without.
-func (uninstallOnly) UninstallOnly() {}
-
-// multusRemoval removes Multus from the nodes before the engine removes it
-// from the cluster, whatever asked for the removal, and brings its files back
-// when the removal is taken back. It is a part of the hook of multus-cni and
-// of the one of ovs-cni, which goes once the nodes are done.
-type multusRemoval struct {
+	hooks.BaseHook
 	component string
 	client    client.Client
 	reader    client.Reader
@@ -245,23 +225,25 @@ type multusRemoval struct {
 	now       func() time.Time // time.Now when nil
 }
 
+// UninstallOnly implements hooks.UninstallOnly: an apply of Multus is the same
+// with this hook and without.
+func (h *multusHook) UninstallOnly() {}
+
 // CancelsUninstall implements hooks.UninstallCanceler: until the last step
 // Multus is there, and an apply brings back what is not. Sync does the nodes.
-func (h *multusRemoval) CancelsUninstall() {}
+func (h *multusHook) CancelsUninstall() {}
 
 // registerMultusHooks gives Multus and OVS CNI their hook.
 func (r *ReleaseReconciler) registerMultusHooks() {
-	log := r.Log.WithName("hook-multus")
-	removal := func(component string) *multusRemoval {
-		return &multusRemoval{component: component, client: r.Client, reader: r.reader(), runner: r.Runner, log: log}
+	for _, name := range []string{multusComponent, ovsCNIComponent} {
+		r.hookReg.Register(name, &multusHook{component: name, client: r.Client, reader: r.reader(), runner: r.Runner,
+			log: r.Log.WithName("hook-multus")})
 	}
-	r.hookReg.Register(multusComponent, multusHook{hooks.NewMultusHook(r.Client, log), removal(multusComponent)})
-	r.hookReg.Register(ovsCNIComponent, ovsCNIHook{multusRemoval: removal(ovsCNIComponent)})
 }
 
 // withMultus tells whether OVS CNI is uninstalled because the feature is off,
 // which takes Multus too. One that is marked Removed alone leaves Multus.
-func (h *multusRemoval) withMultus(ctx context.Context) (bool, error) {
+func (h *multusHook) withMultus(ctx context.Context) (bool, error) {
 	config, err := h.config(ctx)
 	if err != nil || config.Spec.Features.OVSCNI.Enabled {
 		return false, err
@@ -278,7 +260,7 @@ func (h *multusRemoval) withMultus(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (h *multusRemoval) config(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
+func (h *multusHook) config(ctx context.Context) (*k4allv1alpha1.ClusterConfig, error) {
 	list := &k4allv1alpha1.ClusterConfigList{}
 	if err := h.reader.List(ctx, list); err != nil {
 		return nil, fmt.Errorf("list ClusterConfigs: %w", err)
@@ -292,7 +274,7 @@ func (h *multusRemoval) config(ctx context.Context) (*k4allv1alpha1.ClusterConfi
 // UninstallBlocked implements hooks.UninstallGuard. With the feature off
 // decideOVSCNI has asked the same already; this is for multus-cni marked
 // Removed.
-func (h *multusRemoval) UninstallBlocked(ctx context.Context, _ string) (string, error) {
+func (h *multusHook) UninstallBlocked(ctx context.Context, _ string) (string, error) {
 	if h.component == ovsCNIComponent {
 		if with, err := h.withMultus(ctx); err != nil || !with {
 			return "", err
@@ -305,7 +287,7 @@ func (h *multusRemoval) UninstallBlocked(ctx context.Context, _ string) (string,
 // removal (see the top of the file). For OVS CNI it ends when every node is
 // done, for Multus when nothing of it is left on the nodes and its DaemonSet is
 // gone. It says which node is not done.
-func (h *multusRemoval) PrepareUninstall(ctx context.Context, _ string) (string, error) {
+func (h *multusHook) PrepareUninstall(ctx context.Context, _ string) (string, error) {
 	if h.component == ovsCNIComponent {
 		if with, err := h.withMultus(ctx); err != nil || !with {
 			return "", err
@@ -357,7 +339,7 @@ type multusWorld struct {
 }
 
 // look reads the cluster, past the cache.
-func (h *multusRemoval) look(ctx context.Context) (*multusWorld, error) {
+func (h *multusHook) look(ctx context.Context) (*multusWorld, error) {
 	config, err := h.config(ctx)
 	if err != nil {
 		return nil, err
@@ -418,7 +400,7 @@ func (w *multusWorld) multusSince(node string) time.Time {
 // takeOff takes Multus's file off every node while Multus runs: "" when all
 // are done, else which are not, and why. The first node goes alone: if new
 // pods do not start there, they still do on all the others.
-func (h *multusRemoval) takeOff(ctx context.Context, w *multusWorld) (string, error) {
+func (h *multusHook) takeOff(ctx context.Context, w *multusWorld) (string, error) {
 	// Of a removal that was taken back at its last step.
 	for _, pod := range w.steps[multusLastLook] {
 		if err := h.drop(ctx, pod); err != nil {
@@ -461,7 +443,7 @@ func openNodes(what string, open []string) string {
 }
 
 // takeOffNode is takeOff on one node: "" when it is done.
-func (h *multusRemoval) takeOffNode(ctx context.Context, w *multusWorld, node *corev1.Node) (string, error) {
+func (h *multusHook) takeOffNode(ctx context.Context, w *multusWorld, node *corev1.Node) (string, error) {
 	off, try := w.steps[multusTakeOff][node.Name], w.steps[multusTryPod][node.Name]
 	why, err := h.script(ctx, w, node, multusTakeOff)
 	if err != nil || why != "" {
@@ -495,7 +477,7 @@ func (h *multusRemoval) takeOffNode(ctx context.Context, w *multusWorld, node *c
 
 // lastLook looks at every node once Multus's pods are gone: "" when none has
 // its file.
-func (h *multusRemoval) lastLook(ctx context.Context, w *multusWorld) (string, error) {
+func (h *multusHook) lastLook(ctx context.Context, w *multusWorld) (string, error) {
 	var open []string
 	for i := range w.nodes {
 		if len(w.multus[w.nodes[i].Name]) > 0 {
@@ -528,7 +510,7 @@ func notReadyNote(node *corev1.Node) string {
 }
 
 // script runs multusOffScript on a node as a step: "" once it ended well.
-func (h *multusRemoval) script(ctx context.Context, w *multusWorld, node *corev1.Node, step string) (string, error) {
+func (h *multusHook) script(ctx context.Context, w *multusWorld, node *corev1.Node, step string) (string, error) {
 	pod := w.steps[step][node.Name]
 	switch {
 	case pod == nil:
@@ -555,7 +537,7 @@ func (h *multusRemoval) script(ctx context.Context, w *multusWorld, node *corev1
 }
 
 // start makes the pod of a step on a node.
-func (h *multusRemoval) start(ctx context.Context, w *multusWorld, node *corev1.Node, step string) error {
+func (h *multusHook) start(ctx context.Context, w *multusWorld, node *corev1.Node, step string) error {
 	pod := h.runner.pod(multusStepPodName(step, node.Name), node, multusOffScript("", w.cni),
 		map[string]string{multusStepLabel: step, runnerNodeLabel: shortName(node.Name)}, multusPodDeadline)
 	if step == multusTryPod {
@@ -578,7 +560,7 @@ func multusStepPodName(step, node string) string {
 }
 
 // drop deletes a pod of the removal: the step is done again there.
-func (h *multusRemoval) drop(ctx context.Context, pod *corev1.Pod) error {
+func (h *multusHook) drop(ctx context.Context, pod *corev1.Pod) error {
 	if pod == nil || pod.DeletionTimestamp != nil {
 		return nil
 	}
@@ -589,7 +571,7 @@ func (h *multusRemoval) drop(ctx context.Context, pod *corev1.Pod) error {
 }
 
 // dropLater is drop for a step that failed: after multusTryAgain, not at once.
-func (h *multusRemoval) dropLater(ctx context.Context, pod *corev1.Pod) error {
+func (h *multusHook) dropLater(ctx context.Context, pod *corev1.Pod) error {
 	if clockNow(h.now).Sub(endedAt(pod)) < multusTryAgain {
 		return nil
 	}
@@ -608,7 +590,7 @@ func endedAt(pod *corev1.Pod) time.Time {
 }
 
 // Cleanup deletes the pods of the removal once Multus is uninstalled.
-func (h *multusRemoval) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.ClusterConfigSpec) error {
+func (h *multusHook) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.ClusterConfigSpec) error {
 	if h.component != multusComponent || h.runner == nil {
 		return nil
 	}
@@ -625,7 +607,7 @@ func (h *multusRemoval) Cleanup(ctx context.Context, _ string, _ k4allv1alpha1.C
 // after that pod ended, and writes it again. The pod is deleted once Multus has
 // started after it, so an operator that restarts goes on. Restarting Multus
 // interrupts no pod.
-func (h *multusRemoval) Sync(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
+func (h *multusHook) Sync(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
 	if h.component != multusComponent || h.runner == nil {
 		return 0, nil
 	}
@@ -660,7 +642,7 @@ func (h *multusRemoval) Sync(ctx context.Context, _ k4allv1alpha1.ComponentSpec,
 
 // putBack has Multus write its file again on the node of a pod that took it
 // away, and tells whether it has.
-func (h *multusRemoval) putBack(ctx context.Context, w *multusWorld, node string, pod *corev1.Pod) (bool, error) {
+func (h *multusHook) putBack(ctx context.Context, w *multusWorld, node string, pod *corev1.Pod) (bool, error) {
 	if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
 		return false, nil // it may still take the file away: it ends by itself
 	}

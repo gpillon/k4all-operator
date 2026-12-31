@@ -59,7 +59,7 @@ const (
 // uninstall and its status). A Multus somebody else installed, or one the
 // release leaves to the admin (Unmanaged), is not k4all's to keep. Nor is
 // one the release marks Removed: that is asked for whatever the feature says,
-// and the component says itself what holds it (multusRemoval.UninstallBlocked).
+// and the component says itself what holds it (multusHook.UninstallBlocked).
 func multusInstalled(ctx context.Context, c client.Reader, rm *k4allv1alpha1.ReleaseManifest) (bool, error) {
 	spec, listed := rm.Spec.Components[multusComponent]
 	status := rm.Status.Components[multusComponent]
