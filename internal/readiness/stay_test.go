@@ -222,11 +222,12 @@ func TestEvaluate_WhatStaysOnTheOnlyControlPlane(t *testing.T) {
 	}
 	const stops = "Info/StopsAtReboot"
 	for name, tc := range map[string]struct {
-		have func(s *Snapshot)
-		want map[string]int
-		held string // the start of the hold's message, "" when nothing holds the node
-		says string // in the message of the finding of kind
-		kind string
+		have     func(s *Snapshot)
+		want     map[string]int
+		held     string // the start of the hold's message, "" when nothing holds the node
+		says     string // in the message of the finding of kind
+		kind     string
+		noReboot bool
 	}{
 		"a pinned pod": {
 			have: func(s *Snapshot) { dep(s, "vpn", 1, pinned) },
@@ -300,6 +301,23 @@ func TestEvaluate_WhatStaysOnTheOnlyControlPlane(t *testing.T) {
 			want: map[string]int{stops: 1, "Disrupts/PinnedToNode": 1, "Disrupts/SingleNodeShortStop": 1},
 			kind: KindSingleNodeShortStop, says: "the pod asks 1800 s to stop; at the reboot it gets 300 s",
 		},
+		"its emptyDir is not lost with an eviction": {
+			have: func(s *Snapshot) {
+				dep(s, "cache", 1, pinned, func(p *corev1.Pod) {
+					p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+				})
+			},
+			want: map[string]int{stops: 1, "Disrupts/PinnedToNode": 1},
+		},
+		"a drain without a reboot: what stays runs on": {
+			have: func(s *Snapshot) {
+				dep(s, "db", 1, pinned)
+				s.PDBs = append(s.PDBs, pdb("db", "db", 0, 1, 1, 1))
+			},
+			noReboot: true,
+			want:     map[string]int{},
+		},
 		"DNS here: one stays": {
 			have: func(s *Snapshot) {
 				s.Pods = append(s.Pods, pod("dns-a", "boot", replicated, inDNS(1)), pod("dns-b", "boot", replicated, inDNS(2)))
@@ -314,7 +332,7 @@ func TestEvaluate_WhatStaysOnTheOnlyControlPlane(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &Snapshot{Nodes: three()}
 			tc.have(s)
-			res := evaluate(t, s, Options{Stay: true, Now: stayNow})
+			res := evaluate(t, s, Options{Stay: true, Now: stayNow, NoReboot: tc.noReboot})
 			got := kinds(res.Node("boot"))
 			delete(got, "Info/AllReplicasHere")
 			delete(got, "Info/PDBShort")
