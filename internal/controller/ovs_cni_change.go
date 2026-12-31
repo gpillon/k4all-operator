@@ -20,27 +20,24 @@ import (
 // The feature installs Multus and OVS CNI. Multus's pod writes its CNI
 // configuration into /etc/cni/net.d of its node, first in the directory, with
 // the token of its ServiceAccount beside it, and every pod start on the node
-// goes through it from then on. An uninstall deletes the DaemonSet, the
-// ServiceAccount and the NetworkAttachmentDefinitions, and leaves that file:
-// the node then hands every new pod, also one that asks for no secondary
-// network, to a Multus the API server no longer knows, and the pod stays in
-// ContainerCreating ("error waiting for pod: Unauthorized"). The pods that
-// run go on, the node is Ready, every component says Skipped: nobody notices
-// before the next pod start (seen on a lab node; an operator up to
-// v0.8.0-rc.1 did this in 16 seconds, and with a bridge, an attachment and a
-// pod on it still there).
+// goes through it from then on, also of a pod that asks for no secondary
+// network. That file without Multus stops every new pod of the node
+// ("error waiting for pod: Unauthorized"), while the pods that run go on and
+// the node is Ready.
 //
-// The operator cannot clean a node's directory yet. So it refuses the edit:
-// while Multus is installed and the field is off, it works with the field
-// on. Multus and OVS CNI stay installed and managed, Cilium keeps
-// cni.exclusive off, the ClusterConfig says so in ConditionSecondaryNetworks,
-// and the field put back to true ends it. Turning the feature on is never
-// refused, nor is the field off on a cluster that has no Multus of k4all's
-// (multusInstalled).
+// So the operator removes Multus only after its file is off every node
+// (multus_removal.go), and starts only when nothing needs Multus and every
+// node can be reached (multusHolds). Until then it refuses the edit: it works
+// with the field on, Multus and OVS CNI stay installed and managed, and the
+// ClusterConfig says why in ConditionSecondaryNetworks. It asks again at every
+// reconcile, also once the removal has begun: what comes to need Multus before
+// it is gone stops the removal, and Multus writes its files again. Turning the
+// feature on is never refused, nor is the field off on a cluster that has no
+// Multus of k4all's (multusInstalled).
 //
-// A cluster an earlier operator already left that way has no Multus any
-// more, and nothing in the API tells it from one that never had the feature:
-// the operator says nothing there, and installs nothing.
+// A cluster that an operator before v0.8.0 left without Multus and with its
+// file on the nodes cannot be told in the API from one that never had the
+// feature: the operator says nothing there, and installs nothing.
 
 const (
 	// multusComponent is Multus in the release, and multusDaemonSet its
@@ -61,8 +58,8 @@ const (
 // whatever a stale status says (an operator that stopped between the
 // uninstall and its status). A Multus somebody else installed, or one the
 // release leaves to the admin (Unmanaged), is not k4all's to keep. Nor is
-// one the release marks Removed: k4all uninstalls it then, whatever the
-// feature says, and a condition that says it stays would not be true.
+// one the release marks Removed: that is asked for whatever the feature says,
+// and the component says itself what holds it (multusHook.UninstallBlocked).
 func multusInstalled(ctx context.Context, c client.Reader, rm *k4allv1alpha1.ReleaseManifest) (bool, error) {
 	spec, listed := rm.Spec.Components[multusComponent]
 	status := rm.Status.Components[multusComponent]
@@ -85,53 +82,55 @@ func multusInstalled(ctx context.Context, c client.Reader, rm *k4allv1alpha1.Rel
 		}), nil
 }
 
-// secondaryNetworksChangeRefusal answers "can k4all carry out this change of
-// features.ovsCni.enabled on a running cluster?": "" when it can, else why
-// not. It is the one place that decides: what removes Multus from the nodes
-// starts where decideOVSCNI asks, once this returns "" for a removal.
-//
-// Today it refuses the removal, always, and nothing else.
-func secondaryNetworksChangeRefusal(installed, wanted bool) string {
-	if !installed || wanted {
-		return ""
-	}
-	return "features.ovsCni.enabled cannot be turned off on a running cluster yet: Multus is installed, and removing it " +
-		"would leave its CNI configuration on every node, where no new pod could start. Multus and OVS CNI stay installed " +
-		"and managed. The removal comes in a later release."
-}
-
 // ovsCNIDecision is what the operator does about features.ovsCni.
 type ovsCNIDecision struct {
 	// enabled is the feature the reconcile works with: the spec's, or on
 	// while its removal is refused.
 	enabled bool
-	// refused is the message of ConditionSecondaryNetworks; "" when the
-	// reconcile does what the field says.
-	refused string
+	// refused is the message of ConditionSecondaryNetworks while something
+	// needs Multus, and removing while Multus is being removed; "" when the
+	// cluster has what the field says.
+	refused, removing string
 }
 
 // decideOVSCNI is what the operator does about features.ovsCni: wanted is
-// the spec's, installed whether the cluster has Multus.
-func decideOVSCNI(wanted, installed bool) ovsCNIDecision {
-	why := secondaryNetworksChangeRefusal(installed, wanted)
-	if why == "" {
-		// The removal starts here, once there is one.
+// the spec's, installed whether the cluster has Multus, holds why Multus must
+// stay (multusHolds).
+func decideOVSCNI(wanted, installed bool, holds string) ovsCNIDecision {
+	if wanted || !installed || holds == "" {
 		return ovsCNIDecision{enabled: wanted}
 	}
-	return ovsCNIDecision{enabled: true, refused: why + " Set the field back to true."}
+	return ovsCNIDecision{enabled: true, refused: "features.ovsCni.enabled is false, and Multus and OVS CNI stay installed and " +
+		"managed because of " + holds + ". k4all-operator removes them as soon as nothing holds them. To keep them, set the " +
+		"field back to true."}
+}
+
+// multusRemoving is what the components say while Multus is removed: which
+// nodes are not done. OVS CNI goes with Multus only when the feature is off.
+func multusRemoving(rm *k4allv1alpha1.ReleaseManifest, enabled bool) string {
+	for _, name := range []string{ovsCNIComponent, multusComponent} {
+		if st := rm.Status.Components[name]; uninstallUnfinished(st) && (name == multusComponent || !enabled) {
+			return "Multus and OVS CNI are being removed: " + st.Message
+		}
+	}
+	return ""
 }
 
 // condition is ConditionSecondaryNetworks, and whether the ClusterConfig
 // has it.
 func (d ovsCNIDecision) condition(generation int64) (metav1.Condition, bool) {
-	if d.refused == "" {
+	reason, message := k4allv1alpha1.ReasonRefused, d.refused
+	if message == "" {
+		reason, message = k4allv1alpha1.ReasonRemoving, d.removing
+	}
+	if message == "" {
 		return metav1.Condition{}, false
 	}
 	return metav1.Condition{
 		Type:               k4allv1alpha1.ConditionSecondaryNetworks,
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: generation,
-		Reason:             k4allv1alpha1.ReasonRefused,
-		Message:            d.refused,
+		Reason:             reason,
+		Message:            message,
 	}, true
 }

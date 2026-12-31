@@ -187,6 +187,22 @@ type UninstallPreparer interface {
 	PrepareUninstall(ctx context.Context, name string) (pending string, err error)
 }
 
+// UninstallCanceler is an UninstallPreparer whose work can be taken back at
+// any point (Multus). A component that is wanted again while it is
+// Uninstalling is applied at once, and the hook's Sync puts back what
+// PrepareUninstall took away; the others finish the uninstall first.
+type UninstallCanceler interface {
+	UninstallPreparer
+	CancelsUninstall()
+}
+
+// UninstallOnly is implemented by a hook that takes no part in the apply of
+// its component (Multus): the component's appliedHash is the one it has
+// without a hook, so an operator that brings the hook applies nothing again.
+type UninstallOnly interface {
+	UninstallOnly()
+}
+
 // Remover is implemented by a hook that removes its component itself: once
 // the UninstallGuard and the UninstallPreparer (if any) let the uninstall go
 // on, the reconciler calls Remove instead of deleting every object the

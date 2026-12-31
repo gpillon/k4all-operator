@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -107,6 +108,8 @@ func (l *secondaryLab) restart() {
 	l.r.hookReg = hooks.NewRegistry(l.c, logr.Discard())
 	l.probe = &cniProbe{}
 	l.r.hookReg.Register("probe", l.probe)
+	l.r.Runner = &NodeRunner{Client: l.c, Namespace: "default"}
+	l.r.registerMultusHooks()
 }
 
 // reconcile runs the release reconcile. When it applied Multus, the lab is
@@ -251,12 +254,32 @@ func (l *secondaryLab) wantInstalled(when string, uid types.UID) {
 	}
 }
 
-const secondaryRefusal = "features.ovsCni.enabled cannot be turned off on a running cluster yet: Multus is installed, and removing " +
-	"it would leave its CNI configuration on every node, where no new pod could start. Multus and OVS CNI stay installed and " +
-	"managed. The removal comes in a later release. Set the field back to true."
+// secondaryRefusal is the condition's message while holds keeps Multus.
+func secondaryRefusal(holds string) string {
+	return "features.ovsCni.enabled is false, and Multus and OVS CNI stay installed and managed because of " + holds +
+		". k4all-operator removes them as soon as nothing holds them. To keep them, set the field back to true."
+}
 
-// features.ovsCni turned off on a cluster that has Multus is refused: nothing
-// is uninstalled, Multus and OVS CNI stay managed (a new version of the
+// heldByPod is what holds Multus while the pod of attached runs.
+const heldByPod = "the pod default/attached with a secondary network"
+
+// attached makes a pod with a secondary network, which holds Multus.
+func (l *secondaryLab) attached() *corev1.Pod {
+	l.t.Helper()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "attached",
+			Annotations: map[string]string{podNetworksAnnotation: "lan"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app"}}},
+	}
+	if err := l.c.Create(context.Background(), pod); err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { _ = l.c.Delete(context.Background(), pod, client.GracePeriodSeconds(0)) })
+	return pod
+}
+
+// features.ovsCni turned off while a pod has a secondary network is refused:
+// nothing is uninstalled, Multus and OVS CNI stay managed (a new version of the
 // release is applied), the hooks are given the feature as on (Cilium keeps
 // cni.exclusive off), the ClusterConfig says why, also to an operator that
 // started in between, and the field put back ends it. The spec is not
@@ -280,12 +303,13 @@ func TestOVSCNI_TurningTheFeatureOffIsRefused(t *testing.T) {
 	}
 
 	// The admin turns it off, and the operator restarts before it reconciles.
+	lab.attached()
 	lab.set(false)
 	lab.restart()
 	lab.reconcile()
 	lab.wantInstalled("turned off", ds.UID)
-	if got := lab.refusal(); got != secondaryRefusal {
-		t.Errorf("condition %q, want %q", got, secondaryRefusal)
+	if got := lab.refusal(); got != secondaryRefusal(heldByPod) {
+		t.Errorf("condition %q, want %q", got, secondaryRefusal(heldByPod))
 	}
 	if lab.config().Spec.Features.OVSCNI.Enabled {
 		t.Error("the spec was written back")
@@ -308,7 +332,7 @@ func TestOVSCNI_TurningTheFeatureOffIsRefused(t *testing.T) {
 	if !lab.probe.config.Features.OVSCNI.Enabled {
 		t.Error("a hook was given the feature as off while its removal is refused")
 	}
-	if got := lab.refusal(); got != secondaryRefusal {
+	if got := lab.refusal(); got != secondaryRefusal(heldByPod) {
 		t.Errorf("after a release sync: condition %q", got)
 	}
 
@@ -402,7 +426,7 @@ func TestMultusInstalled(t *testing.T) {
 		"somebody else's Multus":                       {&managed, k4allv1alpha1.ComponentStateSkipped, daemonSet(byHand), false},
 		"left to the admin in the release":             {&unmanaged, k4allv1alpha1.ComponentStateInstalled, daemonSet(applied), false},
 		"reported as Unmanaged":                        {&managed, k4allv1alpha1.ComponentStateUnmanaged, daemonSet(applied), false},
-		"marked Removed in the release":                {&removed, k4allv1alpha1.ComponentStateInstalled, daemonSet(applied), false},
+		"marked Removed: the component's own guard":    {&removed, k4allv1alpha1.ComponentStateInstalled, daemonSet(applied), false},
 		"not in the release":                           {nil, "", daemonSet(applied), false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -440,30 +464,28 @@ func TestMultusInstalled(t *testing.T) {
 	}
 }
 
-// Only the removal of an installed Multus is refused; the reconcile then
-// works with the feature on.
+// Only the removal of an installed Multus that something needs is refused; the
+// reconcile then works with the feature on.
 func TestDecideOVSCNI(t *testing.T) {
 	for name, tc := range map[string]struct {
 		wanted, installed bool
+		holds             string
 		enabled, refused  bool
 	}{
-		"on, installed":      {true, true, true, false},
-		"on, not installed":  {true, false, true, false},
-		"off, not installed": {false, false, false, false},
-		"off, installed":     {false, true, true, true},
+		"on, installed":             {true, true, "", true, false},
+		"on, not installed":         {true, false, "", true, false},
+		"off, not installed":        {false, false, "", false, false},
+		"off, installed, needed":    {false, true, heldByPod, true, true},
+		"off, installed, no longer": {false, true, "", false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			d := decideOVSCNI(tc.wanted, tc.installed)
+			d := decideOVSCNI(tc.wanted, tc.installed, tc.holds)
 			cond, has := d.condition(7)
 			if d.enabled != tc.enabled || (d.refused != "") != tc.refused || has != tc.refused {
 				t.Fatalf("%+v, condition %v", d, has)
 			}
-			if !tc.refused {
-				return
-			}
-			if d.refused != secondaryRefusal || cond.Type != k4allv1alpha1.ConditionSecondaryNetworks ||
-				cond.Status != metav1.ConditionFalse || cond.Reason != k4allv1alpha1.ReasonRefused ||
-				cond.Message != secondaryRefusal || cond.ObservedGeneration != 7 {
+			if tc.refused && (cond.Type != k4allv1alpha1.ConditionSecondaryNetworks || cond.Status != metav1.ConditionFalse ||
+				cond.Reason != k4allv1alpha1.ReasonRefused || cond.Message != secondaryRefusal(tc.holds) || cond.ObservedGeneration != 7) {
 				t.Errorf("%+v, %+v", d, cond)
 			}
 		})
@@ -510,6 +532,7 @@ func TestOVSCNI_NothingIsUninstalledWhenMultusCannotBeRead(t *testing.T) {
 	if ds == nil {
 		t.Fatal("the feature did not install Multus")
 	}
+	lab.attached()
 	lab.set(false)
 	lab.restart()
 	lab.r.Client = lab.multusReadFails(errors.New("the API server is away"))
@@ -544,8 +567,8 @@ func TestOVSCNI_NothingIsUninstalledWhenMultusCannotBeRead(t *testing.T) {
 	lab.restart()
 	lab.reconcile()
 	lab.wantInstalled("once the read works again", ds.UID)
-	if got := lab.refusal(); got != secondaryRefusal {
-		t.Errorf("condition %q, want %q", got, secondaryRefusal)
+	if got := lab.refusal(); got != secondaryRefusal(heldByPod) {
+		t.Errorf("condition %q, want %q", got, secondaryRefusal(heldByPod))
 	}
 }
 
@@ -559,6 +582,7 @@ func TestOVSCNI_MultusIsReadPastTheCache(t *testing.T) {
 	if ds == nil {
 		t.Fatal("the feature did not install Multus")
 	}
+	lab.attached()
 	lab.set(false)
 	lab.restart()
 	lab.r.APIReader = lab.c
@@ -567,38 +591,7 @@ func TestOVSCNI_MultusIsReadPastTheCache(t *testing.T) {
 	lab.reconcile()
 
 	lab.wantInstalled("with a cache that has no DaemonSet", ds.UID)
-	if got := lab.refusal(); got != secondaryRefusal {
-		t.Errorf("condition %q, want %q", got, secondaryRefusal)
-	}
-}
-
-// multus-cni marked Removed in the release, by hand, with the feature off:
-// k4all uninstalls it, as it does any component marked so, and the
-// ClusterConfig does not say that Multus stays.
-func TestOVSCNI_AMultusMarkedRemovedIsNotSaidToStay(t *testing.T) {
-	lab := newSecondaryLab(t, true)
-	lab.reconcile()
-	if lab.multus() == nil {
-		t.Fatal("the feature did not install Multus")
-	}
-	rm := &k4allv1alpha1.ReleaseManifest{}
-	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "k4all"}, rm); err != nil {
-		t.Fatal(err)
-	}
-	spec := rm.Spec.Components[multusComponent]
-	spec.Management = k4allv1alpha1.ComponentManagementRemoved
-	rm.Spec.Components[multusComponent] = spec
-	if err := lab.c.Update(context.Background(), rm); err != nil {
-		t.Fatal(err)
-	}
-	lab.set(false)
-
-	lab.reconcile()
-
-	if got := lab.refusal(); got != "" {
-		t.Errorf("condition %q while Multus is being removed", got)
-	}
-	if ds := lab.multus(); ds != nil && ds.DeletionTimestamp == nil {
-		t.Errorf("Multus marked Removed is still there: %+v", ds.ObjectMeta)
+	if got := lab.refusal(); got != secondaryRefusal(heldByPod) {
+		t.Errorf("condition %q, want %q", got, secondaryRefusal(heldByPod))
 	}
 }
