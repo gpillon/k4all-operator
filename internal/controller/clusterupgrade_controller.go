@@ -191,7 +191,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if in.Self = d.self(ctx); in.Self != nil {
 		in.SelfNode = in.Self.Node
 		if readiness.OnlyControlPlane(nodeList.Items, in.SelfNode) {
-			in.Self.Stays = "the API is on this node alone"
+			in.Self.Stays = apiHere
 		}
 	}
 	if inFlight != "" {

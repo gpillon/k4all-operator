@@ -214,7 +214,7 @@ func (r *NodeSettingsReconciler) runActions(ctx context.Context, d drainer, m re
 		if check != nil && check.res.Node(node) != nil {
 			return check, nil
 		}
-		c, err := d.check(ctx, nil, readiness.Options{Order: []string{node}, Done: plan.Done, Now: in.Now})
+		c, err := d.check(ctx, nil, readiness.Options{Order: []string{node}, Done: plan.Done, Now: in.Now, Stay: true})
 		if err == nil {
 			checks, check = append(checks, c), c
 		}
@@ -306,9 +306,9 @@ func (r *NodeSettingsReconciler) readinessCheck(ctx context.Context, d drainer, 
 	switch {
 	case plan.Next != "":
 		return d.check(ctx, []string{plan.Next}, readiness.Options{Order: []string{plan.Next}, Done: plan.Done,
-			Now: in.Now, NoReboot: plan.NoReboot})
+			Now: in.Now, NoReboot: plan.NoReboot, Stay: true})
 	case facts:
-		return d.check(ctx, nil, readiness.Options{Done: plan.Done, Now: in.Now})
+		return d.check(ctx, nil, readiness.Options{Done: plan.Done, Now: in.Now, Stay: true})
 	}
 	return nil, nil
 }
@@ -384,13 +384,21 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 			if err != nil {
 				return in, nil, err
 			}
-			node.Load, node.Stays = loadOf(pods)
+			kept, err := d.staying(ctx, nodeList.Items, n.Name, in.Now)
+			if err != nil {
+				return in, nil, err
+			}
+			node.Load, node.Stays = loadOf(pods, kept)
+			node.Keeps = len(kept) > 0
 		}
 		in.Nodes = append(in.Nodes, node)
 		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {
 			inStep = n.Name
 			pods, err := d.pods(ctx, n.Name)
 			if err != nil {
+				return in, nil, err
+			}
+			if err := d.markStaying(ctx, nodeList.Items, n.Name, pods, in.Now); err != nil {
 				return in, nil, err
 			}
 			in.Pods[n.Name] = pods
@@ -443,7 +451,9 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return in, nil, err
 	}
-	in.Self = d.self(ctx)
+	if in.Self = d.self(ctx); in.Self != nil && readiness.OnlyControlPlane(nodeList.Items, in.Self.Node) {
+		in.Self.Stays = apiHere
+	}
 	if r.selfEvictTried != inStep {
 		r.selfEvictTried = ""
 	}

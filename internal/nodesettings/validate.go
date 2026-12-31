@@ -20,11 +20,13 @@ type Node struct {
 	// PodCIDR is spec.podCIDR, the node's pod CIDR when the IPAM uses it.
 	PodCIDR string
 	// Room is what the node has for pods, Load what its pods take, and Stays
-	// what those take that a drain leaves (static and DaemonSet pods). Load
-	// and Stays are read only for a node that lacks the settings (Pending).
+	// what those take that a drain leaves: static and DaemonSet pods, and with
+	// Keeps, on the only control plane, what no other node can take. Load and
+	// Stays are read only for a node that lacks the settings (Pending).
 	Room  Room
 	Load  Load
 	Stays Load
+	Keeps bool
 }
 
 // PodNetwork is how the nodes get their pod addresses, for the maxPods check.

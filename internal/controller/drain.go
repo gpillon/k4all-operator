@@ -49,19 +49,34 @@ func (d drainer) pods(ctx context.Context, nodeName string) ([]drain.Pod, error)
 	return out, nil
 }
 
-// markStaying marks the pods of nodeName that its drain leaves there
+// staying are the pods of nodeName that its drain leaves there, and why
 // (readiness.Stay): on the only control plane of several nodes, those that no
-// other node can take. It reads the cluster again at each look, so a pod whose
-// last other node is lost while the node is drained stays from then on.
-func (d drainer) markStaying(ctx context.Context, nodes []corev1.Node, nodeName string, pods []drain.Pod, now time.Time) error {
-	if !readiness.OnlyControlPlane(nodes, nodeName) || len(pods) == 0 {
-		return nil
+// other node can take. Nothing is read for any other node.
+func (d drainer) staying(ctx context.Context, nodes []corev1.Node, nodeName string, now time.Time) (map[string]string, error) {
+	if !readiness.OnlyControlPlane(nodes, nodeName) {
+		return nil, nil
 	}
 	snap, err := readiness.CollectPlacement(ctx, d.APIReader)
 	if err != nil {
-		return fmt.Errorf("which pods stay on %s: %w", nodeName, err)
+		return nil, fmt.Errorf("which pods stay on %s: %w", nodeName, err)
 	}
-	stay := readiness.Stay(snap, nodeName, now)
+	return readiness.Stay(snap, nodeName, now), nil
+}
+
+// apiHere is why the operator's own pod stays on the only control plane.
+const apiHere = "the API is on this node alone"
+
+// markStaying marks the pods of nodeName that stay (staying). It reads the
+// cluster again at each look, so a pod whose last other node is lost while the
+// node is drained stays from then on.
+func (d drainer) markStaying(ctx context.Context, nodes []corev1.Node, nodeName string, pods []drain.Pod, now time.Time) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	stay, err := d.staying(ctx, nodes, nodeName, now)
+	if err != nil {
+		return err
+	}
 	for i := range pods {
 		pods[i].Stays = stay[pods[i].String()]
 	}
@@ -117,8 +132,9 @@ func (d drainer) podsOn(ctx context.Context, nodeName string) ([]corev1.Pod, err
 
 // loadOf is what the pods of a node take of it, as kubelet counts them when
 // it starts: all but the finished ones. stays is the part of the pods that a
-// drain leaves there: the static and the DaemonSet ones.
-func loadOf(pods []corev1.Pod) (all, stays nodesettings.Load) {
+// drain leaves there: the static and the DaemonSet ones, and those of kept
+// (staying).
+func loadOf(pods []corev1.Pod, kept map[string]string) (all, stays nodesettings.Load) {
 	add := func(l *nodesettings.Load, requests corev1.ResourceList) {
 		l.Pods++
 		l.CPU += requests.Cpu().MilliValue()
@@ -137,7 +153,7 @@ func loadOf(pods []corev1.Pod) (all, stays nodesettings.Load) {
 		}
 		requests := resourcehelper.PodRequests(p, resourcehelper.PodResourcesOptions{})
 		add(&all, requests)
-		if _, mirror := p.Annotations[corev1.MirrorPodAnnotationKey]; mirror || ownedByDaemonSet(*p) {
+		if _, mirror := p.Annotations[corev1.MirrorPodAnnotationKey]; mirror || ownedByDaemonSet(*p) || kept[p.Namespace+"/"+p.Name] != "" {
 			add(&stays, requests)
 		}
 	}
