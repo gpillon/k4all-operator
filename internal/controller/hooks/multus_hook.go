@@ -14,6 +14,9 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
 
+// daemonSetKind is the kind of a DaemonSet.
+const daemonSetKind = "DaemonSet"
+
 // MultusComponent is Multus in the release (features.ovsCni).
 const MultusComponent = "multus-cni"
 
@@ -75,7 +78,7 @@ func (h *MultusHook) endpoint(ctx context.Context) (*apiServerEndpoint, error) {
 
 // MutatesManifest implements ManifestMutator: Multus's DaemonSet.
 func (h *MultusHook) MutatesManifest(obj *unstructured.Unstructured) bool {
-	return obj.GetKind() == "DaemonSet" && obj.GetName() == multusDaemonSet
+	return obj.GetKind() == daemonSetKind && obj.GetName() == multusDaemonSet
 }
 
 // MutateManifest implements ManifestMutator: the endpoint goes into the
