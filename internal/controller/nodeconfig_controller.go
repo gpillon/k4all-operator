@@ -56,8 +56,8 @@ type NodeConfigReconciler struct {
 	Log       logr.Logger
 	APIReader client.Reader
 
-	// The watch of the NodeNetworkStates starts once nmstate serves them:
-	// the operator may install nmstate after it starts, or never.
+	// The NodeNetworkStates are watched while nmstate serves them: the
+	// operator may install nmstate after it starts, or never.
 	late lateWatch
 }
 
@@ -134,7 +134,7 @@ func (r *NodeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{RequeueAfter: ovsBridgeRetry}, nil
 	case ovs.retry > 0:
 		return ctrl.Result{RequeueAfter: ovs.retry}, nil
-	case r.late.running() && !r.watchNodeNetworkStates():
+	case r.late.running() && !r.watchNodeNetworkStates(ctx):
 		// nmstate is not installed (yet): ask again, there is no watch to
 		// tell.
 		return ctrl.Result{RequeueAfter: nmstatePoll}, nil
@@ -172,14 +172,12 @@ func (r *NodeConfigReconciler) inventory(ctx context.Context, node *corev1.Node)
 	return nodeNetworkInventory(state, node, bridges.Items, networks.Items), nil
 }
 
-// watchNodeNetworkStates starts the watch of the NodeNetworkStates once
-// nmstate serves them, and tells whether they are watched: a
-// NodeNetworkState has its node's name.
-func (r *NodeConfigReconciler) watchNodeNetworkStates() bool {
-	if r.late.started(nnsGVK) {
-		return true
-	}
-	watched, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
+// watchNodeNetworkStates watches the NodeNetworkStates while nmstate serves
+// them, and tells whether they are watched: a NodeNetworkState has its node's
+// name.
+func (r *NodeConfigReconciler) watchNodeNetworkStates(ctx context.Context) bool {
+	before := r.late.started(nnsGVK)
+	watched, err := r.late.start(ctx, func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
 		nns := &unstructured.Unstructured{}
 		nns.SetGroupVersionKind(gvk)
 		return []source.Source{source.Kind(c, nns, &handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{})}
@@ -187,7 +185,7 @@ func (r *NodeConfigReconciler) watchNodeNetworkStates() bool {
 	if err != nil {
 		r.Log.Error(err, "watch NodeNetworkStates")
 	}
-	if watched {
+	if watched && !before {
 		r.Log.Info("watching NodeNetworkStates for the nodes' network inventory")
 	}
 	return watched
@@ -495,7 +493,7 @@ func extractMACFromAnnotation(node *corev1.Node) string {
 
 func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// The inventory names the bridge and the network of each interface.
-	allNodes := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+	nodeRequests := func(ctx context.Context) []reconcile.Request {
 		nodes := &corev1.NodeList{}
 		if err := r.List(ctx, nodes); err != nil {
 			return nil
@@ -505,6 +503,9 @@ func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: n.Name}})
 		}
 		return requests
+	}
+	allNodes := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		return nodeRequests(ctx)
 	})
 	c, err := ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Node{}).
@@ -521,6 +522,5 @@ func (r *NodeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
-	return nil
+	return r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper(), nodeRequests)
 }

@@ -87,8 +87,10 @@ type MetadataReconciler struct {
 	// serves VirtualMachines yet (one minute when 0).
 	APIPollInterval time.Duration
 
-	// late watches VMs and Namespaces, once KubeVirt serves VMs.
-	late lateWatch
+	// late watches VMs while KubeVirt serves them; namespaces tells that the
+	// Namespaces are watched, from the first of these times on.
+	late       lateWatch
+	namespaces bool
 	// settings as the last cluster reconcile read them, for the VM watch's
 	// filter; nil before it.
 	settings atomic.Pointer[hooks.MetadataSettings]
@@ -99,9 +101,9 @@ type MetadataReconciler struct {
 	said map[types.UID]map[string]string
 }
 
-// SetupWithManager watches the ClusterConfig; VMs and Namespaces are
-// watched once KubeVirt serves VirtualMachines (the operator may install
-// KubeVirt after it starts, or never).
+// SetupWithManager watches the ClusterConfig; VMs are watched while KubeVirt
+// serves VirtualMachines (the operator may install KubeVirt after it starts,
+// or never), and Namespaces from then on.
 func (r *MetadataReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &k4allv1alpha1.ClusterConfig{}}
@@ -117,8 +119,9 @@ func (r *MetadataReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
-	return nil
+	return r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper(), func(context.Context) []reconcile.Request {
+		return []reconcile.Request{clusterRequest}
+	})
 }
 
 func (r *MetadataReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -128,6 +131,9 @@ func (r *MetadataReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if req == clusterRequest {
 		return r.reconcileAll(ctx, settings)
+	}
+	if !r.servesVMs() {
+		return ctrl.Result{}, nil // KubeVirt is gone, and the VM with it
 	}
 	vm := newVM()
 	switch err := r.Reader.Get(ctx, req.NamespacedName, vm); {
@@ -172,18 +178,21 @@ func (r *MetadataReconciler) readSettings(ctx context.Context) (hooks.MetadataSe
 	return s, nil
 }
 
-// reconcileAll starts the VM watch once KubeVirt serves VMs, then renders
-// (or removes) the Secret of every VM.
+// servesVMs tells whether the cache can be asked for VMs: for a kind that is
+// not served it would wait for ever. Without a manager the reader is a client.
+func (r *MetadataReconciler) servesVMs() bool {
+	return !r.late.running() || r.late.started(vmGVK)
+}
+
+// reconcileAll watches the VMs while KubeVirt serves them, and renders (or
+// removes) the Secret of every VM.
 func (r *MetadataReconciler) reconcileAll(ctx context.Context, s hooks.MetadataSettings) (ctrl.Result, error) {
-	if !r.late.started(vmGVK) {
-		started, err := r.startWatches()
-		if err != nil || !started {
-			poll := r.APIPollInterval
-			if poll <= 0 {
-				poll = time.Minute
-			}
-			return ctrl.Result{RequeueAfter: poll}, err
+	if started, err := r.startWatches(ctx); err != nil || !started {
+		poll := r.APIPollInterval
+		if poll <= 0 {
+			poll = time.Minute
 		}
+		return ctrl.Result{RequeueAfter: poll}, err
 	}
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(vmGVK.GroupVersion().WithKind("VirtualMachineList"))
@@ -199,10 +208,12 @@ func (r *MetadataReconciler) reconcileAll(ctx context.Context, s hooks.MetadataS
 	return ctrl.Result{}, errors.Join(errs...)
 }
 
-// startWatches watches VMs and Namespaces, once KubeVirt serves VMs.
-func (r *MetadataReconciler) startWatches() (bool, error) {
-	started, err := r.late.start(func(c cache.Cache, _ schema.GroupVersionKind) []source.Source {
-		return []source.Source{
+// startWatches watches the VMs while KubeVirt serves them, and Namespaces from
+// the first time on: the informer of the Namespaces stays when KubeVirt goes.
+func (r *MetadataReconciler) startWatches(ctx context.Context) (bool, error) {
+	before := r.late.started(vmGVK)
+	started, err := r.late.start(ctx, func(c cache.Cache, _ schema.GroupVersionKind) []source.Source {
+		sources := []source.Source{
 			source.Kind(c, newVM(), &handler.TypedEnqueueRequestForObject[*unstructured.Unstructured]{},
 				predicate.TypedFuncs[*unstructured.Unstructured]{
 					CreateFunc: func(e event.TypedCreateEvent[*unstructured.Unstructured]) bool { return r.mayServe(e.Object) },
@@ -213,7 +224,10 @@ func (r *MetadataReconciler) startWatches() (bool, error) {
 					DeleteFunc:  func(event.TypedDeleteEvent[*unstructured.Unstructured]) bool { return false },
 					GenericFunc: func(event.TypedGenericEvent[*unstructured.Unstructured]) bool { return false },
 				}),
-			source.Kind(c, &corev1.Namespace{},
+		}
+		if !r.namespaces {
+			r.namespaces = true
+			sources = append(sources, source.Kind(c, &corev1.Namespace{},
 				handler.TypedEnqueueRequestsFromMapFunc(r.vmsOf),
 				predicate.TypedFuncs[*corev1.Namespace]{
 					CreateFunc: func(event.TypedCreateEvent[*corev1.Namespace]) bool { return false },
@@ -222,10 +236,11 @@ func (r *MetadataReconciler) startWatches() (bool, error) {
 					},
 					DeleteFunc:  func(event.TypedDeleteEvent[*corev1.Namespace]) bool { return false },
 					GenericFunc: func(event.TypedGenericEvent[*corev1.Namespace]) bool { return false },
-				}),
+				}))
 		}
+		return sources
 	}, vmGVK)
-	if started {
+	if started && !before {
 		r.Log.Info("watching VirtualMachines for the metadata service")
 	}
 	return started, err
@@ -233,6 +248,9 @@ func (r *MetadataReconciler) startWatches() (bool, error) {
 
 // vmsOf are the VMs of a namespace whose PodSecurity level changed.
 func (r *MetadataReconciler) vmsOf(ctx context.Context, ns *corev1.Namespace) []reconcile.Request {
+	if !r.servesVMs() {
+		return nil
+	}
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(vmGVK.GroupVersion().WithKind("VirtualMachineList"))
 	if err := r.Reader.List(ctx, list, client.InNamespace(ns.Name)); err != nil {
