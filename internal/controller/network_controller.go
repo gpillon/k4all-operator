@@ -117,6 +117,7 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get
 // The Cilium agents: their DaemonSet is read, one pod at a time is deleted
 // (pods, above), which is recorded on cilium-config.
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;patch
@@ -876,7 +877,7 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 		}
 	}
 	if p.vip != nil {
-		ready, err := r.armVIP(ctx, w, d.apply, p.vip)
+		ready, err := r.armVIP(ctx, w, d.apply, p.vip, wait == "")
 		if err != nil {
 			return rolloutDecision{}, err
 		}

@@ -10,11 +10,13 @@ import (
 	"strings"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -51,6 +53,22 @@ import (
 // the next one must not go. What still has to follow is on the
 // node's NNCP (networkVIPAnnotation), so a new operator goes on with it.
 //
+// The node that holds the VIP gives it to another control plane first: with
+// the interface its kube-vip names gone, the lease would only run out, and
+// the VIP be away for up to 25 seconds. At the node's turn, with all else
+// ready, a pod that gives (vipGivesLabel) takes the place of the one that
+// checked: it moves kube-vip's manifest out of the kubelet's directory, and
+// kube-vip gives its lease up as it stops. Once the VIP answers on another
+// node, or after GIVE_SECONDS, the manifest goes back as it was, all of that
+// BEFORE the NNCP is written: kube-vip is there again, without the lease,
+// whatever becomes of the network, of the pod or of the operator. Only then
+// the pod is ready. It needs nothing of the API server for it. A manifest
+// that a killed pod or a reboot leaves aside is put back by k4all-upgrade on
+// the node, whose file and lock these are (Upgrader.give_api_address does the
+// same before a reboot): its agent looks every minute. A node whose
+// k4all-upgrade does not know the file yet keeps the VIP and its lease, and
+// so does one with nobody to take it (givesVIP).
+//
 // The tool reads ha.* from the ClusterConfig, and from the node's
 // /etc/k4all-config.yaml when the API does not answer. On a control plane
 // that joined, that file knows of no HA (the installer asks for it on the
@@ -78,6 +96,12 @@ const (
 	networkVIPAnnotation = "network.k4all.magesgate.com/api-vip"
 	// vipLabel on a runner pod names the move it follows (vipMove.Key).
 	vipLabel = "network.k4all.magesgate.com/api-vip"
+	// vipGivesLabel on a runner pod: it gives the VIP to another control
+	// plane before it is ready.
+	vipGivesLabel = "network.k4all.magesgate.com/api-vip-gives"
+	// kubeVIPLease is kube-vip's lease in kube-system: the node it names
+	// holds the VIP.
+	kubeVIPLease = "plndr-cp-lock"
 
 	haKubeVIP = "kubevip"
 	// kubeVIPClass is the class of the LoadBalancer Services kube-vip
@@ -325,6 +349,8 @@ type vipReport struct {
 	Answers bool `json:"answers"`
 	// Why says why it is refused, or what the host's tool said last.
 	Why string `json:"why"`
+	// Gave says whether a pod that gives the VIP away did, and why not.
+	Gave string `json:"gave"`
 }
 
 const (
@@ -354,14 +380,15 @@ func (rep vipReport) text() string {
 var vipHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 
 // vipScript follows a move on its node. resume: the address has moved
-// already, and there is nothing to check first.
-func vipScript(v *apiVIP, m *vipMove, resume bool) string {
+// already, and there is nothing to check first. gives: another control plane
+// gets the VIP before the script is ready.
+func vipScript(v *apiVIP, m *vipMove, resume, gives bool) string {
 	unsupported := ""
 	if v.kind == haKeepalived {
 		unsupported = keepalivedUnsupported
 	}
 	vars := "UNSUPPORTED=" + shQuote(unsupported) + "\nVIP=" + shQuote(v.host()) + "\nFROM=" + shQuote(m.From) + "\nTO=" + shQuote(m.To) +
-		"\nADDRESS=" + shQuote(strings.Trim(v.host(), "[]")) + fmt.Sprintf("\nFOLLOW=%d\nRESUME=%d\n", boolInt(m.Follow), boolInt(resume))
+		"\nADDRESS=" + shQuote(strings.Trim(v.host(), "[]")) + fmt.Sprintf("\nFOLLOW=%d\nRESUME=%d\nGIVE=%d\n", boolInt(m.Follow), boolInt(resume), boolInt(gives))
 	return vars + "MARK=" + shQuote(runnerResultMarker) + "\n" + vipBody
 }
 
@@ -396,6 +423,10 @@ func boolInt(b bool) int {
 //   - it reads ha.* from the ClusterConfig, and when the API does not
 //     answer (the VIP is gone) from /etc/k4all-config.yaml, of which it reads
 //     nothing else here; it asks the API with /etc/kubernetes/admin.conf.
+//
+// And of v2.8.6 and later, else the VIP is not given away: k4all-upgrade puts
+// ASIDE back in its place, each minute and after a boot, while it has LOCK. A
+// manifest that is there by then stays, here too.
 const vipBody = `set -u
 export LC_ALL=C
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
@@ -404,14 +435,18 @@ MANIFEST=/etc/kubernetes/manifests/kube-vip.yaml
 CONFIG=/etc/k4all-config.yaml
 ADMIN=/etc/kubernetes/admin.conf
 SCRATCH=/tmp
+ASIDE=/etc/kubernetes/kube-vip.yaml.k4all-aside
+LOCK=/var/lib/k4all/upgrade/lock
+GIVE_SECONDS=15
 last=""
+gave=""
 
 clean() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  ' | cut -c 1-400; }
 
 # say STATE DEFAULT INTERFACE ANSWERS WHY, when it is not what was said last
 say() {
-	line=$(printf '{"state":"%s","default":"%s","interface":"%s","answers":%s,"why":"%s"}' \
-		"$1" "$(clean "$2")" "$(clean "$3")" "$4" "$(clean "$5")")
+	line=$(printf '{"state":"%s","default":"%s","interface":"%s","answers":%s,"why":"%s","gave":"%s"}' \
+		"$1" "$(clean "$2")" "$(clean "$3")" "$4" "$(clean "$5")" "$(clean "$gave")")
 	[ "$line" = "$last" ] || printf '%s%s\n' "$MARK" "$line"
 	last="$line"
 }
@@ -490,7 +525,66 @@ preflight() {
 	done
 }
 
+# No hop and no pass of the agent is at work on the node, until fd 9 closes.
+alone() {
+	command -v flock >/dev/null 2>&1 || return 1
+	(: >>"$LOCK") 2>/dev/null || return 1
+	exec 9>>"$LOCK"
+	flock -w 20 9 && return 0
+	exec 9>&-
+	return 1
+}
+
+# kube-vip's manifest back in its place; one written there meanwhile stays.
+put_back() {
+	mv -n "$ASIDE" "$MANIFEST" 2>/dev/null
+	[ ! -e "$MANIFEST" ] || rm -f "$ASIDE"
+}
+
+# Another node has the VIP: it is on no interface here, and answers.
+elsewhere() { here=$(ip -o addr show to "$ADDRESS" 2>/dev/null) && [ -z "$here" ] && answers; }
+
+uptime_seconds() { cut -d. -f1 /proc/uptime; }
+
+# This node's kube-vip gives its lease up, for another one to take the VIP.
+# Not in a subshell: the pod's TERM must find the traps.
+give() {
+	if ! grep -qF "$ASIDE" "$TOOL" || ! systemctl -q is-active k4all-upgrade-agent.timer; then
+		gave="no: k4all-upgrade on the node would not put the manifest back if this pod were killed"
+		return
+	fi
+	if ! alone; then
+		gave="no: k4all-upgrade is at work on the node"
+		return
+	fi
+	if elsewhere; then
+		gave="no: another node has it already"
+	else
+		trap put_back EXIT
+		trap 'put_back; exit 143' TERM INT HUP
+		end=$(($(uptime_seconds) + GIVE_SECONDS))
+		gave=yes
+		mv "$MANIFEST" "$ASIDE"
+		until elsewhere; do
+			if [ "$(uptime_seconds)" -ge "$end" ]; then
+				gave="no: it answered on no other node in $GIVE_SECONDS s"
+				break
+			fi
+			sleep 0.5
+		done
+		put_back
+		trap - EXIT TERM INT HUP
+	fi
+	exec 9>&-
+}
+
+# Left aside by a pod that was killed. A hop's has the lock.
+if [ -e "$ASIDE" ] && alone; then
+	put_back
+	exec 9>&-
+fi
 [ "$RESUME" = 1 ] || preflight
+[ "$GIVE" = 0 ] || give
 
 key=""
 good=0
@@ -637,7 +731,7 @@ func (r *NetworkReconciler) checkAllVIPs(ctx context.Context, w *networkWorld, p
 		pod := w.vipPods[node.Name]
 		switch {
 		case pod == nil:
-			ready, err = false, r.startVIPPod(ctx, w, node, move, false)
+			ready, err = false, r.startVIPPod(ctx, w, node, move, false, false)
 		case pod.Labels[vipLabel] != move.Key:
 			ready, err = false, r.endVIPPod(ctx, w, pod)
 		case pod.DeletionTimestamp != nil:
@@ -701,7 +795,7 @@ func (r *NetworkReconciler) pendingVIP(ctx context.Context, w *networkWorld, pla
 func kubeVIPPod(node string) string { return "kube-vip-" + node }
 
 // kubeVIPRuns tells whether kube-vip runs on a node with the manifest that has
-// the VIP on iface. The kubelet deletes the static pod's object and makes it
+// the VIP on iface ("" for any). The kubelet deletes the static pod's object and makes it
 // again when the manifest changes, so one of before may still be there, or
 // none.
 func (r *NetworkReconciler) kubeVIPRuns(ctx context.Context, node, iface string) (bool, error) {
@@ -714,7 +808,7 @@ func (r *NetworkReconciler) kubeVIPRuns(ctx context.Context, node, iface string)
 		return false, fmt.Errorf("read the kube-vip pod of node %s: %w", node, err)
 	}
 	onIface := slices.ContainsFunc(pod.Spec.Containers, func(c corev1.Container) bool {
-		return slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "vip_interface" && e.Value == iface })
+		return slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "vip_interface" && (iface == "" || e.Value == iface) })
 	})
 	ready := slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
 		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
@@ -728,7 +822,7 @@ func (r *NetworkReconciler) keepVIPPod(ctx context.Context, w *networkWorld, nod
 	case superseded || !nodeReady(node):
 		return nil
 	case pod == nil:
-		return r.startVIPPod(ctx, w, node, move, true)
+		return r.startVIPPod(ctx, w, node, move, true, false)
 	case pod.DeletionTimestamp == nil && (pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed):
 		return r.endVIPPod(ctx, w, pod)
 	}
@@ -772,16 +866,62 @@ func (r *NetworkReconciler) refusal(ctx context.Context, pod *corev1.Pod) string
 	return ""
 }
 
+// givesVIP tells whether a node is to give the VIP to another control plane
+// before its address moves: it holds the VIP, and another one is ready and
+// runs kube-vip, which can take it. Not one where a pod gives the VIP away
+// itself: kube-vip may be about to stop there.
+func (r *NetworkReconciler) givesVIP(ctx context.Context, w *networkWorld, node string) (bool, error) {
+	if w.vip == nil || w.vip.kind != haKubeVIP {
+		return false, nil
+	}
+	if _, err := netip.ParseAddr(w.vip.address); err != nil {
+		return false, nil // a name: the script could not tell where it is
+	}
+	lease := &coordinationv1.Lease{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: metav1.NamespaceSystem, Name: kubeVIPLease}, lease); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read kube-vip's lease: %w", err)
+	}
+	if ptr.Deref(lease.Spec.HolderIdentity, "") != node {
+		return false, nil
+	}
+	for i := range w.nodes {
+		other := &w.nodes[i]
+		if other.Name == node || !nodeReady(other) || resolveNodeType(other) == nodeTypeWorker {
+			continue
+		}
+		if pod := w.vipPods[other.Name]; pod != nil && pod.Labels[vipGivesLabel] != "" {
+			if report, _ := r.vipReport(ctx, pod); report.State != vipReady {
+				continue
+			}
+		}
+		if runs, err := r.kubeVIPRuns(ctx, other.Name, ""); err != nil || runs {
+			return runs, err
+		}
+	}
+	return false, nil
+}
+
 // armVIP makes sure that the VIP follows the move of a node's plan, before
-// the NNCP that moves the address is written. ready: it can be written now.
-func (r *NetworkReconciler) armVIP(ctx context.Context, w *networkWorld, node string, move *vipMove) (ready bool, err error) {
+// the NNCP that moves the address is written, and that another control plane
+// has the VIP by then, when one can. last: all else is ready for the NNCP, so
+// the VIP can be given away now. ready: it can be written now.
+func (r *NetworkReconciler) armVIP(ctx context.Context, w *networkWorld, node string, move *vipMove, last bool) (ready bool, err error) {
 	pod := w.vipPods[node]
 	if pod == nil {
 		i := slices.IndexFunc(w.nodes, func(n corev1.Node) bool { return n.Name == node })
 		if i < 0 {
 			return false, nil // it left the cluster
 		}
-		return false, r.startVIPPod(ctx, w, &w.nodes[i], move, false)
+		gives := false
+		if last {
+			if gives, err = r.givesVIP(ctx, w, node); err != nil {
+				return false, err
+			}
+		}
+		return false, r.startVIPPod(ctx, w, &w.nodes[i], move, false, gives)
 	}
 	if pod.DeletionTimestamp != nil {
 		return false, nil
@@ -791,14 +931,36 @@ func (r *NetworkReconciler) armVIP(ctx context.Context, w *networkWorld, node st
 		return false, r.endVIPPod(ctx, w, pod)
 	}
 	report, out := r.vipReport(ctx, pod)
-	return !out.ended && report.State == vipReady && report.Default == move.From, nil
+	if out.ended || report.State != vipReady || report.Default != move.From {
+		return false, nil
+	}
+	if pod.Labels[vipGivesLabel] != "" {
+		logf.FromContext(ctx).Info("before the node's address moves, another control plane gets the API VIP", "node", node, "gave", report.Gave)
+		return true, nil
+	}
+	if !last {
+		return true, nil
+	}
+	// The pod that checked the node gives nothing away: the next one does.
+	gives, err := r.givesVIP(ctx, w, node)
+	if err != nil {
+		return false, err
+	}
+	if gives {
+		return false, r.endVIPPod(ctx, w, pod)
+	}
+	return true, nil
 }
 
-func (r *NetworkReconciler) startVIPPod(ctx context.Context, w *networkWorld, node *corev1.Node, move *vipMove, resume bool) error {
+func (r *NetworkReconciler) startVIPPod(ctx context.Context, w *networkWorld, node *corev1.Node, move *vipMove, resume, gives bool) error {
 	if r.Runner == nil {
 		return fmt.Errorf("the API VIP of node %s must follow its address, and there is no NodeRunner", node.Name)
 	}
-	pod := r.Runner.pod(vipPodName(node.Name), node, vipScript(w.vip, move, resume), map[string]string{vipLabel: move.Key, runnerNodeLabel: shortName(node.Name)}, vipPodDeadline)
+	labels := map[string]string{vipLabel: move.Key, runnerNodeLabel: shortName(node.Name)}
+	if gives {
+		labels[vipGivesLabel] = labelTrue
+	}
+	pod := r.Runner.pod(vipPodName(node.Name), node, vipScript(w.vip, move, resume, gives), labels, vipPodDeadline)
 	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create the pod %s: %w", pod.Name, err)
 	}
