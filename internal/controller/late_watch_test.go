@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -38,6 +39,8 @@ import (
 type watchCalls struct {
 	mu   sync.Mutex
 	seen map[string]int
+	// refused is a resource whose informers get no answer but an error.
+	refused string
 }
 
 func (w *watchCalls) config(cfg *rest.Config) *rest.Config {
@@ -46,9 +49,14 @@ func (w *watchCalls) config(cfg *rest.Config) *rest.Config {
 	cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Query().Get("watch") != "" || req.URL.Query().Has("resourceVersion") {
+				resource := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
 				w.mu.Lock()
-				w.seen[req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]]++
+				w.seen[resource]++
+				refused := w.refused == resource
 				w.mu.Unlock()
+				if refused {
+					return nil, errors.New("storage is (re)initializing")
+				}
 			}
 			return next.RoundTrip(req)
 		})
@@ -276,5 +284,31 @@ func TestLateWatch_TheReconcilersFollowTheirKinds(t *testing.T) {
 				t.Errorf("round %d: %d calls for %s, which are gone", round, n-gone[kind], kind)
 			}
 		}
+	}
+}
+
+// KubeVirt's VirtualMachine goes before the cache has its first list, as when
+// the API server does not serve a new kind yet: the metadata controller does
+// not wait for that list, and ends the watch.
+func TestLateWatch_EndsForAKindThatWasNeverListed(t *testing.T) {
+	const vms = "virtualmachines"
+	calls := &watchCalls{refused: vms}
+	startManager(t, calls.config(envtestConfig(t)), func(mgr ctrl.Manager) {
+		if err := (&MetadataReconciler{Client: mgr.GetClient(), Reader: mgr.GetCache(), APIReader: mgr.GetAPIReader(),
+			Recorder: events.NewFakeRecorder(100), Log: logr.Discard(), APIPollInterval: 200 * time.Millisecond,
+			Settings: func(context.Context) (hooks.MetadataSettings, error) {
+				return hooks.MetadataSettings{}, nil
+			}}).SetupWithManager(mgr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	remove := lateCRDs(t, "kubevirt-cdi-workloads.yaml")
+	eventually(t, "the kind is watched", func() bool { return calls.of(vms) > 0 })
+	remove()
+	time.Sleep(time.Second)
+	gone := calls.of(vms)
+	time.Sleep(4 * time.Second)
+	if n := calls.of(vms) - gone; n != 0 {
+		t.Errorf("%d calls for a kind that is gone", n)
 	}
 }

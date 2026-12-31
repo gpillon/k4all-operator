@@ -42,6 +42,8 @@ const (
 	metadataResync = 10 * time.Minute
 	// metadataRetry is sooner, while a Secret the VM names is missing.
 	metadataRetry = time.Minute
+	// vmListPoll is how soon to look again whether the cache has the VMs.
+	vmListPoll = time.Second
 	// psaEnforce is PodSecurity's enforced level of a namespace.
 	psaEnforce = "pod-security.kubernetes.io/enforce"
 	// metadataEventAction is the action of the metadata controller's
@@ -132,11 +134,10 @@ func (r *MetadataReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if req == clusterRequest {
 		return r.reconcileAll(ctx, settings)
 	}
-	if !r.servesVMs() {
-		return ctrl.Result{}, nil // KubeVirt is gone, and the VM with it
-	}
 	vm := newVM()
-	switch err := r.Reader.Get(ctx, req.NamespacedName, vm); {
+	switch read, err := r.late.read(vmGVK, func() error { return r.Reader.Get(ctx, req.NamespacedName, vm) }); {
+	case !read:
+		return ctrl.Result{}, nil // KubeVirt is gone, and the VM with it, or reconcileAll comes back
 	case apierrors.IsNotFound(err):
 		return ctrl.Result{}, nil // its Secret goes with it (owner reference)
 	case err != nil:
@@ -178,14 +179,8 @@ func (r *MetadataReconciler) readSettings(ctx context.Context) (hooks.MetadataSe
 	return s, nil
 }
 
-// servesVMs tells whether the cache can be asked for VMs: for a kind that is
-// not served it would wait for ever. Without a manager the reader is a client.
-func (r *MetadataReconciler) servesVMs() bool {
-	return !r.late.running() || r.late.started(vmGVK)
-}
-
 // reconcileAll watches the VMs while KubeVirt serves them, and renders (or
-// removes) the Secret of every VM.
+// removes) the Secret of every VM, once the cache has them.
 func (r *MetadataReconciler) reconcileAll(ctx context.Context, s hooks.MetadataSettings) (ctrl.Result, error) {
 	if started, err := r.startWatches(ctx); err != nil || !started {
 		poll := r.APIPollInterval
@@ -196,8 +191,11 @@ func (r *MetadataReconciler) reconcileAll(ctx context.Context, s hooks.MetadataS
 	}
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(vmGVK.GroupVersion().WithKind("VirtualMachineList"))
-	if err := r.Reader.List(ctx, list); err != nil {
+	switch read, err := r.late.read(vmGVK, func() error { return r.Reader.List(ctx, list) }); {
+	case err != nil:
 		return ctrl.Result{}, fmt.Errorf("list VirtualMachines: %w", err)
+	case !read:
+		return ctrl.Result{RequeueAfter: vmListPoll}, nil
 	}
 	var errs []error
 	for i := range list.Items {
@@ -248,12 +246,9 @@ func (r *MetadataReconciler) startWatches(ctx context.Context) (bool, error) {
 
 // vmsOf are the VMs of a namespace whose PodSecurity level changed.
 func (r *MetadataReconciler) vmsOf(ctx context.Context, ns *corev1.Namespace) []reconcile.Request {
-	if !r.servesVMs() {
-		return nil
-	}
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(vmGVK.GroupVersion().WithKind("VirtualMachineList"))
-	if err := r.Reader.List(ctx, list, client.InNamespace(ns.Name)); err != nil {
+	if _, err := r.late.read(vmGVK, func() error { return r.Reader.List(ctx, list, client.InNamespace(ns.Name)) }); err != nil {
 		r.Log.Error(err, "list the VMs of a namespace", "namespace", ns.Name)
 		return nil
 	}

@@ -92,6 +92,24 @@ func (w *lateWatch) started(gvks ...schema.GroupVersionKind) bool {
 	return true
 }
 
+// read runs fn, which reads objects of a kind from the cache, and tells
+// whether it did: not while the kind is not watched, or the cache does not
+// have its first list yet. Asked then, the cache waits for that list, without
+// end when the kind goes before it: a reconcile that waits cannot end the
+// watches. Nor do they end while fn runs, which would make a new informer.
+// Without a controller the reader is not the cache, and fn always runs.
+func (w *lateWatch) read(gvk schema.GroupVersionKind, fn func() error) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ctrl != nil {
+		kind, ok := w.watched[gvk]
+		if !ok || kind.informer.IsStopped() || !kind.informer.HasSynced() {
+			return false, nil
+		}
+	}
+	return true, fn()
+}
+
 // watchesKindOf tells whether the kind of a CustomResourceDefinition is
 // watched.
 func (w *lateWatch) watchesKindOf(crd string) bool {
