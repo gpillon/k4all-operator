@@ -804,7 +804,7 @@ func TestRemediation_AnswerWhileDraining(t *testing.T) {
 	if len(actions) != 2 || actions[0].Kind != ApplyRemediation || actions[1].Kind != Evict {
 		t.Fatalf("actions %+v", actions)
 	}
-	if r := actions[0].Record; r.Node != "cp-0" || r.Target != pdb || r.Hop != firstHop {
+	if r := actions[0].Record; r.Node != bootstrapNode || r.Target != pdb || r.Hop != firstHop {
 		t.Errorf("record %+v", r)
 	}
 }

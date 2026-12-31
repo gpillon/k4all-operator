@@ -1,6 +1,7 @@
 package readiness
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -35,13 +36,12 @@ func lost(ago time.Duration) func(*corev1.Node) {
 
 func cordoned(n *corev1.Node) { n.Spec.Unschedulable = true }
 
-// apart is a required anti-affinity between the pods with the label app=app.
-func apart(app string) podOpt {
-	return func(p *corev1.Pod) {
-		p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
-			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
-				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}}}}}}
-	}
+// apart gives a pod the label app=x and a required anti-affinity to that label.
+func apart(p *corev1.Pod) {
+	p.Labels["app"] = "x"
+	p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}}}}}
 }
 
 // inDNS makes a pod one of the cluster's DNS, made minutes after the others.
@@ -101,12 +101,12 @@ func TestStay(t *testing.T) {
 		},
 		"required anti-affinity: the other replica has the other node": {
 			nodes: []corev1.Node{w1},
-			pods:  []corev1.Pod{pod("a", "boot", replicated, withLabels("app", "x"), apart("x")), pod("b", "w1", replicated, withLabels("app", "x"), apart("x"))},
+			pods:  []corev1.Pod{pod("a", "boot", replicated, apart), pod("b", "w1", replicated, apart)},
 			want:  "apps/a", why: "pod anti-affinity on 1",
 		},
 		"required anti-affinity: a third node is free": {
 			nodes: []corev1.Node{w1, w2},
-			pods:  []corev1.Pod{pod("a", "boot", replicated, withLabels("app", "x"), apart("x")), pod("b", "w1", replicated, withLabels("app", "x"), apart("x"))},
+			pods:  []corev1.Pod{pod("a", "boot", replicated, apart), pod("b", "w1", replicated, apart)},
 		},
 		"its host port is taken on the other node": {
 			nodes: []corev1.Node{w1}, pods: []corev1.Pod{pod("a", "boot", replicated, onHostPort(80)), pod("b", "w1", replicated, onHostPort(80))},
@@ -209,11 +209,7 @@ func TestStay(t *testing.T) {
 func TestEvaluate_WhatStaysOnTheOnlyControlPlane(t *testing.T) {
 	pinned := nodeSelector(corev1.LabelHostname, "boot")
 	dep := func(s *Snapshot, app string, n int, opts ...podOpt) {
-		nodes := make([]string, n)
-		for i := range nodes {
-			nodes[i] = "boot"
-		}
-		deployment(s, app, nodes...)
+		deployment(s, app, slices.Repeat([]string{"boot"}, n)...)
 		for i := len(s.Pods) - n; i < len(s.Pods); i++ {
 			for _, o := range opts {
 				o(&s.Pods[i])

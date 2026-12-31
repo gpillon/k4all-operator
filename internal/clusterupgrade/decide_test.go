@@ -896,7 +896,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 			change: func(in *Input, _ map[string]string) {
 				in.Pods, in.Now, in.Retry = map[string][]Pod{"cp-0": appPods(1, now)}, now.Add(31*time.Minute), true
 				for i := range in.Previous.Nodes {
-					if n := &in.Previous.Nodes[i]; n.Name == "cp-0" {
+					if n := &in.Previous.Nodes[i]; n.Name == bootstrapNode {
 						n.Phase, n.Reason = k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonDrainTimeout
 					}
 				}
@@ -945,7 +945,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 			begun, actions := Decide(in)
 			expectActions(t, actions, Action{Kind: Cordon, Node: "cp-0"})
 			in.Previous, in.Graph, in.GraphErr = begun, nil, errors.New("no route to host")
-			i := slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == "cp-0" })
+			i := slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == bootstrapNode })
 			in.Nodes[i].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
 			tc.change(&in, in.Nodes[i].Annotations)
 
@@ -953,7 +953,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 				status, actions := Decide(in)
 				expectActions(t, actions, tc.want...)
 				expectPhase(t, status, tc.phase, tc.message)
-				if left := in.Nodes[i].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation]; left != "" && in.Spec.TargetRelease == "v2.7.0" &&
+				if left := in.Nodes[i].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation]; left != "" && in.Spec.TargetRelease == lastRelease &&
 					(status.CurrentHop != firstHop || !reflect.DeepEqual(status.Path, begun.Path)) {
 					t.Errorf("pass %d: hop %q, path %v, want %v as it was planned", pass, status.CurrentHop, hops(status.Path), hops(begun.Path))
 				}
@@ -967,7 +967,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 // that is no hop, and no node is behind it.
 func TestDecide_AClusterPatchAheadIsNoHopWithoutTheGraph(t *testing.T) {
 	in := Input{Spec: target(wantedPatch), Nodes: threeNodes(imageRelease), Graph: graph28(t), Now: now, ManifestRelease: imageRelease}
-	cp0 := in.Nodes[slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == "cp-0" })].Annotations
+	cp0 := in.Nodes[slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == bootstrapNode })].Annotations
 	cp0[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonReleased
 	cp0[k4allv1alpha1.NodeUpgradeTargetAnnotation], cp0[k4allv1alpha1.NodeUpgradePhaseAnnotation] = imageRelease, hostSync
 	in.Previous, _ = Decide(in)

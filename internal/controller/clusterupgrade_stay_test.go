@@ -31,8 +31,9 @@ func onlyControlPlane(t *testing.T) (b *upgradeTestbed, app, pinned, self *corev
 	return b, app, pinned, self
 }
 
-func (b *upgradeTestbed) asked(node string) string {
-	return b.node(node).Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]
+// asked is the release that cu-cp was asked to go to.
+func (b *upgradeTestbed) asked() string {
+	return b.node("cu-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]
 }
 
 // The drain of the only control plane moves what the worker can take, and asks
@@ -46,16 +47,16 @@ func TestClusterUpgrade_TheOnlyControlPlaneKeepsWhatFitsNowhereElse(t *testing.T
 	if !b.evicted(app) || b.evicted(pinned) || b.evicted(self) {
 		t.Fatalf("evicted app %v, pinned %v, the operator %v; want app alone", b.evicted(app), b.evicted(pinned), b.evicted(self))
 	}
-	if msg := cu.Status.Nodes[0].Message; msg != "1 pods left: default/app; 1 stay until the reboot" || b.asked("cu-cp") != "" {
-		t.Errorf("message %q, asked for %q", msg, b.asked("cu-cp"))
+	if msg := cu.Status.Nodes[0].Message; msg != "1 pods left: default/app; 1 stay until the reboot" || b.asked() != "" {
+		t.Errorf("message %q, asked for %q", msg, b.asked())
 	}
 
 	if err := b.c.Delete(context.Background(), app, client.GracePeriodSeconds(0)); client.IgnoreNotFound(err) != nil {
 		t.Fatal(err)
 	}
 	cu = b.reconcile()
-	if b.asked("cu-cp") != nextRelease || b.evicted(pinned) || b.evicted(self) {
-		t.Errorf("asked for %q, evicted pinned %v, the operator %v", b.asked("cu-cp"), b.evicted(pinned), b.evicted(self))
+	if b.asked() != nextRelease || b.evicted(pinned) || b.evicted(self) {
+		t.Errorf("asked for %q, evicted pinned %v, the operator %v", b.asked(), b.evicted(pinned), b.evicted(self))
 	}
 	if msg := cu.Status.Nodes[0].Message; !strings.HasSuffix(msg, "stay on the node until its reboot: default/pinned") {
 		t.Errorf("message %q", msg)
@@ -75,8 +76,8 @@ func TestClusterUpgrade_TheOnlyControlPlaneGoesOnWithoutTheOtherNodes(t *testing
 
 	setPDBStatus(t, b.c, budget, policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 0, CurrentHealthy: 1, DesiredHealthy: 1, ExpectedPods: 2})
 	b.reconcile()
-	if b.evicted(app) || b.asked("cu-cp") != "" {
-		t.Fatalf("app evicted %v, asked for %q: want the budget to refuse", b.evicted(app), b.asked("cu-cp"))
+	if b.evicted(app) || b.asked() != "" {
+		t.Fatalf("app evicted %v, asked for %q: want the budget to refuse", b.evicted(app), b.asked())
 	}
 
 	away := func(ago time.Duration) {
@@ -93,13 +94,13 @@ func TestClusterUpgrade_TheOnlyControlPlaneGoesOnWithoutTheOtherNodes(t *testing
 	b.r.Graphs = unreadableGraph{}
 	away(30 * time.Second)
 	b.reconcile()
-	if b.asked("cu-cp") != "" {
-		t.Fatalf("asked for %q half a minute after the worker was lost", b.asked("cu-cp"))
+	if b.asked() != "" {
+		t.Fatalf("asked for %q half a minute after the worker was lost", b.asked())
 	}
 	away(3 * time.Minute)
 	b.reconcile()
-	if b.asked("cu-cp") != nextRelease || b.evicted(app) {
-		t.Errorf("asked for %q, app evicted %v", b.asked("cu-cp"), b.evicted(app))
+	if b.asked() != nextRelease || b.evicted(app) {
+		t.Errorf("asked for %q, app evicted %v", b.asked(), b.evicted(app))
 	}
 }
 

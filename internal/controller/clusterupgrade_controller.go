@@ -181,23 +181,15 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		in.Nodes = append(in.Nodes, decideNode(n))
 		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
 			inFlight = n.Name
-			pods, err := d.pods(ctx, n.Name)
+			pods, err := d.pods(ctx, nodeList.Items, n.Name, in.Now)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 			in.Pods[n.Name] = pods
 		}
 	}
-	if in.Self = d.self(ctx); in.Self != nil {
+	if in.Self = d.self(ctx, nodeList.Items); in.Self != nil {
 		in.SelfNode = in.Self.Node
-		if readiness.OnlyControlPlane(nodeList.Items, in.SelfNode) {
-			in.Self.Stays = apiHere
-		}
-	}
-	if inFlight != "" {
-		if err := d.markStaying(ctx, nodeList.Items, inFlight, in.Pods[inFlight], in.Now); err != nil {
-			return ctrl.Result{}, err
-		}
 	}
 	if r.selfEvictTried != inFlight {
 		r.selfEvictTried = ""

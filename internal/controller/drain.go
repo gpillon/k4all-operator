@@ -35,16 +35,23 @@ type drainer struct {
 	Self types.NamespacedName
 }
 
-// pods is podsToEvict as the drain package sees them.
-func (d drainer) pods(ctx context.Context, nodeName string) ([]drain.Pod, error) {
+// pods is podsToEvict as the drain package sees them, with the ones that stay
+// marked (staying). It reads the cluster again at each look, so a pod whose last
+// other node is lost while the node is drained stays from then on. nodes are all
+// the nodes.
+func (d drainer) pods(ctx context.Context, nodes []corev1.Node, nodeName string, now time.Time) ([]drain.Pod, error) {
 	pods, err := d.podsToEvict(ctx, nodeName)
+	if err != nil || len(pods) == 0 {
+		return nil, err
+	}
+	stay, err := d.staying(ctx, nodes, nodeName, now)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]drain.Pod, 0, len(pods))
 	for _, p := range pods {
 		out = append(out, drain.Pod{Namespace: p.Namespace, Name: p.Name, UID: p.UID, Created: p.CreationTimestamp.Time,
-			Terminating: p.DeletionTimestamp != nil, NoController: declaresNoController(p)})
+			Terminating: p.DeletionTimestamp != nil, NoController: declaresNoController(p), Stays: stay[p.Namespace+"/"+p.Name]})
 	}
 	return out, nil
 }
@@ -63,29 +70,10 @@ func (d drainer) staying(ctx context.Context, nodes []corev1.Node, nodeName stri
 	return readiness.Stay(snap, nodeName, now), nil
 }
 
-// apiHere is why the operator's own pod stays on the only control plane.
-const apiHere = "the API is on this node alone"
-
-// markStaying marks the pods of nodeName that stay (staying). It reads the
-// cluster again at each look, so a pod whose last other node is lost while the
-// node is drained stays from then on.
-func (d drainer) markStaying(ctx context.Context, nodes []corev1.Node, nodeName string, pods []drain.Pod, now time.Time) error {
-	if len(pods) == 0 {
-		return nil
-	}
-	stay, err := d.staying(ctx, nodes, nodeName, now)
-	if err != nil {
-		return err
-	}
-	for i := range pods {
-		pods[i].Stays = stay[pods[i].String()]
-	}
-	return nil
-}
-
 // self is the operator's own pod and its node; nil when Self is not set or
-// the pod cannot be read (it is then never evicted).
-func (d drainer) self(ctx context.Context) *drain.Self {
+// the pod cannot be read (it is then never evicted). On the only control plane
+// of nodes it stays.
+func (d drainer) self(ctx context.Context, nodes []corev1.Node) *drain.Self {
 	if d.Self.Name == "" {
 		return nil
 	}
@@ -93,8 +81,12 @@ func (d drainer) self(ctx context.Context) *drain.Self {
 	if err := d.APIReader.Get(ctx, d.Self, p); err != nil || p.Spec.NodeName == "" {
 		return nil
 	}
-	return &drain.Self{Node: p.Spec.NodeName, Pod: drain.Pod{Namespace: p.Namespace, Name: p.Name,
+	self := &drain.Self{Node: p.Spec.NodeName, Pod: drain.Pod{Namespace: p.Namespace, Name: p.Name,
 		Created: p.CreationTimestamp.Time, Terminating: p.DeletionTimestamp != nil}}
+	if readiness.OnlyControlPlane(nodes, self.Node) {
+		self.Stays = "the API is on this node alone"
+	}
+	return self
 }
 
 // podsToEvict lists the pods the drain moves off nodeName: not the

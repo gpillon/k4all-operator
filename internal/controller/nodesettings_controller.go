@@ -394,11 +394,8 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 		in.Nodes = append(in.Nodes, node)
 		if _, ok := n.Annotations[nodesettings.StepAnnotation]; ok {
 			inStep = n.Name
-			pods, err := d.pods(ctx, n.Name)
+			pods, err := d.pods(ctx, nodeList.Items, n.Name, in.Now)
 			if err != nil {
-				return in, nil, err
-			}
-			if err := d.markStaying(ctx, nodeList.Items, n.Name, pods, in.Now); err != nil {
 				return in, nil, err
 			}
 			in.Pods[n.Name] = pods
@@ -451,9 +448,7 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return in, nil, err
 	}
-	if in.Self = d.self(ctx); in.Self != nil && readiness.OnlyControlPlane(nodeList.Items, in.Self.Node) {
-		in.Self.Stays = apiHere
-	}
+	in.Self = d.self(ctx, nodeList.Items)
 	if r.selfEvictTried != inStep {
 		r.selfEvictTried = ""
 	}
