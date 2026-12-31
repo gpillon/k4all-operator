@@ -124,9 +124,7 @@ spec:
       # Ingresses of class "nginx" with their nginx.ingress.kubernetes.io
       # annotations (ssl-passthrough included), until they move to traefik.
       # The operator's Traefik hook adds the service, the host ports and the
-      # default class from ClusterConfig spec.ingress.traefik (or
-      # spec.ingress.nginx on clusters installed before v2.4.0, until the
-      # operator moves it).
+      # default class from ClusterConfig spec.ingress.traefik.
       version: "42.4.0"
       repo: "https://traefik.github.io/charts"
       chart: traefik

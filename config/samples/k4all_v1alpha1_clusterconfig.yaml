@@ -31,8 +31,8 @@ spec:
     ha:
       type: none
   ingress:
-    # Traefik serves the routes from k4all v2.6.0. ingress.nginx is
-    # deprecated: on clusters installed earlier the operator moves it here.
+    # Traefik serves the routes. Without a dedicated IP it is on the node's
+    # own ports.
     traefik:
       dedicatedIP: ""
       isDefault: true

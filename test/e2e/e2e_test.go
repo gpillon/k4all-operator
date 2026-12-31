@@ -229,24 +229,21 @@ func nodeInternalIP() string {
 		"-o", `jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}`)
 }
 
-// dedicatedIP is the ingress.*.dedicatedIP controller is published on, or ""
-// when it listens on the node IP.
+// dedicatedIP is the ingress.traefik.dedicatedIP controller is published on,
+// or "" when it listens on the node IP, as ingress-nginx always does here.
 func dedicatedIP(controller string) string {
 	if controller == traefikController {
 		return expectedTraefik().DedicatedIP
 	}
-	return mustReadClusterConfig(clusterConfigFile).Spec.Ingress.NginxSettings().DedicatedIP
+	return ""
 }
 
-// expectedTraefik is ingress.traefik as the operator has it from k4all
-// v2.4.0: the one of the testdata ClusterConfig, or else its ingress.nginx,
-// which the operator moves there.
+// expectedTraefik is ingress.traefik of the testdata ClusterConfig.
 func expectedTraefik() k4allv1alpha1.TraefikIngressConfig {
-	ingress := mustReadClusterConfig(clusterConfigFile).Spec.Ingress
-	if ingress.Traefik != nil {
-		return *ingress.Traefik
+	if traefik := mustReadClusterConfig(clusterConfigFile).Spec.Ingress.Traefik; traefik != nil {
+		return *traefik
 	}
-	return k4allv1alpha1.TraefikIngressConfig(ingress.NginxSettings())
+	return k4allv1alpha1.TraefikIngressConfig{}
 }
 
 // routesIP is the address the k4all routes are published on through controller.
@@ -381,19 +378,18 @@ func expectNginxHandedOverToTraefik() {
 		"k4all-e2e/touched="+time.Now().Format("150405"), "--overwrite")
 }
 
-// expectNginxSettingsMovedToTraefik checks the ClusterConfig migration of
-// k4all v2.4.0: ingress.traefik set, ingress.nginx gone.
-func expectNginxSettingsMovedToTraefik() {
+// expectMigrationsCounted checks that the migrations of the ClusterConfig ran
+// once Traefik took ingress-nginx's place, and left ingress.traefik as it was.
+func expectMigrationsCounted() {
 	want := expectedTraefik()
 	Eventually(func(g Gomega) {
 		out, err := kubectl("get", "clusterconfig", clusterConfigName, "-o", "json")
 		g.Expect(err).NotTo(HaveOccurred(), out)
 		cc := &k4allv1alpha1.ClusterConfig{}
 		g.Expect(json.Unmarshal([]byte(out), cc)).To(Succeed())
-		g.Expect(cc.Spec.Ingress.Nginx).To(BeNil(), "ingress.nginx is still there")
 		g.Expect(cc.Spec.Ingress.Traefik).To(Equal(&want))
-		// 1 moves the settings at the sync, 2 (the ingress-nginx namespace)
-		// follows once ingress-nginx is uninstalled.
+		// 1 counts at the sync, 2 (the ingress-nginx namespace) follows once
+		// ingress-nginx is uninstalled.
 		g.Expect(cc.Annotations).To(HaveKeyWithValue("k4all.magesgate.com/migrations", "2"))
 	}, 5*time.Minute, pollInterval).Should(Succeed())
 }
@@ -938,7 +934,7 @@ var _ = Describe("K4All Operator", Ordered, func() {
 				upgradeTo(file, from, to)
 			})
 			if ingressController(from) == "nginx" && ingressController(to) == traefikController {
-				It("should move ingress.nginx to ingress.traefik", expectNginxSettingsMovedToTraefik)
+				It("should count the migrations and keep ingress.traefik", expectMigrationsCounted)
 				It("should hand the nginx routes over to Traefik", expectNginxHandedOverToTraefik)
 				if ip := dedicatedIP(traefikController); ip != "" {
 					It("should give Traefik the dedicated IP through MetalLB", func() {
