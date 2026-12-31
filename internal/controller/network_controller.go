@@ -411,8 +411,8 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // interface the plan keeps: it removes one that the plan counts as k4all's
 // and does not remove. Such an NNCP is wrong though its hash is the plan's
 // (k4all before v0.8.0 removed the own-name port of a bridge without an
-// uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
-// latest when its handler starts.
+// uplink, hasOwnPort), and an nmstate before v0.87.1 applies a stored NNCP
+// again, at the latest when its handler starts.
 //
 // One that nmstate failed is wrong too when it writes absent what the plan
 // does not: a leftover, or what the plan removes with its bridge's port list
