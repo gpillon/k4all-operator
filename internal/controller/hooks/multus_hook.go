@@ -30,8 +30,8 @@ const (
 // Multus's plugin runs on the node for every new pod, asks the API server for
 // the pod and gives up after 2.75 seconds. Its configuration stays on the
 // node over a reboot, so after a boot CRI-O calls it at once, before
-// kube-proxy or Cilium serves the Service's address: each pod of the node
-// then fails once, and the kubelet tries again 10 to 16 seconds later
+// kube-proxy or Cilium serves the Service's address: most pods of the node can
+// fail then, and the kubelet tries again 10 to 16 seconds later
 // (gpillon/k4all#377). The API server's endpoint needs neither. It is the one
 // the kubelet uses itself: a kubelet that has pods to start has reached it.
 //

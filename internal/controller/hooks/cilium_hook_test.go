@@ -73,7 +73,7 @@ func TestBuildCiliumValues_CiliumIsNotExclusiveWithMultusOrWithout(t *testing.T)
 }
 
 // After a boot the agent makes the networks of the node's pods at 10 a second,
-// not at Cilium's 0.5, at which pods waited 40 seconds more or were refused
+// not at Cilium's 0.5, at which they waited 30 seconds more, and can be refused
 // (k4all#377). A rate of the user's wins. A cluster that had none gets it:
 // with the revision of an earlier operator it would keep its applied hash.
 func TestBuildCiliumValues_ANodeThatBootsMakesItsPodNetworksFaster(t *testing.T) {
