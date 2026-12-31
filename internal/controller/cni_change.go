@@ -426,7 +426,7 @@ func (r *ReleaseReconciler) readCNI(
 // installs and keeps up to date, with what it decided about the CNI.
 //
 // From then on config.Spec names the CNI that runs, the OVS bridge of the
-// install (bridge) and a Multus whose removal is refused (decideOVSCNI),
+// install (bridge) and a Multus that something still needs (decideOVSCNI),
 // whatever was asked for since: components, hooks and status all read it.
 // It is never written back: the ClusterConfig's status is patched on its
 // own.
@@ -445,7 +445,13 @@ func (r *ReleaseReconciler) activeForCluster(
 	if err != nil {
 		return nil, cniDecision{}, err
 	}
-	cni.secondary = decideOVSCNI(config.Spec.Features.OVSCNI.Enabled, multus)
+	holds := ""
+	if multus && !config.Spec.Features.OVSCNI.Enabled {
+		if holds, err = multusHolds(ctx, r.Client, r.reader()); err != nil {
+			return nil, cniDecision{}, fmt.Errorf("cannot tell whether Multus may be removed: %w", err)
+		}
+	}
+	cni.secondary = decideOVSCNI(config.Spec.Features.OVSCNI.Enabled, multus, holds)
 	config.Spec.Networking.CNI.Type = cni.effective
 	config.Spec.Features.OVSBridge.Enabled = bridge.installed
 	config.Spec.Features.OVSCNI.Enabled = cni.secondary.enabled

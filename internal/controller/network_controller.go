@@ -157,7 +157,7 @@ func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
 func (r *NetworkReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
 
 // SetupWithManager watches bridges, networks and nodes; the kinds of
-// nmstate and of Multus are watched once the cluster serves them.
+// nmstate and of Multus are watched while the cluster serves them.
 func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &k4allv1alpha1.NetworkBridge{}}
@@ -188,8 +188,9 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
-	return nil
+	return r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper(), func(context.Context) []reconcile.Request {
+		return []reconcile.Request{networkRequest}
+	})
 }
 
 // nodeReadyChanged passes the Node updates that change whether the node is
@@ -205,13 +206,14 @@ var nodeReadyChanged = predicate.Funcs{
 	GenericFunc: func(event.GenericEvent) bool { return false },
 }
 
-// watchLate starts the watches of the kinds of nmstate and of Multus that
-// the cluster serves now, and tells whether all of them are watched.
+// watchLate watches the kinds of nmstate and of Multus that the cluster
+// serves now, ends the watches of those it does not serve any more, and tells
+// whether all of them are watched.
 func (r *NetworkReconciler) watchLate(ctx context.Context) bool {
 	if !r.late.running() {
 		return true
 	}
-	all, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
+	all, err := r.late.start(ctx, func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(gvk)
 		return []source.Source{source.Kind(c, obj,
