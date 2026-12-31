@@ -82,7 +82,7 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "Metrics key file name.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "Enable HTTP/2 for metrics and webhook servers.")
 	flag.StringVar(&nodeRunnerImage, "node-runner-image", controller.DefaultNodeRunnerImage,
-		"Image of the pods that run a script on a node (network tests, node firewall, API VIP): "+
+		"Image of the pods that run a script on a node (network tests, node firewall, API VIP, removal of Multus): "+
 			"it needs only a shell and nsenter, the tools are the node's own.")
 	flag.StringVar(&toolsImage, "tools-image", hooks.DefaultToolsImage,
 		"Container image used for node-level operations (binary install, static pods).")
@@ -167,6 +167,23 @@ func main() {
 		os.Exit(1)
 	}
 
+	self := types.NamespacedName{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("POD_NAME")}
+	// The pods that run a script on a node live next to the operator.
+	runnerNamespace := self.Namespace
+	if runnerNamespace == "" {
+		runnerNamespace = "k4all-operator-system"
+	}
+	podLogs, err := controller.PodLogs(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to read pod logs")
+		os.Exit(1)
+	}
+	nodeRunner := &controller.NodeRunner{
+		Client:    mgr.GetClient(),
+		Namespace: runnerNamespace,
+		Image:     nodeRunnerImage,
+		Logs:      podLogs,
+	}
 	if err = (&controller.ReleaseReconciler{
 		Client:     mgr.GetClient(),
 		Scheme:     mgr.GetScheme(),
@@ -175,6 +192,7 @@ func main() {
 		Log:        ctrl.Log.WithName("controllers").WithName("Release"),
 		APIReader:  mgr.GetAPIReader(),
 		Recorder:   mgr.GetEventRecorder("k4all-operator"),
+		Runner:     nodeRunner,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Release")
 		os.Exit(1)
@@ -192,7 +210,6 @@ func main() {
 	// The ClusterUpgrade and the node-settings rollout change one node at a
 	// time between them.
 	nodeLock := &controller.NodeLock{}
-	self := types.NamespacedName{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("POD_NAME")}
 	if err := (&controller.ClusterUpgradeReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
@@ -225,22 +242,6 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NodeSettings")
 		os.Exit(1)
-	}
-	// The pods that run a script on a node live next to the operator.
-	runnerNamespace := self.Namespace
-	if runnerNamespace == "" {
-		runnerNamespace = "k4all-operator-system"
-	}
-	podLogs, err := controller.PodLogs(mgr.GetConfig())
-	if err != nil {
-		setupLog.Error(err, "unable to read pod logs")
-		os.Exit(1)
-	}
-	nodeRunner := &controller.NodeRunner{
-		Client:    mgr.GetClient(),
-		Namespace: runnerNamespace,
-		Image:     nodeRunnerImage,
-		Logs:      podLogs,
 	}
 	if err := (&controller.NetworkReconciler{
 		Client:    mgr.GetClient(),

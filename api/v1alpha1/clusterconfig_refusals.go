@@ -1,10 +1,10 @@
 package v1alpha1
 
 // ClusterConfig condition types for a change of the spec on a running
-// cluster that k4all does not carry out. Each is there, False with reason
-// Refused, while the spec asks for what the cluster does not have; its
-// message says what is refused, why, and what to do. It is removed when the
-// spec is what the cluster has again.
+// cluster that k4all does not carry out, or not yet. Each is there, False
+// with reason Refused, while the spec asks for what the cluster does not
+// have; its message says what is refused, why, and what to do. It is removed
+// when the spec is what the cluster has again.
 const (
 	// ConditionCNISwitch: spec.networking.cni.type is not the CNI the
 	// cluster runs (status.activeCNI). While it is refused k4all uninstalls
@@ -16,16 +16,21 @@ const (
 	// k4all changes nothing on the nodes' network.
 	ConditionMainBridge = "MainBridge"
 	// ConditionSecondaryNetworks: spec.features.ovsCni.enabled is off on a
-	// cluster where k4all installed Multus. k4all cannot take Multus's CNI
-	// configuration off the nodes yet, and without that no new pod would
-	// start: while the edit is refused Multus and OVS CNI stay installed and
-	// managed, and status.features.ovsCniReady says what they are.
+	// cluster where k4all installed Multus. Refused while something needs
+	// Multus, or a node is not Ready: Multus and OVS CNI stay installed and
+	// managed, and status.features.ovsCniReady says what they are; the
+	// removal starts by itself when that is over. ReasonRemoving while they
+	// are being removed, with the nodes that are not done.
 	ConditionSecondaryNetworks = "SecondaryNetworks"
 )
 
 // ReasonRefused is the reason of ConditionCNISwitch, ConditionMainBridge and
 // ConditionSecondaryNetworks while k4all does not carry the change out.
 const ReasonRefused = "Refused"
+
+// ReasonRemoving is the reason of ConditionSecondaryNetworks while k4all
+// removes Multus and OVS CNI.
+const ReasonRemoving = "Removing"
 
 // The values of ClusterConfig.status.activeCNI besides a CNI's name
 // ("calico", "cilium"): what the cluster runs, never a copy of the spec.

@@ -72,6 +72,9 @@ type ReleaseReconciler struct {
 	// Recorder writes the ReleaseManifest's Events (events.k8s.io/v1); none
 	// when nil.
 	Recorder events.EventRecorder
+	// Runner runs the scripts that take Multus's CNI configuration off the
+	// nodes (multus_removal.go). Without one Multus is not removed.
+	Runner *NodeRunner
 
 	engine  *engine.Engine
 	hookReg *hooks.Registry
@@ -278,6 +281,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if r.hookReg == nil {
 		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
 			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage), hooks.WithAPIReader(r.APIReader))
+		r.registerMultusHooks()
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -383,7 +387,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if anyUninstalling(rm) {
 		requeue = sooner(requeue, uninstallPollInterval)
 	}
-	if anyUninstallRefused(rm) {
+	if anyUninstallRefused(rm) || cni.secondary.refused != "" {
 		requeue = sooner(requeue, uninstallRefusedPollInterval)
 	}
 	if rookComingUp(config.Status.Conditions) {
@@ -739,9 +743,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// Back in the release while its operator uninstalls it (KubeVirt,
 		// CDI): the install waits until that is over, then starts afresh.
 		// Applied to the CR being deleted, it would be Installed once the
-		// operator is done, with nothing running.
+		// operator is done, with nothing running. A hook that can take it back
+		// has the install at once (Multus).
 		if uninstallStarted(currentStatus) {
-			if st := r.prepareUninstall(ctx, log, name, currentStatus); st != nil {
+			if st := r.finishUninstall(ctx, log, name, currentStatus); st != nil {
 				rm.Status.Components[name] = *st
 				allOK = allOK && st.State != k4allv1alpha1.ComponentStateFailed
 				continue
@@ -1569,10 +1574,26 @@ func (r *ReleaseReconciler) prepareUninstall(
 	st.Message = pending
 	if st.State == k4allv1alpha1.ComponentStateFailed {
 		log.Info("the operator's uninstall is stuck", "name", name, "pending", pending)
-		st.Message = fmt.Sprintf("%s%s, for more than %d minutes: k4all-operator keeps the operator "+
-			"until it is done; to recover see %s", uninstallStuckPrefix, pending, int(uninstallWait.Minutes()), uninstallRecovery)
+		kept, recovery := "the operator", uninstallRecovery
+		if name == multusComponent || name == ovsCNIComponent {
+			kept, recovery = "what is left of "+name, cniDocs
+		}
+		st.Message = fmt.Sprintf("%s%s, for more than %d minutes: k4all-operator keeps %s "+
+			"until it is done; to recover see %s", uninstallStuckPrefix, pending, int(uninstallWait.Minutes()), kept, recovery)
 	}
 	return &st
+}
+
+// finishUninstall is prepareUninstall for a component that is wanted again
+// while it is uninstalled: nil when it may be applied, at once when its hook can
+// take the uninstall back (hooks.UninstallCanceler).
+func (r *ReleaseReconciler) finishUninstall(
+	ctx context.Context, log logr.Logger, name string, prev k4allv1alpha1.ComponentStatus,
+) *k4allv1alpha1.ComponentStatus {
+	if _, cancels := r.hookReg.Get(name).(hooks.UninstallCanceler); cancels {
+		return nil
+	}
+	return r.prepareUninstall(ctx, log, name, prev)
 }
 
 // uninstallWithCleanup uninstalls a component and runs its Cleanup hook (if any),
@@ -1719,6 +1740,7 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMainBridge)
 	}
+	cni.secondary.removing = multusRemoving(rm, config.Spec.Features.OVSCNI.Enabled)
 	if cond, ok := cni.secondary.condition(config.Generation); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
@@ -2007,7 +2029,8 @@ func (r *ReleaseReconciler) hashInputs(
 	if override, ok := config.ComponentOverrides[name]; ok {
 		inputs.Override = &override
 	}
-	if hook := r.hookReg.Get(name); hook != nil {
+	hook := r.hookReg.Get(name)
+	if _, uninstallOnly := hook.(hooks.UninstallOnly); hook != nil && !uninstallOnly {
 		inputs.Config = &hookConfig
 		if rev, ok := hook.(hooks.ValuesRevisioner); ok {
 			inputs.HookRevision = rev.ValuesRevision()
