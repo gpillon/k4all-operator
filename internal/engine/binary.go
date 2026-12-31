@@ -53,13 +53,43 @@ func (b *BinaryInstaller) installSingleBinary(ctx context.Context, name, binaryN
 	return b.runNodeJob(ctx, name, installPath, singleBinaryScript(name, binaryName, spec.Source, installPath))
 }
 
+// archTemplate stands for the architecture in the address of a download.
+const archTemplate = "{{ arch }}"
+
+// BinaryRevision is for the appliedHash of a component: with another one, the
+// operator installs a binary again at the same version. Up to operator v0.8.4 a
+// binary with {{ arch }} in its address could be the build for the operator's
+// node (#302). "" for every other component.
+func BinaryRevision(spec k4allv1alpha1.ComponentSpec) string {
+	if spec.Type != k4allv1alpha1.ComponentTypeBinary || !strings.Contains(spec.Source, archTemplate) {
+		return ""
+	}
+	return "node-arch"
+}
+
+// forNodeArch fills in the {{ arch }} of source with the architecture of the
+// node that the script runs on: script finds it out, address is source for a
+// string of the shell in double quotes. A source without it stays as it is.
+func forNodeArch(name, source string) (script, address string) {
+	if !strings.Contains(source, archTemplate) {
+		return "", source
+	}
+	return fmt.Sprintf(`case "$(uname -m)" in
+x86_64) ARCH=amd64 ;;
+aarch64) ARCH=arm64 ;;
+*) echo "%s is not installed: no build for the architecture of this node, $(uname -m)" >&2; exit 1 ;;
+esac
+`, name), strings.ReplaceAll(source, archTemplate, "${ARCH}")
+}
+
 // singleBinaryScript downloads a program next to the one that is there, and
 // puts it in its place when it is complete: an answer of the server that is an
 // error must not become the program. TARGET is overridable for tests.
 func singleBinaryScript(name, binaryName, source, installPath string) string {
+	arch, source := forNodeArch(name, source)
 	return fmt.Sprintf(`#!/bin/sh
 set -e
-T="${TARGET:-/target}"
+%[5]sT="${TARGET:-/target}"
 N="$T/.%[2]s.new"
 echo "Downloading %[1]s from %[3]s"
 mkdir -p "$T"
@@ -68,25 +98,29 @@ curl -fsSL -o "$N" "%[3]s"
 chmod 0755 "$N"
 mv -f "$N" "$T/%[2]s"
 echo "Installed %[1]s to %[4]s/%[2]s"
-`, name, binaryName, source, installPath)
+`, name, binaryName, source, installPath, arch)
 }
 
 func (b *BinaryInstaller) installTarball(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installPath string) error {
-	script := fmt.Sprintf(`#!/bin/sh
-set -e
-TMPDIR=$(mktemp -d)
-echo "Downloading %s tarball from %s"
-curl -fsSL "%s" | tar xz -C "$TMPDIR"
-mkdir -p /target
-cp -f "$TMPDIR"/* /target/ 2>/dev/null || true
-chmod +x /target/*
-rm -rf "$TMPDIR"
-echo "Installed %s to %s"
-`, name, spec.Source,
-		spec.Source,
-		name, installPath)
+	return b.runNodeJob(ctx, name, installPath, tarballScript(name, spec.Source, installPath))
+}
 
-	return b.runNodeJob(ctx, name, installPath, script)
+// tarballScript puts the files of a tarball on the node. TARGET is overridable
+// for tests.
+func tarballScript(name, source, installPath string) string {
+	arch, source := forNodeArch(name, source)
+	return fmt.Sprintf(`#!/bin/sh
+set -e
+%[4]sT="${TARGET:-/target}"
+TMPDIR=$(mktemp -d)
+echo "Downloading %[1]s tarball from %[2]s"
+curl -fsSL "%[2]s" | tar xz -C "$TMPDIR"
+mkdir -p "$T"
+cp -f "$TMPDIR"/* "$T"/ 2>/dev/null || true
+chmod +x "$T"/*
+rm -rf "$TMPDIR"
+echo "Installed %[1]s to %[3]s"
+`, name, source, installPath, arch)
 }
 
 func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script string) error {
