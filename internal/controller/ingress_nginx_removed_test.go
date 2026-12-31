@@ -25,7 +25,10 @@ import (
 // and leaves no trace that it was there. So nothing in this operator can keep
 // Traefik's dedicated IP, its ports on the node or its default class. A copy
 // in ingress.traefik, made before the CRD is applied (the k4all v2.9.0 upgrade
-// makes it), does.
+// makes it), does. Not on a cluster with HA kube-vip and a dedicated IP: the
+// copy gives the address from MetalLB to kube-vip, and with it a
+// loadBalancerClass, which the API server refuses on Traefik's existing
+// Service.
 //
 // The CRD is this tree's under a group of its own: the other tests share the
 // API server and its ClusterConfig CRD.
