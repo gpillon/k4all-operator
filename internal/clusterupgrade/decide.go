@@ -232,8 +232,6 @@ func ManifestUnsettled(reason string) bool {
 	return false
 }
 
-var roleOrder = map[string]int{"bootstrap": 0, "control": 1, "worker": 2}
-
 // Decide returns the ClusterUpgrade status and the actions to run now. It
 // moves at most one node: the one the operator cordoned, or else the next
 // one behind the current hop. The last step of a path to a cluster patch is
@@ -1188,8 +1186,9 @@ func askedHop(node Node, hop string) string {
 
 // waitFor says what keeps the next node, or the cluster step, from starting,
 // and which node: a CNI switch in work (no node: -1), a node not Ready, one
-// running a hop of its own, or one in a node-settings step (a ClusterUpgrade
-// and the node-settings rollout never change two nodes at once).
+// running a hop of its own, a control plane that has the turn, or a node in a
+// node-settings step (a ClusterUpgrade and the node-settings rollout never
+// change two nodes at once).
 func waitFor(nodes []Node) (string, int) {
 	if wait := CNISwitchInWork(nodes); wait != "" {
 		return wait, -1
@@ -1201,11 +1200,31 @@ func waitFor(nodes []Node) (string, int) {
 		if hop := n.Annotations[upgradeInProgressAnnotation]; hop != "" {
 			return fmt.Sprintf("waiting for the hop %s runs on its own (%s)", n.Name, hop), i
 		}
+		if wait := waitForTurn(n); wait != "" {
+			return wait, i
+		}
 		if nodesettings.StepRunning(n.Annotations) {
 			return "waiting for the node-settings step on " + n.Name, i
 		}
 	}
 	return "", -1
+}
+
+// waitForTurn says that n has the turn of the control planes for a hop that no
+// ClusterUpgrade asked for, or whose request is gone; "" when it has none. A hop
+// that stopped on HOLD before its reboot has no pause gate, and keeps the turn
+// once it changed the cluster. No other control plane starts until it ends, so
+// none is drained for it.
+func waitForTurn(n Node) string {
+	hop := n.Annotations[k4allv1alpha1.NodeUpgradeTurnAnnotation]
+	if hop == "" {
+		return ""
+	}
+	wait := fmt.Sprintf("waiting for the hop of %s to %s", n.Name, hop)
+	if n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostHold {
+		wait += ", which is on HOLD: " + hostMessage(n, "look there: sudo k4all-upgrade status")
+	}
+	return wait
 }
 
 // upgradeInProgressAnnotation is the pause gate k4all-upgrade sets during any hop.
@@ -1652,18 +1671,20 @@ func previous(in Input, name string) k4allv1alpha1.NodeUpgradeStatus {
 	return k4allv1alpha1.NodeUpgradeStatus{Name: name}
 }
 
-// sortedNodes orders nodes as they are upgraded: bootstrap, control, worker,
-// then by name, except that self, the node running the operator, goes last
-// among the nodes of its type: the operator moves once, onto a node done
-// already (k4all#97). The bootstrap node still goes first.
+// sortedNodes orders nodes as they are upgraded: the control planes, the
+// workers, the others (readiness.UpgradeRank), then by name, except that self,
+// the node running the operator, goes last among its like: the operator moves
+// once, onto a node done already (k4all#97). While a control plane runs a
+// release before v2.9.0, the bootstrap node still goes first, with the operator
+// on it too.
 func sortedNodes(nodes []Node, self string) []Node {
 	out := append([]Node(nil), nodes...)
-	rank := func(n Node) int {
-		if r, ok := roleOrder[n.Annotations[k4allv1alpha1.NodeTypeAnnotation]]; ok {
-			return r
-		}
-		return len(roleOrder)
+	annotations := make([]map[string]string, 0, len(nodes))
+	for _, n := range nodes {
+		annotations = append(annotations, n.Annotations)
 	}
+	place := readiness.UpgradeRank(annotations)
+	rank := func(n Node) int { return place(n.Annotations) }
 	sort.SliceStable(out, func(i, j int) bool {
 		if rank(out[i]) != rank(out[j]) {
 			return rank(out[i]) < rank(out[j])
