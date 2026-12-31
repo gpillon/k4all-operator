@@ -256,7 +256,7 @@ func TestReconcile_AComponentKeptBetweenTwoStepsJumpsNone(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			probe := &guardedRunning{runningProbe: runningProbe{version: webFrom, ready: true}}
 			c, r := awaitedStepOnEnvtest(t, &probe.runningProbe)
-			r.hookReg.Register("probe", probe)
+			r.hookReg.Replace("probe", probe)
 			probe.ready = false
 			rollOut(t, c, webKey)
 			seenTwice(t, c, r)
