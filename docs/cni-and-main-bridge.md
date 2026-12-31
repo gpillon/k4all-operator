@@ -273,11 +273,19 @@ the field, in the order of their dependencies, and the others stay `Installed` a
 
 ### After a boot
 
-Multus asks the API server for each new pod. The operator gives it the API server's own endpoint, the one the Cilium
-agents use: the `controlPlaneEndpoint` of `kube-system/kubeadm-config`, or the address of the only control plane. The
-address of the `kubernetes` Service, Multus's default, answers only once kube-proxy or Cilium runs, and the pods of a
-node that boots do not wait for that. `KUBERNETES_SERVICE_HOST` on the container `kube-multus` of `ds/kube-multus-ds`
-shows the endpoint. Multus keeps the Service when the cluster has several control planes and no `controlPlaneEndpoint`.
+Multus asks the API server for each new pod, by default at the address of the `kubernetes` Service. That address answers
+only once kube-proxy or Cilium runs, and the pods of a node that boots do not wait for that.
+
+- **With one control plane** the operator gives Multus the API server's own endpoint, the one the Cilium agents use: the
+  `controlPlaneEndpoint` of `kube-system/kubeadm-config`, or the address of the control plane.
+  `KUBERNETES_SERVICE_HOST` on the container `kube-multus` of `ds/kube-multus-ds` shows it.
+- **With several control planes** Multus keeps the Service. It reaches every API server, while the address that the
+  control planes share answers nobody for 15 to 20 seconds when the node that holds it loses its API server. The first
+  pods of a node that boots can fail once then, and the kubelet starts them again.
+
+A control plane is a node with the label `node-role.kubernetes.io/control-plane`, `Ready` or not. When a second one
+joins, or the last but one is deleted from the cluster, Multus's pods are replaced once. Multus also keeps the Service
+when no node has the label, or when the cluster does not tell the endpoint.
 
 With Cilium, the operator also sets the Helm value `apiRateLimit: endpoint-create=rate-limit:10/s`, which is
 `api-rate-limit` in `cilium-config`: the rate at which an agent starts to make the networks of new pods. With Cilium's

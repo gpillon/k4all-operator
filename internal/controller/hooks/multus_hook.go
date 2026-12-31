@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -28,15 +29,22 @@ const (
 )
 
 // MultusHook gives Multus the API server's own endpoint, the one the Cilium
-// agents get (ciliumAPIServer), in the place of the "kubernetes" Service.
+// agents get (ciliumAPIServer), in the place of the "kubernetes" Service, on a
+// cluster with one control plane.
 //
 // Multus's plugin runs on the node for every new pod, asks the API server for
 // the pod and gives up after 2.75 seconds. Its configuration stays on the
 // node over a reboot, so after a boot CRI-O calls it at once, before
 // kube-proxy or Cilium serves the Service's address: most pods of the node can
 // fail then, and the kubelet tries again 10 to 16 seconds later
-// (gpillon/k4all#377). The API server's endpoint needs neither. It is the one
-// the kubelet uses itself: a kubelet that has pods to start has reached it.
+// (gpillon/k4all#377). The API server's endpoint needs neither. With one
+// control plane it is the one the kubelet uses itself: a kubelet that has pods
+// to start has reached it.
+//
+// With several control planes the endpoint is the address they share. When the
+// node that holds it loses its API server, nobody answers there for 15 to 20
+// seconds, and no node could start a pod in that time. The Service has the
+// other API servers, so Multus keeps it.
 //
 // Multus has an option for this too, a file that it waits for
 // (readinessindicatorfile). That file would be Cilium's, and after a change
@@ -55,8 +63,9 @@ func NewMultusHook(c client.Client, log logr.Logger) *MultusHook {
 	return &MultusHook{client: c, log: log}
 }
 
-// ClusterInputs implements ClusterInputs: the endpoint. Multus is applied
-// again when it changes, and once by the first operator that knows it.
+// ClusterInputs implements ClusterInputs: the endpoint, "" for the Service.
+// Multus is applied again when it changes, as with a second control plane, and
+// once by the first operator that knows it.
 func (h *MultusHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (string, error) {
 	ep, err := h.endpoint(ctx)
 	if ep == nil || err != nil {
@@ -65,15 +74,34 @@ func (h *MultusHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Componen
 	return "api-server=" + net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port)), nil
 }
 
-// endpoint is the API server's, nil when it cannot be told from the cluster:
-// Multus then keeps the Service.
+// endpoint is the API server's, nil when Multus keeps the Service: without
+// exactly one control plane, and when the cluster does not tell the endpoint.
+// An error is a read that failed. It says nothing of the cluster, so nothing
+// is applied for it, and a Multus that runs stays as it is.
 func (h *MultusHook) endpoint(ctx context.Context) (*apiServerEndpoint, error) {
+	one, err := oneControlPlane(ctx, h.client)
+	if !one || err != nil {
+		return nil, err
+	}
 	ep, err := ciliumAPIServer(ctx, h.client)
-	if goerrors.Is(err, errNoAPIServerEndpoint) {
+	if goerrors.Is(err, errNoAPIServerEndpoint) || goerrors.Is(err, errNoEndpoint) {
 		h.log.V(1).Info("Multus reaches the API server through the kubernetes Service", "reason", err.Error())
 		return nil, nil
 	}
 	return ep, err
+}
+
+// oneControlPlane tells whether exactly one Node has kubeadm's label of a
+// control plane. Nothing else of the Node counts: one that is not Ready,
+// cordoned, drained or upgraded is a control plane still, until its Node is
+// deleted, so the answer does not change while a node restarts. A cluster
+// without the label is not known to have one.
+func oneControlPlane(ctx context.Context, c client.Reader) (bool, error) {
+	nodes := &corev1.NodeList{}
+	if err := c.List(ctx, nodes, client.HasLabels{ControlPlaneLabel}); err != nil {
+		return false, fmt.Errorf("list the control planes: %w", err)
+	}
+	return len(nodes.Items) == 1, nil
 }
 
 // MutatesManifest implements ManifestMutator: Multus's DaemonSet.

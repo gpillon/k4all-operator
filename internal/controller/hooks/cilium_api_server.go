@@ -75,6 +75,9 @@ const (
 // from the cluster.
 var errNoAPIServerEndpoint = goerrors.New("no API server endpoint found")
 
+// errNoEndpoint says that what kubeadm wrote was read, and is no endpoint.
+var errNoEndpoint = goerrors.New("not an endpoint")
+
 // apiServerEndpoint is the host and port the API server is reached at.
 type apiServerEndpoint struct {
 	Host string
@@ -125,7 +128,7 @@ func controlPlaneEndpoint(ctx context.Context, c client.Reader) (*apiServerEndpo
 		ControlPlaneEndpoint string `json:"controlPlaneEndpoint"`
 	}
 	if err := yaml.Unmarshal([]byte(cm.Data[kubeadmClusterConfiguration]), &cluster); err != nil {
-		return nil, fmt.Errorf("%s/%s %s: %w", kubeSystem, kubeadmConfigName, kubeadmClusterConfiguration, err)
+		return nil, fmt.Errorf("%w: %s/%s %s: %w", errNoEndpoint, kubeSystem, kubeadmConfigName, kubeadmClusterConfiguration, err)
 	}
 	if cluster.ControlPlaneEndpoint == "" {
 		return nil, nil
@@ -188,13 +191,13 @@ func parseEndpoint(endpoint string) (*apiServerEndpoint, error) {
 		// No port: a name, an IPv4 address, a bare or bracketed IPv6 one.
 		host = strings.TrimSuffix(strings.TrimPrefix(endpoint, "["), "]")
 		if host == "" || (strings.Contains(host, ":") && net.ParseIP(host) == nil) {
-			return nil, fmt.Errorf("%q is no host[:port]", endpoint)
+			return nil, fmt.Errorf("%w: %q is no host[:port]", errNoEndpoint, endpoint)
 		}
 		return &apiServerEndpoint{Host: host, Port: kubeadmAPIServerPort}, nil
 	}
 	n, err := strconv.Atoi(port)
 	if err != nil || n <= 0 || n > 65535 || host == "" {
-		return nil, fmt.Errorf("%q is no host:port", endpoint)
+		return nil, fmt.Errorf("%w: %q is no host:port", errNoEndpoint, endpoint)
 	}
 	return &apiServerEndpoint{Host: host, Port: n}, nil
 }

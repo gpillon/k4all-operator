@@ -451,8 +451,10 @@ func TestMultusHook_KeepsTheAppliedHash(t *testing.T) {
 }
 
 // Multus has one hook, which does both: the apply gives it the API server's
-// own endpoint, again when that changes, and features.ovsCni off takes it off
-// each node first.
+// own endpoint while there is one control plane, again when that changes, and
+// features.ovsCni off takes it off each node first. Each change of the answer
+// is one new generation of the DaemonSet, and a control plane that is not Ready
+// is none.
 func TestMultusHook_GivesTheEndpointAndLeavesTheNodes(t *testing.T) {
 	ctx := context.Background()
 	c := envtestClient(t)
@@ -465,14 +467,54 @@ func TestMultusHook_GivesTheEndpointAndLeavesTheNodes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = c.Delete(ctx, kubeadm("")) })
 	l := newRemovalLab(t, "n1", "n2")
-	wantEndpoint := func(host, port string) {
+	control := func(name string, on bool) {
 		t.Helper()
-		want := []corev1.EnvVar{{Name: "KUBERNETES_SERVICE_HOST", Value: host}, {Name: "KUBERNETES_SERVICE_PORT", Value: port}}
+		node := &corev1.Node{}
+		if err := c.Get(ctx, types.NamespacedName{Name: name}, node); err != nil {
+			t.Fatal(err)
+		}
+		delete(node.Labels, hooks.ControlPlaneLabel)
+		if on {
+			node.Labels = map[string]string{hooks.ControlPlaneLabel: ""}
+		}
+		if err := c.Update(ctx, node); err != nil {
+			t.Fatal(err)
+		}
+		l.step()
+	}
+	wantEnv := func(want ...corev1.EnvVar) {
+		t.Helper()
 		if env := l.multus().Spec.Template.Spec.Containers[0].Env; !slices.Equal(env, want) {
 			t.Errorf("Multus's environment is %v, want %v", env, want)
 		}
 	}
+	wantEndpoint := func(host, port string) {
+		t.Helper()
+		wantEnv(corev1.EnvVar{Name: "KUBERNETES_SERVICE_HOST", Value: host}, corev1.EnvVar{Name: "KUBERNETES_SERVICE_PORT", Value: port})
+	}
+	generation := l.multus().Generation
+	wantRolled := func(when string, times int64) {
+		t.Helper()
+		if got := l.multus().Generation; got != generation+times {
+			t.Errorf("%s: %d new generations of Multus's DaemonSet, want %d", when, got-generation, times)
+		}
+		generation = l.multus().Generation
+	}
+	wantEnv() // no node is known as a control plane
+	control("n1", true)
 	wantEndpoint("192.0.2.9", "6443")
+	wantRolled("one control plane", 1)
+	control("n2", true)
+	wantEnv()
+	wantRolled("a second one", 1)
+	l.ready("n2", false)
+	l.step()
+	wantEnv()
+	wantRolled("the second one is not Ready", 0)
+	l.ready("n2", true)
+	control("n2", false)
+	wantEndpoint("192.0.2.9", "6443")
+	wantRolled("back to one", 1)
 	if err := c.Update(ctx, kubeadm("192.0.2.8:8443")); err != nil {
 		t.Fatal(err)
 	}
