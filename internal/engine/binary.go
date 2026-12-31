@@ -9,6 +9,7 @@ import (
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/egress"
+	"github.com/gpillon/k4all-operator/internal/external"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -142,6 +143,10 @@ func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, source
 		time.Sleep(2 * time.Second)
 	}
 
+	affinity, err := keepOffExternal(ctx, b.client)
+	if err != nil {
+		return err
+	}
 	privileged := true
 	dirOrCreate := corev1.HostPathDirectoryOrCreate
 	job := &batchv1.Job{
@@ -166,6 +171,7 @@ func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, source
 					NodeSelector: map[string]string{
 						"node-role.kubernetes.io/control-plane": "",
 					},
+					Affinity: affinity,
 					Containers: []corev1.Container{
 						{
 							Name:    "installer",
@@ -236,4 +242,14 @@ func (b *BinaryInstaller) waitForJob(ctx context.Context, name, namespace string
 
 func sanitizeJobName(name string) string {
 	return strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(name))
+}
+
+// keepOffExternal is the affinity of a job that changes files of a control
+// plane's host: not on an external node (internal/external).
+func keepOffExternal(ctx context.Context, c client.Reader) (*corev1.Affinity, error) {
+	nodes := &corev1.NodeList{}
+	if err := c.List(ctx, nodes); err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	return external.KeepOff(nodes.Items), nil
 }

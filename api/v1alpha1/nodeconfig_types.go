@@ -38,7 +38,8 @@ type NodeConfigStatus struct {
 	// Kubernetes node name
 	// +optional
 	NodeName string `json:"nodeName,omitempty"`
-	// Node role (bootstrap, control, worker)
+	// Node role (bootstrap, control, worker), or external: not installed with
+	// k4all, so its operating system is left alone
 	// +optional
 	NodeType string `json:"nodeType,omitempty"`
 	// The node's network, from nmstate's NodeNetworkState. Absent while

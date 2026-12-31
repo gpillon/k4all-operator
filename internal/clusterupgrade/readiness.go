@@ -36,7 +36,8 @@ type ReadinessPlan struct {
 	// Its verdict goes to the sync node (SyncNode), for the cluster patch's
 	// version.
 	ClusterOnly bool
-	// The nodes done with the first of those hops: not checked.
+	// The nodes done with the first of those hops, and the external ones: not
+	// checked.
 	Done []string
 	// Periodic: checks run every CheckInterval (a release is available, or
 	// an upgrade runs); Due: one is due now (the report is that old or for
@@ -59,6 +60,11 @@ func PlanReadiness(in Input) ReadinessPlan {
 	in.Records = records
 	status, actions, _ := decide(in)
 	var p ReadinessPlan
+	for _, n := range in.Nodes {
+		if n.External {
+			p.Done = append(p.Done, n.Name) // never drained: nothing to check
+		}
+	}
 	for _, a := range actions {
 		switch {
 		case a.Kind == Cordon:
@@ -95,7 +101,7 @@ func PlanReadiness(in Input) ReadinessPlan {
 	}
 	if first != "" && !p.ClusterOnly {
 		for _, n := range sortedNodes(in.Nodes, in.SelfNode) {
-			if release := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" && !older(release, first) {
+			if release := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; !n.External && release != "" && !older(release, first) {
 				p.Done = append(p.Done, n.Name)
 			}
 		}
