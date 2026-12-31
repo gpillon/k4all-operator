@@ -563,7 +563,7 @@ give() {
 		trap put_back EXIT
 		trap 'put_back; exit 143' TERM INT HUP
 		end=$(($(uptime_seconds) + GIVE_SECONDS))
-		gave=yes
+		gave="another node has it now"
 		mv "$MANIFEST" "$ASIDE"
 		until elsewhere; do
 			if [ "$(uptime_seconds)" -ge "$end" ]; then

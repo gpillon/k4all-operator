@@ -415,7 +415,7 @@ func TestVIPScript_GivesTheVIPAway(t *testing.T) {
 			h.inPlace(labNIC)
 			h.file("route", labBridge)
 		}, func(r vipReport) bool { return r.followed(m, labBridge) })
-		if rep.Gave != "yes" {
+		if rep.Gave != "another node has it now" {
 			t.Errorf("%+v", rep)
 		}
 		h.inPlace(labBridge)
