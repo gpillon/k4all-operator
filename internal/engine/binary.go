@@ -102,25 +102,23 @@ echo "Installed %[1]s to %[4]s/%[2]s"
 }
 
 func (b *BinaryInstaller) installTarball(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installPath string) error {
-	return b.runNodeJob(ctx, name, installPath, tarballScript(name, spec.Source, installPath))
-}
-
-// tarballScript puts the files of a tarball on the node. TARGET is overridable
-// for tests.
-func tarballScript(name, source, installPath string) string {
-	arch, source := forNodeArch(name, source)
-	return fmt.Sprintf(`#!/bin/sh
+	arch, source := forNodeArch(name, spec.Source)
+	script := fmt.Sprintf(`#!/bin/sh
 set -e
-%[4]sT="${TARGET:-/target}"
+%sT="${TARGET:-/target}"
 TMPDIR=$(mktemp -d)
-echo "Downloading %[1]s tarball from %[2]s"
-curl -fsSL "%[2]s" | tar xz -C "$TMPDIR"
+echo "Downloading %s tarball from %s"
+curl -fsSL "%s" | tar xz -C "$TMPDIR"
 mkdir -p "$T"
 cp -f "$TMPDIR"/* "$T"/ 2>/dev/null || true
 chmod +x "$T"/*
 rm -rf "$TMPDIR"
-echo "Installed %[1]s to %[3]s"
-`, name, source, installPath, arch)
+echo "Installed %s to %s"
+`, arch, name, source,
+		source,
+		name, installPath)
+
+	return b.runNodeJob(ctx, name, installPath, script)
 }
 
 func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script string) error {
