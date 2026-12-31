@@ -873,34 +873,34 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 		message string
 	}{
 		"pods are left": {
-			change:  func(in *Input, _ map[string]string) { in.Pods = map[string][]Pod{"cp-0": appPods(1, now)} },
-			want:    []Action{{Kind: Evict, Node: "cp-0", Pods: []string{"default/app-0"}}},
+			change:  func(in *Input, _ map[string]string) { in.Pods = map[string][]Pod{opNode: appPods(1, now)} },
+			want:    []Action{{Kind: Evict, Node: opNode, Pods: []string{"default/app-0"}}},
 			phase:   k4allv1alpha1.ClusterUpgradeProgressing,
 			message: "v2.6.0: draining cp-0, 1 pods left: default/app-0" + unread,
 		},
 		"every pod is gone": {
 			change:  func(*Input, map[string]string) {},
-			want:    []Action{{Kind: SetTarget, Node: "cp-0", Release: firstHop}},
+			want:    []Action{{Kind: SetTarget, Node: opNode, Release: firstHop}},
 			phase:   k4allv1alpha1.ClusterUpgradeProgressing,
 			message: "v2.6.0: cp-0 is upgrading " + unread,
 		},
 		"the drain takes too long": {
 			change: func(in *Input, _ map[string]string) {
-				in.Pods, in.Now = map[string][]Pod{"cp-0": appPods(1, now)}, now.Add(31*time.Minute)
+				in.Pods, in.Now = map[string][]Pod{opNode: appPods(1, now)}, now.Add(31*time.Minute)
 			},
 			phase:   k4allv1alpha1.ClusterUpgradeFailed,
 			message: "cp-0: drain timed out after 30 minutes, 1 pods left: default/app-0",
 		},
 		"a person retries after the drain took too long": {
 			change: func(in *Input, _ map[string]string) {
-				in.Pods, in.Now, in.Retry = map[string][]Pod{"cp-0": appPods(1, now)}, now.Add(31*time.Minute), true
+				in.Pods, in.Now, in.Retry = map[string][]Pod{opNode: appPods(1, now)}, now.Add(31*time.Minute), true
 				for i := range in.Previous.Nodes {
-					if n := &in.Previous.Nodes[i]; n.Name == "cp-0" {
+					if n := &in.Previous.Nodes[i]; n.Name == opNode {
 						n.Phase, n.Reason = k4allv1alpha1.NodeUpgradeFailed, k4allv1alpha1.NodeReasonDrainTimeout
 					}
 				}
 			},
-			want:    []Action{{Kind: Evict, Node: "cp-0", Pods: []string{"default/app-0"}}},
+			want:    []Action{{Kind: Evict, Node: opNode, Pods: []string{"default/app-0"}}},
 			phase:   k4allv1alpha1.ClusterUpgradeProgressing,
 			message: "v2.6.0: draining cp-0, 1 pods left: default/app-0" + unread,
 		},
@@ -908,7 +908,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 			change: func(_ *Input, cp0 map[string]string) {
 				cp0[k4allv1alpha1.NodeUpgradeTargetAnnotation], cp0[k4allv1alpha1.NodeUpgradePhaseAnnotation] = firstHop, hostSync
 			},
-			want:    []Action{{Kind: Uncordon, Node: "cp-0"}},
+			want:    []Action{{Kind: Uncordon, Node: opNode}},
 			phase:   k4allv1alpha1.ClusterUpgradeProgressing,
 			message: "v2.6.0: cp-0 is upgrading SYNC" + unread,
 		},
@@ -917,7 +917,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 				cp0[k4allv1alpha1.NodeUpgradeTargetAnnotation], cp0[k4allv1alpha1.NodeUpgradeDoneAnnotation] = firstHop, firstHop
 				cp0[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
 			},
-			want:  []Action{{Kind: Finish, Node: "cp-0"}},
+			want:  []Action{{Kind: Finish, Node: opNode}},
 			phase: k4allv1alpha1.ClusterUpgradeProgressing,
 		},
 		"its hop is over, and the next node waits": {
@@ -935,16 +935,16 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 		},
 		"the target is emptied": {
 			change: func(in *Input, _ map[string]string) { in.Spec = target("") },
-			want:   []Action{{Kind: Finish, Node: "cp-0"}},
+			want:   []Action{{Kind: Finish, Node: opNode}},
 			phase:  k4allv1alpha1.ClusterUpgradeIdle, message: "cannot read the upgrade graph: no route to host",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			in := Input{Spec: target("v2.7.0"), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}
+			in := Input{Spec: target(lastRelease), Nodes: threeNodes("v2.5.0"), Graph: graph(t), Now: now}
 			begun, actions := Decide(in)
-			expectActions(t, actions, Action{Kind: Cordon, Node: "cp-0"})
+			expectActions(t, actions, Action{Kind: Cordon, Node: opNode})
 			in.Previous, in.Graph, in.GraphErr = begun, nil, errors.New("no route to host")
-			i := slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == "cp-0" })
+			i := slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == opNode })
 			in.Nodes[i].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonedByOperator
 			tc.change(&in, in.Nodes[i].Annotations)
 
@@ -952,7 +952,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 				status, actions := Decide(in)
 				expectActions(t, actions, tc.want...)
 				expectPhase(t, status, tc.phase, tc.message)
-				if left := in.Nodes[i].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation]; left != "" && in.Spec.TargetRelease == "v2.7.0" &&
+				if left := in.Nodes[i].Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation]; left != "" && in.Spec.TargetRelease == lastRelease &&
 					(status.CurrentHop != firstHop || !reflect.DeepEqual(status.Path, begun.Path)) {
 					t.Errorf("pass %d: hop %q, path %v, want %v as it was planned", pass, status.CurrentHop, hops(status.Path), hops(begun.Path))
 				}
@@ -966,7 +966,7 @@ func TestDecide_ABegunHopGoesOnWithoutTheGraph(t *testing.T) {
 // that is no hop, and no node is behind it.
 func TestDecide_AClusterPatchAheadIsNoHopWithoutTheGraph(t *testing.T) {
 	in := Input{Spec: target(wantedPatch), Nodes: threeNodes(imageRelease), Graph: graph28(t), Now: now, ManifestRelease: imageRelease}
-	cp0 := in.Nodes[slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == "cp-0" })].Annotations
+	cp0 := in.Nodes[slices.IndexFunc(in.Nodes, func(n Node) bool { return n.Name == opNode })].Annotations
 	cp0[k4allv1alpha1.NodeUpgradeCordonedAnnotation] = k4allv1alpha1.NodeCordonReleased
 	cp0[k4allv1alpha1.NodeUpgradeTargetAnnotation], cp0[k4allv1alpha1.NodeUpgradePhaseAnnotation] = imageRelease, hostSync
 	in.Previous, _ = Decide(in)
