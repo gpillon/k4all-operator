@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -383,6 +384,8 @@ func WithToolsImage(image string) Option {
 	return func(o *options) { o.toolsImage = image }
 }
 
+// NewRegistry has the hooks of this package. The one of Multus is a part of
+// another, which the release controller registers (MultusHook).
 func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	var o options
 	for _, opt := range opts {
@@ -391,50 +394,59 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r := &Registry{
 		hooks: make(map[string]Hook),
 	}
-	r.hooks["kubevirt"] = NewVirtHook(c, log.WithName("hook-virt"))
-	r.hooks["cdi"] = NewCDIHook(c, log.WithName("hook-cdi"))
+	r.Register("kubevirt", NewVirtHook(c, log.WithName("hook-virt")))
+	r.Register("cdi", NewCDIHook(c, log.WithName("hook-cdi")))
 	cilium := NewCiliumHook(c, log.WithName("hook-cilium"))
 	cilium.recorder, cilium.reader = o.recorder, o.apiReader
-	r.hooks["cilium"] = cilium
-	r.hooks["headlamp"] = NewHeadlampHook(c, log.WithName("hook-headlamp"))
+	r.Register("cilium", cilium)
+	r.Register("headlamp", NewHeadlampHook(c, log.WithName("hook-headlamp")))
 	nginx := NewIngressNginxHook(c, log.WithName("hook-ingress-nginx"))
 	nginx.restConfig = o.restConfig
-	r.hooks["ingress-nginx"] = nginx
-	r.hooks["traefik"] = NewTraefikHook(c, log.WithName("hook-traefik"))
-	r.hooks["metallb"] = NewMetalLBHook(c, log.WithName("hook-metallb"))
-	r.hooks["topolvm"] = NewTopolvmHook(c, log.WithName("hook-topolvm"))
-	r.hooks["calico"] = NewCalicoHook(c, log.WithName("hook-calico"))
-	r.hooks[MultusComponent] = NewMultusHook(c, log.WithName("hook-multus"))
-	r.hooks["nmstate"] = NewNMStateHook(c, log.WithName("hook-nmstate"))
+	r.Register("ingress-nginx", nginx)
+	r.Register("traefik", NewTraefikHook(c, log.WithName("hook-traefik")))
+	r.Register("metallb", NewMetalLBHook(c, log.WithName("hook-metallb")))
+	r.Register("topolvm", NewTopolvmHook(c, log.WithName("hook-topolvm")))
+	r.Register("calico", NewCalicoHook(c, log.WithName("hook-calico")))
+	r.Register("nmstate", NewNMStateHook(c, log.WithName("hook-nmstate")))
 	kvm := NewKubevirtManagerHook(c, log.WithName("hook-kubevirt-manager"))
 	kvm.restConfig = o.restConfig
-	r.hooks["kubevirt-manager"] = kvm
+	r.Register("kubevirt-manager", kvm)
 	agent := NewHangarNodeAgentHook(c, log.WithName("hook-hangar-node-agent"))
 	agent.restConfig = o.restConfig
-	r.hooks["hangar-node-agent"] = agent
+	r.Register("hangar-node-agent", agent)
 	bridge := NewHangarGuestBridgeHook(c, log.WithName("hook-hangar-guest-bridge"))
 	bridge.restConfig = o.restConfig
-	r.hooks["hangar-guest-bridge"] = bridge
-	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
-	r.hooks[CephCSIDriversComponent] = NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers"))
-	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))
+	r.Register("hangar-guest-bridge", bridge)
+	r.Register("rook-ceph", NewRookHook(c, log.WithName("hook-rook")))
+	r.Register(CephCSIDriversComponent, NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers")))
+	r.Register("snapshot-controller", NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller")))
 	nfs := NewNFSHook(c, log.WithName("hook-nfs"))
 	if o.toolsImage != "" {
 		nfs.toolsImage = o.toolsImage
 	}
-	r.hooks[NFSComponent] = nfs
-	r.hooks[VeleroComponent] = NewVeleroHook(c, log.WithName("hook-velero"))
-	r.hooks[CloisterEngineComponent] = NewCloisterEngineHook(c, log.WithName("hook-cloister-engine"))
-	r.hooks[CloisterComponent] = hostedClustersHook{NewCloisterHook(c, log.WithName("hook-cloister"))}
-	r.hooks[CloisterBootComponent] = NewCloisterBootHook(c, log.WithName("hook-cloister-boot"))
+	r.Register(NFSComponent, nfs)
+	r.Register(VeleroComponent, NewVeleroHook(c, log.WithName("hook-velero")))
+	r.Register(CloisterEngineComponent, NewCloisterEngineHook(c, log.WithName("hook-cloister-engine")))
+	r.Register(CloisterComponent, hostedClustersHook{NewCloisterHook(c, log.WithName("hook-cloister"))})
+	r.Register(CloisterBootComponent, NewCloisterBootHook(c, log.WithName("hook-cloister-boot")))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
-	r.hooks[MetadataComponent] = md
+	r.Register(MetadataComponent, md)
 	return r
 }
 
-// Register sets the hook of a component, replacing the built-in one.
+// Register sets the hook of a component. A component has one hook: a second
+// one would take the place of the first without a word, so it panics.
 func (r *Registry) Register(componentName string, h Hook) {
+	if first, ok := r.hooks[componentName]; ok {
+		panic(fmt.Sprintf("component %s has a hook (%T) and gets a second one (%T): make them one", componentName, first, h))
+	}
+	r.hooks[componentName] = h
+}
+
+// Replace sets the hook of a component in the place of the one it has, for
+// the tests.
+func (r *Registry) Replace(componentName string, h Hook) {
 	r.hooks[componentName] = h
 }
 

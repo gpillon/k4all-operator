@@ -53,7 +53,7 @@ func newCalicoLab(t *testing.T) *cniLab {
 // operator starts an operator on the lab with hook for Calico.
 func (l *cniLab) operator(hook hooks.Hook) {
 	l.restart()
-	l.r.hookReg.Register(calicoCNI, hook)
+	l.r.hookReg.Replace(calicoCNI, hook)
 }
 
 // hookV081 is Calico's hook as operator v0.8.1 had it: PostInstall only,

@@ -39,6 +39,9 @@ const (
 // (readinessindicatorfile). That file would be Cilium's, and after a change
 // of the CNI no pod would start until this operator, itself a pod, had taken
 // the option away.
+//
+// It is the part of the hook of multus-cni that the apply needs. The release
+// controller joins it with the part that removes Multus from the nodes.
 type MultusHook struct {
 	BaseHook
 	client client.Client

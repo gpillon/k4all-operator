@@ -33,10 +33,17 @@ import (
 var allHooked = append(slices.Clone(hookedComponents), hooks.CephCSIDriversComponent, hooks.NFSComponent,
 	hooks.VeleroComponent, hooks.CloisterEngineComponent, hooks.CloisterComponent, hooks.MetadataComponent, hooks.MultusComponent)
 
+// operatorHooks are all the hooks the operator starts with.
+func operatorHooks(c client.Client) *hooks.Registry {
+	r := &ReleaseReconciler{Client: c, Log: logr.Discard(), hookReg: hooks.NewRegistry(c, logr.Discard())}
+	r.registerMultusHooks()
+	return r.hookReg
+}
+
 // concernedBy are the hooked components whose appliedHash differs between
 // two ClusterConfigs, sorted.
 func concernedBy(before, after k4allv1alpha1.ClusterConfigSpec) []string {
-	r := &ReleaseReconciler{Log: logr.Discard(), hookReg: hooks.NewRegistry(nil, logr.Discard())}
+	r := &ReleaseReconciler{Log: logr.Discard(), hookReg: operatorHooks(nil)}
 	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "1.0.0"}
 	var out []string
 	for _, name := range allHooked {
@@ -244,7 +251,7 @@ func (l *applyLab) apply(name string, config k4allv1alpha1.ClusterConfigSpec) st
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	}).Build()
-	hook := hooks.NewRegistry(c, logr.Discard()).Get(name)
+	hook := operatorHooks(c).Get(name)
 	if hook == nil {
 		l.t.Fatalf("%s has no hook", name)
 	}
@@ -288,7 +295,7 @@ func TestConfigInputs_AreAllThatAnApplyReads(t *testing.T) {
 	for _, name := range allHooked {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			reader, ok := hooks.NewRegistry(nil, logr.Discard()).Get(name).(hooks.ConfigReader)
+			reader, ok := operatorHooks(nil).Get(name).(hooks.ConfigReader)
 			if !ok {
 				t.Fatal("it names nothing: any edit of the ClusterConfig applies it again")
 			}
@@ -430,7 +437,7 @@ func TestReconcile_AnEditAppliesInOrderAndLeavesTheOthersInstalled(t *testing.T)
 		"z-first": ingress, "a-last": ingress,
 		"m-between": func(from, to *k4allv1alpha1.ClusterConfigSpec) { to.Features.OVSCNI = from.Features.OVSCNI },
 	} {
-		cl.r.hookReg.Register(name, &readerProbe{name: name, applied: &applied, reads: reads})
+		cl.r.hookReg.Replace(name, &readerProbe{name: name, applied: &applied, reads: reads})
 	}
 	expect := func(when, want string) map[string]k4allv1alpha1.ComponentStatus {
 		t.Helper()

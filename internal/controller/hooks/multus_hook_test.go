@@ -62,7 +62,7 @@ func TestMultusHook_ThePluginAsksTheAPIServerItself(t *testing.T) {
 			[]interface{}{envVar("KUBERNETES_SERVICE_HOST", "192.0.2.1")}, "api-server=192.0.2.9:6443"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := NewRegistry(fake.NewClientBuilder().WithObjects(tc.objects...).Build(), logr.Discard()).Get("multus-cni")
+			h := NewMultusHook(fake.NewClientBuilder().WithObjects(tc.objects...).Build(), logr.Discard())
 			for _, config := range []k4allv1alpha1.ClusterConfigSpec{ciliumConfig(false, true), {}} {
 				got := tc.manifest.DeepCopy()
 				mutator := ObjectMutator(h, config)
@@ -76,7 +76,7 @@ func TestMultusHook_ThePluginAsksTheAPIServerItself(t *testing.T) {
 					t.Errorf("applied %v\nwant %v", got.Object, want.Object)
 				}
 			}
-			if inputs, err := h.(ClusterInputs).ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, ciliumConfig(false, true)); err != nil || inputs != tc.inputs {
+			if inputs, err := h.ClusterInputs(ctx, k4allv1alpha1.ComponentSpec{}, ciliumConfig(false, true)); err != nil || inputs != tc.inputs {
 				t.Errorf("ClusterInputs = %q, %v; want %q", inputs, err, tc.inputs)
 			}
 		})
