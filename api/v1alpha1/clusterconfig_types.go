@@ -218,14 +218,10 @@ const (
 
 // IngressConfig defines the desired ingress controller settings.
 type IngressConfig struct {
-	// Deprecated since k4all v2.6.0: use ingress.traefik. From v2.6.0 the
-	// operator moves these settings to ingress.traefik and removes this key.
-	// +optional
-	Nginx *NginxIngressConfig `json:"nginx,omitempty"`
 	// +optional
 	Cilium CiliumIngressConfig `json:"cilium,omitempty"`
-	// Traefik replaces NGINX from k4all v2.6.0. When absent, Traefik takes the
-	// nginx settings, so clusters installed earlier keep their IP and default.
+	// Traefik serves k4all's routes. Left out, Traefik has no dedicated IP
+	// and is not the default IngressClass.
 	// +optional
 	Traefik *TraefikIngressConfig `json:"traefik,omitempty"`
 	// The ingress domain: k4all and its consoles name their routes
@@ -241,17 +237,6 @@ type IngressConfig struct {
 	// +kubebuilder:validation:MaxLength=189
 	// +kubebuilder:validation:XValidation:rule="self == '' || (self.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$') && !self.matches('^[0-9.]+$'))",message="type the domain alone, in small letters, e.g. apps.example.com for the DNS record *.apps.example.com: no *. in front, no IP address, no https://, no port"
 	Domain string `json:"domain,omitempty"` // 189: a name of 63 characters and its dot still fit in front (253)
-}
-
-// NginxIngressConfig configures the NGINX ingress controller (k4all before v2.6.0).
-type NginxIngressConfig struct {
-	// Dedicated LoadBalancer IP; leave empty to use the node IP directly
-	// +optional
-	DedicatedIP string `json:"dedicatedIP,omitempty"`
-	// Whether NGINX should be the default IngressClass. Left out, it is.
-	// +optional
-	// +kubebuilder:default=true
-	IsDefault bool `json:"isDefault"` // no omitempty: a Go client must send false, or the default turns it true
 }
 
 // TraefikIngressConfig configures the Traefik ingress controller.

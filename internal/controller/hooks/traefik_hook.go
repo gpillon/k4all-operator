@@ -9,9 +9,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// TraefikHook computes Helm values (traefik/traefik chart) for the ingress
-// controller that replaces ingress-nginx in k4all v2.6.0, from the same
-// ClusterConfig settings IngressNginxHook uses.
+// TraefikHook computes Helm values (traefik/traefik chart) for k4all's
+// ingress controller from the ClusterConfig's ingress.traefik.
 type TraefikHook struct {
 	BaseHook
 	client client.Client
@@ -127,8 +126,7 @@ func (h *TraefikHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compone
 
 // kubeVIPIngressIP is the ingress IP the host's kube-vip announces, through
 // the kube-vip LoadBalancer class: ingress.traefik.dedicatedIP when HA is
-// kube-vip. "" otherwise, and on clusters whose ClusterConfig has no
-// ingress.traefik yet: their nginx IP stays MetalLB's.
+// kube-vip. "" otherwise.
 func kubeVIPIngressIP(config k4allv1alpha1.ClusterConfigSpec) string {
 	if config.Cluster.HA.Type != haTypeKubeVIP || config.Ingress.Traefik == nil {
 		return ""
@@ -136,13 +134,13 @@ func kubeVIPIngressIP(config k4allv1alpha1.ClusterConfigSpec) string {
 	return config.Ingress.Traefik.DedicatedIP
 }
 
-// traefikConfig returns ingress.traefik, or the nginx settings on clusters
-// whose ClusterConfig predates it.
+// traefikConfig returns ingress.traefik. Without it: no dedicated IP, and not
+// the default class.
 func traefikConfig(ingress k4allv1alpha1.IngressConfig) k4allv1alpha1.TraefikIngressConfig {
 	if ingress.Traefik != nil {
 		return *ingress.Traefik
 	}
-	return k4allv1alpha1.TraefikIngressConfig(ingress.NginxSettings())
+	return k4allv1alpha1.TraefikIngressConfig{}
 }
 
 // nested returns the map at path inside values, creating missing levels.

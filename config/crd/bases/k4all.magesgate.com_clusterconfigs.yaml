@@ -702,25 +702,10 @@ spec:
                         IP address, no https://, no port'
                       rule: self == '' || (self.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$')
                         && !self.matches('^[0-9.]+$'))
-                  nginx:
-                    description: |-
-                      Deprecated since k4all v2.6.0: use ingress.traefik. From v2.6.0 the
-                      operator moves these settings to ingress.traefik and removes this key.
-                    properties:
-                      dedicatedIP:
-                        description: Dedicated LoadBalancer IP; leave empty to use
-                          the node IP directly
-                        type: string
-                      isDefault:
-                        default: true
-                        description: Whether NGINX should be the default IngressClass.
-                          Left out, it is.
-                        type: boolean
-                    type: object
                   traefik:
                     description: |-
-                      Traefik replaces NGINX from k4all v2.6.0. When absent, Traefik takes the
-                      nginx settings, so clusters installed earlier keep their IP and default.
+                      Traefik serves k4all's routes. Left out, Traefik has no dedicated IP
+                      and is not the default IngressClass.
                     properties:
                       dedicatedIP:
                         description: Dedicated LoadBalancer IP; leave empty to use
