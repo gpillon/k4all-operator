@@ -160,8 +160,12 @@ type NodeRolloutApproval struct {
 	// made already stays while the node waits and is updated; rollout.paused
 	// puts it back before the node is cordoned.
 	//
-	// For acknowledge every decision means Accept. A pod that declares no
-	// controller is then deleted by the drain, and nothing makes it again.
+	// acknowledge changes nothing. On a finding that blocks it counts with
+	// Accept only; on one that disrupts every decision means Accept. A pod that
+	// declares no controller is then deleted by the drain, and nothing makes it
+	// again. One that is made later under the same name needs an Accept of its
+	// own. k4all tells it by the last write of the tool that set the approvals,
+	// so take an entry out once its pod is gone.
 	// +optional
 	Decision ApprovalDecision `json:"decision,omitempty"`
 	// The status.nodes.settingsHash it was given for. An approval for another

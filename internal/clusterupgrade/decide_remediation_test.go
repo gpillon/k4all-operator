@@ -794,6 +794,74 @@ func TestRemediation_AcceptedBarePodIsEvicted(t *testing.T) {
 	w.expectKinds(Cordon)
 }
 
+// On a finding that blocks, acknowledge needs the word Accept: a decision
+// left out reads as Apply, and must not let a drain delete a pod that nothing
+// makes again (k4all-operator#232). And the Accept is for the pod that was
+// there: one made after the approvals were last changed, under the same name,
+// needs its own.
+func TestRemediation_OnlyAnAcceptOfThatPodLetsTheDrainDeleteIt(t *testing.T) {
+	const older = "; the Accept of acknowledge is older than this pod: approve it again for this one"
+	made := now.Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		decision k4allv1alpha1.ApprovalDecision
+		approved time.Time
+		held     string // "" when the pod goes
+	}{
+		"left out":                     {"", made.Add(time.Minute), "; the approval of acknowledge needs decision: Accept"},
+		"Apply":                        {k4allv1alpha1.ApprovalApply, made.Add(time.Minute), "; the approval of acknowledge needs decision: Accept"},
+		"Accept":                       {k4allv1alpha1.ApprovalAccept, made.Add(time.Minute), ""},
+		"in the second it was made":    {k4allv1alpha1.ApprovalAccept, made, ""},
+		"nobody knows when":            {k4allv1alpha1.ApprovalAccept, time.Time{}, ""},
+		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute), older},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bare := barePod
+			bare.Created = made
+			bare.Remediations = []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, bare.Object, k4allv1alpha1.RemediationModeAsk)}
+			answer := approve(readiness.AcknowledgeID, bare.Object, tc.decision, "")
+
+			w := newWorld(t, map[string][]readiness.Finding{"cp-0": {bare}}, answer)
+			w.in.ApprovedAt = tc.approved
+			w.decide()
+			if tc.held == "" {
+				w.expectKinds(Cordon)
+			} else {
+				w.expectKinds()
+				w.expectNode(k4allv1alpha1.NodeUpgradePending, k4allv1alpha1.NodeReasonDrainBlocked)
+				if got := w.status.Nodes[0].Blockers[0].Message; !strings.HasSuffix(got, tc.held) {
+					t.Errorf("the blocker says %q, want %q at its end", got, tc.held)
+				}
+			}
+
+			in := draining(t, now.Add(-time.Minute), 1)
+			in.Catalog, in.ApprovedAt = catalog(t), tc.approved
+			in.Spec.TargetRelease = lastRelease
+			in.Pods["cp-0"] = []Pod{{Namespace: "default", Name: "debug-x", Created: made, NoController: true}}
+			in.Spec.Approvals = []k4allv1alpha1.RemediationApproval{answer}
+			_, actions := Decide(in)
+			evicted := false
+			for _, a := range actions {
+				evicted = evicted || a.Kind == Evict && len(a.Pods) > 0
+			}
+			if evicted != (tc.held == "") {
+				t.Errorf("the drain evicts default/debug-x: %v, want %v", evicted, tc.held == "")
+			}
+		})
+	}
+}
+
+// On a finding that only disrupts any decision is the answer, as before a
+// cluster patch.
+func TestRemediation_AcknowledgeOfADisruptionTakesAnyDecision(t *testing.T) {
+	pinned := found(k4allv1alpha1.FindingDisrupts, readiness.KindPinnedToNode, ref("apps", "Deployment", "shop", "api"), "pinned to cp-0")
+	pinned.Remediations = []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, pinned.Object, k4allv1alpha1.RemediationModeAsk)}
+	for _, d := range []k4allv1alpha1.ApprovalDecision{"", k4allv1alpha1.ApprovalApply, k4allv1alpha1.ApprovalAccept} {
+		w := newWorld(t, map[string][]readiness.Finding{"cp-0": {pinned}}, approve(readiness.AcknowledgeID, pinned.Object, d, ""))
+		w.in.Spec.Drain.ConfirmDisruptions = true
+		w.decide().expectKinds(Cordon)
+	}
+}
+
 // Ceph's health gate is never forced: an Accept of it for one node lets
 // that node go on a HEALTH_WARN outside the allowlist; without node it
 // counts for none.

@@ -31,8 +31,8 @@ func TestBlockedMessage_WordingTheAddonParses(t *testing.T) {
 		"PDB db/r allows no disruption of pod db/r-0" +
 		" (a single-instance CloudNativePG cluster? see docs/upgrades.md, Drains that never end); " +
 		"runs pods that declare no controller: tools/debug, tools/shell, web/once, and 1 more" +
-		" (a drain would delete them, and nothing recreates them: delete them, or recreate them under a" +
-		" controller; see docs/upgrades.md, Pods that declare no controller)" +
+		" (a drain would delete them, and nothing recreates them: delete them, recreate them under a" +
+		" controller, or accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made; see docs/upgrades.md, Pods that declare no controller)" +
 		"; the node is not cordoned"
 	if got != want {
 		t.Errorf("BlockedMessage wording changed (update the addon's drainBlock.ts too):\n got %q\nwant %q", got, want)
@@ -55,7 +55,7 @@ func TestDrain_WordingTheAddonParses(t *testing.T) {
 	p := Drain([]Pod{moved, bare}, start, start.Add(time.Minute), Settings{Timeout: 30 * time.Minute}, false)
 	want := "2 pods left: web/app, tools/debug" +
 		"; not evicted, they declare no controller: tools/debug" +
-		" (delete them, or recreate them under a controller)"
+		" (delete them, recreate them under a controller, or accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made)"
 	if p.Message != want {
 		t.Errorf("Drain wording changed (update the addon's drainBlock.ts too):\n got %q\nwant %q", p.Message, want)
 	}

@@ -45,7 +45,8 @@ const (
 	// Blocks: a member of etcd is away on another control plane, and without
 	// this node etcd has no quorum.
 	KindEtcdMemberAway = "EtcdMemberAway"
-	// Blocks (cluster): Ceph is not healthy, beyond the allowlist.
+	// Blocks (cluster): Ceph is not healthy, beyond the allowlist. Info for
+	// the hop of a single node, which waits for no health.
 	KindCephNotHealthy = "CephNotHealthy"
 	// Info (cluster): HEALTH_OK, or only allowlisted checks.
 	KindCephHealthy = "CephHealthy"
