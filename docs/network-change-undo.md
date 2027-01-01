@@ -93,8 +93,9 @@ nmcli connection delete <bridge>-br <bridge>-if <bridge>-port <NIC>-port
 ```
 
 `unknown connection` for one of them does no harm. The object goes on by itself within a few minutes, with the next node.
-The NIC's own connection still names the port that is gone: delete it too (`nmcli connection show` has its name), and
-NetworkManager makes a new one with DHCP when the NIC has a link, or give the NIC the connection that it should have.
+The NIC's own connection still names the port that is gone, and keeps the NIC without a network: delete it too (`nmcli
+connection show` has its name). Then give the NIC the connection that it should have, or let NetworkManager make one with
+DHCP once the NIC has a link, with `nmcli device up <NIC>`; it does not do that by itself.
 
 A bridge that carries the node's addresses cannot be removed this way without cutting the node off: move the addresses to
 the NIC first, at the machine's console.
