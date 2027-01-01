@@ -85,18 +85,30 @@ type RolloutSkipper interface {
 }
 
 // RolloutReporter is implemented by a hook whose component is an operator
-// that makes the real workloads itself, after the apply (KubeVirt, CDI), or
-// has workloads it skips and still asks something of (TopoLVM). The
-// workloads of the apply do not say it all. Once they are
+// that makes the real workloads itself, after the apply (KubeVirt, CDI,
+// Calico, nmstate), or what such an operator makes them from
+// (ceph-csi-drivers: the apply writes no workload at all), or has workloads
+// it skips and still asks something of (TopoLVM). The workloads of the apply
+// do not say it all. Once they are
 // rolled out, the reconciler asks RolloutWaits at every look: what the
 // rollout of version still waits for, "" when it is over, and gone when what
 // the operator reads is no longer in the cluster, so that only an apply
 // brings it back. c reads the API server, not a cache. RolloutLimit is how
 // long after the apply the whole rollout may take before the component is
-// Failed, its own workloads included.
+// Failed, its own workloads included, on a cluster of nodes nodes.
 type RolloutReporter interface {
 	RolloutWaits(ctx context.Context, c client.Reader, version string) (waits string, gone bool)
-	RolloutLimit() time.Duration
+	RolloutLimit(nodes int) time.Duration
+}
+
+// OtherOperatorsRollout is a RolloutReporter whose component applies no
+// workload: what it applies is for the operator of another component, which
+// makes them (ceph-csi-drivers: Driver resources, for rook-ceph's ceph-csi
+// operator). The reconciler asks its RolloutWaits although the apply has no
+// rollout of its own.
+type OtherOperatorsRollout interface {
+	RolloutReporter
+	AwaitsOtherOperator() bool
 }
 
 // UpgradeGuard is implemented by a hook whose component must not go to a

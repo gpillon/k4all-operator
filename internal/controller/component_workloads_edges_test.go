@@ -562,7 +562,7 @@ func (h *operatorHook) RolloutWaits(_ context.Context, _ client.Reader, version 
 	return h.waits, false
 }
 
-func (*operatorHook) RolloutLimit() time.Duration { return 30 * time.Minute }
+func (*operatorHook) RolloutLimit(int) time.Duration { return 30 * time.Minute }
 
 // A component that is an operator (KubeVirt, CDI) is not Installed when that
 // operator runs, but when what it rolls out runs too (hooks.RolloutReporter,
@@ -617,6 +617,80 @@ func TestReconcile_AnOperatorIsInstalledWhenWhatItRollsOutRuns(t *testing.T) {
 	seenTwice(t, c, r)
 	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.Rollout != nil {
 		t.Fatalf("all runs: %s (%s), want Installed", st.State, st.Message)
+	}
+}
+
+// driversHook is the hook of a component that applies no workload.
+type driversHook struct{ operatorHook }
+
+func (*driversHook) AwaitsOtherOperator() bool { return true }
+
+// A component that applies no workload at all (ceph-csi-drivers: Driver
+// resources) still waits for the ones that another component's operator
+// makes from it.
+func TestReconcile_AComponentWithoutWorkloadsWaitsForWhatItsOperatorMakes(t *testing.T) {
+	const waits = "daemonset rook-ceph/nodeplugin: its operator has not made it yet"
+	spec := webSpec("registry.example/web:v1")
+	spec.InlineManifests = []string{"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: driver\n  namespace: " + webNamespace + "\n"}
+	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": spec})
+	hook := &driversHook{operatorHook{waits: waits}}
+	r.hookReg = hooks.NewRegistry(c, logr.Discard())
+	r.hookReg.Register("probe", hook)
+	if _, ok := r.hookReg.Get(hooks.CephCSIDriversComponent).(hooks.OtherOperatorsRollout); !ok {
+		t.Fatal("the hook of ceph-csi-drivers is no OtherOperatorsRollout")
+	}
+
+	for range 2 {
+		reconcileRelease(t, r)
+		st := componentOf(t, c, "probe")
+		if st.State != k4allv1alpha1.ComponentStateInstalling || st.Message != workloadsWaitingPrefix+waits {
+			t.Fatalf("applied: %s (%s), want Installing", st.State, st.Message)
+		}
+	}
+	hook.waits = ""
+	seenTwice(t, c, r)
+	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateInstalled || st.Rollout != nil {
+		t.Fatalf("all runs: %s (%s), want Installed", st.State, st.Message)
+	}
+}
+
+// The operator is updated to one whose hook asks for more: a component that
+// is Installed stays so, is not asked about and not applied again. Neither is
+// one that is Unmanaged.
+func TestReconcile_AHookThatAsksMoreLeavesAnInstalledComponentAlone(t *testing.T) {
+	c, r := releaseOnEnvtest(t, map[string]k4allv1alpha1.ComponentSpec{"probe": webSpec("registry.example/web:v1")})
+	r.hookReg = hooks.NewRegistry(c, logr.Discard())
+	r.hookReg.Register("probe", skippingHook{}) // the hook as it was: it asks nothing
+	reconcileRelease(t, r)
+	rollOut(t, c, webKey)
+	seenTwice(t, c, r)
+	installed := componentOf(t, c, "probe")
+	if installed.State != k4allv1alpha1.ComponentStateInstalled {
+		t.Fatalf("%s (%s), want Installed", installed.State, installed.Message)
+	}
+
+	hook := &operatorHook{waits: "not all runs"}
+	r = &ReleaseReconciler{Client: r.Client, Scheme: r.Scheme, RestConfig: r.RestConfig, Log: r.Log}
+	r.hookReg = hooks.NewRegistry(c, logr.Discard())
+	r.hookReg.Register("probe", hook)
+	byHand(t, c, 3)
+	for range 2 {
+		reconcileRelease(t, r)
+		st := componentOf(t, c, "probe")
+		if st.State != k4allv1alpha1.ComponentStateInstalled || !st.LastTransitionTime.Equal(&installed.LastTransitionTime) {
+			t.Fatalf("after the update: %s (%s), want Installed as it was", st.State, st.Message)
+		}
+	}
+
+	unmanaged := webSpec("registry.example/web:v2")
+	unmanaged.Management = k4allv1alpha1.ComponentManagementUnmanaged
+	setProbe(t, c, unmanaged)
+	reconcileRelease(t, r)
+	if st := componentOf(t, c, "probe"); st.State != k4allv1alpha1.ComponentStateUnmanaged {
+		t.Fatalf("%s (%s), want Unmanaged", st.State, st.Message)
+	}
+	if len(hook.asked) != 0 || appliedAgain(t, c, 3) {
+		t.Fatalf("asked %d times, applied again: %t, want neither", len(hook.asked), appliedAgain(t, c, 3))
 	}
 }
 
