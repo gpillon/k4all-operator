@@ -195,6 +195,14 @@ rules:
   - list
   - watch
 - apiGroups:
+  - certificates.k8s.io
+  resources:
+  - certificatesigningrequests
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - cilium.io
   resources:
   - ciliumnodes
@@ -250,6 +258,7 @@ rules:
   - networkbridges/status
   - networktests/status
   - nodeconfigs/status
+  - nodejoinrequests/status
   - releasemanifests/status
   verbs:
   - get
@@ -304,6 +313,15 @@ rules:
   - networktests
   verbs:
   - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - k4all.magesgate.com
+  resources:
+  - nodejoinrequests
+  verbs:
   - get
   - list
   - patch
