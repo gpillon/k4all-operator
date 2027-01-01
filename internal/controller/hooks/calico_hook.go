@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -20,7 +21,8 @@ import (
 //   - Waits for the Tigera Operator CRDs to become available
 //   - Creates the Installation CR with the pod CIDR from ClusterConfig, and
 //     the APIServer CR, where the release has none (PostInstall)
-//   - Makes a node's InternalIP Calico's address of the node, once (Sync)
+//   - Makes a node's InternalIP Calico's address of the node, once: in the
+//     Installation as it is created, or in the one that is there (Sync)
 //
 // Mirrors the logic from setup-cni-calico.sh (applying calico-resources.yaml).
 type CalicoHook struct {
@@ -93,6 +95,9 @@ func (h *CalicoHook) MutatesManifest(obj *unstructured.Unstructured) bool {
 // one after a move to another (k4all-operator#214). So a later change of
 // spec.cluster.podNetwork moves no pool, as with Cilium (ReadCiliumIPAM).
 //
+// The Installation also says from its first moment how Calico finds a node's
+// address (keepOrSetNodeAddress).
+//
 // The hash of the component does not cover this: an operator that brings it
 // applies nothing again.
 func (h *CalicoHook) MutateManifest(_ context.Context, _ k4allv1alpha1.ComponentSpec,
@@ -111,7 +116,7 @@ func (h *CalicoHook) MutateManifest(_ context.Context, _ k4allv1alpha1.Component
 	if err := unstructured.SetNestedSlice(desired.Object, pools, path...); err != nil {
 		return fmt.Errorf("set the pools of Calico's Installation: %w", err)
 	}
-	return nil
+	return keepOrSetNodeAddress(desired, live)
 }
 
 func (h *CalicoHook) ensureInstallation(ctx context.Context, podCIDR string) error {
@@ -158,6 +163,84 @@ const calicoNodeAddressAnnotation = "k4all.magesgate.com/node-address-autodetect
 // for the node (nodeAddressAutodetectionV4.kubernetes).
 const calicoNodeInternalIP = "NodeInternalIP"
 
+// calicoNodeAddressPath is where the Installation has the method.
+var calicoNodeAddressPath = []string{"spec", "calicoNetwork", "nodeAddressAutodetectionV4"}
+
+// keepOrSetNodeAddress gives desired, an Installation about to be applied, the
+// method that takes a node's InternalIP when there is none in the cluster
+// (live is nil). Written after the create, it met the default of the tigera
+// operator, which patches firstFound into the object as it read it before: an
+// Installation with both is not valid, and no calico-node is made
+// (k4all-operator#300).
+//
+// The method and the annotation of an Installation that is there stay: an
+// apply that leaves out what an apply wrote takes it away. A method in the
+// release's own manifest is applied as it is.
+func keepOrSetNodeAddress(desired, live *unstructured.Unstructured) error {
+	_, named, err := unstructured.NestedMap(desired.Object, calicoNodeAddressPath...)
+	if err != nil {
+		return fmt.Errorf("read the node address method of the release's Installation: %w", err)
+	}
+	if live == nil {
+		if named {
+			return nil
+		}
+		return setNodeInternalIP(desired)
+	}
+	if value, done := live.GetAnnotations()[calicoNodeAddressAnnotation]; done {
+		annotate(desired, calicoNodeAddressAnnotation, value)
+	}
+	have, found, err := unstructured.NestedMap(live.Object, calicoNodeAddressPath...)
+	if err != nil {
+		return fmt.Errorf("read the node address method of Calico's Installation: %w", err)
+	}
+	if named || !found {
+		return nil
+	}
+	if firstFoundBesideAnother(have) {
+		delete(have, "firstFound")
+	}
+	return unstructured.SetNestedMap(desired.Object, have, calicoNodeAddressPath...)
+}
+
+// setNodeInternalIP makes the node's InternalIP the method of installation,
+// one that is not in the cluster yet, and says that k4all did it.
+func setNodeInternalIP(installation *unstructured.Unstructured) error {
+	annotate(installation, calicoNodeAddressAnnotation, calicoNodeInternalIP)
+	return unstructured.SetNestedMap(installation.Object,
+		map[string]interface{}{"kubernetes": calicoNodeInternalIP}, calicoNodeAddressPath...)
+}
+
+func annotate(obj *unstructured.Unstructured, name, value string) {
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[name] = value
+	obj.SetAnnotations(annotations)
+}
+
+// firstFoundBesideAnother tells whether method, a nodeAddressAutodetectionV4,
+// has the tigera operator's default next to a method that somebody named.
+func firstFoundBesideAnother(method map[string]interface{}) bool {
+	if firstFound, _ := method["firstFound"].(bool); !firstFound {
+		return false
+	}
+	for _, value := range method {
+		switch v := value.(type) {
+		case string:
+			if v != "" {
+				return true
+			}
+		case []interface{}: // cidrs
+			if len(v) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Sync implements Syncer: Calico's address of a node becomes the node's
 // InternalIP, on a new cluster and on one that runs already
 // (k4all-operator#209).
@@ -172,47 +255,58 @@ const calicoNodeInternalIP = "NodeInternalIP"
 // and so is firstFound false or an empty one: Calico then looks for no
 // address. The change rolls calico-node, one node at a time.
 //
+// firstFound next to another method is taken away whenever it is seen: Calico
+// takes neither then. It is the default, written over a method that came in
+// between, by an operator before this one too (k4all-operator#300). The tigera
+// operator writes its default only where there is no method, so it does not
+// come back.
+//
 // It is here and not in PostInstall with a values revision: that applies the
 // whole component again on every cluster, its manifests fetched from the
 // internet, for one field.
 func (h *CalicoHook) Sync(ctx context.Context, _ k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
+	// A conflict: written since the read, so look again at what it has.
+	return 0, retry.RetryOnConflict(retry.DefaultBackoff, func() error { return h.syncNodeAddress(ctx) })
+}
+
+func (h *CalicoHook) syncNodeAddress(ctx context.Context) error {
 	installation, found, err := getOperatorCR(ctx, h.client, "operator.tigera.io/v1", "Installation",
 		types.NamespacedName{Name: "default"})
 	if err != nil || !found || installation.GetDeletionTimestamp() != nil {
-		return 0, err
+		return err
 	}
-	if _, done := installation.GetAnnotations()[calicoNodeAddressAnnotation]; done {
-		return 0, nil
+	method, set, _ := unstructured.NestedMap(installation.Object, calicoNodeAddressPath...)
+	firstFound, _ := method["firstFound"].(bool)
+	_, done := installation.GetAnnotations()[calicoNodeAddressAnnotation]
+
+	// One method at most is valid, so firstFound goes in every patch. And
+	// what was read must still be there: a method of an admin may come in
+	// between.
+	metadata := map[string]interface{}{"resourceVersion": installation.GetResourceVersion()}
+	methodPatch := map[string]interface{}{"firstFound": nil}
+	message := "Calico's default is taken away from beside the node address method that was set"
+	if !firstFoundBesideAnother(method) {
+		if done || (set && !firstFound) {
+			return nil
+		}
+		metadata["annotations"] = map[string]interface{}{calicoNodeAddressAnnotation: calicoNodeInternalIP}
+		methodPatch["kubernetes"] = calicoNodeInternalIP
+		message = "Calico takes each node's InternalIP as its address, calico-node rolls out"
 	}
-	path := []string{"spec", "calicoNetwork", "nodeAddressAutodetectionV4"}
-	_, set, _ := unstructured.NestedFieldNoCopy(installation.Object, path...)
-	firstFound, _, _ := unstructured.NestedBool(installation.Object, append(path, "firstFound")...)
-	if set && !firstFound {
-		return 0, nil
-	}
-	// One method at most is valid: firstFound goes in the same patch, also
-	// when it is not there yet (the tigera operator may write it meanwhile).
 	patch, err := json.Marshal(map[string]interface{}{
-		"metadata": map[string]interface{}{
-			"annotations": map[string]interface{}{calicoNodeAddressAnnotation: calicoNodeInternalIP},
-		},
+		"metadata": metadata,
 		"spec": map[string]interface{}{
-			"calicoNetwork": map[string]interface{}{
-				"nodeAddressAutodetectionV4": map[string]interface{}{
-					"firstFound": nil,
-					"kubernetes": calicoNodeInternalIP,
-				},
-			},
+			"calicoNetwork": map[string]interface{}{"nodeAddressAutodetectionV4": methodPatch},
 		},
 	})
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if err := h.client.Patch(ctx, installation, client.RawPatch(types.MergePatchType, patch)); err != nil {
-		return 0, fmt.Errorf("set Calico's address of the nodes to their InternalIP: %w", err)
+		return fmt.Errorf("set Calico's address of the nodes: %w", err)
 	}
-	h.log.Info("Calico takes each node's InternalIP as its address, calico-node rolls out", "firstFoundBefore", firstFound)
-	return 0, nil
+	h.log.Info(message, "before", method)
+	return nil
 }
 
 // Cleanup removes Calico CRs so the Tigera operator can tear down child resources.
@@ -264,7 +358,14 @@ func (h *CalicoHook) createOrFillIn(ctx context.Context, obj *unstructured.Unstr
 			}
 			return err
 		default:
-			if err = h.client.Create(waitCtx, obj.DeepCopy()); err == nil {
+			created := obj.DeepCopy()
+			if h.MutatesManifest(created) {
+				// Not in obj: fillIn would add it to another method.
+				if err := setNodeInternalIP(created); err != nil {
+					return err
+				}
+			}
+			if err = h.client.Create(waitCtx, created); err == nil {
 				h.log.Info("created resource", "kind", kind, "name", name)
 				return nil
 			}

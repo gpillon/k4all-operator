@@ -477,21 +477,23 @@ func TestPlan_AReportWithoutTheUplinkOfTheMainBridge(t *testing.T) {
 		state   *networkState
 		uplinks map[string][]string
 		waits   bool
+		// unknown: no other uplink is seen, and nothing is written either.
+		unknown bool
 	}{
-		"a true report":            {truth, had, false},
-		"the NIC is left out":      {lists(port(portlessBridge), port("one")), had, true},
-		"and is a port of nothing": {nic(func(i map[string]interface{}) { delete(i, "controller") }), had, true},
-		"the bridge had no NIC":    {lists(port("veth0"), port(portlessBridge), port("one")), nil, false},
-		"it has another NIC now":   {lists(port("ens20"), port(portlessBridge), port("one")), had, false},
+		"a true report":            {truth, had, false, false},
+		"the NIC is left out":      {lists(port(portlessBridge), port("one")), had, true, false},
+		"and is a port of nothing": {nic(func(i map[string]interface{}) { delete(i, "controller") }), had, true, false},
+		"the bridge had no NIC":    {lists(port("veth0"), port(portlessBridge), port("one")), nil, false, true},
+		"it has another NIC now":   {lists(port("ens20"), port(portlessBridge), port("one")), had, false, false},
 		"Open vSwitch bonds the NICs": {lists(map[string]interface{}{"name": "bond0", "link-aggregation": map[string]interface{}{
-			"mode": "balance-slb", "port": []interface{}{port("ens18"), port("ens20")}}}, port(portlessBridge), port("one")), had, false},
-		"the NIC is on another bridge":     {nic(func(i map[string]interface{}) { i["controller"] = labBrlab }), had, false},
-		"the default route goes elsewhere": {elsewhere, had, false},
+			"mode": "balance-slb", "port": []interface{}{port("ens18"), port("ens20")}}}, port(portlessBridge), port("one")), had, false, false},
+		"the NIC is on another bridge":     {nic(func(i map[string]interface{}) { i["controller"] = labBrlab }), had, false, true},
+		"the default route goes elsewhere": {elsewhere, had, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := planOf(bridges, []k4allv1alpha1.ClusterNetwork{one, two}, planNode{name: "n1", kind: nodeTypeWorker, state: c.state,
 				made: first.made, applied: first.intent, uplinks: c.uplinks})
-			if (p.portless != "") != c.waits || p.desired == nil || (p.missedUplink == "ens18") != c.waits {
+			if (p.portless != "") != c.waits || (p.desired == nil) != c.unknown || (p.missedUplink == "ens18") != c.waits {
 				t.Errorf("%q, without %q: %v", p.portless, p.missedUplink, p.desired)
 			}
 			// The status keeps the NIC: the next look finds it there.

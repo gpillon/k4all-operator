@@ -147,6 +147,9 @@ type Input struct {
 	// the previous status (remediation.Rebuild), with what their conditions
 	// say at this reconcile.
 	Records []remediation.Observed
+	// ApprovedAt is when spec.approvals was last changed, zero when nobody
+	// knows (ledger.Input).
+	ApprovedAt time.Time
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
 	Restore string
@@ -203,13 +206,18 @@ type Input struct {
 // see Input.ManifestHeld.
 const ManifestHeldReason = "ComponentsHeld"
 
+// ManifestInWorkReason is the reason of a ReleaseManifest's Ready condition,
+// False, while the release controller works on the components and has not
+// looked at all of them: see Input.ManifestUnsettled.
+const ManifestInWorkReason = "ComponentsInWork"
+
 // ManifestUnsettled tells whether reason is one the release controller gives
 // a ReleaseManifest's Ready condition, False, while a component failed or
 // still changes: see Input.ManifestUnsettled. UninstallRefused is none: that
 // component waits for a person, and k4all-upgrade takes it as settled.
 func ManifestUnsettled(reason string) bool {
 	switch reason {
-	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling":
+	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling", ManifestInWorkReason:
 		return true
 	}
 	return false
@@ -730,6 +738,17 @@ func clusterRelease(in Input, nodeRelease string) string {
 	return tag
 }
 
+// ended says, without the graph, that the upgrade is over: it had Succeeded
+// for this target, and the cluster still runs it or a cluster patch after it,
+// with a node that joined since then too. The server of the graph not
+// answering is no reason to call it Progressing, which holds the node settings
+// and a new control plane.
+func ended(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	target := in.Spec.TargetRelease
+	return in.Previous.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && accepted(in, target) &&
+		!older(clusterRelease(in, status.NodeRelease), target) && !slices.ContainsFunc(in.Nodes, syncPending)
+}
+
 // syncedRelease is the release the cluster's manifest is at, whatever kind
 // of release that is: the ReleaseManifest's imageTag when it is a version
 // after nodeRelease, else nodeRelease. A cluster patch at or before it has
@@ -789,6 +808,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		status.Path = passedPath(in, status.NodeRelease, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
 			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
+	case in.Graph == nil && ended(in, *status):
+		status.Path = reachedPath(in, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):

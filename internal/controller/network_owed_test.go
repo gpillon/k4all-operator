@@ -982,18 +982,23 @@ func TestNetwork_ARemovalIsNotOverUntilNmstateAppliedTheLastNode(t *testing.T) {
 	}
 }
 
-// The object that goes stays only while nmstate works on the NNCP that
-// takes it away. When that apply ends badly on the last node with the
-// node's report ahead (nmstate fails the NNCP, or does not answer in time,
-// or the node is lost), the object is let go, as it was before: nothing is
-// left in deletion for a failure that may stand for ever. What stays says
-// the failure of the node, and a failure that stays holds no upgrade.
-func TestNetwork_ARemovalThatEndsBadlyWithTheReportAheadLetsTheObjectGo(t *testing.T) {
+// The apply that takes an object away ends badly on the last node, with the
+// node's report ahead: the report does not list what goes. That is no proof, so
+// the object stays (k4all-operator#280), but not for a failure that may stand
+// for ever: until a report from after nmstate's end can be there, or for as long
+// as an apply may take when the node is lost. While nmstate does not answer on a
+// node that is there, it stays. What stays says the failure of the node, and a
+// failure holds no upgrade.
+func TestNetwork_ARemovalThatEndsBadlyWithTheReportAhead(t *testing.T) {
 	const failure = `error reconciling NodeNetworkConfigurationPolicy on node net-c3 at desired state apply: "", failed to execute nmstatectl set`
-	for name, ends := range map[string]func(lab *owedLab){
-		"nmstate fails the NNCP":          func(lab *owedLab) { lab.enacts(owedLast, "Failing", failure) },
-		"nmstate does not answer in time": func(lab *owedLab) { lab.now = lab.now.Add(networkApplyTimeout + time.Minute) },
-		"the node is lost":                func(lab *owedLab) { lab.setReady(owedLast, false) },
+	later := func(d time.Duration) func(lab *owedLab) { return func(lab *owedLab) { lab.now = lab.now.Add(d) } }
+	for name, c := range map[string]struct{ ends, over func(lab *owedLab) }{
+		"nmstate fails the NNCP": {over: later(networkReportTime + time.Second), ends: func(lab *owedLab) {
+			lab.enacts(owedLast, "Failing", failure)
+			lab.endsAt(owedLast, lab.now)
+		}},
+		"nmstate does not answer in time": {over: func(lab *owedLab) { lab.applied(owedLast) }, ends: later(networkApplyTimeout + time.Minute)},
+		"the node is lost":                {over: later(networkApplyTimeout + time.Minute), ends: func(lab *owedLab) { lab.setReady(owedLast, false) }},
 	} {
 		for kind, uplinked := range map[string]bool{"something stays": true, "nothing stays": false} {
 			t.Run(name+", "+kind, func(t *testing.T) {
@@ -1018,12 +1023,12 @@ func TestNetwork_ARemovalThatEndsBadlyWithTheReportAheadLetsTheObjectGo(t *testi
 						bridges[labBrlab] != nil, networks["na"] != nil, lab.upgradeWaits())
 				}
 
-				ends(lab)
+				c.ends(lab)
 				lab.reconcile()
 				lab.reconcile()
 				bridges, networks = lab.objects()
-				if bridges[labBrlab] != nil || networks["na"] != nil {
-					t.Errorf("the objects that go are still there: the bridge %v, the network %v", bridges[labBrlab] != nil, networks["na"] != nil)
+				if bridges[labBrlab] == nil || networks["na"] == nil {
+					t.Errorf("the objects that go are forgotten: the bridge %v, the network %v", bridges[labBrlab] != nil, networks["na"] != nil)
 				}
 				if why := lab.upgradeWaits(); why != "" {
 					t.Errorf("an upgrade waits: %s", why)
@@ -1032,6 +1037,13 @@ func TestNetwork_ARemovalThatEndsBadlyWithTheReportAheadLetsTheObjectGo(t *testi
 					if got := lab.on(owedLast)[owedBridge]; !strings.HasPrefix(got, k4allv1alpha1.NetworkPhaseFailed+"/") {
 						t.Errorf("the bridge that stays says %s of the last node", got)
 					}
+				}
+				c.over(lab)
+				lab.reconcile()
+				lab.reconcile()
+				bridges, networks = lab.objects()
+				if bridges[labBrlab] != nil || networks["na"] != nil {
+					t.Errorf("the objects that go are still there: the bridge %v, the network %v", bridges[labBrlab] != nil, networks["na"] != nil)
 				}
 			})
 		}
