@@ -2,17 +2,21 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
@@ -453,4 +457,61 @@ func TestClusterUpgrade_TheLastRestoreHasItsEvent(t *testing.T) {
 	restoredOnceThenDropped(t, b.c, events, "ClusterUpgrade k4all", func() []k4allv1alpha1.RemediationRecordStatus {
 		return b.reconcile().Status.Remediations
 	}, id)
+}
+
+// k4all-operator#102: a fix that the API server refused is applied again when
+// an admin sets the retry annotation on the ClusterConfig, which goes, and
+// the metric counts it as the rollout's.
+func TestNodeSettings_TheRetryAnnotationAppliesAFailedFixAgain(t *testing.T) {
+	b := newSettingsTestbed(t, settingsNode("ns-cp", "bootstrap"), settingsNode("ns-w", "worker"))
+	b.untaint("ns-cp")
+	b.untaint("ns-w")
+	b.apiWorkload("ns-w")
+	spec := &k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{TopologyManagerScope: "pod"}} // drain-restart
+	hash := nodesettings.FromSpec(spec).Hash()
+	spec.Rollout = &k4allv1alpha1.NodeRollout{Approvals: []k4allv1alpha1.NodeRolloutApproval{{Remediation: "pdb-scale-up",
+		Target: apiDeployment, SettingsHash: hash}}}
+	b.setNodes(spec)
+	id := remediation.ID("pdb-scale-up", apiDeployment, "ns-w", remediation.RolloutHop(hash))
+
+	normal := b.r.Client
+	ww, err := client.NewWithWatch(envtestConfig(t), client.Options{Scheme: gateScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.r.Client = interceptor.NewClient(ww, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetObjectKind().GroupVersionKind().Kind == apiDeployment.Kind {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, obj.GetName(), errors.New("a policy denies it"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	expectRecord(t, b.reconcile(), id, k4allv1alpha1.RemediationFailed)
+	b.r.Client = normal
+	expectRecord(t, b.reconcile(), id, k4allv1alpha1.RemediationFailed)
+
+	for _, ask := range []struct {
+		name, value string
+		want        k4allv1alpha1.RemediationPhase
+	}{
+		{k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation, "rm-0000000000", k4allv1alpha1.RemediationFailed},
+		{k4allv1alpha1.ClusterUpgradeRetryAnnotation, "now", k4allv1alpha1.RemediationApplying},
+	} {
+		b.setRollout(func(cc *k4allv1alpha1.ClusterConfig) {
+			metav1.SetMetaDataAnnotation(&cc.ObjectMeta, ask.name, ask.value)
+		})
+		b.reconcile()
+		cc := b.clusterConfig()
+		expectRecord(t, cc, id, ask.want)
+		if _, ok := cc.Annotations[ask.name]; ok {
+			t.Errorf("annotation %s left", ask.name)
+		}
+	}
+	if got := *b.deployment().Spec.Replicas; got != 2 {
+		t.Errorf("replicas %d after the retry", got)
+	}
+	if got := gaugeValue(t, "k4all_remediations_active", "operation", "node-settings"); got != 1 {
+		t.Errorf("active of the rollout = %v", got)
+	}
 }

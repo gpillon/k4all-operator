@@ -156,6 +156,11 @@ type Input struct {
 	// ApprovedAt is when rollout.approvals was last changed, zero when nobody
 	// knows (ledger.Input).
 	ApprovedAt time.Time
+	// Retry is the retry annotation of the ClusterConfig: every fix whose
+	// apply failed is applied again. RetryRecords are the records the
+	// retry-remediation annotation names: those only (ledger.Input).
+	Retry        bool
+	RetryRecords []string
 	// Previous is the last status.nodes written, nil when none: the
 	// blockers of the node in its step (refused evictions, with options),
 	// whose answer is applied while it drains.

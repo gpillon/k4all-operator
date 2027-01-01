@@ -82,8 +82,8 @@ type Input struct {
 	// whose finding an Accept answers, or that has another option
 	// approved. nil: none known.
 	Offered func(node string) []k4allv1alpha1.Finding
-	// RetryRestores: a failed restore is tried again at each Decide, for an
-	// operation without a retry annotation (the rollout).
+	// RetryRestores: a failed restore is tried again at each Decide, without
+	// the retry annotation (the rollout).
 	RetryRestores bool
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
@@ -362,7 +362,8 @@ func (l *Ledger) restoredWhen(r *record) string {
 // own, and so does a node that is gone (until the restore annotation),
 // unless Input.Gone lets them go. A record no longer on its target is put
 // back already (the restore ran, its status was not written) when it was
-// due, else someone removed it: Superseded.
+// due, or when the restore annotation still names it, else someone removed
+// it: Superseded.
 func (l *Ledger) settle() {
 	for _, r := range l.list {
 		if r.fresh || r.restoring || (r.Phase != k4allv1alpha1.RemediationApplying && r.Phase != k4allv1alpha1.RemediationApplied) {
@@ -375,7 +376,7 @@ func (l *Ledger) settle() {
 			switch {
 			case r.TargetGone:
 				r.Phase, r.Message = k4allv1alpha1.RemediationSuperseded, RefName(r.Target)+" is gone"
-			case due:
+			case due || l.forced(r):
 				l.restore(r, false)
 			default:
 				r.Phase = k4allv1alpha1.RemediationSuperseded
@@ -417,6 +418,18 @@ func (l *Ledger) Gate() string {
 		return "putting back what k4all changed: " + strings.Join(back, "; ")
 	}
 	return ""
+}
+
+// InPlace names the changes made for node that stay on their targets:
+// "<remediation> on <target>, ...". "" when there are none.
+func (l *Ledger) InPlace(node string) string {
+	var names []string
+	for _, r := range l.list {
+		if r.Node == node && !r.restoring && (r.fresh || r.OnTarget) {
+			names = append(names, recordText(r))
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // RestoringMessage is the message of a node whose records k4all puts back.
@@ -963,9 +976,18 @@ func RefName(ref k4allv1alpha1.ObjectRef) string {
 
 // Cut keeps a status message within readiness.MaxMessage characters.
 func Cut(msg string) string {
+	return cutAt(msg, readiness.MaxMessage)
+}
+
+// CutBefore is Cut of msg and tail, where msg makes room for tail.
+func CutBefore(msg, tail string) string {
+	return Cut(cutAt(msg, max(readiness.MaxMessage-len([]rune(tail)), readiness.MaxMessage/3)) + tail)
+}
+
+func cutAt(msg string, n int) string {
 	r := []rune(msg)
-	if len(r) <= readiness.MaxMessage {
+	if len(r) <= n {
 		return msg
 	}
-	return string(r[:readiness.MaxMessage-1]) + "…"
+	return string(r[:n-1]) + "…"
 }
