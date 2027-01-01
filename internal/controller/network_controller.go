@@ -418,6 +418,11 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // plan's hash does not tell what goes. So is one that removes several
 // interfaces of which some have gone since, by a person's hand: the rest gets
 // tries of its own, which nmstate gives to a new NNCP only.
+//
+// And so is one that writes the port list of a bridge without a bond that Open
+// vSwitch makes of its NICs, which the node has and the plan writes (k4all before
+// v0.8.2 left it out): it would take the uplink off the bridge, and the hash does
+// not tell the port list.
 func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	if n.obj == nil || p == nil || state == nil {
 		return false
@@ -426,6 +431,9 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	for _, i := range ifaces {
 		iface, _ := i.(map[string]interface{})
 		key := ifaceKey(str(iface, "type"), str(iface, "name"))
+		if str(iface, "type") == nmstateOVSBridge && str(iface, "state") != nmstateAbsent && p.addsOVSBond(iface) {
+			return true
+		}
 		if str(iface, "state") != nmstateAbsent || state.iface(str(iface, "name"), str(iface, "type")) == nil {
 			if n.state == nncpFailing && str(iface, "state") == nmstateAbsent && len(p.removing) > 0 && !slices.Contains(p.made, key) {
 				return true
@@ -451,6 +459,20 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 		return true
 	}
 	return false
+}
+
+// addsOVSBond tells whether the plan's desiredState has a bond of Open vSwitch
+// in the port list of a bridge that written, the same bridge in an NNCP, does
+// not list.
+func (p *nodePlan) addsOVSBond(written map[string]interface{}) bool {
+	list, _ := p.desired["interfaces"].([]interface{})
+	return slices.ContainsFunc(list, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "type") == nmstateOVSBridge && str(iface, "name") == str(written, "name") &&
+			slices.ContainsFunc(ovsBonds(iface), func(bond map[string]interface{}) bool {
+				return !slices.Contains(bridgePorts(written), str(bond, "name"))
+			})
+	})
 }
 
 // writesAbsent tells whether the plan's desiredState has the interface
@@ -930,6 +952,17 @@ func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
 	return next
 }
 
+// keepsNNCP has the node's NNCP stay when the plan has nothing to write but
+// interfaces to leave as they are (nodePlan.untouched): the NNCP remembers that
+// k4all made them. One that is not the plan's is not written with nothing in it:
+// it stays as for a stuck bridge.
+func (n *rolloutNode) keepsNNCP(p *nodePlan) {
+	if p.untouched && p.desired == nil && len(p.unsure) == 0 {
+		n.stuck = n.nncpHash != n.wantHash || n.undoes
+		n.wanted = !n.stuck
+	}
+}
+
 // rolloutNodes are the nodes as the rollout sees them: their plan, their
 // NNCP, whether they are ready, and whether nmstate is late with them.
 func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips map[string]vipState) []rolloutNode {
@@ -981,6 +1014,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 				rn.pastBusy = rn.revertOnly && w.undoPasses
 			}
 		}
+		rn.keepsNNCP(p)
 		// An address that goes back does not wait for good.
 		rn.agentsAway = w.cilium.Away(ready, rn.cilium.Step != hooks.CiliumToRestart && (!p.takes || rn.revertOnly))
 		if vip := vips[node.Name]; vip.pending {
