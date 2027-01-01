@@ -187,7 +187,7 @@ func inventoryController(state *networkState, name, kind string) string {
 }
 
 // inventoryBridges maps the interfaces that belong to a NetworkBridge (the
-// bridge, its internal interface, its uplink, the NICs of its bond) to the
+// bridge, its internal interface, its uplink, the NICs of its bonds) to the
 // bridge's name, by ifaceKey.
 func inventoryBridges(state *networkState, bridges []k4allv1alpha1.NetworkBridge) map[string]string {
 	out := map[string]string{}
@@ -197,7 +197,7 @@ func inventoryBridges(state *networkState, bridges []k4allv1alpha1.NetworkBridge
 			continue
 		}
 		out[ifaceKey(nmstateOVSBridge, b.Name)] = b.Name
-		for _, port := range bridgePorts(br) {
+		for _, port := range ifacePorts(br) {
 			for _, i := range state.named(port) {
 				kind := str(i, "type")
 				switch {

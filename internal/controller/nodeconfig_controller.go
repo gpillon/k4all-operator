@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/external"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -269,6 +270,9 @@ func (r *NodeConfigReconciler) getClusterConfig(ctx context.Context) (*k4allv1al
 // It reports waiting while nmstate is not ready for it yet: no nmstate CRDs,
 // or no default route in the node's NodeNetworkState.
 func (r *NodeConfigReconciler) reconcileOVSBridge(ctx context.Context, log logr.Logger, node *corev1.Node) (ovsBridgeOutcome, error) {
+	if external.Is(node) {
+		return ovsBridgeOutcome{state: networkInterfaceReady, phase: "External", message: external.LeftAlone}, nil
+	}
 	config, err := r.getClusterConfig(ctx)
 	if err != nil {
 		return ovsBridgeOutcome{}, nil
@@ -441,7 +445,8 @@ func nncpFailed(nncp *unstructured.Unstructured) bool {
 	return false
 }
 
-// The types of a node (NodeConfig's status.nodeType).
+// The types of a node (NodeConfig's status.nodeType), with
+// k4allv1alpha1.NodeTypeExternal.
 const (
 	nodeTypeWorker    = "worker"
 	nodeTypeControl   = "control"
@@ -454,6 +459,9 @@ const (
 // they and the annotation are each enough to make a node a control plane: a
 // Node that registered again has lost its labels, and is one still.
 func resolveNodeType(node *corev1.Node) string {
+	if external.Is(node) {
+		return k4allv1alpha1.NodeTypeExternal
+	}
 	published := node.Annotations[k4allv1alpha1.NodeTypeAnnotation]
 	if published == nodeTypeBootstrap || published == nodeTypeControl {
 		return published

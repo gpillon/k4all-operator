@@ -14,6 +14,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	drainpkg "github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
@@ -35,6 +36,10 @@ type Node struct {
 	Deleting     bool
 	// KubeletVersion: status.nodeInfo.kubeletVersion.
 	KubeletVersion string
+	// External: not installed with k4all. No hop is asked of it, and it has
+	// no release (externalAside); it counts where any node does: for Ready,
+	// and as a place for the pods of a drain.
+	External bool
 }
 
 // ActionKind is a change the controller makes to a Node.
@@ -256,6 +261,8 @@ func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 // decide returns the status, the actions and what the conditions need
 // besides the status.
 func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
+	var letGo []Action
+	in.Nodes, letGo = externalAside(in.Nodes)
 	nodes := sortedNodes(in.Nodes, in.SelfNode)
 	status := observe(in, nodes)
 
@@ -277,7 +284,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 	hop := next.hop
 	if hop != "" {
 		for i := range status.Nodes {
-			if older(status.Nodes[i].Release, hop) {
+			if !nodes[i].External && older(status.Nodes[i].Release, hop) {
 				status.Nodes[i].Phase = k4allv1alpha1.NodeUpgradePending
 			}
 		}
@@ -291,7 +298,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, slices.Concat(askedNotes(in, nodes, status, actions), forgetDownloads(in, nodes, status, hop, actions),
+	return status, slices.Concat(letGo, askedNotes(in, nodes, status, actions), forgetDownloads(in, nodes, status, hop, actions),
 		rm.actions(), actions), why
 }
 
@@ -638,6 +645,9 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			// Of a request that stands, whatever holds the upgrade meanwhile.
 			DownloadStartedAt: downloadStartedAt(n, prev),
 		})
+		if n.External {
+			status.Nodes[len(status.Nodes)-1].Message = externalMessage(n)
+		}
 		if release != "" && (status.NodeRelease == "" || older(release, status.NodeRelease)) {
 			status.NodeRelease = release
 		}
@@ -762,9 +772,16 @@ func clusterRelease(in Input, nodeRelease string) string {
 // with a node that joined since then too. The server of the graph not
 // answering is no reason to call it Progressing, which holds the node settings
 // and a new control plane.
+//
+// A status with no path (no node had a hop to make, or an older operator lost
+// it) does not name its target, and an edit of the spec makes its condition one
+// of another generation. The upgrade is over all the same when every node ran
+// the target then, and still does. A status with a message is of a target that
+// the nodes went past: nothing looked at how they got to where they are.
 func ended(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
-	target := in.Spec.TargetRelease
-	return in.Previous.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && accepted(in, target) &&
+	target, last := in.Spec.TargetRelease, in.Previous
+	stays := last.Message == "" && same(last.NodeRelease, target) && same(status.NodeRelease, target)
+	return last.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && (stays || accepted(in, target)) &&
 		!older(clusterRelease(in, status.NodeRelease), target) && !slices.ContainsFunc(in.Nodes, syncPending)
 }
 
@@ -818,6 +835,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle, message: noGraph}
 	case target == "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
+	case status.NodeRelease == "" && !slices.ContainsFunc(in.Nodes, func(n Node) bool { return !n.External }):
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "NodeNotReported",
+			message: "no node of the cluster was installed with k4all: nothing can bring it to " + target}
 	case missingAnnotation(in.Nodes) != "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
 	case older(target, status.NodeRelease) && accepted(in, target):
@@ -833,7 +853,11 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 	case in.Graph == nil && ended(in, *status):
 		status.Path = reachedPath(in, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+	case in.Graph == nil && begunHop(in) != "":
+		status.Path, status.CurrentHop = slices.Clone(in.Previous.Path), begunHop(in)
+		return nextStep{hop: status.CurrentHop, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	case in.Graph == nil:
+		status.Path = lastPath(in, status.NodeRelease, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "Downgrade",
@@ -886,6 +910,22 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{clusterPatch: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	}
 	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+}
+
+// begunHop is the hop that a node is cordoned for, from the last status, when
+// that status is of this target; "" when there is none. What the node goes to
+// was decided before its cordon, so the rest of its hop needs no graph. Without
+// this the drain could stand still for good: what it moved may be what the graph
+// is read through (the cluster's DNS, a VPN), and nothing comes back on a
+// cordoned node. No other node starts without the graph, and k4all-upgrade
+// plans the hop on a graph that it reads itself.
+func begunHop(in Input) string {
+	path, hop := in.Previous.Path, in.Previous.CurrentHop
+	if len(path) == 0 || path[len(path)-1].Release != in.Spec.TargetRelease || previousHop(in, hop).ClusterPatch ||
+		!slices.ContainsFunc(in.Nodes, func(n Node) bool { return n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" }) {
+		return ""
+	}
+	return hop
 }
 
 // arrived is the end of an upgrade whose nodes all run release: Succeeded, or
@@ -985,7 +1025,7 @@ func olderKubernetes(nodes []Node, hops []upgradegraph.Release, target string) s
 		}
 		for _, n := range sortedNodes(nodes, "") {
 			runs, err := semver.NewVersion(n.KubeletVersion)
-			if err != nil || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
+			if err != nil || n.External || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
 				continue
 			}
 			if runs.Major() > to.Major() || runs.Major() == to.Major() && runs.Minor() > to.Minor() {
@@ -1061,9 +1101,13 @@ func previousHop(in Input, release string) k4allv1alpha1.Hop {
 // missingAnnotation names the first node k4all-upgrade has not described.
 func missingAnnotation(nodes []Node) string {
 	for _, n := range sortedNodes(nodes, "") {
+		if n.External {
+			continue
+		}
 		for _, key := range []string{k4allv1alpha1.NodeReleaseAnnotation, k4allv1alpha1.NodeTypeAnnotation} {
 			if n.Annotations[key] == "" {
-				return fmt.Sprintf("%s has no %s annotation: is k4all-upgrade v2.4.0 or later running there?", n.Name, key)
+				return fmt.Sprintf("%s has no %s annotation: is k4all-upgrade v2.4.0 or later running there? %s",
+					n.Name, key, external.Undecided(n.Name))
 			}
 		}
 	}
@@ -1072,9 +1116,10 @@ func missingAnnotation(nodes []Node) string {
 
 // moveInFlight moves on the node the operator cordoned. Without a hop to run
 // (target emptied, reached or unreachable) a node still draining is let go,
-// unless the graph is only unreadable for now, and a node in the middle of
-// its hop finishes it: the upgrade is stopping, or, when the graph is only
-// unreadable, the message says so (#124). A node let go gets its
+// unless the graph is only unreadable for now and the last status does not
+// tell the hop (begunHop), and a node in the middle of its hop finishes it:
+// the upgrade is stopping, or, when the graph is only unreadable, the message
+// says so (#124). A node let go gets its
 // completedAt: its drain moved pods, so the next drain waits the settle time
 // after it too.
 //
@@ -1132,10 +1177,7 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 		if n.Message == "" {
 			n.Message = cut(hostStopped(node))
 		}
-	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone && graphUnreadable(in):
-		status.Message = fmt.Sprintf("%s: %s is upgrading %s (cannot read the upgrade graph: %v; "+
-			"what comes next is decided once it can be read)", askedHop(node, hop), n.Name, n.HostPhase, in.GraphErr)
-	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone:
+	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone && !graphUnreadable(in):
 		status.Message = "stopping after " + n.Name + " finishes its hop"
 	case n.Phase == k4allv1alpha1.NodeUpgradeDraining:
 		status.Message = fmt.Sprintf("%s: draining %s, %s", hop, n.Name, n.Message)
@@ -1145,7 +1187,18 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 	case n.Phase == k4allv1alpha1.NodeUpgradeUpgrading:
 		status.Message = upgradingMessage(node, n, hop)
 	}
+	status.Message += graphNote(in, node, n.Phase)
 	return actions
+}
+
+// graphNote says, while node is in its hop, that the graph cannot be read; ""
+// when it can, and for a hop that waits for a person whatever comes next.
+func graphNote(in Input, node Node, phase k4allv1alpha1.NodeUpgradePhase) string {
+	if !graphUnreadable(in) || stoppedByItself(node) ||
+		phase != k4allv1alpha1.NodeUpgradeDraining && phase != k4allv1alpha1.NodeUpgradeUpgrading {
+		return ""
+	}
+	return fmt.Sprintf(" (cannot read the upgrade graph: %v; what comes next is decided once it can be read)", in.GraphErr)
 }
 
 // upgradingMessage is the message of an upgrade while node makes its hop, with
@@ -1386,6 +1439,19 @@ func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 		}
 	}
 	return done
+}
+
+// lastPath is the path while the graph cannot be read: the last status's, when
+// it leads to target, with the hops done that the nodes have finished since
+// (doneHops). The end of the path is what tells later that target was planned
+// (accepted).
+func lastPath(in Input, current, target string) []k4allv1alpha1.Hop {
+	path := in.Previous.Path
+	if len(path) == 0 || path[len(path)-1].Release != target {
+		return nil
+	}
+	done := doneHops(in, current, target)
+	return append(done, path[len(done):]...)
 }
 
 // drain moves the cordoned node n on: evict its pods, then ask for the hop.

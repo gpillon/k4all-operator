@@ -48,9 +48,15 @@ An upgrade waits, because a node that has a change nobody confirmed may not be r
 two ways on:
 
 1. **Repair the node, then change the spec** (another MTU or uplink, not only the description): the nodes are written
-   again. nmstate does not try a configuration again that it gave up on, also not after a restart. A node whose NIC was
-   missing is taken back by itself when the NIC is there again. A bridge or a network that is being deleted cannot be
-   changed: [remove it from the node](#a-bridge-or-a-network-that-does-not-go), and the object goes.
+   again. nmstate tries a configuration five times and then gives up. It does not try the same one again, not after a
+   restart and not when the cause is gone. To have the MTU of before, set another one, wait until the object is `Ready`,
+   and set it back. A bridge or a network that is being deleted cannot be changed:
+   [remove it from the node](#a-bridge-or-a-network-that-does-not-go), and the object goes.
+
+   A node whose NIC was missing is taken back by itself when the NIC is there again, but only if k4all knew before the
+   undo that the NIC was gone: then it did not ask nmstate. If the NIC went away shortly before the undo, nmstate has
+   used up its tries. So put the NIC back and wait a few minutes. If the state is still `RevertFailed` then, change the
+   spec.
 2. **Accept the nodes as they are**, with the generation that the message names:
 
    ```
@@ -93,8 +99,9 @@ nmcli connection delete <bridge>-br <bridge>-if <bridge>-port <NIC>-port
 ```
 
 `unknown connection` for one of them does no harm. The object goes on by itself within a few minutes, with the next node.
-The NIC's own connection still names the port that is gone: delete it too (`nmcli connection show` has its name), and
-NetworkManager makes a new one with DHCP when the NIC has a link, or give the NIC the connection that it should have.
+The NIC's own connection still names the port that is gone, and keeps the NIC without a network: delete it too (`nmcli
+connection show` has its name). Then give the NIC the connection that it should have, or let NetworkManager make one with
+DHCP once the NIC has a link, with `nmcli device up <NIC>`; it does not do that by itself.
 
 A bridge that carries the node's addresses cannot be removed this way without cutting the node off: move the addresses to
 the NIC first, at the machine's console.
