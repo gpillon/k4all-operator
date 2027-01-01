@@ -824,6 +824,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 	case in.Graph == nil && ended(in, *status):
 		status.Path = reachedPath(in, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
+	case in.Graph == nil && begunHop(in) != "":
+		status.Path, status.CurrentHop = slices.Clone(in.Previous.Path), begunHop(in)
+		return nextStep{hop: status.CurrentHop, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	case in.Graph == nil:
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):
@@ -877,6 +880,22 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{clusterPatch: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	}
 	return nextStep{hop: first.Version, phase: k4allv1alpha1.ClusterUpgradeProgressing}
+}
+
+// begunHop is the hop that a node is cordoned for, from the last status, when
+// that status is of this target; "" when there is none. What the node goes to
+// was decided before its cordon, so the rest of its hop needs no graph. Without
+// this the drain could stand still for good: what it moved may be what the graph
+// is read through (the cluster's DNS, a VPN), and nothing comes back on a
+// cordoned node. No other node starts without the graph, and k4all-upgrade
+// plans the hop on a graph that it reads itself.
+func begunHop(in Input) string {
+	path, hop := in.Previous.Path, in.Previous.CurrentHop
+	if len(path) == 0 || path[len(path)-1].Release != in.Spec.TargetRelease || previousHop(in, hop).ClusterPatch ||
+		!slices.ContainsFunc(in.Nodes, func(n Node) bool { return n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" }) {
+		return ""
+	}
+	return hop
 }
 
 // arrived is the end of an upgrade whose nodes all run release: Succeeded, or
@@ -1037,9 +1056,10 @@ func missingAnnotation(nodes []Node) string {
 
 // moveInFlight moves on the node the operator cordoned. Without a hop to run
 // (target emptied, reached or unreachable) a node still draining is let go,
-// unless the graph is only unreadable for now, and a node in the middle of
-// its hop finishes it: the upgrade is stopping, or, when the graph is only
-// unreadable, the message says so (#124). A node let go gets its
+// unless the graph is only unreadable for now and the last status does not
+// tell the hop (begunHop), and a node in the middle of its hop finishes it:
+// the upgrade is stopping, or, when the graph is only unreadable, the message
+// says so (#124). A node let go gets its
 // completedAt: its drain moved pods, so the next drain waits the settle time
 // after it too.
 //
@@ -1089,10 +1109,7 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 	switch {
 	case n.Phase == k4allv1alpha1.NodeUpgradeFailed:
 		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, failedMessage(*n)
-	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone && graphUnreadable(in):
-		status.Message = fmt.Sprintf("%s: %s is upgrading %s (cannot read the upgrade graph: %v; "+
-			"what comes next is decided once it can be read)", askedHop(node, hop), n.Name, n.HostPhase, in.GraphErr)
-	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone:
+	case hop == "" && n.Phase != k4allv1alpha1.NodeUpgradeDone && !graphUnreadable(in):
 		status.Message = "stopping after " + n.Name + " finishes its hop"
 	case n.Phase == k4allv1alpha1.NodeUpgradeDraining:
 		status.Message = fmt.Sprintf("%s: draining %s, %s", hop, n.Name, n.Message)
@@ -1110,6 +1127,9 @@ func moveInFlight(in Input, node Node, status *k4allv1alpha1.ClusterUpgradeStatu
 				n.Message = cut(says)
 			}
 		}
+	}
+	if graphUnreadable(in) && (n.Phase == k4allv1alpha1.NodeUpgradeDraining || n.Phase == k4allv1alpha1.NodeUpgradeUpgrading) {
+		status.Message += fmt.Sprintf(" (cannot read the upgrade graph: %v; what comes next is decided once it can be read)", in.GraphErr)
 	}
 	return actions
 }
