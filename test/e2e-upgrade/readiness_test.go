@@ -1331,6 +1331,8 @@ type tracker struct {
 	paths   map[string][]string // node -> "<phase>/<reason>"
 	records map[string][]string // "<remediation> <node> <hop>" -> phases
 	never   []string
+	// early has the nodes that the last pass saw cordoned while held.
+	early map[string]bool
 }
 
 func (t *tracker) run() {
@@ -1365,11 +1367,19 @@ func (t *tracker) pass() {
 			restoring[r.Node] = true
 		}
 	}
+	// The operator cordons first and writes its status after, and a pass reads
+	// the two one after the other: a cordon that comes in between looks early
+	// once. Only one that the next pass sees too is.
+	early := map[string]bool{}
+	defer func() { t.early = early }()
 	for _, n := range cu.Status.Nodes {
 		t.paths[n.Name] = appendChange(t.paths[n.Name], string(n.Phase)+"/"+string(n.Reason))
 		held := n.Reason == k4allv1alpha1.NodeReasonWaitingForApproval || n.Reason == k4allv1alpha1.NodeReasonDrainBlocked
 		if n.Phase == k4allv1alpha1.NodeUpgradePending && held && cordon[n.Name] {
-			t.never = append(t.never, fmt.Sprintf("%s cordoned while %s", n.Name, n.Reason))
+			early[n.Name] = true
+			if t.early[n.Name] {
+				t.never = append(t.never, fmt.Sprintf("%s cordoned while %s", n.Name, n.Reason))
+			}
 		}
 		if n.Phase == k4allv1alpha1.NodeUpgradeDraining || n.Phase == k4allv1alpha1.NodeUpgradeUpgrading {
 			for other := range restoring {

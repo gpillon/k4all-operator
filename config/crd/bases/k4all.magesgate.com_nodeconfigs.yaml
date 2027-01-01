@@ -274,7 +274,9 @@ spec:
                 description: Kubernetes node name
                 type: string
               nodeType:
-                description: Node role (bootstrap, control, worker)
+                description: |-
+                  Node role (bootstrap, control, worker), or external: not installed with
+                  k4all, so its operating system is left alone
                 type: string
             type: object
         type: object

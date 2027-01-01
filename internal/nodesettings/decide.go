@@ -11,6 +11,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
 	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
@@ -312,9 +313,9 @@ func otherKargs(n Node) bool {
 // rolledBack tells whether node n has applied the desired settings and does
 // not run with their kernel arguments. They can be why a person rolled it
 // back, so it gets them again only when asked (Input.Retry), and no other node
-// gets them meanwhile.
+// gets them meanwhile. An external node gets no settings, and holds nobody.
 func (d *decision) rolledBack(n Node) bool {
-	return applied(n) == d.hash && otherKargs(n)
+	return !n.External && applied(n) == d.hash && otherKargs(n)
 }
 
 // tryAgain makes the rolled back nodes ones that lack the settings.
@@ -344,6 +345,9 @@ func (d *decision) has(n Node) (Settings, bool) {
 // eligible tells whether the node runs an agent that applies node settings,
 // and otherwise why not.
 func eligible(n Node) (bool, string) {
+	if n.External {
+		return false, external.LeftAlone
+	}
 	release := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]
 	if release == "" {
 		return false, fmt.Sprintf("no %s annotation: the node settings need k4all %s or later", k4allv1alpha1.NodeReleaseAnnotation, MinRelease)
@@ -362,7 +366,7 @@ func (d *decision) observe() {
 		switch {
 		case d.rolledBack(n):
 			ps.Phase, ps.Message = PhasePending, strings.TrimPrefix(n.Annotations[MessageAnnotation], waitingPrefix+": ")
-		case applied(n) == d.hash:
+		case applied(n) == d.hash && !n.External:
 			ps.Phase = PhaseDone
 		case !ok:
 			ps.Phase, ps.Message = PhaseSkipped, why
@@ -390,6 +394,12 @@ func (d *decision) classOf(n Node) Class {
 func (d *decision) run() {
 	for i, n := range d.nodes {
 		if text, ok := n.Annotations[StepAnnotation]; ok {
+			if n.External {
+				// Nobody applies them there.
+				d.letGo(i, parseStep(text))
+				d.status.PerNode[i].Phase, d.status.PerNode[i].Message = PhaseSkipped, external.LeftAlone
+				return
+			}
 			d.moveStep(i, parseStep(text))
 			return
 		}
@@ -414,7 +424,7 @@ func (d *decision) run() {
 			held = append(held, i)
 		case ps.Phase == PhasePending:
 			pending = append(pending, i)
-		case ps.Phase == PhaseSkipped:
+		case ps.Phase == PhaseSkipped && !d.nodes[i].External:
 			skipped = append(skipped, i)
 		}
 	}

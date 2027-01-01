@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
 
@@ -332,7 +333,8 @@ func (r *FirewallReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctr
 		wanted[node.Name] = firewallPolicy(entries)
 	}
 
-	active, requeue, err := r.step(ctx, firewallOrder(nodes.Items), wanted, firewallRulesKey(rules.Items))
+	k4all, _ := external.Split(nodes.Items)
+	active, requeue, err := r.step(ctx, firewallOrder(k4all), wanted, firewallRulesKey(rules.Items))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -705,6 +707,8 @@ func firewallNodeEntry(node *corev1.Node, state *nodeFirewall, selector labels.S
 	}
 	read := state != nil && !state.at.IsZero()
 	switch {
+	case external.Is(node):
+		return entry(k4allv1alpha1.FirewallPhaseSkipped, k4allv1alpha1.FirewallReasonOutsideSelector, external.LeftAlone)
 	case !selector.Matches(labels.Set(node.Labels)):
 		return entry(k4allv1alpha1.FirewallPhaseSkipped, k4allv1alpha1.FirewallReasonOutsideSelector, "")
 	case !read && !nodeReady(node):

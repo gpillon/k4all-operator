@@ -46,7 +46,8 @@ func serveCRDs(t *testing.T, file string) {
 				t.Errorf("delete CRD %s: %v", crd.Name, err)
 			}
 		}
-		err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		// A slow runner needs more than half a minute for many CRDs at once.
+		err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 			for _, crd := range crds {
 				if err := c.Get(ctx, client.ObjectKeyFromObject(crd), &apiextensionsv1.CustomResourceDefinition{}); !apierrors.IsNotFound(err) {
 					return false, client.IgnoreNotFound(err)

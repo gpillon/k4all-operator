@@ -804,7 +804,7 @@ func TestRemediation_AnswerWhileDraining(t *testing.T) {
 	if len(actions) != 2 || actions[0].Kind != ApplyRemediation || actions[1].Kind != Evict {
 		t.Fatalf("actions %+v", actions)
 	}
-	if r := actions[0].Record; r.Node != bootstrapNode || r.Target != pdb || r.Hop != firstHop {
+	if r := actions[0].Record; r.Node != opNode || r.Target != pdb || r.Hop != firstHop {
 		t.Errorf("record %+v", r)
 	}
 }
@@ -837,7 +837,7 @@ func TestRemediation_AcceptedBarePodIsEvicted(t *testing.T) {
 // needs its own.
 func TestRemediation_OnlyAnAcceptOfThatPodLetsTheDrainDeleteIt(t *testing.T) {
 	const (
-		older   = "; the Accept of acknowledge is older than this pod: approve it again for this one"
+		older   = "; the Accept of acknowledge is older than this pod: remove that approval, then write it again for this one"
 		another = "; the Accept of acknowledge is for another pod, which had this name before: approve it again for this one"
 	)
 	made := now.Add(-time.Hour)
@@ -909,7 +909,7 @@ func TestRemediation_AnAcceptOfAVMIIsForThatOne(t *testing.T) {
 		"with its uid":  {"u-1", now, ""},
 		"without":       {"", now, ""},
 		"another uid":   {"u-0", now, "the Accept of acknowledge is for another VirtualMachineInstance, which had this name before: approve it again for this one"},
-		"older, no uid": {"", now.Add(-2 * time.Hour), "the Accept of acknowledge is older than this pod and its VirtualMachineInstance: approve it again for this one"},
+		"older, no uid": {"", now.Add(-2 * time.Hour), "the Accept of acknowledge is older than this pod and its VirtualMachineInstance: remove that approval, then write it again for this one"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			answer := approve(readiness.AcknowledgeID, lost.Object, k4allv1alpha1.ApprovalAccept, "")

@@ -541,7 +541,7 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 			case l.accepts(ap, f):
 				a.accepted = true
 			case ap.Decision == k4allv1alpha1.ApprovalAccept:
-				a.refused = "the Accept of " + ap.Remediation + notForThis(ap, f) + ": approve it again for this one"
+				a.refused = "the Accept of " + ap.Remediation + notForThis(ap, f)
 			case entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
 				a.refused = "the approval of " + ap.Remediation + " needs decision: Accept"
 			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff && !a.skipFailed(l, o, node):
@@ -588,18 +588,24 @@ func (l *Ledger) accepts(ap remediation.Approval, f readiness.Finding) bool {
 }
 
 // notForThis says why Accept ap, which names the object of finding f, is not
-// for it (accepts). The addon of k4all v2.8.5 looks for "is older than this pod".
+// for it (accepts), and what makes it so: without a uid the same entry written
+// again changes nothing. The addon of k4all v2.8.5 looks for "is older than
+// this pod".
 func notForThis(ap remediation.Approval, f readiness.Finding) string {
+	const (
+		again   = ": approve it again for this one"
+		rewrite = ": remove that approval, then write it again for this one"
+	)
 	vm := f.Object.Kind == readiness.VirtualMachineInstanceGVK.Kind
 	switch {
 	case ap.UID != "" && vm:
-		return " is for another VirtualMachineInstance, which had this name before"
+		return " is for another VirtualMachineInstance, which had this name before" + again
 	case ap.UID != "":
-		return " is for another pod, which had this name before"
+		return " is for another pod, which had this name before" + again
 	case vm:
-		return " is older than this pod and its VirtualMachineInstance"
+		return " is older than this pod and its VirtualMachineInstance" + rewrite
 	}
-	return " is older than this pod"
+	return " is older than this pod" + rewrite
 }
 
 // acceptedEarlier tells whether an Accept answers finding f of node through

@@ -89,7 +89,7 @@ const (
 func bootstrap(t *testing.T, status k4allv1alpha1.ClusterUpgradeStatus) k4allv1alpha1.NodeUpgradeStatus {
 	t.Helper()
 	for _, n := range status.Nodes {
-		if n.Name == bootstrapNode {
+		if n.Name == opNode {
 			return n
 		}
 	}

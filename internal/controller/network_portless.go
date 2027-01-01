@@ -41,7 +41,8 @@ import (
 // not make. It was never seen. It is told by what the bridge's status said of
 // the node, for the bridge of the node's default route alone (losesUplink): a
 // main bridge that never had a NIC, as one on a veth or on a patch port, has
-// none in its status, and goes on.
+// none in its status. That one is not waited for: nothing is written on it, and
+// the rest of the node goes on (unknownUplink).
 
 // portlessBridges are the bridges of that kind in the node's report, of the
 // ones the node is to have, and of the ones k4all made that go.
@@ -98,14 +99,25 @@ func (r *nodeRender) isPortless(bridge string, wanted bool) bool {
 // be its own (lastUplink). NICs that Open vSwitch bonds are in the list, in
 // the port of the bond.
 func (r *nodeRender) losesUplink(bridge string, existing map[string]interface{}) bool {
-	if r.state.defaultRouteInterface() != bridge || len(r.state.uplinkPorts(existing)) > 0 {
+	return r.state.defaultRouteInterface() == bridge && len(r.state.uplinkPorts(existing)) == 0 && len(ovsBonds(existing)) == 0 &&
+		len(r.lastUplink(bridge)) > 0
+}
+
+// unknownUplink tells whether k4all does not know the uplink of the node's main
+// bridge, which it did not make: the port list it would write for it
+// (adoptedPorts) has no NIC and no bond. The uplink may be a veth, a team or a
+// patch port. Nothing in the report tells one from a pod's port, which stays out
+// of the list. So nothing is written on the bridge: the list would be one without
+// the uplink. The main bridge is the one of the default route, or one with
+// addresses on a node that reports no default route. Any other bridge may well
+// have no uplink.
+func (r *nodeRender) unknownUplink(bridge string) bool {
+	existing := r.state.iface(bridge, nmstateOVSBridge)
+	if r.portless || existing == nil || r.made[ifaceKey(nmstateOVSBridge, bridge)] || r.state.listsUplink(existing) {
 		return false
 	}
-	list, _, _ := unstructured.NestedSlice(existing, "bridge", "port")
-	return len(r.lastUplink(bridge)) > 0 && !slices.ContainsFunc(list, func(p interface{}) bool {
-		port, _ := p.(map[string]interface{})
-		return isOVSBond(port)
-	})
+	route := r.state.defaultRouteInterface()
+	return route == bridge || (route == "" && addressed(r.state.iface(bridge, nmstateOVSInterface)))
 }
 
 // lastUplink are the NICs that the status of a bridge named last on the node,
@@ -209,9 +221,9 @@ func portlessMessage(names, uplink string) string {
 		"the uplink away, and waits for the next report", portlessWords(names))
 }
 
-// (A veth or a team as the uplink is not in the port list that k4all would
-// write (adoptedPorts), and may go from the bridge. So the message does not say
-// how to make k4all forget the NIC.)
+// (Without the NIC in the bridge's status the bridge is one whose uplink k4all
+// does not know (unknownUplink): nothing is written on it either. So the message
+// does not say how to make k4all forget the NIC.)
 func portlessOverdueMessage(names, uplink string) string {
 	if uplink != "" {
 		return fmt.Sprintf("for %s the reports of this node's network have not named %s among the ports of %s, whose last known uplink it is: "+
