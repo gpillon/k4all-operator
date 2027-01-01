@@ -1924,7 +1924,9 @@ func (r *ReleaseReconciler) hashInputs(
 		// The held features the hook's values follow (Headlamp's consoles).
 		// None (left out) for every hook while nothing is held.
 		Held hooks.HeldFeatures `json:"held,omitempty"`
-	}{Spec: spec}
+		// How the operator installs a binary. Empty (left out) for the others.
+		BinaryRevision string `json:"binaryRevision,omitempty"`
+	}{Spec: spec, BinaryRevision: engine.BinaryRevision(spec)}
 	if override, ok := config.ComponentOverrides[name]; ok {
 		inputs.Override = &override
 	}

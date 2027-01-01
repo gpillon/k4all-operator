@@ -152,6 +152,28 @@ func TestAppliedHash_HookRevisionReappliesOnlyThatComponent(t *testing.T) {
 	}
 }
 
+// A binary for one architecture is installed once more after the update of the
+// operator, at the same version: the one that is there can be the build for
+// another architecture (#302). One without an architecture is left alone.
+func TestAppliedHash_ABinaryForAnArchitectureIsInstalledAgain(t *testing.T) {
+	r := &ReleaseReconciler{Log: logr.Discard(), hookReg: hooks.NewRegistry(nil, logr.Discard())}
+	for source, again := range map[string]bool{
+		"https://example.com/{{ version }}/tool-{{ arch }}": true,
+		"https://example.com/{{ version }}/tool.sh":         false,
+	} {
+		spec := k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeBinary, Version: "v1", Source: source}
+		raw, err := json.Marshal(map[string]any{"spec": spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		before := hex.EncodeToString(sum[:])
+		if got := r.appliedHash("tool", spec, k4allv1alpha1.ClusterConfigSpec{}, nil); (got != before) != again {
+			t.Errorf("%s: installed again: %v, want %v", source, got != before, again)
+		}
+	}
+}
+
 // hookedComponents are the components with a hook: their appliedHash
 // covers what the hook reads of the ClusterConfig spec.
 var hookedComponents = []string{"kubevirt", "cdi", "cilium", "headlamp", "ingress-nginx", "traefik", "metallb", "topolvm",
