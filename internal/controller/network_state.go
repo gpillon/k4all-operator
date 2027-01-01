@@ -22,6 +22,7 @@ const (
 	nmstateLinuxBridge = "linux-bridge"
 
 	nmstateUp     = "up"
+	nmstateDown   = "down"
 	nmstateAbsent = "absent"
 )
 
@@ -47,6 +48,43 @@ func (s *networkState) named(name string) []map[string]interface{} {
 	return out
 }
 
+// leftover tells whether i is an OVS internal interface that nmstate reports
+// and the node does not have (k4all-operator#215). When the first apply of a
+// network fails, because another machine has its address for example, nmstate
+// takes the interface away again, from Open vSwitch and from the kernel, and
+// NetworkManager keeps a device of that name, disconnected and without a
+// profile, until it restarts. nmstate lists it as down, and fails each NNCP
+// that has it absent ("Absent/Down interface ... still found"): the network
+// could not be deleted, and nothing else could change on the node.
+//
+// An interface that is there has a MAC address, a profile or a bridge that
+// names it as its port. Only what would remove it, or refuse its name, asks:
+// for the rest it is a trace of what was there a moment ago, in a report from
+// the middle of an apply (portsByTrace, nodeRender.bridge).
+func (s *networkState) leftover(i map[string]interface{}) bool {
+	if str(i, "type") != nmstateOVSInterface || str(i, "state") != nmstateDown ||
+		str(i, "mac-address") != "" || str(i, "profile-name") != "" || str(i, "controller") != "" {
+		return false
+	}
+	return s.listedBy(str(i, "name")) == ""
+}
+
+// listedBy is the OVS bridge that names an interface as its port, also the
+// one of the interface's own name; "" when none does.
+func (s *networkState) listedBy(name string) string {
+	for _, br := range s.interfaces() {
+		if str(br, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(br), name) {
+			return str(br, "name")
+		}
+	}
+	return ""
+}
+
+// present are the interfaces called name without a leftover.
+func (s *networkState) present(name string) []map[string]interface{} {
+	return slices.DeleteFunc(s.named(name), s.leftover)
+}
+
 // controllerOf is the bond or the bridge name is a port of, "" when of
 // none: what nmstate reports as its controller, or the bond or bridge
 // that lists it.
@@ -67,13 +105,16 @@ func (s *networkState) controllerOf(name string) string {
 	return ""
 }
 
-// ifacePorts are the ports of a bond or of a bridge.
+// ifacePorts are the ports of a bond or of a bridge. The NICs that Open vSwitch
+// bonds are ports of their bridge too.
 func ifacePorts(i map[string]interface{}) []string {
 	switch str(i, "type") {
 	case nmstateBond:
 		ports, _, _ := unstructured.NestedStringSlice(i, "link-aggregation", "port")
 		return ports
-	case nmstateOVSBridge, nmstateLinuxBridge:
+	case nmstateOVSBridge:
+		return append(bridgePorts(i), ovsBondNICs(i)...)
+	case nmstateLinuxBridge:
 		return bridgePorts(i)
 	}
 	return nil
@@ -191,6 +232,17 @@ func ifaceKey(kind, name string) string { return kind + "/" + name }
 func splitIfaceKey(key string) (kind, name string) {
 	kind, name, _ = strings.Cut(key, "/")
 	return kind, name
+}
+
+// ifaceNames are the names in ifaceKeys, each once, with ", " between several.
+func ifaceNames(keys []string) string {
+	var names []string
+	for _, key := range keys {
+		if _, name := splitIfaceKey(key); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // sortedKeys are the keys of a set, sorted.
