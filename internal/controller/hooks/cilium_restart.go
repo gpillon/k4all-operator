@@ -25,8 +25,9 @@ import (
 // agent of a node at the node's own turn, one at a time, and moves the
 // address once the new agent is ready. An agent that starts takes all of
 // cilium-config, so k4all restarts one only when all it has not read is the
-// bridges k4all itself put there (ciliumBridgeKey): any other change is
-// activated by who made it, and the bridge waits meanwhile. Nor does it
+// bridges k4all itself put there (ciliumBridgeKey), and cni-exclusive turned
+// off, which is k4all's own on every cluster (withoutExclusiveOff): any other
+// change is activated by who made it, and the bridge waits meanwhile. Nor does it
 // restart an agent that is not ready, that is of a DaemonSet being rolled
 // out, or of a node that is registered with a pod address: one that could
 // not come back.
@@ -158,16 +159,12 @@ func (a *CiliumAgents) managedWait(bridge, node string) CiliumWait {
 			"and goes on once it is ready", a.namespace, pod.Name))
 	}
 	bridges, others := a.changes.notReadBy(a.started[node])
+	others, _ = withoutExclusiveOff(a.config, others)
 	switch {
 	case len(others) > 0:
-		thenMultus := multusAfterAgents(a.multus, a.config, others)
-		why := fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
-			"restart would activate: k4all does not do that by itself. Restart Cilium when these changes may take effect: `%s`",
-			name, keysText(others), ciliumRestartCommand(a.namespace, thenMultus))
-		if thenMultus {
-			why += ". " + MultusAfterAgentsNote
-		}
-		return waitsForCilium(why + ". " + CiliumRestartRetryNote)
+		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
+			"restart would activate: k4all does not do that by itself. Restart Cilium when these changes may take effect: `%s`. %s",
+			name, keysText(others), CiliumRestartCommand(a.namespace), CiliumRestartRetryNote))
 	case !bridges:
 		return CiliumWait{}
 	case a.podAddress(pod) != "":
@@ -222,7 +219,9 @@ func (a *CiliumAgents) RemovalWait(node string) CiliumWait {
 		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node (pod %s/%s) is not ready; k4all does not restart it",
 			a.namespace, pod.Name))
 	}
-	switch _, others := a.changes.notReadBy(read); {
+	_, others := a.changes.notReadBy(read)
+	others, _ = withoutExclusiveOff(a.config, others)
+	switch {
 	case len(others) > 0:
 		return waitsForCilium(fmt.Sprintf("waits for Cilium: the agent on this node has not read other changes of %s either (%s), which a "+
 			"restart would activate: k4all does not do that by itself", name, keysText(others)))
@@ -291,8 +290,9 @@ func whyNotReady(namespace string, pod *corev1.Pod) string {
 	return "its pod is not ready: " + describe
 }
 
-// maxKeysInMessage is how many keys of cilium-config a message names.
-const maxKeysInMessage = 6
+// maxNamesInMessage is how many keys of cilium-config, or nodes, a message
+// names.
+const maxNamesInMessage = 6
 
 // keysText names the keys an agent has not read.
 func keysText(keys []string) string {
@@ -303,10 +303,15 @@ func keysText(keys []string) string {
 		}
 		named = append(named, key)
 	}
-	if more := len(named) - maxKeysInMessage; more > 0 {
-		named = append(named[:maxKeysInMessage], fmt.Sprintf("%d more", more))
+	return firstNames(named)
+}
+
+// firstNames are the first maxNamesInMessage of names, and how many more.
+func firstNames(names []string) string {
+	if more := len(names) - maxNamesInMessage; more > 0 {
+		names = append(slices.Clone(names[:maxNamesInMessage]), fmt.Sprintf("%d more", more))
 	}
-	return strings.Join(named, ", ")
+	return strings.Join(names, ", ")
 }
 
 func agentReady(pod *corev1.Pod) bool {

@@ -30,10 +30,8 @@ func ciliumConfig(virt, ovsCni bool) k4allv1alpha1.ClusterConfigSpec {
 
 func TestBuildCiliumValues_PlainClusterKeepsChartDefaults(t *testing.T) {
 	v := BuildCiliumValues(ciliumConfig(false, false))
-	for _, k := range []string{"socketLB", "cni"} {
-		if _, ok := v[k]; ok {
-			t.Errorf("%s set without KubeVirt or Multus: %v", k, v[k])
-		}
+	if _, ok := v["socketLB"]; ok {
+		t.Errorf("socketLB set without KubeVirt: %v", v["socketLB"])
 	}
 	if v["kubeProxyReplacement"] != true {
 		t.Errorf("kubeProxyReplacement = %v, want true", v["kubeProxyReplacement"])
@@ -45,25 +43,31 @@ func TestBuildCiliumValues_KubeVirtKeepsSocketLBInTheHost(t *testing.T) {
 	if want := map[string]interface{}{"hostNamespaceOnly": true}; !reflect.DeepEqual(v["socketLB"], want) {
 		t.Errorf("socketLB = %v, want %v", v["socketLB"], want)
 	}
-	if _, ok := v["cni"]; ok {
-		t.Errorf("cni set without Multus: %v", v["cni"])
-	}
 }
 
-func TestBuildCiliumValues_MultusKeepsItsCNIConfig(t *testing.T) {
-	v := BuildCiliumValues(ciliumConfig(false, true))
-	if want := map[string]interface{}{"exclusive": false}; !reflect.DeepEqual(v["cni"], want) {
-		t.Errorf("cni = %v, want %v", v["cni"], want)
+// cni.exclusive is off on every cluster, and features.ovsCni, turned on or
+// off, changes no value of Cilium's: an agent reads it at its start only, so
+// a value that came with Multus would need a restart of all agents
+// (k4all-operator#180). A value of the user's own wins, and keeps the rest.
+func TestBuildCiliumValues_CiliumIsNotExclusiveWithMultusOrWithout(t *testing.T) {
+	for _, virt := range []bool{false, true} {
+		with, without := BuildCiliumValues(ciliumConfig(virt, true)), BuildCiliumValues(ciliumConfig(virt, false))
+		if want := map[string]interface{}{"exclusive": false}; !reflect.DeepEqual(without["cni"], want) {
+			t.Errorf("cni = %v without Multus, want %v", without["cni"], want)
+		}
+		if !reflect.DeepEqual(with, without) {
+			t.Errorf("with Multus %v, without %v: want the same values", with, without)
+		}
 	}
-	if _, ok := v["socketLB"]; ok {
-		t.Errorf("socketLB set without KubeVirt: %v", v["socketLB"])
-	}
-}
-
-func TestBuildCiliumValues_KubeVirtAndMultus(t *testing.T) {
-	v := BuildCiliumValues(ciliumConfig(true, true))
-	if v["socketLB"] == nil || v["cni"] == nil {
-		t.Errorf("values = %v, want socketLB and cni", v)
+	for raw, want := range map[string]map[string]interface{}{
+		`{"cni":{"exclusive":true}}`:           {"exclusive": true},
+		`{"cni":{"logFile":"/var/log/c.log"}}`: {"exclusive": false, "logFile": "/var/log/c.log"},
+	} {
+		values, err := engine.ApplyOverride(BuildCiliumValues(ciliumConfig(false, false)),
+			k4allv1alpha1.ComponentOverride{Values: &apiextensionsv1.JSON{Raw: []byte(raw)}})
+		if err != nil || !reflect.DeepEqual(values["cni"], want) {
+			t.Errorf("componentOverrides %s: cni = %v, %v, want %v", raw, values["cni"], err, want)
+		}
 	}
 }
 

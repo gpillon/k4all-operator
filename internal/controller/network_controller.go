@@ -1317,13 +1317,7 @@ func liveCilium(ctx context.Context, live client.Reader, config *k4allv1alpha1.C
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	agents, err := hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
-	if err != nil {
-		return nil, err
-	}
-	// Multus is there with the feature on, and while its removal is refused
-	// (status.features.ovsCniReady, as the release reconcile writes it).
-	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
+	return hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
 }
 
 // agentRestartHolds says that k4all restarts the Cilium agent of a node, ""
