@@ -518,7 +518,7 @@ func TestDecide_DoesNotCordonANodeItCouldNeverDrain(t *testing.T) {
 // a kubelet restart needs no drain, so it starts.
 func TestDecide_DoesNotCordonANodeThatRunsABarePod(t *testing.T) {
 	in := input(hugepagesSpec(4), cluster()...)
-	in.Readiness = checked(map[string][]readiness.Finding{w0: {barePod("default", "debug-x")}})
+	in.Readiness = checked(map[string][]readiness.Finding{w0: {barePod()}})
 	r := Decide(in)
 	expectKinds(t, r.Actions)
 	expectRollout(t, r, k4allv1alpha1.NodeRolloutBlocked, "DrainBlocked")
@@ -527,7 +527,7 @@ func TestDecide_DoesNotCordonANodeThatRunsABarePod(t *testing.T) {
 	}
 
 	in = input(maxPodsSpec(200), cluster()...)
-	in.Readiness = checked(map[string][]readiness.Finding{w0: {barePod("default", "debug-x")}})
+	in.Readiness = checked(map[string][]readiness.Finding{w0: {barePod()}})
 	expectKinds(t, Decide(in).Actions, "WriteConfig ", "Start w-0", "SetTarget w-0")
 }
 

@@ -30,8 +30,10 @@ func TestNetworkBusyForSettings(t *testing.T) {
 				o.Confirmation, o.ConfirmationMessage = confirmationReverting, "the pod default/vm is attached to it"
 			}},
 		"and its change waits to be confirmed": {want: "(confirmation Waiting)", change: func(o *NetworkObject) { o.Confirmation = confirmationWaiting }},
-		"and it was changed again":             {want: "has a change that k4all has not looked at yet", change: func(o *NetworkObject) { o.Behind = true }},
-		"it is being applied":                  {want: "phase Applying", change: func(o *NetworkObject) { o.Phase = k4allv1alpha1.NetworkPhaseApplying }},
+		"and its undo failed": {want: "(confirmation RevertFailed): the node settings wait until the network change is over: repair the node",
+			change: func(o *NetworkObject) { o.Confirmation = confirmationRevertFailed }},
+		"and it was changed again": {want: "has a change that k4all has not looked at yet", change: func(o *NetworkObject) { o.Behind = true }},
+		"it is being applied":      {want: "phase Applying", change: func(o *NetworkObject) { o.Phase = k4allv1alpha1.NetworkPhaseApplying }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := behindAFailure()
@@ -50,8 +52,8 @@ func TestNetworkBusyForSettings(t *testing.T) {
 
 // Which network state holds a hop and the cluster step (k4all#300, "One
 // large thing at a time"): an object that is Applying, one whose
-// confirmation is Waiting or Reverting, and one that is Pending in the
-// middle of its rollout. Not an object that is Pending because it waits for
+// confirmation is Waiting, Reverting or RevertFailed (until a person accepts
+// that), and one that is Pending in the middle of its rollout. Not an object that is Pending because it waits for
 // the upgrade (every pending node says NodesBusy): the two would wait for
 // each other.
 func TestNetworkBusy(t *testing.T) {
@@ -66,6 +68,11 @@ func TestNetworkBusy(t *testing.T) {
 	)
 	bridge := func(phase, confirmation string, nodes ...NetworkObjectNode) NetworkObject {
 		return NetworkObject{Kind: "NetworkBridge", Name: "br-vm", Phase: phase, Confirmation: confirmation, Nodes: nodes}
+	}
+	undoFailed := func(accepted bool) NetworkObject {
+		o := bridge(k4allv1alpha1.NetworkPhaseFailed, "RevertFailed", nn("a", k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonApplyFailed), nn("b", ready, ""))
+		o.Generation, o.Accepted, o.ConfirmationMessage = 4, accepted, "node a"
+		return o
 	}
 	for name, tc := range map[string]struct {
 		objects []NetworkObject
@@ -89,6 +96,10 @@ func TestNetworkBusy(t *testing.T) {
 			want: "the NetworkBridge br-vm waits for its change to be confirmed (confirmation Waiting)"},
 		"the confirmation is Reverting": {objects: []NetworkObject{bridge(pending, "Reverting", nn("a", pending, busy))},
 			want: "is being taken back to its last confirmed configuration (confirmation Reverting)"},
+		"the undo failed": {objects: []NetworkObject{undoFailed(false)},
+			want: "the NetworkBridge br-vm was not taken back (confirmation RevertFailed): an upgrade waits until the network change is over: " +
+				"repair the node, or accept it as it is with the annotation network.k4all.magesgate.com/confirmed-generation=4. It says: node a"},
+		"the undo failed, and a person accepted it": {objects: []NetworkObject{undoFailed(true)}},
 		"Pending, no node has changed: it has not started": {objects: []NetworkObject{
 			bridge(pending, "", nn("a", pending, k4allv1alpha1.NetworkReasonWaitsForCilium), nn("b", pending, k4allv1alpha1.NetworkReasonWaitsForTurn))}},
 		"Pending with no node yet": {objects: []NetworkObject{bridge(pending, "")}},

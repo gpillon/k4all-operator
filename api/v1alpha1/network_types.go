@@ -49,7 +49,10 @@ const (
 	// when it is longer.
 	NetworkConfirmTimeoutAnnotation = "network.k4all.magesgate.com/confirm-timeout"
 	// NetworkConfirmedGenerationAnnotation confirms a change: the
-	// metadata.generation that is kept.
+	// metadata.generation that is kept. On an object whose undo failed
+	// (status.confirmation.state RevertFailed) it accepts the nodes as they
+	// are: an upgrade does not wait for it any more, and k4all still takes
+	// the nodes back when it can.
 	NetworkConfirmedGenerationAnnotation = "network.k4all.magesgate.com/confirmed-generation"
 	// NetworkLastConfirmedSpecAnnotation is the operator's: the spec, as
 	// JSON, of the last confirmed generation.
@@ -394,9 +397,15 @@ type NetworkConfirmation struct {
 	Generation int64 `json:"generation"`
 	// Waiting (confirm before deadline), Confirmed, Reverting (the spec was
 	// put back as last confirmed, and the nodes are being taken back: the
-	// message says which are not there yet) or Reverted (the nodes have
-	// the last confirmed configuration again).
-	// +kubebuilder:validation:Enum=Waiting;Confirmed;Reverting;Reverted
+	// message says which are not there yet), Reverted (the nodes have the
+	// last confirmed configuration again) or RevertFailed (a node could not
+	// be taken back, and none is at work: the message says which, what it has
+	// and what to do). An upgrade and the node settings wait for Waiting,
+	// Reverting and RevertFailed; for the last until the node is taken back
+	// after all, the spec changes, or the annotation confirmed-generation
+	// names the generation the object has now: the nodes are accepted as
+	// they are.
+	// +kubebuilder:validation:Enum=Waiting;Confirmed;Reverting;Reverted;RevertFailed
 	State string `json:"state"`
 	// When the operator undoes the change, unless it is confirmed. Set once
 	// every node has the change (but those that are away), a confirm timeout

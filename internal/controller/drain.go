@@ -2,11 +2,13 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -303,5 +305,39 @@ func evictSelf(ctx context.Context, d drainer, pods []string) bool {
 		return false
 	}
 	log.Info("evicted the operator's own pod: the next leader goes on", "pod", strings.Join(pods, ","))
+	return true
+}
+
+// fieldChangedAt is when the field at path of o was last changed, as its
+// managedFields tell: the last write of a manager that owns the field. That is
+// never before its last change, and after it when the manager has changed
+// another field since. Zero when they do not tell.
+func fieldChangedAt(o client.Object, path ...string) time.Time {
+	var at time.Time
+	for _, entry := range o.GetManagedFields() {
+		if entry.Subresource == "" && entry.Time != nil && entry.FieldsV1 != nil && ownsField(entry.FieldsV1.GetRawBytes(), path) {
+			at = latest(at, entry.Time.Time)
+		}
+	}
+	return at
+}
+
+// ownsField tells whether fields, a FieldsV1, holds the field at path, or a
+// field above it as a whole.
+func ownsField(fields []byte, path []string) bool {
+	for i, name := range path {
+		var in map[string]json.RawMessage
+		if json.Unmarshal(fields, &in) != nil {
+			return false
+		}
+		if len(in) == 0 {
+			return i > 0
+		}
+		next, ok := in["f:"+name]
+		if !ok {
+			return false
+		}
+		fields = next
+	}
 	return true
 }

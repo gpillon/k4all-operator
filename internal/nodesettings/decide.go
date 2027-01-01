@@ -152,6 +152,9 @@ type Input struct {
 	// hash>), rebuilt from their targets and the previous status
 	// (remediation.Rebuild), with what their conditions say now.
 	Records []remediation.Observed
+	// ApprovedAt is when rollout.approvals was last changed, zero when nobody
+	// knows (ledger.Input).
+	ApprovedAt time.Time
 	// Previous is the last status.nodes written, nil when none: the
 	// blockers of the node in its step (refused evictions, with options),
 	// whose answer is applied while it drains.

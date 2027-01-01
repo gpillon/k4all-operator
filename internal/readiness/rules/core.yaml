@@ -44,7 +44,8 @@ remediations:
     summary: the budget's guarantee is off for the hop (its pods on the node go together); its saved spec back after
 
   # The answer is the approval: an Accept goes on and the disruption happens
-  # as reported. On a pod that declares no controller, the drain deletes it.
+  # as reported. On a finding that disrupts any decision is an Accept, on one
+  # that blocks only the word Accept is. On a pod that declares no controller, the drain deletes it.
   # The operator offers it on every other finding that blocks or disrupts
   # without an option of its own.
   - id: acknowledge

@@ -247,6 +247,11 @@ uninstalls MetalLB at once.
 
 ## Secondary networks (`features.ovsCni`)
 
+Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI. Of the components that are there, the operator
+applies only `cilium` again, on a cluster with Cilium, and none on a cluster with Calico. It is the same with every
+field of the ClusterConfig: an edit applies the components that read the field, in the order of their dependencies, and
+the others stay `Installed` as they are.
+
 ### Turned on over a running Cilium
 
 `spec.features.ovsCni.enabled` installs Multus and OVS CNI. On Cilium it also gives Cilium the Helm value
@@ -416,6 +421,17 @@ one.
 Setting the field back to `true` is not always without effect: every node that has no policy then gets its bridge
 at once, and its address moves onto it. If some nodes must stay without a bridge, leave the field off and keep the
 condition, or correct the note.
+
+### An uplink changed by hand
+
+A ClusterNetwork can put an interface of the node on an `Adopted` main bridge. The operator then writes the bridge's
+port list, which has to name the uplink. It knows an ethernet interface, a bond of the kernel or of Open vSwitch, and
+a VLAN. `status.nodes[].uplink` of the NetworkBridge names them, for an Open vSwitch bond its NICs.
+
+When no port of the main bridge is one of these and up (a veth, a team, a patch port), the message of the
+NetworkBridge says that k4all does not know its uplink. Nothing is written on the bridge of that node: the
+interfaces that networks have there stay as they are, and a network that needs a new or a changed one is `Failed`
+there. A veth next to a NIC counts as the port of a pod, and is left out of the list.
 
 ### Correcting the note
 

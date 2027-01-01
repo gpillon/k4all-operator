@@ -1175,7 +1175,7 @@ func TestDecide_DrainDoesNotEvictABarePod(t *testing.T) {
 		status, actions := Decide(in)
 		expectActions(t, actions, Action{Kind: Evict, Node: "cp-0", Pods: []string{"default/app-0"}})
 		want := "2 pods left: default/app-0, default/debug-x; not evicted, they declare no controller: " +
-			"default/debug-x (delete them, or recreate them under a controller)"
+			"default/debug-x (delete them, recreate them under a controller, or accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made)"
 		if got := status.Nodes[0].Message; got != want {
 			t.Errorf("cp-0 message = %q, want %q", got, want)
 		}

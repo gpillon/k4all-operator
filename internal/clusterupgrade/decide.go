@@ -147,6 +147,9 @@ type Input struct {
 	// the previous status (remediation.Rebuild), with what their conditions
 	// say at this reconcile.
 	Records []remediation.Observed
+	// ApprovedAt is when spec.approvals was last changed, zero when nobody
+	// knows (ledger.Input).
+	ApprovedAt time.Time
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
 	Restore string
@@ -203,13 +206,18 @@ type Input struct {
 // see Input.ManifestHeld.
 const ManifestHeldReason = "ComponentsHeld"
 
+// ManifestInWorkReason is the reason of a ReleaseManifest's Ready condition,
+// False, while the release controller works on the components and has not
+// looked at all of them: see Input.ManifestUnsettled.
+const ManifestInWorkReason = "ComponentsInWork"
+
 // ManifestUnsettled tells whether reason is one the release controller gives
 // a ReleaseManifest's Ready condition, False, while a component failed or
 // still changes: see Input.ManifestUnsettled. UninstallRefused is none: that
 // component waits for a person, and k4all-upgrade takes it as settled.
 func ManifestUnsettled(reason string) bool {
 	switch reason {
-	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling":
+	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling", ManifestInWorkReason:
 		return true
 	}
 	return false

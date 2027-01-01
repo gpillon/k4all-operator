@@ -105,13 +105,16 @@ func (s *networkState) controllerOf(name string) string {
 	return ""
 }
 
-// ifacePorts are the ports of a bond or of a bridge.
+// ifacePorts are the ports of a bond or of a bridge. The NICs that Open vSwitch
+// bonds are ports of their bridge too.
 func ifacePorts(i map[string]interface{}) []string {
 	switch str(i, "type") {
 	case nmstateBond:
 		ports, _, _ := unstructured.NestedStringSlice(i, "link-aggregation", "port")
 		return ports
-	case nmstateOVSBridge, nmstateLinuxBridge:
+	case nmstateOVSBridge:
+		return append(bridgePorts(i), ovsBondNICs(i)...)
+	case nmstateLinuxBridge:
 		return bridgePorts(i)
 	}
 	return nil
@@ -229,6 +232,17 @@ func ifaceKey(kind, name string) string { return kind + "/" + name }
 func splitIfaceKey(key string) (kind, name string) {
 	kind, name, _ = strings.Cut(key, "/")
 	return kind, name
+}
+
+// ifaceNames are the names in ifaceKeys, each once, with ", " between several.
+func ifaceNames(keys []string) string {
+	var names []string
+	for _, key := range keys {
+		if _, name := splitIfaceKey(key); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // sortedKeys are the keys of a set, sorted.

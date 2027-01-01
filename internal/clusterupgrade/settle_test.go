@@ -200,13 +200,54 @@ func TestDecide_TheNextNodeWaitsForRook(t *testing.T) {
 			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, c.message)
 		})
 	}
-	t.Run("a single node is not drained", func(t *testing.T) {
-		in := Input{Spec: target("v2.6.0"), Nodes: []Node{node("cp-0", "bootstrap", "v2.5.0")}, Graph: graph(t), Now: now,
-			Ceph: &CephRollout{Old: old, Changed: minutesAgo(1), Replaced: minutesAgo(1)}}
-		if status, actions := Decide(in); len(actions) == 0 {
-			t.Fatalf("no action: %q", status.Message)
-		}
-	})
+}
+
+// The cordon of a single node is enough to stop Ceph (k4all-operator#266): the
+// daemon that Rook has stopped finds no node until the reboot is over. So its
+// next hop waits too, with the same end, and for nothing but Ceph.
+func TestDecide_TheNextHopOfASingleNodeWaitsForRook(t *testing.T) {
+	// The hop to v2.6.0 ended m minutes ago, the one to v2.6.1 is next.
+	done := func(m float64) k4allv1alpha1.ClusterUpgradeStatus {
+		started, completed := metav1.NewTime(minutesAgo(m+15)), metav1.NewTime(minutesAgo(m))
+		return k4allv1alpha1.ClusterUpgradeStatus{
+			Path: []k4allv1alpha1.Hop{{Release: "v2.6.1", Phase: k4allv1alpha1.HopInProgress, StartedAt: &completed}},
+			Nodes: []k4allv1alpha1.NodeUpgradeStatus{{Name: "cp-0", Phase: k4allv1alpha1.NodeUpgradeDone,
+				StartedAt: &started, CompletedAt: &completed}}}
+	}
+	old := []string{"rook-ceph-mon-a", "rook-ceph-osd-0"}
+	const (
+		end   = ": until 10 minutes after the last Ceph daemon it replaced, and for 60 minutes at most after the last hop"
+		two   = "v2.6.1: waiting for Rook to replace rook-ceph-mon-a and 1 more" + end
+		work  = "v2.6.1: waiting for Rook to finish its work on Ceph" + end
+		hours = 6000
+	)
+	rolling := []Component{{Name: "traefik", State: installing, Since: minutesAgo(1)}}
+	for name, c := range map[string]struct {
+		ceph       *CephRollout
+		components []Component
+		previous   k4allv1alpha1.ClusterUpgradeStatus
+		message    string // "" when the hop starts
+	}{
+		"no Ceph of Rook's":                {previous: done(0)},
+		"nor with a component at work":     {previous: done(0), components: rolling},
+		"every daemon is replaced":         {ceph: &CephRollout{Changed: minutesAgo(3), Replaced: minutesAgo(1)}, previous: done(0)},
+		"Rook has not begun yet":           {ceph: &CephRollout{Old: old, Changed: minutesAgo(1), Replaced: minutesAgo(hours)}, previous: done(0), message: two},
+		"Rook is still at work":            {ceph: &CephRollout{Progressing: true, Changed: minutesAgo(30), Replaced: minutesAgo(1)}, previous: done(20), message: work},
+		"Rook does not get on":             {ceph: &CephRollout{Old: old, Progressing: true, Changed: minutesAgo(30), Replaced: minutesAgo(10)}, previous: done(20)},
+		"Rook goes on without an end":      {ceph: &CephRollout{Old: old, Progressing: true, Changed: minutesAgo(1), Replaced: minutesAgo(1)}, previous: done(60)},
+		"an old daemon before the upgrade": {ceph: &CephRollout{Old: old, Changed: minutesAgo(hours), Replaced: minutesAgo(hours)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, actions := Decide(Input{Spec: target("v2.6.1"), Previous: c.previous, Nodes: []Node{node("cp-0", "bootstrap", "v2.6.0")},
+				Graph: graph(t), Now: now, Ceph: c.ceph, Components: c.components})
+			if c.message == "" {
+				expectActions(t, actions, Action{Kind: Cordon, Node: "cp-0"}, Action{Kind: SetTarget, Node: "cp-0", Release: "v2.6.1"})
+				return
+			}
+			expectActions(t, actions)
+			expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, c.message)
+		})
+	}
 }
 
 // Ceph is read only when a node may be next.
@@ -220,7 +261,8 @@ func TestReadsCeph(t *testing.T) {
 	}{
 		"a node is next":  {Input{Spec: target("v2.6.0"), Nodes: two}, true},
 		"no target":       {Input{Nodes: two}, false},
-		"a single node":   {Input{Spec: target("v2.6.0"), Nodes: two[:1]}, false},
+		"a single node":   {Input{Spec: target("v2.6.0"), Nodes: two[:1]}, true},
+		"it is in a hop":  {Input{Spec: target("v2.6.0"), Nodes: []Node{busy}}, false},
 		"a node in a hop": {Input{Spec: target("v2.6.0"), Nodes: []Node{two[0], busy}}, false},
 	} {
 		if got := ReadsCeph(c.in); got != c.want {

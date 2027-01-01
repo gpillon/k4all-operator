@@ -124,6 +124,7 @@ func (d *decision) newLedger() *ledger.Ledger {
 		Catalog:       d.in.Catalog,
 		Records:       d.in.Records,
 		Approvals:     remediation.RolloutApprovals(approvals(d.in.Spec), d.hash),
+		ApprovedAt:    d.in.ApprovedAt,
 		Hop:           remediation.RolloutHop(d.hash),
 		Halted:        d.halted(),
 		Gone:          true,

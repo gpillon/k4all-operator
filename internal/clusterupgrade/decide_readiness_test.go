@@ -76,12 +76,12 @@ var (
 		"the operator's own pod: it drains this node last and moves itself last", "k4all-system/k4all-operator-x")
 )
 
-// v0.6.1's node messages, byte for byte (the k4all addon 0.2.1 parses them).
+// The node messages, whose start the k4all addon parses (v0.6.1's words).
 const (
 	budgetMessage = "cannot be drained: PDB db/app-pg-primary allows no disruption of pod db/app-pg-1 " +
 		"(a single-instance CloudNativePG cluster? see docs/upgrades.md, Drains that never end); the node is not cordoned"
 	barePodMessage = "runs pods that declare no controller: default/debug-x (a drain would delete them, " +
-		"and nothing recreates them: delete them, or recreate them under a controller; see docs/upgrades.md, " +
+		"and nothing recreates them: delete them, recreate them under a controller, or accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made; see docs/upgrades.md, " +
 		"Pods that declare no controller); the node is not cordoned"
 )
 
@@ -161,7 +161,7 @@ func TestDecide_KeepsTheWordsOfV061(t *testing.T) {
 	want := "v2.6.0: cp-0 cannot be drained: PDB db/app-pg-primary allows no disruption " +
 		"of pod db/app-pg-1 (a single-instance CloudNativePG cluster? see docs/upgrades.md, " +
 		"Drains that never end); runs pods that declare no controller: default/debug-x (a drain would delete " +
-		"them, and nothing recreates them: delete them, or recreate them under a controller; see " +
+		"them, and nothing recreates them: delete them, recreate them under a controller, or accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made; see " +
 		"docs/upgrades.md, Pods that declare no controller); the node is not cordoned"
 	if status.Message != want {
 		t.Errorf("message\n got %q\nwant %q", status.Message, want)
