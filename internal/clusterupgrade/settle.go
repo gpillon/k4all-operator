@@ -16,6 +16,11 @@ import (
 // (waitForLook), the components that roll out (waitForComponents), and the
 // Ceph daemons that Rook replaces (waitForCeph). What is broken holds
 // nothing: the upgrade may be what repairs it.
+//
+// A single node waits for Ceph alone. It is not drained, but it is cordoned
+// until its reboot is over, and there is no other node: a daemon that Rook
+// stops to replace it stays away for all that time, and the volumes stand
+// still. The other components start again with the node.
 
 // componentWait is how long after the apply of a component the next node
 // waits for its rollout: the time after which most components are Failed.
@@ -85,7 +90,7 @@ func (c Component) rollsOut(now time.Time) bool {
 
 // waitForComponents names the components whose rollout the next node waits
 // for (k4all-operator#205): a drain takes a second pod away from a component
-// that is replacing one. A single node is not drained, and waits for none.
+// that is replacing one. A single node waits for none.
 func waitForComponents(in Input) string {
 	var names []string
 	for _, c := range in.Components {
@@ -136,7 +141,7 @@ type CephRollout struct {
 // ReadsCeph tells whether Input.Ceph matters now: a node may be next. In
 // the middle of a hop, or with nothing to do, nobody waits for Rook.
 func ReadsCeph(in Input) bool {
-	if in.Spec.TargetRelease == "" || len(in.Nodes) <= 1 {
+	if in.Spec.TargetRelease == "" {
 		return false
 	}
 	return !slices.ContainsFunc(in.Nodes, func(n Node) bool {
@@ -148,7 +153,8 @@ func ReadsCeph(in Input) bool {
 // daemons one by one (k4all-operator#241). Ceph is healthy between two of
 // them, but a drain takes a mon away next to the one that Rook replaces, and
 // the volumes stand still; and Rook leaves out the OSD of a node that is
-// cordoned.
+// cordoned. On a single node the cordon alone does that: the daemon that Rook
+// has stopped finds no node, until the reboot is over (k4all-operator#266).
 //
 // Its time begins when Rook got something to do: at a change of it or of the
 // CephCluster, or at the end of the last node's hop, which held Rook up. Its
@@ -156,7 +162,7 @@ func ReadsCeph(in Input) bool {
 // the hop to this release.
 func waitForCeph(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 	c := in.Ceph
-	if c == nil || len(in.Nodes) <= 1 || !c.Progressing && len(c.Old) == 0 {
+	if c == nil || !c.Progressing && len(c.Old) == 0 {
 		return ""
 	}
 	last := c.Changed
@@ -187,8 +193,12 @@ func waitForCeph(in Input, status k4allv1alpha1.ClusterUpgradeStatus) string {
 			what += fmt.Sprintf(" and %d more", len(c.Old)-1)
 		}
 	}
-	return fmt.Sprintf("waiting for Rook %s: until %d minutes after the last Ceph daemon it replaced, and for %d minutes at most after the last node",
-		what, int(cephWait.Minutes()), int(cephWaitMax.Minutes()))
+	after := "node"
+	if len(in.Nodes) == 1 {
+		after = "hop"
+	}
+	return fmt.Sprintf("waiting for Rook %s: until %d minutes after the last Ceph daemon it replaced, and for %d minutes at most after the last %s",
+		what, int(cephWait.Minutes()), int(cephWaitMax.Minutes()), after)
 }
 
 // AgentPod is the pod of a DaemonSet that is not Ready.

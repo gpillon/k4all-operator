@@ -128,6 +128,14 @@ type rolloutNode struct {
 	// NNCP would say nothing: no interface to make, none left to remove.
 	wantHash string
 	wanted   bool
+	// unsure names what should go and may be on the node though its report
+	// does not list it (nodePlan.unsure): the node is not written, nor its
+	// NNCP removed, on such a report.
+	unsure string
+	// stuck: there is nothing to write, and what should go stays on the node
+	// (nodePlan.stuck). Its NNCP stays too, or the next reconcile would know
+	// nothing of it.
+	stuck bool
 	// The node's NNCP: the hash it was written for, and how its apply went
 	// (nncpNone when it has none).
 	nncpHash  string
@@ -164,6 +172,10 @@ type rolloutNode struct {
 	// refused says why the node's change was not made at all: the API VIP
 	// could not follow the node's address.
 	refused string
+	// denied is why the API server refused this write of the node when it was
+	// last tried, at deniedAt; "" when it did not (NetworkReconciler.refusals).
+	denied   string
+	deniedAt time.Time
 	// takes: a bridge takes the node's addresses in this change.
 	takes bool
 	// gives: a bridge gives them back.
@@ -225,6 +237,8 @@ const (
 		"the rollout goes on without it" + passedByWaysOut
 	lostMessage = "the node stopped answering while nmstate applied its configuration, which may have cut it off: " +
 		"the rollout stopped here, and goes on once the node is back"
+	unsureMessage = "waits for nmstate's next report of this node, a few minutes at most: " +
+		"the last one may be from the middle of an apply, and does not tell whether the node still has %s"
 	// Said also when some nodes have moved.
 	addressesStayMessage = "no address moves now, because the API VIP could not follow the address of node %s: %s"
 	overdueMessage       = "nmstate has not finished applying this node's configuration in %s: the rollout stopped here, " +
@@ -268,6 +282,9 @@ type rolloutDecision struct {
 	// it goes past what keeps the nodes busy (rolloutNode.pastBusy).
 	apply    string
 	pastBusy bool
+	// refused are the nodes in their turn whose write the API server refused
+	// when it was last tried (rolloutNode.denied). apply may be one of them.
+	refused []string
 	// restart names the node whose Cilium agent is restarted now; "" for
 	// none. Never with apply. removal: because a bridge left Cilium's
 	// devices, not for a bridge that takes the node's address next.
@@ -353,6 +370,9 @@ type rollout struct {
 	// behind one that waits for what keeps the nodes busy.
 	forCilium bool
 	forBusy   bool
+	// again is the node, of those whose write the API server refused, that was
+	// tried first: it is tried again when no other node takes its turn.
+	again *rolloutNode
 	// addressesStay says why no node gives its address to a bridge now.
 	addressesStay string
 }
@@ -381,6 +401,9 @@ func decideRollout(nodes []rolloutNode, busy string) rolloutDecision {
 		if n.cilium.Step != hooks.CiliumKnows {
 			ro.d.cilium[n.name] = ro.ciliumTurn(n, step)
 		}
+	}
+	if n := ro.again; n != nil && ro.inProgress == "" {
+		ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
 	}
 	ro.afterRemoval(ordered)
 	return ro.d
@@ -424,6 +447,8 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		// A node lost, or late, during an apply the spec has moved on from
 		// holds nobody: it takes the new spec as any node does.
 		return ro.progressing(n)
+	case n.stuck && n.portless == "":
+		return rolloutStep{step: rolloutDone}
 	case !n.wanted && n.portless == "":
 		// Nothing to make and nothing left to remove: the NNCP goes.
 		ro.d.remove = append(ro.d.remove, n.name)
@@ -442,6 +467,11 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 		return absent(notReadyMessage, k4allv1alpha1.NetworkReasonNotReady)
 	case n.refused != "":
 		return ro.fail(n, n.refused, "whose API VIP cannot follow its address", k4allv1alpha1.NetworkReasonVIPRefused)
+	case n.unsure != "" && n.nncpState == nncpProgressing:
+		return ro.fail(n, fmt.Sprintf(overdueMessage, applyTimeout(n.retries)), "where nmstate has not finished", k4allv1alpha1.NetworkReasonTimeout)
+	case n.unsure != "":
+		ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
+		return rolloutStep{step: rolloutApplying, message: fmt.Sprintf(unsureMessage, n.unsure), reason: k4allv1alpha1.NetworkReasonApplying}
 	}
 	return ro.turn(n)
 }
@@ -451,7 +481,7 @@ func (ro *rollout) take(n rolloutNode) rolloutStep {
 // nmstate is between two tries, and it is the node's turn. Otherwise the
 // node is at work until nmstate gives up, and is written after that.
 func (ro *rollout) replaces(n rolloutNode) bool {
-	return n.betweenTries && n.wanted && n.nncpHash != n.wantHash && n.refused == "" && n.portless == "" &&
+	return n.betweenTries && n.wanted && n.unsure == "" && n.nncpHash != n.wantHash && n.refused == "" && n.portless == "" &&
 		ro.inProgress == n.name && !n.agentAway && !ro.behindIt && ro.stopped == "" && (ro.busy == "" || n.pastBusy)
 }
 
@@ -536,9 +566,17 @@ func (ro *rollout) turn(n rolloutNode) rolloutStep {
 	if (n.takes || n.gives) && n.agentsAway != "" {
 		return ro.waitForCilium(n, fmt.Sprintf("waits for Cilium: %s, and no node's address moves meanwhile", n.agentsAway))
 	}
-	ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
+	if n.denied == "" {
+		ro.d.apply, ro.d.pastBusy, ro.inProgress = n.name, n.pastBusy, n.name
+	} else {
+		// What takes the other nodes back goes past it.
+		ro.d.refused = append(ro.d.refused, n.name)
+		if ro.again == nil || n.deniedAt.Before(ro.again.deniedAt) {
+			ro.again = &n
+		}
+	}
 	ro.stop(fmt.Sprintf("waits for node %s", n.name), false, k4allv1alpha1.NetworkReasonWaitsForTurn)
-	return rolloutStep{step: rolloutApplying, reason: k4allv1alpha1.NetworkReasonApplying}
+	return rolloutStep{step: rolloutApplying, message: n.denied, reason: k4allv1alpha1.NetworkReasonApplying}
 }
 
 // waitForPorts is the step of a node in its turn whose report names no port of
@@ -566,7 +604,7 @@ func (ro *rollout) waitForCilium(n rolloutNode, why string) rolloutStep {
 // waits is why it is not the turn of a ready node; moves: its address is to
 // move.
 func (ro *rollout) waits(n rolloutNode, moves bool) (step rolloutStep, waits bool) {
-	past := n.revertOnly && (ro.failed || ro.forCilium || (ro.forBusy && n.pastBusy))
+	past := n.revertOnly && (ro.failed || ro.forCilium || ro.again != nil || (ro.forBusy && n.pastBusy))
 	switch {
 	case ro.stopped != "" && !past:
 		// Behind a node that waits for Cilium the rollout has ended too, for

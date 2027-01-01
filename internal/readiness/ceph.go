@@ -26,14 +26,19 @@ var smallClusterChecks = map[string]bool{"POOL_NO_REDUNDANCY": true, "TOO_FEW_OS
 // check is on the allowlist; else CephHealthy (Info). No CephCluster, no
 // finding. A HEALTH_WARN outside the allowlist gets warnOffers (nil: none):
 // an Accept of one, for one node, lets that node go on. HEALTH_ERR, or no
-// health yet, gets none: it is never accepted.
+// health yet, gets none: it is never accepted. The hop of a single node
+// drains nothing and waits for no health, so there it informs (Info, no offer).
 func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.ObjectRef) []k4allv1alpha1.RemediationOption,
-	sync bool) []Finding {
+	sync, single bool) []Finding {
 	// What waits for HEALTH_OK: every node's drain, or for a cluster patch
 	// alone (sync) the manifest sync.
-	waits := ": no node is drained until it is HEALTH_OK"
-	if sync {
+	severity, waits := k4allv1alpha1.FindingBlocks, ": no node is drained until it is HEALTH_OK"
+	switch {
+	case sync:
 		waits = ": the cluster patch is not synced until it is HEALTH_OK"
+	case single:
+		severity, warnOffers = k4allv1alpha1.FindingInfo, nil
+		waits = ": a single node does not wait for HEALTH_OK, it reboots with Ceph as it is"
 	}
 	allowed := map[string]bool{}
 	for _, c := range allowlist {
@@ -59,10 +64,9 @@ func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.Obj
 			out = append(out, finding(k4allv1alpha1.FindingInfo, KindCephHealthy, ref,
 				"Ceph is HEALTH_WARN with allowlisted checks only: "+strings.Join(checks, ", ")))
 		case health == "":
-			out = append(out, finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
-				"Ceph reports no health yet"+waits))
+			out = append(out, finding(severity, KindCephNotHealthy, ref, "Ceph reports no health yet"+waits))
 		case health == cephHealthWarn:
-			f := finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
+			f := finding(severity, KindCephNotHealthy, ref,
 				"Ceph is HEALTH_WARN ("+strings.Join(held, ", ")+")"+waits)
 			if warnOffers != nil {
 				f.Remediations = warnOffers(ref)
@@ -73,8 +77,7 @@ func cephGate(s *Snapshot, allowlist []string, warnOffers func(k4allv1alpha1.Obj
 			if len(checks) > 0 {
 				msg += " (" + strings.Join(checks, ", ") + ")"
 			}
-			out = append(out, finding(k4allv1alpha1.FindingBlocks, KindCephNotHealthy, ref,
-				msg+waits))
+			out = append(out, finding(severity, KindCephNotHealthy, ref, msg+waits))
 		}
 	}
 	return out
