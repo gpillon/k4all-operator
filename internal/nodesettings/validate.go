@@ -3,6 +3,7 @@ package nodesettings
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,8 @@ type Node struct {
 	Room  Room
 	Load  Load
 	Stays Load
+	// External: not installed with k4all. It gets no settings.
+	External bool
 }
 
 // PodNetwork is how the nodes get their pod addresses, for the maxPods check.
@@ -49,6 +52,7 @@ const maxHugepagesPercent = 80
 // Validate checks s against the nodes (spec §6.3) and says what does not
 // fit, naming the node; "" when everything fits.
 func Validate(s Settings, nodes []Node, pods PodNetwork) string {
+	nodes = slices.DeleteFunc(slices.Clone(nodes), func(n Node) bool { return n.External })
 	var problems []string
 	if cpus := s.Kubelet.ReservedSystemCPUs; cpus != "" {
 		problems = append(problems, checkReserved(cpus, nodes)...)

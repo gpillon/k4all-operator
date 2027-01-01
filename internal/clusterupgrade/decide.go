@@ -13,6 +13,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	drainpkg "github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
@@ -34,6 +35,10 @@ type Node struct {
 	Deleting     bool
 	// KubeletVersion: status.nodeInfo.kubeletVersion.
 	KubeletVersion string
+	// External: not installed with k4all. No hop is asked of it, and it has
+	// no release (externalAside); it counts where any node does: for Ready,
+	// and as a place for the pods of a drain.
+	External bool
 }
 
 // ActionKind is a change the controller makes to a Node.
@@ -247,6 +252,8 @@ func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 // decide returns the status, the actions and what the conditions need
 // besides the status.
 func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
+	var letGo []Action
+	in.Nodes, letGo = externalAside(in.Nodes)
 	nodes := sortedNodes(in.Nodes, in.SelfNode)
 	status := observe(in, nodes)
 
@@ -268,7 +275,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 	hop := next.hop
 	if hop != "" {
 		for i := range status.Nodes {
-			if older(status.Nodes[i].Release, hop) {
+			if !nodes[i].External && older(status.Nodes[i].Release, hop) {
 				status.Nodes[i].Phase = k4allv1alpha1.NodeUpgradePending
 			}
 		}
@@ -282,7 +289,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, slices.Concat(askedNotes(in, nodes, status, actions), rm.actions(), actions), why
+	return status, slices.Concat(letGo, askedNotes(in, nodes, status, actions), rm.actions(), actions), why
 }
 
 // outcome is what the conditions need besides the status: for a Failed
@@ -619,6 +626,9 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			StartedAt:   prev.StartedAt,
 			CompletedAt: completedAt(in, n, prev),
 		})
+		if n.External {
+			status.Nodes[len(status.Nodes)-1].Message = externalMessage(n)
+		}
 		if release != "" && (status.NodeRelease == "" || older(release, status.NodeRelease)) {
 			status.NodeRelease = release
 		}
@@ -799,6 +809,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle, message: noGraph}
 	case target == "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
+	case status.NodeRelease == "" && !slices.ContainsFunc(in.Nodes, func(n Node) bool { return !n.External }):
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "NodeNotReported",
+			message: "no node of the cluster was installed with k4all: nothing can bring it to " + target}
 	case missingAnnotation(in.Nodes) != "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
 	case older(target, status.NodeRelease) && accepted(in, target):
@@ -940,7 +953,7 @@ func olderKubernetes(nodes []Node, hops []upgradegraph.Release, target string) s
 		}
 		for _, n := range sortedNodes(nodes, "") {
 			runs, err := semver.NewVersion(n.KubeletVersion)
-			if err != nil || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
+			if err != nil || n.External || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
 				continue
 			}
 			if runs.Major() > to.Major() || runs.Major() == to.Major() && runs.Minor() > to.Minor() {
@@ -1009,9 +1022,13 @@ func previousHop(in Input, release string) k4allv1alpha1.Hop {
 // missingAnnotation names the first node k4all-upgrade has not described.
 func missingAnnotation(nodes []Node) string {
 	for _, n := range sortedNodes(nodes, "") {
+		if n.External {
+			continue
+		}
 		for _, key := range []string{k4allv1alpha1.NodeReleaseAnnotation, k4allv1alpha1.NodeTypeAnnotation} {
 			if n.Annotations[key] == "" {
-				return fmt.Sprintf("%s has no %s annotation: is k4all-upgrade v2.4.0 or later running there?", n.Name, key)
+				return fmt.Sprintf("%s has no %s annotation: is k4all-upgrade v2.4.0 or later running there? %s",
+					n.Name, key, external.Undecided(n.Name))
 			}
 		}
 	}

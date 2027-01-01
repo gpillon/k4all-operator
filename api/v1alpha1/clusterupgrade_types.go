@@ -36,7 +36,7 @@ const (
 	// cluster patch); release never does: it is the release of the node's
 	// OS image.
 	NodeReleaseAnnotation        = "k4all.magesgate.com/release"         // release the node runs, set at each COMMIT and at boot
-	NodeTypeAnnotation           = "k4all.magesgate.com/node-type"       // bootstrap | control | worker
+	NodeTypeAnnotation           = "k4all.magesgate.com/node-type"       // bootstrap | control | worker; or NodeTypeExternal
 	NodeUpgradePhaseAnnotation   = "k4all.magesgate.com/upgrade-phase"   // hop phase, e.g. STAGE, REBOOT, HOLD
 	NodeUpgradeMessageAnnotation = "k4all.magesgate.com/upgrade-message" // why the hop is in HOLD
 	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop, or of the cluster patch, just finished
@@ -94,6 +94,19 @@ const (
 	ClusterUpgradeRestoreAnnotation = "k4all.magesgate.com/restore"
 	// ClusterUpgradeRestoreAll is the restore annotation's value for every record.
 	ClusterUpgradeRestoreAll = "all"
+)
+
+// The nodes that were not installed with k4all (internal/external).
+const (
+	// Set by the user on a Node: "true", the node is external; "false", it is
+	// a k4all node. Without it the operator tells from status.nodeInfo.
+	NodeExternalAnnotation = "k4all.magesgate.com/external"
+	// The node-type of an external node, written by the operator, together
+	// with a release that is not the node's: the one of the k4all nodes.
+	// k4all-upgrade syncs a cluster patch only when every Node has that
+	// release, and no k4all-upgrade runs on an external node to write it. So
+	// the release next to this node-type is never read as a node's.
+	NodeTypeExternal = "external"
 )
 
 // What k4all changed on other owners' objects for a drain. The operator adds
@@ -386,7 +399,8 @@ type ReleaseInfo struct {
 type NodeUpgradeStatus struct {
 	Name string `json:"name"`
 	// bootstrap, control or worker (the node-type annotation). Nodes are
-	// upgraded in this order, one at a time.
+	// upgraded in this order, one at a time. external: not installed with
+	// k4all, and never upgraded.
 	Role string `json:"role,omitempty"`
 	// Release the node runs (the release annotation).
 	Release string           `json:"release,omitempty"`
