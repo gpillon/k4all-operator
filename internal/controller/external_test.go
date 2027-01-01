@@ -7,9 +7,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/external"
+	"github.com/gpillon/k4all-operator/internal/nodesettings"
 )
 
 // A cluster patch with an external node: it is recognised by its operating
@@ -91,6 +94,41 @@ func TestNetwork_ExternalNodeIsLeftAlone(t *testing.T) {
 	}
 	if on := bridgeNode(lab.bridge(bridge), "net-ext"); on.Phase != k4allv1alpha1.NetworkPhaseSkipped || on.Message != external.LeftAlone {
 		t.Errorf("the bridge on net-ext: %+v, want Skipped with the reason", on)
+	}
+}
+
+// A k4all node that became external in the middle of something keeps its mark,
+// and nobody removes it there: the network of the others changes all the same.
+func TestNetwork_AMarkOnAnExternalNodeHoldsNoChange(t *testing.T) {
+	ctx := context.Background()
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-ext", false))
+	lab.reports("net-w1", plainNode())
+	b := testBridge(labBrlab, nics("ens19"))
+	lab.create(&b)
+	written := int64(0)
+	for i, mark := range [][2]string{
+		{UpgradeInProgressAnnotation, imageRelease},
+		{k4allv1alpha1.NodeUpgradePhaseAnnotation, "SYNC"},
+		{k4allv1alpha1.NodeCNISwitchAnnotation, "{}"},
+		{nodesettings.StepAnnotation, "{}"},
+	} {
+		ext := &corev1.Node{}
+		if err := lab.c.Get(ctx, types.NamespacedName{Name: "net-ext"}, ext); err != nil {
+			t.Fatal(err)
+		}
+		ext.Annotations = map[string]string{k4allv1alpha1.NodeExternalAnnotation: "true", mark[0]: mark[1]}
+		lab.update(ext)
+		changed := lab.bridge(labBrlab)
+		changed.Spec.MTU = ptr.To(int32(1400 + i))
+		lab.update(changed)
+		lab.reconcile()
+		nncp := lab.nncp("net-w1")
+		if nncp == nil || nncp.GetGeneration() == written {
+			t.Fatalf("%s on the external node: the change is not written for net-w1: %+v", mark[0], lab.bridge(labBrlab).Status)
+		}
+		written = nncp.GetGeneration()
+		lab.enacts("net-w1", nncpAvailable, "")
+		lab.reconcile()
 	}
 }
 
