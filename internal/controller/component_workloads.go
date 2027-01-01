@@ -109,16 +109,14 @@ func workloadsPending(st k4allv1alpha1.ComponentStatus) bool {
 //
 // A component that is out of the release keeps its rollout: one kept
 // Installed because its uninstall was refused is looked at again when it is
-// back (keptWhileAwaited). So does one at a step of its upgradePath: there
-// the rollout says that the step is still to be seen rolled out
-// (awaitedStep).
+// back (keptWhileAwaited). So does one that keepsRollout names.
 func dropUnreadRollouts(rm *k4allv1alpha1.ReleaseManifest, active map[string]k4allv1alpha1.ComponentSpec) {
 	for name, spec := range active {
 		st, ok := rm.Status.Components[name]
 		if !ok || st.Rollout == nil || workloadsPending(st) {
 			continue
 		}
-		if _, atStep := awaitedStep(spec, st); atStep {
+		if keepsRollout(spec, st) {
 			continue
 		}
 		st.Rollout = nil
@@ -138,6 +136,17 @@ func awaitedStep(spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentSta
 		return spec, false
 	}
 	return engine.StepAt(spec, st.InstalledVersion)
+}
+
+// keepsRollout tells whether the component's rollout is kept in a state that
+// does not read it, because it says that a step is still to be seen rolled
+// out: at a step of spec's upgradePath (awaitedStep), and at a version newer
+// than spec's, whose downgrade is refused. The release it was on may come
+// back, or a later one, and its version be a step there; the release of now
+// does not tell.
+func keepsRollout(spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus) bool {
+	_, atStep := awaitedStep(spec, st)
+	return atStep || (st.Rollout != nil && newerVersion(st.InstalledVersion, spec.Version))
 }
 
 // keptWhileAwaited turns st back into a component whose rollout is awaited
@@ -176,8 +185,8 @@ func restartRolloutsAfterPause(rm *k4allv1alpha1.ReleaseManifest, now time.Time)
 		rollout := *st.Rollout
 		rollout.Since = metav1.NewTime(now)
 		st.Rollout = &rollout
-		if strings.HasPrefix(st.Message, pastStepPrefix) {
-			st.LastTransitionTime = metav1.NewTime(now) // what waitPastStep counts from
+		if waitsAtStep(st.Message) {
+			st.LastTransitionTime = metav1.NewTime(now) // what waitAtStep counts from
 		}
 		rm.Status.Components[name] = st
 	}

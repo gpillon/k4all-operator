@@ -69,6 +69,13 @@ func (h *VirtHook) TargetVersion(ctx context.Context) (string, error) {
 	return operatorCRTarget(ctx, h.client, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey, "targetKubeVirtVersion")
 }
 
+// VersionPinned implements engine.VersionPinner: spec.imageTag of the KubeVirt
+// CR, which no apply of ours writes.
+func (h *VirtHook) VersionPinned(ctx context.Context) bool {
+	cr, found, err := getOperatorCR(ctx, h.client, kubeVirtAPIVersion, kubeVirtKind, kubeVirtKey)
+	return err == nil && found && pinnedVersion(cr) != ""
+}
+
 // RolloutWaits and RolloutLimit implement RolloutReporter: virt-operator
 // replaces virt-api, virt-controller and then virt-handler, one node after
 // the other, once it runs itself. It counts the virt-handler of a node that
