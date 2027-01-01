@@ -1495,7 +1495,10 @@ func drain(in Input, node Node, n *k4allv1alpha1.NodeUpgradeStatus, hop string, 
 		return []Action{{Kind: EvictSelf, Node: n.Name, Pods: []string{in.Self.String()}}}
 	}
 	n.Phase = k4allv1alpha1.NodeUpgradeUpgrading
-	if len(p.Back) > 0 {
+	switch {
+	case len(p.Stay) > 0:
+		n.Message = stayMessagePrefix + drainpkg.Names(p.Stay)
+	case len(p.Back) > 0:
 		n.Message = backMessagePrefix + drainpkg.Names(p.Back)
 	}
 	return []Action{{Kind: SetTarget, Node: n.Name, Release: hop}}
@@ -1707,6 +1710,10 @@ func NoteRefusedEvictions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, 
 // backMessagePrefix starts the node message that names the pods put back on
 // it after the drain started; it stays for the rest of the hop.
 const backMessagePrefix = "back on the node after the drain started: "
+
+// stayMessagePrefix starts the node message that names the pods its drain left
+// there (Pod.Stays), until k4all-upgrade says something itself.
+const stayMessagePrefix = "stay on the node until its reboot: "
 
 // previous is the node's entry in the last status written.
 func previous(in Input, name string) k4allv1alpha1.NodeUpgradeStatus {

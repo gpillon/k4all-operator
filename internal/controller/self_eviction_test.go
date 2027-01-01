@@ -32,7 +32,7 @@ func (b *upgradeTestbed) operatorPod(name, node string) *corev1.Pod {
 func TestClusterUpgrade_OperatorLeavesTheNodeItDrainsBeforeItsHop(t *testing.T) {
 	b := newUpgradeTestbed(t,
 		upgradeNode("cu-cp", "bootstrap", "v2.5.0"),
-		upgradeNode("cu-w", "worker", "v2.5.0"))
+		upgradeNode("cu-w", "control", "v2.5.0"))
 	b.r.Lock = &NodeLock{}
 	self := b.operatorPod("k4all-operator", "cu-cp")
 	b.reconcile()

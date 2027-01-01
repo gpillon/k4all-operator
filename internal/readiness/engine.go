@@ -37,6 +37,9 @@ type Options struct {
 	// (a node-settings step that drains and restarts): the pods that stay
 	// on the node keep running (no StopsAtReboot).
 	NoReboot bool
+	// Stay: the drain of the only control plane leaves what no other node can
+	// take there (Stay). Without it every node's drain moves all its pods.
+	Stay bool
 	// The longest a pod may take to stop at a single node's reboot
 	// (k4all-upgrade's podStopMaxSeconds); 0 is DefaultPodStopMaxSeconds.
 	PodStopMaxSeconds int64
@@ -64,6 +67,9 @@ type Finding struct {
 	Node string
 	// The pods it is about (namespace/name).
 	Pods []string
+	// Stays: about a pod that the drain leaves on the node (Options.Stay), which
+	// stops at the reboot. No budget is asked for it.
+	Stays bool
 	// When the object with the finding's UID was made: its Accept is for that
 	// one and not for the next one of its name.
 	Created time.Time

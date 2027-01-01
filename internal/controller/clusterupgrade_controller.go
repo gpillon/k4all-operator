@@ -183,14 +183,14 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		in.Nodes = append(in.Nodes, decideNode(n))
 		if n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" {
 			inFlight = n.Name
-			pods, err := d.pods(ctx, n.Name)
+			pods, err := d.pods(ctx, nodeList.Items, n.Name, in.Now)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 			in.Pods[n.Name] = pods
 		}
 	}
-	if in.Self = d.self(ctx); in.Self != nil {
+	if in.Self = d.self(ctx, nodeList.Items); in.Self != nil {
 		in.SelfNode = in.Self.Node
 	}
 	if r.selfEvictTried != inFlight {
@@ -310,7 +310,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 				// budget's pods there, for PDBRelax) from a check of it.
 				var err error
 				if live, err = d.check(ctx, nil, readiness.Options{Release: plan.Release, Hops: plan.Hops,
-					Order: []string{a.Node}, Now: in.Now}); err != nil {
+					Order: []string{a.Node}, Now: in.Now, Stay: true}); err != nil {
 					return checks, err
 				}
 				checks = append(checks, live)
@@ -329,7 +329,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 				live := report
 				if live == nil || live.res.Node(a.Node) == nil {
 					if live, err = d.check(ctx, nil, readiness.Options{Release: plan.Release, Hops: plan.Hops,
-						Order: []string{a.Node}, Now: in.Now}); err != nil {
+						Order: []string{a.Node}, Now: in.Now, Stay: true}); err != nil {
 						return checks, err
 					}
 					checks = append(checks, live)
@@ -442,7 +442,7 @@ func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer
 		}
 	}
 	return d.check(ctx, dryRun, readiness.Options{Release: plan.Release, Hops: plan.Hops, Done: plan.Done, Now: in.Now,
-		ClusterOnly: clusterOnly, Kubernetes: kubernetes})
+		ClusterOnly: clusterOnly, Kubernetes: kubernetes, Stay: true})
 }
 
 // upgradeBlockers are the blockers of status, by node.

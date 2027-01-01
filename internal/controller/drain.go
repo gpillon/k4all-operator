@@ -35,23 +35,45 @@ type drainer struct {
 	Self types.NamespacedName
 }
 
-// pods is podsToEvict as the drain package sees them.
-func (d drainer) pods(ctx context.Context, nodeName string) ([]drain.Pod, error) {
+// pods is podsToEvict as the drain package sees them, with the ones that stay
+// marked (staying). It reads the cluster again at each look, so a pod whose last
+// other node is lost while the node is drained stays from then on. nodes are all
+// the nodes.
+func (d drainer) pods(ctx context.Context, nodes []corev1.Node, nodeName string, now time.Time) ([]drain.Pod, error) {
 	pods, err := d.podsToEvict(ctx, nodeName)
+	if err != nil || len(pods) == 0 {
+		return nil, err
+	}
+	stay, err := d.staying(ctx, nodes, nodeName, now)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]drain.Pod, 0, len(pods))
 	for _, p := range pods {
 		out = append(out, drain.Pod{Namespace: p.Namespace, Name: p.Name, UID: p.UID, Created: p.CreationTimestamp.Time,
-			Terminating: p.DeletionTimestamp != nil, NoController: declaresNoController(p)})
+			Terminating: p.DeletionTimestamp != nil, NoController: declaresNoController(p), Stays: stay[p.Namespace+"/"+p.Name]})
 	}
 	return out, nil
 }
 
+// staying are the pods of nodeName that its drain leaves there, and why
+// (readiness.Stay): on the only control plane of several nodes, those that no
+// other node can take. Nothing is read for any other node.
+func (d drainer) staying(ctx context.Context, nodes []corev1.Node, nodeName string, now time.Time) (map[string]string, error) {
+	if !readiness.OnlyControlPlane(nodes, nodeName) {
+		return nil, nil
+	}
+	snap, err := readiness.CollectPlacement(ctx, d.APIReader)
+	if err != nil {
+		return nil, fmt.Errorf("which pods stay on %s: %w", nodeName, err)
+	}
+	return readiness.Stay(snap, nodeName, now), nil
+}
+
 // self is the operator's own pod and its node; nil when Self is not set or
-// the pod cannot be read (it is then never evicted).
-func (d drainer) self(ctx context.Context) *drain.Self {
+// the pod cannot be read (it is then never evicted). On the only control plane
+// of nodes it stays.
+func (d drainer) self(ctx context.Context, nodes []corev1.Node) *drain.Self {
 	if d.Self.Name == "" {
 		return nil
 	}
@@ -59,8 +81,12 @@ func (d drainer) self(ctx context.Context) *drain.Self {
 	if err := d.APIReader.Get(ctx, d.Self, p); err != nil || p.Spec.NodeName == "" {
 		return nil
 	}
-	return &drain.Self{Node: p.Spec.NodeName, Pod: drain.Pod{Namespace: p.Namespace, Name: p.Name,
+	self := &drain.Self{Node: p.Spec.NodeName, Pod: drain.Pod{Namespace: p.Namespace, Name: p.Name,
 		Created: p.CreationTimestamp.Time, Terminating: p.DeletionTimestamp != nil}}
+	if readiness.OnlyControlPlane(nodes, self.Node) {
+		self.Stays = "the API is on this node alone"
+	}
+	return self
 }
 
 // podsToEvict lists the pods the drain moves off nodeName: not the
@@ -98,8 +124,9 @@ func (d drainer) podsOn(ctx context.Context, nodeName string) ([]corev1.Pod, err
 
 // loadOf is what the pods of a node take of it, as kubelet counts them when
 // it starts: all but the finished ones. stays is the part of the pods that a
-// drain leaves there: the static and the DaemonSet ones.
-func loadOf(pods []corev1.Pod) (all, stays nodesettings.Load) {
+// drain leaves there: the static and the DaemonSet ones, and those of kept
+// (staying).
+func loadOf(pods []corev1.Pod, kept map[string]string) (all, stays nodesettings.Load) {
 	add := func(l *nodesettings.Load, requests corev1.ResourceList) {
 		l.Pods++
 		l.CPU += requests.Cpu().MilliValue()
@@ -118,7 +145,7 @@ func loadOf(pods []corev1.Pod) (all, stays nodesettings.Load) {
 		}
 		requests := resourcehelper.PodRequests(p, resourcehelper.PodResourcesOptions{})
 		add(&all, requests)
-		if _, mirror := p.Annotations[corev1.MirrorPodAnnotationKey]; mirror || ownedByDaemonSet(*p) {
+		if _, mirror := p.Annotations[corev1.MirrorPodAnnotationKey]; mirror || ownedByDaemonSet(*p) || kept[p.Namespace+"/"+p.Name] != "" {
 			add(&stays, requests)
 		}
 	}

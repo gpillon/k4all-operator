@@ -42,6 +42,10 @@ ClusterUpgrade has both.
 Components with pods on every node (the CNI, storage, the load balancer) run there as on the others. A Rook cluster that
 uses all nodes takes the empty disks of an external node too.
 
+The drain of a k4all node moves its pods to external nodes too, where the scheduler lets them run. An external control
+plane counts as a control plane: beside it, a k4all control plane is not the only one of the cluster, and its drain moves
+every pod. The drain of the only control plane leaves on the node what no other node can take.
+
 An external node that is not Ready holds an upgrade, as any node does: `k4all-upgrade` starts nothing while a node is
 away. Bring it back, or delete its Node.
 

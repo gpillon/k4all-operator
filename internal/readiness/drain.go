@@ -94,6 +94,8 @@ func (r *Result) HoldOf(held []Finding) Hold {
 			h.Blockers = append(h.Blockers, f.Finding)
 		}
 		switch {
+		case f.Stays: // the drain ends, so BlockedMessage's words are not true
+			others = append(others, k4allv1alpha1.DrainReadinessLine(f.Finding))
 		case f.Kind == KindPDBNeverAllows && len(f.Pods) > 0:
 			for _, p := range f.Pods {
 				blockers = append(blockers, drain.Blocker{PDB: objectName(f.Object), Pod: p})

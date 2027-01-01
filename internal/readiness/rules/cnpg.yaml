@@ -23,7 +23,8 @@ rules:
     message: >-
       'single-instance CloudNativePG primary ' + pod.metadata.name + ': PDB ' +
       pdbs.filter(b, b.neverAllows)[0].name + ' allows no disruption' +
-      (volumes.exists(v, v.nodeBound) ? '; its volume is bound to this node' : '')
+      (volumes.exists(v, v.nodeBound) ? '; its volume is bound to this node' : '') +
+      (placement.?stays.orValue(false) ? '; it stays there and is down for the reboot' : '')
     remediations: [cnpg-disable-pdb, cnpg-maintenance-window, cnpg-add-replica]
 
   - id: CNPGSwitchover

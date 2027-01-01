@@ -76,6 +76,9 @@ func (d *decision) noRoom() string {
 		load, pods := n.Load, "the pods of node "+n.Name
 		if len(d.nodes) > 1 && d.classOf(n).Drains() {
 			load, pods = n.Stays, "the static and DaemonSet pods of node "+n.Name
+			if n.Keeps {
+				pods = "the pods that a drain leaves on node " + n.Name
+			}
 		}
 		if (n.Room.Pods == 0 || kubelet.MaxPods < n.Room.Pods) && load.Pods+spareSlots > kubelet.MaxPods && load.Pods > most {
 			most = load.Pods

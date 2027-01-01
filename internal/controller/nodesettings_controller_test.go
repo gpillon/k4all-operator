@@ -515,6 +515,30 @@ func TestNodeSettings_RefusesSettingsThatLeaveRunningPodsNoRoom(t *testing.T) {
 
 const invalidReason = "Invalid"
 
+// What no other node can take stays on the only control plane, so its kubelet
+// has to admit it with the new settings, as the DaemonSet pods.
+func TestNodeSettings_TheOnlyControlPlaneIsCheckedForWhatFitsNowhereElse(t *testing.T) {
+	b := newSettingsTestbed(t, settingsNode("ns-cp", "bootstrap"), settingsNode("ns-w", "worker"))
+	yes := true
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pinned", OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "pinned", UID: "u", Controller: &yes}}},
+		Spec: corev1.PodSpec{NodeName: "ns-cp", NodeSelector: map[string]string{"example.com/disk": "local"},
+			Containers: []corev1.Container{{Name: "c", Image: "busybox",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m")}}}}},
+	}
+	if err := b.c.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.c.Delete(context.Background(), p, client.GracePeriodSeconds(0)) })
+	b.setNodes(&k4allv1alpha1.NodesConfig{Kubelet: &k4allv1alpha1.KubeletSettings{CPUManagerPolicy: "static", ReservedSystemCPUs: "0-6"}})
+	cond := meta.FindStatusCondition(b.reconcile().Status.Conditions, k4allv1alpha1.ConditionNodeSettingsRollout)
+	want := "reservedSystemCPUs 0-6 leaves 1 CPUs to the pods that a drain leaves on node ns-cp, and they request 1500m."
+	if cond == nil || cond.Reason != invalidReason || !strings.Contains(cond.Message, want) {
+		t.Errorf("condition = %+v\nwant Invalid with %q", cond, want)
+	}
+}
+
 // On a node that is drained only what stays there counts: the DaemonSet pod
 // (1500m), and not the other one (7).
 func TestNodeSettings_ADrainedNodeIsCheckedForThePodsThatStay(t *testing.T) {
@@ -562,7 +586,7 @@ func TestLoadOf_CountsWhatKubeletAdmitsAgain(t *testing.T) {
 	static.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "x"}
 	agent := pod(corev1.PodPending, list("100m", "64Mi"))
 	agent.OwnerReferences = []metav1.OwnerReference{{Kind: "DaemonSet", Name: "agent"}}
-	all, stays := loadOf([]corev1.Pod{vm, static, agent, pod(corev1.PodSucceeded, list("8", "8Gi")), pod(corev1.PodFailed, list("8", "8Gi"))})
+	all, stays := loadOf([]corev1.Pod{vm, static, agent, pod(corev1.PodSucceeded, list("8", "8Gi")), pod(corev1.PodFailed, list("8", "8Gi"))}, nil)
 	if want := (nodesettings.Load{Pods: 3, CPU: 2350, Memory: 1<<30 + 64<<20, Hugepages: map[string]int64{"1Gi": 4 << 30}}); !reflect.DeepEqual(all, want) {
 		t.Errorf("all = %+v, want %+v", all, want)
 	}

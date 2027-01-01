@@ -5,10 +5,12 @@ package readiness
 // CephDaemonsHere, RookOSDBudget and RookMonBudget.
 const (
 	// Blocks: a budget allows no disruption although every pod it expects
-	// is healthy, and a pod here is one the eviction API applies it to.
+	// is healthy, and a pod here is one the eviction API applies it to, or one
+	// that stays and stops at the reboot.
 	KindPDBNeverAllows = "PDBNeverAllows"
 	// Blocks: more pods of a budget here than it allows at once, and enough
-	// of them can only come back on this node that the rest wait for ever.
+	// of them can only come back on this node that the rest wait for ever; or
+	// more of them stay here (Stay), and stop at the reboot, than it allows now.
 	KindPDBExhausted = "PDBExhausted"
 	// Info: more pods of a budget here than it allows at once; they all
 	// come back elsewhere, one by one.
@@ -36,13 +38,18 @@ const (
 	KindAllReplicasHere = "AllReplicasHere"
 	// Info (folded): emptyDir volumes lost with the eviction.
 	KindEmptyDir = "EmptyDir"
-	// Info (folded): DaemonSet and static pods stay, and stop at the reboot.
+	// Info (folded): DaemonSet and static pods stay, and stop at the reboot; on
+	// the only control plane also what no other node can take (Stay).
 	KindStopsAtReboot = "StopsAtReboot"
-	// Single node: Disrupts for a pod that asks more time to stop than the
-	// reboot gives it, Info when none does.
+	// Disrupts for a pod that asks more time to stop than the reboot gives it:
+	// on a single node any pod, on the only control plane one that stays there.
+	// Info on a single node when none does.
 	KindSingleNodeShortStop = "SingleNodeShortStop"
 	// Info: the operator's own pod; it drains this node last.
 	KindOperatorHere = "OperatorHere"
+	// Info: the only control plane has no Ready pod of the cluster's DNS that
+	// its drain could keep there.
+	KindDNSElsewhere = "DNSElsewhere"
 	// Blocks: a member of etcd is away on another control plane, and without
 	// this node etcd has no quorum.
 	KindEtcdMemberAway = "EtcdMemberAway"
@@ -80,7 +87,7 @@ var builtinKinds = map[string]bool{
 	KindVMNotMigratable: true, KindVMShutdown: true, KindNodeBoundVolume: true,
 	KindPinnedToNode: true, KindNoRoomElsewhere: true, KindBarePod: true,
 	KindCapacity: true, KindAllReplicasHere: true, KindEmptyDir: true,
-	KindStopsAtReboot: true, KindSingleNodeShortStop: true, KindOperatorHere: true,
+	KindStopsAtReboot: true, KindSingleNodeShortStop: true, KindOperatorHere: true, KindDNSElsewhere: true,
 	KindEtcdMemberAway: true, KindCephNotHealthy: true, KindCephHealthy: true, KindCephBelowMinSize: true,
 	KindCephNoRedundancy: true, KindRookUpdateStalls: true, KindNodeNotReady: true, KindPDBShort: true, KindExternalKubelet: true,
 	KindEvictionRefused: true, KindRemediationFailed: true,
