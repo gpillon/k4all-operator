@@ -753,9 +753,16 @@ func clusterRelease(in Input, nodeRelease string) string {
 // with a node that joined since then too. The server of the graph not
 // answering is no reason to call it Progressing, which holds the node settings
 // and a new control plane.
+//
+// A status with no path (no node had a hop to make, or an older operator lost
+// it) does not name its target, and an edit of the spec makes its condition one
+// of another generation. The upgrade is over all the same when every node ran
+// the target then, and still does. A status with a message is of a target that
+// the nodes went past: nothing looked at how they got to where they are.
 func ended(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
-	target := in.Spec.TargetRelease
-	return in.Previous.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && accepted(in, target) &&
+	target, last := in.Spec.TargetRelease, in.Previous
+	stays := last.Message == "" && same(last.NodeRelease, target) && same(status.NodeRelease, target)
+	return last.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && (stays || accepted(in, target)) &&
 		!older(clusterRelease(in, status.NodeRelease), target) && !slices.ContainsFunc(in.Nodes, syncPending)
 }
 
@@ -828,6 +835,7 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		status.Path, status.CurrentHop = slices.Clone(in.Previous.Path), begunHop(in)
 		return nextStep{hop: status.CurrentHop, phase: k4allv1alpha1.ClusterUpgradeProgressing}
 	case in.Graph == nil:
+		status.Path = lastPath(in, status.NodeRelease, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeProgressing, message: noGraph}
 	case older(target, status.NodeRelease):
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "Downgrade",
@@ -1339,6 +1347,19 @@ func doneHops(in Input, current, target string) []k4allv1alpha1.Hop {
 		}
 	}
 	return done
+}
+
+// lastPath is the path while the graph cannot be read: the last status's, when
+// it leads to target, with the hops done that the nodes have finished since
+// (doneHops). The end of the path is what tells later that target was planned
+// (accepted).
+func lastPath(in Input, current, target string) []k4allv1alpha1.Hop {
+	path := in.Previous.Path
+	if len(path) == 0 || path[len(path)-1].Release != target {
+		return nil
+	}
+	done := doneHops(in, current, target)
+	return append(done, path[len(done):]...)
 }
 
 // drain moves the cordoned node n on: evict its pods, then ask for the hop.

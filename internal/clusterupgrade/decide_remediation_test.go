@@ -800,7 +800,7 @@ func TestRemediation_AcceptedBarePodIsEvicted(t *testing.T) {
 // there: one made after the approvals were last changed, under the same name,
 // needs its own.
 func TestRemediation_OnlyAnAcceptOfThatPodLetsTheDrainDeleteIt(t *testing.T) {
-	const older = "; the Accept of acknowledge is older than this pod: approve it again for this one"
+	const older = "; the Accept of acknowledge is older than this pod: remove that approval, then write it again for this one"
 	made := now.Add(-time.Hour)
 	for name, tc := range map[string]struct {
 		decision k4allv1alpha1.ApprovalDecision

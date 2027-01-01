@@ -19,6 +19,12 @@ both ways:
 On a node that has `k4all-upgrade` and is set external by hand, stop `k4all-upgrade-agent.timer` and
 `k4all-upgrade.timer` too: they report the release of the node, and a cluster patch waits when it is another one.
 
+A node that stops being external is a k4all node like the others. If its release is behind `spec.targetRelease` of the
+ClusterUpgrade, it is next: it is cordoned, drained and rebooted at once, and nothing asks first. To choose the moment,
+pause the ClusterUpgrade before, and set `paused` to `false` when the node may restart:
+
+    kubectl patch clusterupgrade k4all --type merge -p '{"spec":{"paused":true}}'
+
 `kubectl get nodeconfigs` shows the type `external`, `kubectl get nodes` the Kubernetes version. The status of the
 ClusterUpgrade has both.
 
