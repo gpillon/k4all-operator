@@ -189,7 +189,7 @@ func (r *nodeRender) portMTU(p *nodePlan, port portIntent) int32 {
 	if b := p.intent.bridge(port.Bridge); b != nil {
 		return r.overlayMTU(b.nics())
 	}
-	return r.overlayMTU(r.state.uplinkPorts(r.state.iface(port.Bridge, nmstateOVSBridge)))
+	return r.overlayMTU(r.state.adoptedUplink(r.state.iface(port.Bridge, nmstateOVSBridge)))
 }
 
 // freeNICs writes the NICs a bridge leaves behind, when it stays or goes:

@@ -312,6 +312,10 @@ func TestNodeJoin_VolumeBesideADeadNode(t *testing.T) {
 	lab.ready("alive", corev1.ConditionTrue)
 	lab.node("dead", "v2.8.5")
 	lab.ready("dead", corev1.ConditionUnknown)
+	// An external node has the oldest release of the others, and says nothing.
+	lab.create(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "other-linux", Annotations: map[string]string{
+		k4allv1alpha1.NodeExternalAnnotation: "true", k4allv1alpha1.NodeReleaseAnnotation: "v2.8.5"}}})
+	lab.ready("other-linux", corev1.ConditionTrue)
 	ctx := context.Background()
 	upgrade := &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName},
 		Spec: k4allv1alpha1.ClusterUpgradeSpec{TargetRelease: "v2.8.6"}}

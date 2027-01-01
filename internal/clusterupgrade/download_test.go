@@ -145,6 +145,14 @@ func TestDecide_TakesTheRequestForAnImageBack(t *testing.T) {
 			t.Errorf("actions = %+v, want the request of the node that is there gone", actions)
 		}
 	})
+	t.Run("the node is external", func(t *testing.T) {
+		in := in()
+		in.Nodes[0].External = true
+		in.Nodes = append(in.Nodes, node("cp-9", "control", next))
+		in.Spec.Paused = true
+		_, actions := Decide(in)
+		expectActions(t, actions, forget)
+	})
 	t.Run("a pause keeps it", func(t *testing.T) {
 		in := in()
 		in.Spec.Paused = true

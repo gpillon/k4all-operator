@@ -586,6 +586,10 @@ func (l *joinLab) podEnds(log string) {
 func TestNodeJoin_Control(t *testing.T) {
 	l := newJoinLab(t)
 	l.shares()
+	other := labNode("another-linux", true)
+	other.Annotations = map[string]string{k4allv1alpha1.NodeExternalAnnotation: "true"}
+	l.create(other)
+	setNodeReady(t, l.c, other.Name, true, time.Now())
 	join := l.request("c1", "control")
 	codes := l.secrets(joinNamespace)
 	if join.Status.Phase != k4allv1alpha1.NodeJoinPending || join.Status.SecretRef != nil || len(codes) != 1 || len(l.secrets(kubeSystemNamespace)) != 0 {
@@ -594,7 +598,7 @@ func TestNodeJoin_Control(t *testing.T) {
 	key := string(codes[0].Data["certificate-key"])
 	pod := l.pod()
 	if pod == nil || pod.Spec.NodeName != "cp-b" {
-		t.Fatalf("the upload is not on the first Ready control plane: %+v", pod)
+		t.Fatalf("the upload is not on the first Ready control plane of k4all: %+v", pod)
 	}
 	if raw, _ := json.Marshal(pod); strings.Contains(string(raw), key) {
 		t.Error("the pod's spec has the key")
