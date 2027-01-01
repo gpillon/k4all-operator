@@ -80,6 +80,10 @@ type ReleaseReconciler struct {
 	tries map[string]failedTry
 	// texts is when the text of a failure last changed (keepFailureTexts).
 	texts map[string]time.Time
+	// announced are the last tries (inputs and version) of the components
+	// that are Failed or Pending: another try of the same is not written as
+	// work of its own (passStatus.starts).
+	announced map[string]string
 	// late are the components of the release whose rollout went late since
 	// the operator started, and has not ended (rolloutLate).
 	late map[string]bool
@@ -330,25 +334,28 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	markUnmanagedComponents(rm)
-	before := maps.Clone(rm.Status.Components)
+	// From here the status is written while the components are worked on
+	// (pass_status.go), and as a whole at the end.
+	pass := r.beginPass(ctx, log, rm)
 	// Removals first: a replacement can then take over what the removed
 	// component held (traefik: the node's ports and the "nginx" IngressClass).
-	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec)
-	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held,
+	removedOK := r.reconcileRemovedComponents(ctx, log, rm, removed, config.Spec, pass)
+	inactiveOK := r.reconcileInactiveComponents(ctx, log, rm, active, config.Spec, cni.held, pass,
 		func(name string) { r.veleroUninstallStarts(ctx, config, name) })
 	held := heldFeatures(rm, active)
-	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held,
+	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held, pass,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
 	dropUnreadRollouts(rm, active)
-	hookRequeue = sooner(hookRequeue, r.keepFailureTexts(before, rm))
+	hookRequeue = sooner(hookRequeue, r.keepFailureTexts(pass.before, rm))
 	r.noteFailedTries(rm)
 	maps.DeleteFunc(r.late, func(name string, _ bool) bool { _, isActive := active[name]; return !isActive })
-	keepFailedSince(before, rm)
+	keepFailedSince(pass.before, rm)
+	pass.over()
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
 	setReadySummary(rm, inactiveOK && activeOK && removedOK, len(active))
 
-	if err := r.patchStatus(ctx, rm); err != nil {
+	if err := pass.end(ctx); err != nil {
 		log.Error(err, "failed to update ReleaseManifest status")
 		return ctrl.Result{}, err
 	}
@@ -485,7 +492,7 @@ func markUnmanagedComponents(rm *k4allv1alpha1.ReleaseManifest) {
 func (r *ReleaseReconciler) reconcileInactiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
-	held map[string]heldComponent, uninstalling func(name string),
+	held map[string]heldComponent, pass *passStatus, uninstalling func(name string),
 ) bool {
 	inactive := make(map[string]k4allv1alpha1.ComponentSpec)
 	for name, spec := range rm.Spec.Components {
@@ -502,10 +509,15 @@ func (r *ReleaseReconciler) reconcileInactiveComponents(
 		}
 	}
 	installed := make(map[string]bool, len(inactive))
+	var starting []string
 	for name := range inactive {
 		prevStatus := rm.Status.Components[name]
 		installed[name] = inCluster(prevStatus) || uninstallUnfinished(prevStatus)
+		if installed[name] && !uninstallSaid(prevStatus) {
+			starting = append(starting, name)
+		}
 	}
+	pass.uninstalls(ctx, starting)
 	plan := planRemoval(inactive)
 	refused := r.uninstallRefusals(ctx, log, rm, plan, installed)
 
@@ -677,17 +689,19 @@ func leftAlone(name string, st *k4allv1alpha1.ComponentStatus, hash string) bool
 // (component_workloads.go). held are the features off whose components are
 // still installed (heldFeatures). applying is called before a component's
 // values are prepared and it is applied, with its name and its state until
-// then: the status is written at the end of the reconcile only. It returns
-// false if any component failed, stepsLeft when some component is mid-path
-// or waits for its rollout, and hookRequeue when a hook's Sync asked to run
-// again that soon, or a late rollout is to be looked at (0: none asked).
+// then; pass writes the ReleaseManifest's status at that moment, and when a
+// component failed. It returns false if any component failed, stepsLeft when
+// some component is mid-path or waits for its rollout, and hookRequeue when a
+// hook's Sync asked to run again that soon, or a late rollout is to be looked
+// at (0: none asked).
 func (r *ReleaseReconciler) reconcileActiveComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest, order []string,
 	active map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
-	applying func(name string, state k4allv1alpha1.ComponentState),
+	pass *passStatus, applying func(name string, state k4allv1alpha1.ComponentState),
 ) (allOK, stepsLeft bool, hookRequeue time.Duration) {
 	allOK = true
 	for _, name := range order {
+		pass.ended(ctx) // the one before
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
 		hash, v06, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
@@ -700,6 +714,11 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 		adoptV06Hash(&currentStatus, hash, v06)
 
+		if err := r.adoptWholeConfigHash(ctx, name, spec, config, held, &currentStatus, hash); err != nil {
+			log.Error(err, "reading what the component's values follow failed", "name", name)
+			stepsLeft = true
+			continue
+		}
 		if leftAlone(name, &currentStatus, hash) {
 			rm.Status.Components[name] = currentStatus
 			continue
@@ -767,6 +786,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		}
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
 			"target", spec.Version)
+		pass.starts(ctx, name, currentStatus, toApply, spec.Version)
 		applying(name, currentStatus.State)
 
 		extraValues, valuesErr := r.componentValues(ctx, name, toApply, config, held)
@@ -1146,8 +1166,17 @@ func atLeastVersion(a, b string) bool {
 // (refusedRemoval). It returns false if any removal failed or was refused.
 func (r *ReleaseReconciler) reconcileRemovedComponents(
 	ctx context.Context, log logr.Logger, rm *k4allv1alpha1.ReleaseManifest,
-	removed map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
+	removed map[string]k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, pass *passStatus,
 ) bool {
+	var starting []string
+	for name := range removed {
+		st := rm.Status.Components[name]
+		if st.State != k4allv1alpha1.ComponentStateUnmanaged && inCluster(st) && !uninstallSaid(st) {
+			starting = append(starting, name)
+		}
+	}
+	pass.uninstalls(ctx, starting)
+
 	allOK := true
 	for name, spec := range removed {
 		prevStatus, hasPrev := rm.Status.Components[name]
@@ -1553,9 +1582,7 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 	if held := heldForCNI(rm); len(held) > 0 {
 		// Before anything else: a held component is not at the release's
 		// version and will not get there by itself, whatever else is true.
-		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsHeldReason,
-			"components left as they are for the CNI, until a person acts (see their status, and the ClusterConfig's "+
-				k4allv1alpha1.ConditionCNISwitch+" condition): "+strings.Join(held, ", "))
+		engine.SetReadyCondition(rm, metav1.ConditionFalse, componentsHeldReason, heldMessage(held))
 		return
 	}
 	installed, failed := 0, false
@@ -1616,6 +1643,13 @@ func setReadySummary(rm *k4allv1alpha1.ReleaseManifest, allOK bool, activeCount 
 		engine.SetReadyCondition(rm, metav1.ConditionTrue, "AllComponentsReconciled",
 			fmt.Sprintf("%d/%d components installed", installed, activeCount))
 	}
+}
+
+// heldMessage is the Ready condition's message while the components held are
+// left as they are for the CNI.
+func heldMessage(held []string) string {
+	return "components left as they are for the CNI, until a person acts (see their status, and the ClusterConfig's " +
+		k4allv1alpha1.ConditionCNISwitch + " condition): " + strings.Join(held, ", ")
 }
 
 // updateClusterConfigStatus writes the ClusterConfig's status after a
@@ -1780,8 +1814,13 @@ func isComponentInstalled(rm *k4allv1alpha1.ReleaseManifest, name string) bool {
 // has there (keepUnchangedSince): a reconcile that changes nothing writes
 // nothing, and so does not start the next one.
 func (r *ReleaseReconciler) patchStatus(ctx context.Context, rm *k4allv1alpha1.ReleaseManifest) error {
+	return r.patchStatusFrom(ctx, r.Client, rm)
+}
+
+// patchStatusFrom is patchStatus with the stored status read from reader.
+func (r *ReleaseReconciler) patchStatusFrom(ctx context.Context, reader client.Reader, rm *k4allv1alpha1.ReleaseManifest) error {
 	stored := &k4allv1alpha1.ReleaseManifest{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(rm), stored); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(rm), stored); err != nil {
 		return fmt.Errorf("read status to patch: %w", err)
 	}
 	keepUnchangedSince(stored.Status.Components, rm)
@@ -1819,14 +1858,14 @@ func (r *ReleaseReconciler) getClusterConfig(ctx context.Context) (*k4allv1alpha
 }
 
 // appliedHash identifies what a component is applied from: its spec, its
-// componentOverrides and, when it has a hook, the rest of the ClusterConfig
-// spec the hook reads (hookedConfig), and the held features an
+// componentOverrides and, when it has a hook, the part of the ClusterConfig
+// spec the hook reads (componentConfig), and the held features an
 // OverrideMerger's values follow. Hooks are not run here: some prepare the
 // cluster.
 func (r *ReleaseReconciler) appliedHash(
 	name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec, held hooks.HeldFeatures,
 ) string {
-	return r.hashInputs(name, spec, config, held, hookedConfig(config))
+	return r.hashInputs(name, spec, config, held, componentConfig(r.hookReg.Get(name), config))
 }
 
 // hookedConfig is the ClusterConfig spec in a hooked component's
@@ -1885,7 +1924,9 @@ func (r *ReleaseReconciler) hashInputs(
 		// The held features the hook's values follow (Headlamp's consoles).
 		// None (left out) for every hook while nothing is held.
 		Held hooks.HeldFeatures `json:"held,omitempty"`
-	}{Spec: spec}
+		// How the operator installs a binary. Empty (left out) for the others.
+		BinaryRevision string `json:"binaryRevision,omitempty"`
+	}{Spec: spec, BinaryRevision: engine.BinaryRevision(spec)}
 	if override, ok := config.ComponentOverrides[name]; ok {
 		inputs.Override = &override
 	}
@@ -1997,7 +2038,8 @@ var nfsProbeAsked = predicate.Funcs{
 // would start the next one at once, trying a failed component again with no
 // backoff. A ReleaseManifest's own status does start a reconcile, as every
 // change of the object does: a reconcile that changes nothing must write
-// nothing (patchStatus). It also starts, with the manager, the poll of
+// nothing (patchStatus). What a reconcile writes before its end does not
+// (notDuringPass). It also starts, with the manager, the poll of
 // Velero's storage locations (pollVeleroLocations), which asks for a
 // reconcile through a channel.
 func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -2008,7 +2050,7 @@ func (r *ReleaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&k4allv1alpha1.ReleaseManifest{}).
+		For(&k4allv1alpha1.ReleaseManifest{}, builder.WithPredicates(notDuringPass)).
 		Watches(&k4allv1alpha1.ClusterConfig{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, obj client.Object) []reconcile.Request {
 				list := &k4allv1alpha1.ReleaseManifestList{}

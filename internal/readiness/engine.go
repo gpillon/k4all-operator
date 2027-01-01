@@ -64,6 +64,9 @@ type Finding struct {
 	Node string
 	// The pods it is about (namespace/name).
 	Pods []string
+	// When the pod it is about was made: of a BarePod only, whose Accept is
+	// for that pod and not for the next one of its name.
+	Created time.Time
 }
 
 // NodeResult is one node's part of a check.
@@ -299,7 +302,7 @@ func (c *checker) clusterFindings() []Finding {
 				pdbShortMessage(p.Status.CurrentHealthy, p.Status.DesiredHealthy)))
 		}
 	}
-	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist, c.cephOffers, c.o.ClusterOnly)...)
+	out = append(out, cephGate(c.st.snap, c.rs.CephHealthAllowlist, c.cephOffers, c.o.ClusterOnly, c.single)...)
 	pools := cephPools(c.st.snap, c.osdHosts, c.o.ClusterOnly)
 	if c.o.ClusterOnly {
 		// The answer the cluster step waits for with drain.confirmDisruptions.

@@ -70,6 +70,12 @@ const (
 	// (when its handler starts), which asks for what the node has. An NNCP
 	// of an operator before this annotation never has it.
 	networkInFlightAnnotation = "network.k4all.magesgate.com/in-flight"
+	// networkUnconfirmedAnnotation on a node's NNCP names the bridges and the
+	// network interfaces that it changes with a change nobody had confirmed
+	// (JSON), each with the hash of the last confirmed spec of then
+	// (confirmedBase). It is written with the change, so the operator still
+	// knows of it when it stops before it writes the object's status.
+	networkUnconfirmedAnnotation = "network.k4all.magesgate.com/unconfirmed"
 	// networkParkedKey in the nodeSelector of a node's NNCP matches no node:
 	// the NNCP is parked (nncpParked).
 	networkParkedKey = "network.k4all.magesgate.com/parked"
@@ -257,6 +263,8 @@ type nodeNNCP struct {
 	// inFlight: k4all wrote it, and has not seen nmstate apply it since
 	// (networkInFlightAnnotation).
 	inFlight bool
+	// unconfirmed is networkUnconfirmedAnnotation.
+	unconfirmed map[string]string
 }
 
 // asked is what nmstate was asked for, while the node's state may be from the
@@ -286,8 +294,48 @@ const (
 // settled tells whether a node's report of reportedAt is from after nmstate
 // ended with the NNCP.
 func (n *nodeNNCP) settled(reportedAt, now time.Time) bool {
-	return n.over() && !n.endedAt.IsZero() &&
-		(reportedAt.After(n.endedAt.Add(networkSettleTime)) || now.Sub(n.endedAt) > networkReportTime)
+	return n.over() && !n.endedAt.IsZero() && (n.reportedSince(reportedAt) || now.Sub(n.endedAt) > networkReportTime)
+}
+
+// reportedSince tells whether a node's report of reportedAt has a time from
+// after nmstate's end.
+func (n *nodeNNCP) reportedSince(reportedAt time.Time) bool {
+	return reportedAt.After(n.endedAt.Add(networkSettleTime))
+}
+
+// mayReturn tells whether a node may have an interface that k4all made there
+// though its report does not list it. nmstate takes an interface off the node
+// in each try, and puts it back when the try fails: a report from that moment
+// is no proof that it went (k4all-operator#280). It went when nmstate says that
+// it applied its removal, which it checks itself, or when the report is from
+// after nmstate's end. An NNCP that nmstate runs again by itself, as after a
+// reboot, removed it the first time (inFlight).
+//
+// What the NNCP was the first to make is not on the node after a try that
+// failed. A node that is away writes no report: when nmstate ended there and the
+// last report is from before that, the node is waited for until it is back, and
+// has had the time to report. One that is away before nmstate ended is not
+// waited for longer than an apply may take, and one that was away while its NNCP
+// was parked has to report itself first.
+func (n *nodeNNCP) mayReturn(key string, node *corev1.Node, reportedAt, now time.Time) bool {
+	_, name := splitIfaceKey(key)
+	removes := n.writesAbsent(key)
+	ended := n.over() || (n.retries && n.message != "")
+	switch {
+	case removes && (n.state == nncpAvailable || !n.inFlight),
+		!removes && ended && n.written != nil && len(n.anchoring) == 0 && !n.applied.names(name):
+		return false
+	case n.over():
+		// (Without an end nmstate never had it in work.)
+		return !n.endedAt.IsZero() && !n.reportedSince(reportedAt) &&
+			(!nodeReady(node) || !n.settled(reportedAt, now) || now.Sub(readySince(node)) <= networkReportTime)
+	case !nodeReady(node):
+		return now.Sub(n.writtenAt) <= applyTimeout(n.retries)
+	case n.state == nncpParked:
+		back := readySince(node)
+		return !reportedAt.After(back) && now.Sub(back) <= networkReportTime
+	}
+	return true
 }
 
 // betweenTwo tells whether a node's NNCP only gave a bridge a port of its
@@ -331,14 +379,27 @@ func (n *nodeNNCP) removesInternals() bool {
 // apply, and the status says what the NNCP asks for. Nothing else brings a
 // reconcile at that moment, so the statuses would keep what was said in
 // flight. The same goes for the moment its report counts as settled
-// (settled). Zero when every NNCP is older.
+// (settled), also on a node that was away (mayReturn). Zero when every NNCP is
+// older.
 func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 	var next time.Duration
 	for _, nncp := range w.nncps {
-		if left := networkApplyTimeout - now.Sub(nncp.writtenAt); left > 0 {
-			next = sooner(next, left+time.Second)
+		for _, timeout := range []time.Duration{networkApplyTimeout, applyTimeout(nncp.retries)} {
+			if left := timeout - now.Sub(nncp.writtenAt); left > 0 {
+				next = sooner(next, left+time.Second)
+			}
 		}
 		if left := networkReportTime - now.Sub(nncp.endedAt); nncp.over() && left > 0 {
+			next = sooner(next, left+time.Second)
+		}
+	}
+	for i := range w.nodes {
+		node := &w.nodes[i]
+		nncp, back := w.nncps[node.Name], readySince(node)
+		if nncp == nil || !nncp.over() || nncp.endedAt.IsZero() || !nodeReady(node) || !back.After(nncp.endedAt) || nncp.reportedSince(w.reportedAt[node.Name]) {
+			continue
+		}
+		if left := networkReportTime - now.Sub(back); left > 0 {
 			next = sooner(next, left+time.Second)
 		}
 	}
@@ -355,7 +416,14 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // One that nmstate failed is wrong too when it writes absent what the plan
 // does not: a leftover, or what the plan removes with its bridge's port list
 // (renderRemovals). nmstate may fail it each time for that alone, and the
-// plan's hash does not tell what goes.
+// plan's hash does not tell what goes. So is one that removes several
+// interfaces of which some have gone since, by a person's hand: the rest gets
+// tries of its own, which nmstate gives to a new NNCP only.
+//
+// And so is one that writes the port list of a bridge without a bond that Open
+// vSwitch makes of its NICs, which the node has and the plan writes (k4all before
+// v0.8.2 left it out): it would take the uplink off the bridge, and the hash does
+// not tell the port list.
 func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	if n.obj == nil || p == nil || state == nil {
 		return false
@@ -363,12 +431,18 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	ifaces, _, _ := unstructured.NestedSlice(n.obj.Object, "spec", "desiredState", "interfaces")
 	for _, i := range ifaces {
 		iface, _ := i.(map[string]interface{})
+		key := ifaceKey(str(iface, "type"), str(iface, "name"))
+		if str(iface, "type") == nmstateOVSBridge && str(iface, "state") != nmstateAbsent && p.addsOVSBond(iface) {
+			return true
+		}
 		if str(iface, "state") != nmstateAbsent || state.iface(str(iface, "name"), str(iface, "type")) == nil {
+			if n.state == nncpFailing && str(iface, "state") == nmstateAbsent && len(p.removing) > 0 && !slices.Contains(p.made, key) {
+				return true
+			}
 			// Nothing removed, or nothing the node has: the plan may want
 			// it made, and that is no reason to write the NNCP again.
 			continue
 		}
-		key := ifaceKey(str(iface, "type"), str(iface, "name"))
 		if n.state == nncpFailing && !p.writesAbsent(key) && (slices.Contains(p.removing, key) ||
 			state.leftover(state.iface(str(iface, "name"), str(iface, "type")))) {
 			return true
@@ -388,10 +462,35 @@ func (n *nodeNNCP) undoes(p *nodePlan, state *networkState) bool {
 	return false
 }
 
+// addsOVSBond tells whether the plan's desiredState has a bond of Open vSwitch
+// in the port list of a bridge that written, the same bridge in an NNCP, does
+// not list.
+func (p *nodePlan) addsOVSBond(written map[string]interface{}) bool {
+	list, _ := p.desired["interfaces"].([]interface{})
+	return slices.ContainsFunc(list, func(i interface{}) bool {
+		iface, _ := i.(map[string]interface{})
+		return str(iface, "type") == nmstateOVSBridge && str(iface, "name") == str(written, "name") &&
+			slices.ContainsFunc(ovsBonds(iface), func(bond map[string]interface{}) bool {
+				return !slices.Contains(bridgePorts(written), str(bond, "name"))
+			})
+	})
+}
+
 // writesAbsent tells whether the plan's desiredState has the interface
 // absent.
-func (p *nodePlan) writesAbsent(key string) bool {
-	list, _ := p.desired["interfaces"].([]interface{})
+func (p *nodePlan) writesAbsent(key string) bool { return absentIface(p.desired, key) }
+
+// writesAbsent tells whether the NNCP has the interface absent.
+func (n *nodeNNCP) writesAbsent(key string) bool {
+	if n.obj == nil {
+		return false
+	}
+	desired, _, _ := unstructured.NestedMap(n.obj.Object, "spec", "desiredState")
+	return absentIface(desired, key)
+}
+
+func absentIface(desired map[string]interface{}, key string) bool {
+	list, _ := desired["interfaces"].([]interface{})
 	return slices.ContainsFunc(list, func(i interface{}) bool {
 		iface, _ := i.(map[string]interface{})
 		return str(iface, "state") == nmstateAbsent && ifaceKey(str(iface, "type"), str(iface, "name")) == key
@@ -541,6 +640,12 @@ type networkWorld struct {
 	nncps      map[string]*nodeNNCP
 	// undoPasses: an undo goes past what keeps the nodes busy now.
 	undoPasses bool
+	// stands: the rollout stands still behind what keeps the nodes busy, and
+	// that is no cluster patch in work, nor a hop still to start (hopToStart).
+	stands, hopToStart bool
+	// refused are the nodes whose NNCP the API server refused, in this pass or
+	// when it was last tried: nothing is at work there.
+	refused []string
 	// external are the nodes whose operating system is not k4all's: nothing
 	// is planned or written for them. nodes has the others.
 	external []corev1.Node
@@ -646,7 +751,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	w.undoPasses = undoPasses
+	w.isBusy(busy, undoPasses)
 	decision, err := r.decide(ctx, w, plan, busy)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -664,21 +769,15 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 			return ctrl.Result{}, err
 		}
 	}
-	if err := r.act(ctx, w, plan, decision); err != nil {
-		if step := decision.nodes[decision.apply]; refusedByAPI(err) && step.step == rolloutApplying {
-			// It says Applying, and does until the node is written: also why
-			// it is not.
-			// (The error is returned, and so logged at each try.)
-			step.message, _ = r.refusalWords("NNCP "+decision.apply+" "+plan.nodes[decision.apply].hash, err)
-			decision.nodes[decision.apply] = step
-			err = errors.Join(err, r.sayApplying(ctx, view, true))
-		}
-		return ctrl.Result{}, err
+	refused := r.act(ctx, w, plan, decision)
+	said, toLog := r.sayRefused(w, plan, decision, refused)
+	if refused != nil && !said {
+		return ctrl.Result{}, refused
 	}
 
 	attachments, err := r.reconcileAttachments(ctx, w, plan)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(refused, err)
 	}
 	view.attachments = attachments
 	requeue, err := r.writeStatuses(ctx, view)
@@ -686,7 +785,10 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(refused, err)
+	}
+	if refused != nil {
+		return afterRefusal(ctx, w, decision.apply, refused, toLog, requeue)
 	}
 
 	if !watching {
@@ -706,6 +808,54 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl
 	}
 	log.V(1).Info("node network reconciled", "apply", decision.apply, "requeue", requeue)
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// sayRefused puts why the API server refused the NNCP of the rollout's node into
+// the node's step, and names the node (networkWorld.refused): it says Applying,
+// and does until the node is written, also why it is not. The rest of the pass
+// goes on: the change may be on other nodes, where the time to confirm it runs,
+// or its undo. toLog is refusalWords'. An error that is no such refusal is not
+// said, and ends the pass. A write that was taken (err is nil) is not refused
+// any more.
+func (r *NetworkReconciler) sayRefused(w *networkWorld, plan networkPlan, d rolloutDecision, err error) (said, toLog bool) {
+	w.refused = d.refused
+	step, p := d.nodes[d.apply], plan.nodes[d.apply]
+	if p == nil || step.step != rolloutApplying || (err != nil && !refusedByAPI(err)) {
+		return false, false
+	}
+	write := nncpWrite(d.apply, p.hash)
+	w.refused = allBut(d.refused, d.apply)
+	if err == nil {
+		delete(r.refusals, write)
+		step.message = ""
+	} else {
+		step.message, toLog = r.refusalWords(write, err)
+		w.refused = append(w.refused, d.apply)
+	}
+	d.nodes[d.apply] = step
+	return err != nil, toLog
+}
+
+// allBut is names without name.
+func allBut(names []string, name string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == name })
+}
+
+// nncpWrite names the write of a node's NNCP, for refusalWords.
+func nncpWrite(node, hash string) string { return "NNCP " + node + " " + hash }
+
+// afterRefusal is how soon a write that the API server refused is tried again.
+// The pauses between the tries of an error, which is logged at each, grow past
+// the time that a change has to be confirmed or repaired (requeue), and past its
+// undo: then there is a pause of its own. node is the one that was tried.
+func afterRefusal(ctx context.Context, w *networkWorld, node string, refused error, toLog bool, requeue time.Duration) (ctrl.Result, error) {
+	if requeue == 0 && len(revertingInterfaces(w)) == 0 {
+		return ctrl.Result{}, refused
+	}
+	if toLog {
+		logf.FromContext(ctx).Error(refused, "write a node's network NNCP", "node", node)
+	}
+	return ctrl.Result{RequeueAfter: sooner(requeue, nmstatePoll)}, nil
 }
 
 // decide is the rollout's next step. A node whose address moves with the
@@ -761,6 +911,7 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 	}
 	if wait != "" {
 		d.nodes[d.apply] = rolloutStep{step: rolloutApplying, message: wait, reason: k4allv1alpha1.NetworkReasonMovesVIP}
+		d.refused = allBut(d.refused, d.apply)
 		d.apply = ""
 	}
 	return d, nil
@@ -806,6 +957,17 @@ func rolloutPoll(d rolloutDecision, plan networkPlan) time.Duration {
 	return next
 }
 
+// keepsNNCP has the node's NNCP stay when the plan has nothing to write but
+// interfaces to leave as they are (nodePlan.untouched): the NNCP remembers that
+// k4all made them. One that is not the plan's is not written with nothing in it:
+// it stays as for a stuck bridge.
+func (n *rolloutNode) keepsNNCP(p *nodePlan) {
+	if p.untouched && p.desired == nil && len(p.unsure) == 0 {
+		n.stuck = n.nncpHash != n.wantHash || n.undoes
+		n.wanted = !n.stuck
+	}
+}
+
 // rolloutNodes are the nodes as the rollout sees them: their plan, their
 // NNCP, whether they are ready, and whether nmstate is late with them.
 func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips map[string]vipState) []rolloutNode {
@@ -824,7 +986,8 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 		node := &w.nodes[i]
 		p := plan.nodes[node.Name]
 		rn := rolloutNode{name: node.Name, kind: resolveNodeType(node), ready: nodeReady(node), waiting: p.waiting != "",
-			wantHash: p.hash, wanted: p.desired != nil, takes: p.takes, gives: p.gives,
+			wantHash: p.hash, wanted: p.desired != nil || len(p.unsure) > 0, unsure: ifaceNames(p.unsure),
+			stuck: p.onlyStuck(), takes: p.takes, gives: p.gives,
 			cilium: w.ciliumWaitOf(p, node.Name), agentAway: w.cilium.RestartGoesOn(node.Name),
 			removal: w.removalWait(node.Name), removalAway: removalAway}
 		if rn.waiting {
@@ -836,6 +999,9 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 				first = now
 			}
 			since[node.Name], rn.portlessLong = first, now.Sub(first) > networkReportTimeout
+		}
+		if was, ok := r.refusals[nncpWrite(node.Name, p.hash)]; ok {
+			rn.denied, rn.deniedAt = was.words, was.last
 		}
 		if nncp := w.nncps[node.Name]; nncp != nil {
 			rn.nncpState, rn.nncpHash, rn.message, rn.retries, rn.tries = nncp.state, nncp.hash, nncp.message, nncp.retries, nncp.tries
@@ -853,6 +1019,7 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 				rn.pastBusy = rn.revertOnly && w.undoPasses
 			}
 		}
+		rn.keepsNNCP(p)
 		// An address that goes back does not wait for good.
 		rn.agentsAway = w.cilium.Away(ready, rn.cilium.Step != hooks.CiliumToRestart && (!p.takes || rn.revertOnly))
 		if vip := vips[node.Name]; vip.pending {
@@ -874,17 +1041,17 @@ func (r *NetworkReconciler) rolloutNodes(w *networkWorld, plan networkPlan, vips
 }
 
 // revertingInterfaces are the bridges and the network interfaces of the
-// objects whose change nobody confirmed, and that go back to the nodes now:
-// their confirmation says Reverting.
+// objects whose change nobody confirmed, and that go back to the nodes now
+// (undoing): one that failed on a node still goes back on the others.
 func revertingInterfaces(w *networkWorld) map[string]bool {
 	out := map[string]bool{}
 	for i := range w.bridges {
-		if c := w.bridges[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+		if undoing(w.bridges[i].Status.Confirmation) {
 			out[w.bridges[i].Name] = true
 		}
 	}
 	for i := range w.networks {
-		if c := w.networks[i].Status.Confirmation; c != nil && c.State == confirmationReverting {
+		if undoing(w.networks[i].Status.Confirmation) {
 			out[networkInterfaceName(w.networks[i].Name)] = true
 		}
 	}
@@ -979,6 +1146,7 @@ func planWorld(w *networkWorld, now time.Time) (plan networkPlan, nodes []planNo
 			pn.internals, pn.anchored = nncp.internals(), nncp.anchored()
 			pn.settled = nncp.settled(w.reportedAt[n.Name], now)
 			pn.appliedKnown = nncp.appliedKnown()
+			pn.mayReturn = func(key string) bool { return nncp.mayReturn(key, &n, w.reportedAt[n.Name], now) }
 			pn.stillFound = nncp.state == nncpFailing && leftoverFound(nncp.message)
 			if nncp.state != nncpParked {
 				pn.written = nncp.written
@@ -1090,6 +1258,7 @@ func (r *NetworkReconciler) read(ctx context.Context) (*networkWorld, error) {
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAppliedAnnotation]), &nncp.applied)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkMTUAnnotation]), &nncp.mtus)
 			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkAnchoringAnnotation]), &nncp.anchoring)
+			_ = json.Unmarshal([]byte(policy.GetAnnotations()[networkUnconfirmedAnnotation]), &nncp.unconfirmed)
 			if raw := policy.GetAnnotations()[networkIntentAnnotation]; raw != "" {
 				written := nodeIntent{}
 				if json.Unmarshal([]byte(raw), &written) == nil {
@@ -1368,7 +1537,7 @@ func networkBusy(cu *k4allv1alpha1.ClusterUpgrade, nodes []corev1.Node) string {
 // The world keeps the statuses from before the step, but for the objects'
 // versions: writeStatuses says what changed since, and writes the rest.
 func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy string, undo bool, err error) {
-	if err := r.sayApplying(ctx, v, false); err != nil {
+	if err := r.sayApplying(ctx, v); err != nil {
 		return "", false, err
 	}
 	nodes := &corev1.NodeList{}
@@ -1379,15 +1548,13 @@ func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy s
 }
 
 // sayApplying writes the status of the bridges and networks that say Applying
-// now and did not, or, with why, that say it with another message.
-func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why bool) error {
-	news := func(is, message, was, said string) bool {
-		return is == k4allv1alpha1.NetworkPhaseApplying && (was != is || (why && message != said))
-	}
+// now and did not.
+func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView) error {
+	news := func(is, was string) bool { return is == k4allv1alpha1.NetworkPhaseApplying && was != is }
 	for i := range v.world.bridges {
 		b := &v.world.bridges[i]
 		status, _, _ := v.bridgeStatus(b)
-		if !news(status.Phase, status.Message, b.Status.Phase, b.Status.Message) {
+		if !news(status.Phase, b.Status.Phase) {
 			continue
 		}
 		said := b.DeepCopy()
@@ -1400,7 +1567,7 @@ func (r *NetworkReconciler) sayApplying(ctx context.Context, v networkView, why 
 	for i := range v.world.networks {
 		n := &v.world.networks[i]
 		status, _, _ := v.networkStatus(n)
-		if !news(status.Phase, status.Message, n.Status.Phase, n.Status.Message) {
+		if !news(status.Phase, n.Status.Phase) {
 			continue
 		}
 		said := n.DeepCopy()
@@ -1422,11 +1589,13 @@ func refusedByAPI(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsInternalError(err)
 }
 
-// refusal is a write the API server refused, for the first time at: the words
-// that a status has of it, and when each of its reasons was logged last.
+// refusal is a write the API server refused, for the first time at and the last
+// time last: the words that a status has of it, and when each of its reasons was
+// logged last.
 type refusal struct {
 	words  string
 	at     time.Time
+	last   time.Time
 	logged map[metav1.StatusReason]time.Time
 }
 
@@ -1452,9 +1621,9 @@ const (
 // refusalLogPause.
 func (r *NetworkReconciler) refusalWords(what string, err error) (words string, toLog bool) {
 	now, reason := r.now(), apierrors.ReasonForError(err)
-	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.at) >= refusalWordsTimeout })
+	maps.DeleteFunc(r.refusals, func(_ string, was refusal) bool { return now.Sub(was.last) >= refusalWordsTimeout })
 	was, refused := r.refusals[what]
-	if !refused {
+	if !refused || now.Sub(was.at) >= refusalWordsTimeout {
 		was = refusal{at: now, logged: map[metav1.StatusReason]time.Time{}}
 	}
 	logged, said := was.logged[reason]
@@ -1467,6 +1636,7 @@ func (r *NetworkReconciler) refusalWords(what string, err error) (words string, 
 	if r.refusals == nil {
 		r.refusals = map[string]refusal{}
 	}
+	was.last = now
 	r.refusals[what] = was
 	return was.words, toLog
 }
@@ -1520,6 +1690,8 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 	intent, _ := json.Marshal(p.intent)
 	mtus, _ := json.Marshal(p.mtus)
 	anchoring, _ := json.Marshal(p.anchoring)
+	open := w.unconfirmedOn(d.apply, p)
+	unconfirmed, _ := json.Marshal(open)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(nncpGVK)
 	obj.SetName(networkNNCPName(d.apply))
@@ -1545,6 +1717,10 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		if len(p.anchoring) > 0 {
 			annotations[networkAnchoringAnnotation] = string(anchoring)
 		}
+		delete(annotations, networkUnconfirmedAnnotation)
+		if len(open) > 0 {
+			annotations[networkUnconfirmedAnnotation] = string(unconfirmed)
+		}
 		// Without a move of its own, one the VIP has not followed yet stays.
 		if p.vip != nil {
 			move, _ := json.Marshal(p.vip)
@@ -1566,7 +1742,7 @@ func (r *NetworkReconciler) act(ctx context.Context, w *networkWorld, plan netwo
 		applied = old.applied
 	}
 	w.nncps[d.apply] = &nodeNNCP{obj: obj, state: nncpProgressing, hash: p.hash, made: p.made, applied: applied, mtus: p.mtus, written: &p.intent,
-		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring, inFlight: true}
+		writtenAt: r.now(), vip: vipMoveOfNNCP(obj), anchoring: p.anchoring, inFlight: true, unconfirmed: open}
 	return nil
 }
 
