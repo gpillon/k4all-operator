@@ -54,6 +54,9 @@ type Input struct {
 	// Approvals are the answers bound to this operation (its release, its
 	// settings hash).
 	Approvals []remediation.Approval
+	// ApprovedAt is when the approvals were last changed, zero when nobody
+	// knows: an Accept lets no drain delete a pod that was made after it.
+	ApprovedAt time.Time
 	// Hop is the operation's current hop, the hop of what it applies now;
 	// "" when it has none to run.
 	Hop string
@@ -303,8 +306,7 @@ func (l *Ledger) answeredOtherwise(r *record) bool {
 			for _, ap := range l.in.Approvals {
 				switch {
 				case !answers(ap, o, r.Node, f.Kind):
-				case ap.Decision == k4allv1alpha1.ApprovalAccept,
-					entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
+				case l.accepts(ap, readiness.Finding{Finding: f}):
 					return true
 				case o.Remediation == own.Remediation && o.Target == own.Target:
 				case entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff &&
@@ -485,9 +487,12 @@ type answer struct {
 	// skipped.
 	chosen *k4allv1alpha1.RemediationOption
 	by     k4allv1alpha1.RemediationTrigger
-	// An Accept of any of its options (any answer of acknowledge): the
-	// drain goes on without a change.
+	// An Accept of any of its options (accepts): the drain goes on without
+	// a change.
 	accepted bool
+	// refused says why an approval that names one of its options and gives
+	// no change does not count as its Accept. "" when there is none.
+	refused string
 	// failed are the options an Apply approval or a mode auto asks for
 	// whose record failed its apply for the node in this hop, skipped. With
 	// no option chosen and no Accept, the first holds the node with its
@@ -520,10 +525,12 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 				continue
 			}
 			switch {
-			case entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
+			case l.accepts(ap, f):
 				a.accepted = true
 			case ap.Decision == k4allv1alpha1.ApprovalAccept:
-				a.accepted = true
+				a.refused = "the Accept of " + ap.Remediation + " is older than this pod: approve it again for this one"
+			case entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
+				a.refused = "the approval of " + ap.Remediation + " needs decision: Accept"
 			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff && !a.skipFailed(l, o, node):
 				a.chosen, a.by = o, k4allv1alpha1.RemediationByApproval
 			}
@@ -549,6 +556,21 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 	return a
 }
 
+// accepts tells whether approval ap, which names an option of finding f,
+// goes on without a change: an Accept; of acknowledge any decision, but on a
+// finding that blocks the word Accept, as before a cluster patch: a decision
+// left out reads as Apply, and says nothing about what is lost. The drain
+// deletes a pod that declares no controller for good, so its Accept is for the
+// pod that was there: one made after the approvals were last changed has the
+// name alone in common with it.
+func (l *Ledger) accepts(ap remediation.Approval, f readiness.Finding) bool {
+	if ap.Decision != k4allv1alpha1.ApprovalAccept {
+		e := l.entry(ap.Remediation)
+		return e != nil && e.Action.Type == readiness.ActionAcknowledge && f.Severity != k4allv1alpha1.FindingBlocks
+	}
+	return f.Kind != readiness.KindBarePod || l.in.ApprovedAt.IsZero() || !f.Created.After(l.in.ApprovedAt)
+}
+
 // acceptedEarlier tells whether an Accept answers finding f of node through
 // an option that f does not offer any more: vm-migrate-first goes when no
 // node has room for the VM, and the Accept of it still says that the VM may
@@ -557,7 +579,8 @@ func (l *Ledger) acceptedEarlier(f readiness.Finding, node string) bool {
 	for _, ap := range l.in.Approvals {
 		e := l.entry(ap.Remediation)
 		if ap.Decision != k4allv1alpha1.ApprovalAccept || e == nil || !slices.Contains(e.For, f.Kind) ||
-			!answers(ap, k4allv1alpha1.RemediationOption{Remediation: ap.Remediation, Target: ap.Target}, node, f.Kind) {
+			!answers(ap, k4allv1alpha1.RemediationOption{Remediation: ap.Remediation, Target: ap.Target}, node, f.Kind) ||
+			!l.accepts(ap, f) {
 			continue
 		}
 		for _, o := range f.Remediations {
@@ -677,18 +700,6 @@ func answers(ap remediation.Approval, o k4allv1alpha1.RemediationOption, node, k
 	return ap.Node == "" || ap.Node == node
 }
 
-// Accepted tells whether an approval of the operation answers option o of
-// a finding of kind on node (an Accept of acknowledge, for a pod that
-// declares no controller).
-func (l *Ledger) Accepted(o k4allv1alpha1.RemediationOption, node, kind string) bool {
-	for _, ap := range l.in.Approvals {
-		if answers(ap, o, node, kind) {
-			return true
-		}
-	}
-	return false
-}
-
 // forApply is the record option needs on node in this hop, and where it
 // stands. A record done (put back at a pause or stop) is applied again.
 func (l *Ledger) forApply(o k4allv1alpha1.RemediationOption, by k4allv1alpha1.RemediationTrigger, node string) (*record, applyState) {
@@ -778,6 +789,9 @@ func (l *Ledger) Next(found []readiness.Finding, node string, holds func(readine
 		case !holds(f):
 		case f.Severity == k4allv1alpha1.FindingDisrupts && allOff(f):
 		default:
+			if a.refused != "" {
+				f.Message = Cut(f.Message + "; " + a.refused)
+			}
 			w.held = append(w.held, f)
 			if f.Severity != k4allv1alpha1.FindingDisrupts && !l.hasAskFix(f) {
 				w.waits = false
