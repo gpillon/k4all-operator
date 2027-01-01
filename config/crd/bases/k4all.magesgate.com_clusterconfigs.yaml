@@ -663,6 +663,25 @@ spec:
                         description: Dedicated LoadBalancer IP for Cilium ingress
                         type: string
                     type: object
+                  domain:
+                    description: |-
+                      The ingress domain: k4all and its consoles name their routes
+                      <name>.<domain>, and the dashboard is dashboard.<domain>. Type the
+                      domain of a wildcard DNS record that points at the ingress IP
+                      (status.ingress.ip): apps.example.com for *.apps.example.com. The
+                      record is yours: k4all neither makes it nor checks it. Empty or left
+                      out, the domain is <ingress IP>.nip.io. While k4all finds no ingress
+                      IP, status.ingress is absent with a domain too, and nothing is
+                      published under it. Routes that you made under another domain stay as
+                      they are.
+                    maxLength: 189
+                    type: string
+                    x-kubernetes-validations:
+                    - message: 'type the domain alone, in small letters, e.g. apps.example.com
+                        for the DNS record *.apps.example.com: no *. in front, no
+                        IP address, no https://, no port'
+                      rule: self == '' || (self.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$')
+                        && !self.matches('^[0-9.]+$'))
                   nginx:
                     description: |-
                       Deprecated since k4all v2.6.0: use ingress.traefik. From v2.6.0 the
@@ -1165,8 +1184,8 @@ spec:
                     type: string
                   domain:
                     description: |-
-                      The ingress domain: routes are named <name>.<domain>. Today always
-                      <ip>.nip.io.
+                      The ingress domain: routes are named <name>.<domain>. It is
+                      spec.ingress.domain, or else <ip>.nip.io.
                     type: string
                   ip:
                     description: |-

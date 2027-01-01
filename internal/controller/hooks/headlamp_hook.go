@@ -2,9 +2,12 @@ package hooks
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -47,8 +50,10 @@ const (
 //   - Creates admin ServiceAccount + ClusterRoleBinding (the binding before
 //     the Helm step too, PreInstall)
 //   - Creates long-lived token Secret
-//   - Publishes the dashboard on dashboard.<ingress IP>.nip.io, through
-//     Traefik from k4all v2.6.0 and NGINX before (ensureIngress)
+//   - Publishes the dashboard on dashboard.<ingress domain> and its other
+//     names (dashboardNames), through Traefik from k4all v2.6.0 and NGINX
+//     before (ensureIngress)
+//   - Keeps that Ingress in line with the cluster at every reconcile (Sync)
 type HeadlampHook struct {
 	BaseHook
 	client client.Client
@@ -98,12 +103,33 @@ func (h *HeadlampHook) PostInstall(ctx context.Context, spec k4allv1alpha1.Compo
 		return fmt.Errorf("headlamp token secret: %w", err)
 	}
 
-	if err := h.ensureIngress(ctx, ns, config); err != nil {
+	if err := h.ensureIngress(ctx, ns, config, true); err != nil {
 		return fmt.Errorf("headlamp ingress: %w", err)
 	}
 
 	h.log.Info("headlamp post-install complete", "namespace", ns)
 	return nil
+}
+
+// headlampSyncRetry is how soon Sync runs again after somebody else's write.
+const headlampSyncRetry = 10 * time.Second
+
+// Sync implements Syncer: at every reconcile of the installed Headlamp the
+// dashboard's names and its class follow the cluster, without applying
+// Headlamp: an address or a node that changes, a rule that somebody deleted.
+// It writes nothing when all is right, and does not make an Ingress that
+// somebody deleted. A conflict is another writer (update-routes.sh of a node
+// up to k4all v2.8.5), or this hook's own write that the cache does not show
+// yet: no failure, the next reconcile comes soon.
+func (h *HeadlampHook) Sync(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (time.Duration, error) {
+	err := h.ensureIngress(ctx, headlampNamespace(spec), config, false)
+	if errors.IsConflict(err) {
+		return headlampSyncRetry, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("headlamp ingress: %w", err)
+	}
+	return 0, nil
 }
 
 func (h *HeadlampHook) ensureAdminSA(ctx context.Context, namespace string) error {
@@ -244,9 +270,15 @@ func (h *HeadlampHook) ensureTokenSecret(ctx context.Context, namespace string) 
 
 const headlampDefaultPort = 4466
 
-// DashboardHostAnnotation on the dashboard Ingress names the rule the hook
-// manages; update-routes.sh on the host adds others to the same Ingress.
-const DashboardHostAnnotation = "k4all.magesgate.com/dashboard-host"
+const (
+	// DashboardHostAnnotation on the dashboard Ingress names the rule of
+	// dashboard.<ingress domain>. Consoles read it (k4all ADR-0013).
+	DashboardHostAnnotation = "k4all.magesgate.com/dashboard-host"
+	// DashboardIPHostsAnnotation lists the nip.io hosts that the hook wrote
+	// beside it, with commas: those go when their address changes. A nip.io
+	// host in neither annotation is somebody else's, and stays.
+	DashboardIPHostsAnnotation = "k4all.magesgate.com/dashboard-ip-hosts"
+)
 
 // Settings of the dashboard Ingress on Traefik (k4all v2.6.0 and later).
 const (
@@ -265,10 +297,13 @@ var middlewareGVK = schema.GroupVersionKind{Group: "traefik.io", Version: "v1alp
 // through Traefik once the cluster has Traefik's IngressClass, through NGINX
 // before. Without that IngressClass an existing Ingress keeps the class it
 // has, and a new one gets nginx. Without an ingress IP it does nothing.
-// It manages that rule, the class and its own annotations, and drops the
-// nip.io rules of the workers' addresses (withDashboardRule); other rules,
+// The dashboard's other names (dashboardNames) go into the same write, so
+// that none is away for a moment when the domain changes.
+// It manages those rules, the class and its own annotations, and drops the
+// nip.io rules of the workers' addresses (withDashboardRules); other rules,
 // the tls entries and other annotations on the Ingress are left as they are.
-func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, config k4allv1alpha1.ClusterConfigSpec) error {
+// Without mayCreate a missing Ingress stays missing.
+func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, config k4allv1alpha1.ClusterConfigSpec, mayCreate bool) error {
 	endpoint, err := readIngressEndpoint(ctx, h.client, config)
 	if ingressIPUnknown(err) {
 		h.log.Error(err, "cannot detect cluster IP for headlamp ingress, skipping")
@@ -284,13 +319,20 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 			return err
 		}
 	}
-	host := "dashboard." + endpoint.domain()
+	host := dashboardHost(endpoint.domain())
+	ipHosts, nodeHost, err := dashboardNames(ctx, h.client, config, endpoint)
+	if err != nil {
+		return err
+	}
 
 	ing := &networkingv1.Ingress{}
 	err = h.client.Get(ctx, types.NamespacedName{Name: headlampReleaseName, Namespace: namespace}, ing)
 	create := errors.IsNotFound(err)
 	if err != nil && !create {
 		return err
+	}
+	if create && !mayCreate {
+		return nil
 	}
 	if create {
 		ing = &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{
@@ -302,6 +344,7 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 			},
 		}}
 	}
+	before := ing.DeepCopy()
 	if ing.Annotations == nil {
 		ing.Annotations = map[string]string{}
 	}
@@ -330,17 +373,29 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 			"ingress", namespace+"/"+headlampReleaseName, "class", className)
 	}
 	ing.Spec.IngressClassName = &className
-	ing.Spec.Rules = withDashboardRule(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host, nipHosts(endpoint.elsewhere))
+	dead := append(nipHosts(endpoint.elsewhere), strings.Split(ing.Annotations[DashboardIPHostsAnnotation], ",")...)
+	ing.Spec.Rules = withDashboardRules(ing.Spec.Rules, ing.Annotations[DashboardHostAnnotation], host,
+		append(slices.Clone(ipHosts), nodeHost), dead)
 	ing.Annotations[DashboardHostAnnotation] = host
+	if len(ipHosts) > 0 {
+		ing.Annotations[DashboardIPHostsAnnotation] = strings.Join(ipHosts, ",")
+	} else {
+		delete(ing.Annotations, DashboardIPHostsAnnotation)
+	}
 
 	if create {
 		h.log.Info("creating headlamp ingress", "host", host, "class", className)
 		return h.client.Create(ctx, ing)
 	}
+	if equality.Semantic.DeepEqual(before, ing) {
+		return nil
+	}
+	h.log.Info("updating headlamp ingress", "host", host, "class", className)
 	return h.client.Update(ctx, ing)
 }
 
-// ClusterInputs implements ClusterInputs: without a dedicated IP, the
+// ClusterInputs implements ClusterInputs: the ingress domain when the admin
+// chose one (ingressDomainInputs). Else, without a dedicated IP, the
 // dashboard's host is dashboard.<ingress domain> of the node chosen
 // (nodeInternalIP), so Headlamp is applied again, and its Ingress moved
 // (PostInstall), when that address changes. A cluster where operator v0.7.0
@@ -348,6 +403,9 @@ func (h *HeadlampHook) ensureIngress(ctx context.Context, namespace string, conf
 // (#103).
 func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec) (string, error) {
+	if config.Ingress.Domain != "" {
+		return ingressDomainInputs(ctx, h.client, config)
+	}
 	class, err := traefikClass(ctx, h.client)
 	if err != nil {
 		return "", err
@@ -358,24 +416,89 @@ func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compon
 	return ingressNodeInputs(ctx, h.client)
 }
 
+// dashboardHost is the dashboard's host under domain.
+func dashboardHost(domain string) string { return "dashboard." + domain }
+
 // nipHosts are the dashboard's nip.io hosts of ips.
 func nipHosts(ips []string) []string {
 	out := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		out = append(out, "dashboard."+nipDomain(ip))
+		out = append(out, dashboardHost(nipDomain(ip)))
 	}
 	return out
 }
 
-// withDashboardRule puts the dashboard rule for host in place of the one the
+// dashboardNames are the names of the dashboard beside
+// dashboard.<ingress domain>, those that update-routes.sh wrote on nodes up
+// to k4all v2.8.5:
+//   - ipHosts: dashboard.<ingress IP>.nip.io when the admin chose a domain,
+//     and that of kube-vip's API address where Traefik answers on it: on the
+//     control planes' own ports. IPv4 alone, as nip.io has no such name for
+//     IPv6, and an Ingress refuses it.
+//   - nodeHost: dashboard.<name of the node chosen> (chooseIngressNode),
+//     also with a dedicated IP. A k4all node registers under its full
+//     hostname, the FQDN. "" without a node to choose.
+func dashboardNames(ctx context.Context, c client.Reader, config k4allv1alpha1.ClusterConfigSpec,
+	endpoint ingressEndpoint) (ipHosts []string, nodeHost string, err error) {
+	ips := []string{endpoint.ip}
+	if ha := config.Cluster.HA; ha.Type == haTypeKubeVIP && traefikConfig(config.Ingress).IsDefault &&
+		ingressDedicatedIP(config, endpoint.onTraefik) == "" {
+		ips = append(ips, ha.ApiControlEndpoint)
+	}
+	for _, ip := range ips {
+		if net.ParseIP(ip).To4() == nil || ip == endpoint.ip && endpoint.chosenDomain == "" {
+			continue
+		}
+		ipHosts = append(ipHosts, dashboardHost(nipDomain(ip)))
+	}
+	nodes, err := readIngressNodes(ctx, c)
+	if err != nil && !goerrors.Is(err, errNoIngressNode) {
+		return nil, "", err
+	}
+	if nodes.name != "" {
+		nodeHost = dashboardHost(nodes.name)
+	}
+	return ipHosts, nodeHost, nil
+}
+
+// withDashboardRules puts the dashboard rule for host in place of the one the
 // hook wrote before (owned), or of one already for host, or else after the
-// other rules. Rules whose host is in dead go: the nip.io hosts of the
-// nodes the ingress controller does not run on (the workers), where nothing
-// answers, that operator v0.7.0 and earlier, which took the first node the
-// cache listed, may have left (#103).
-func withDashboardRule(rules []networkingv1.IngressRule, owned, host string, dead []string) []networkingv1.IngressRule {
+// other rules. Then it adds a rule for each of others that has none; one that
+// is there stays as it is. Rules whose host is in dead, and not in others,
+// go: the nip.io hosts of an address before, and those of the nodes the
+// ingress controller does not run on (the workers), where nothing answers,
+// that operator v0.7.0 and earlier, which took the first node the cache
+// listed, may have left (#103).
+func withDashboardRules(rules []networkingv1.IngressRule, owned, host string, others, dead []string) []networkingv1.IngressRule {
+	out := make([]networkingv1.IngressRule, 0, len(rules)+1+len(others))
+	placed := false
+	for _, r := range rules {
+		if r.Host != host && (owned == "" || r.Host != owned) {
+			if r.Host == "" || !slices.Contains(dead, r.Host) || slices.Contains(others, r.Host) {
+				out = append(out, r)
+			}
+			continue
+		}
+		if !placed {
+			out = append(out, dashboardRule(host))
+			placed = true
+		}
+	}
+	if !placed {
+		out = append(out, dashboardRule(host))
+	}
+	for _, other := range others {
+		if other != "" && !slices.ContainsFunc(out, func(r networkingv1.IngressRule) bool { return r.Host == other }) {
+			out = append(out, dashboardRule(other))
+		}
+	}
+	return out
+}
+
+// dashboardRule sends host to Headlamp.
+func dashboardRule(host string) networkingv1.IngressRule {
 	pathType := networkingv1.PathTypePrefix
-	rule := networkingv1.IngressRule{
+	return networkingv1.IngressRule{
 		Host: host,
 		IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
 			Paths: []networkingv1.HTTPIngressPath{{
@@ -388,24 +511,6 @@ func withDashboardRule(rules []networkingv1.IngressRule, owned, host string, dea
 			}},
 		}},
 	}
-	out := make([]networkingv1.IngressRule, 0, len(rules)+1)
-	placed := false
-	for _, r := range rules {
-		if r.Host != host && (owned == "" || r.Host != owned) {
-			if !slices.Contains(dead, r.Host) {
-				out = append(out, r)
-			}
-			continue
-		}
-		if !placed {
-			out = append(out, rule)
-			placed = true
-		}
-	}
-	if !placed {
-		out = append(out, rule)
-	}
-	return out
 }
 
 // redirectMiddlewareExists: Traefik drops a router whose middleware is

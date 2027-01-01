@@ -23,7 +23,7 @@ import (
 
 // ingressCase is a cluster and its ClusterConfig, and the status.ingress
 // they give (#129, k4all ADR-0013): the ingress IP, the ingress domain
-// (<IP>.nip.io) and k4all's IngressClass.
+// (the admin's, or <IP>.nip.io) and k4all's IngressClass.
 type ingressCase struct {
 	name   string
 	config k4allv1alpha1.ClusterConfigSpec
@@ -82,12 +82,37 @@ func ingressCases() []ingressCase {
 			want: &k4allv1alpha1.IngressStatus{IP: "192.0.2.21", Domain: "192.0.2.21.nip.io", ClassName: "traefik"},
 		},
 		{
+			name:   "the admin's domain, on a dedicated IP",
+			config: onDomain(traefikOn("198.51.100.30"), "apps.example.com"),
+			objs:   append(labNodes(), traefikIngressClass("traefik")),
+			want:   &k4allv1alpha1.IngressStatus{IP: "198.51.100.30", Domain: "apps.example.com", ClassName: "traefik"},
+		},
+		{
+			name:   "the admin's domain, on the bootstrap node",
+			config: onDomain(traefikOn(""), "apps.example.com"),
+			objs:   append(labNodes(), traefikIngressClass("traefik")),
+			want:   &k4allv1alpha1.IngressStatus{IP: "192.0.2.10", Domain: "apps.example.com", ClassName: "traefik"},
+		},
+		{
+			// Nothing answers under the domain: consoles propose no host.
+			name:   "the admin's domain, and no node to choose",
+			config: onDomain(traefikOn(""), "apps.example.com"),
+			objs:   []client.Object{traefikIngressClass("traefik")},
+			want:   nil,
+		},
+		{
 			name:   "no node to choose",
 			config: traefikOn(""),
 			objs:   []client.Object{traefikIngressClass("traefik")},
 			want:   nil,
 		},
 	}
+}
+
+// onDomain is config with the admin's ingress domain.
+func onDomain(config k4allv1alpha1.ClusterConfigSpec, domain string) k4allv1alpha1.ClusterConfigSpec {
+	config.Ingress.Domain = domain
+	return config
 }
 
 func TestReadIngressStatus(t *testing.T) {
@@ -137,8 +162,8 @@ func TestDashboardHostIsTheIngressDomain(t *testing.T) {
 			if got := ing.Annotations[hooks.DashboardHostAnnotation]; got != host {
 				t.Errorf("%s = %q, want %q", hooks.DashboardHostAnnotation, got, host)
 			}
-			if got := hosts(ing); !reflect.DeepEqual(got, []string{host}) {
-				t.Errorf("hosts = %v, want [%s]", got, host)
+			if got := hosts(ing); got[0] != host {
+				t.Errorf("hosts = %v, want %s first", got, host)
 			}
 			if got := class(ing); got != st.ClassName {
 				t.Errorf("class %q, status.ingress.className %q", got, st.ClassName)

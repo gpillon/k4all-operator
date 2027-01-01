@@ -217,6 +217,19 @@ type IngressConfig struct {
 	// nginx settings, so clusters installed earlier keep their IP and default.
 	// +optional
 	Traefik *TraefikIngressConfig `json:"traefik,omitempty"`
+	// The ingress domain: k4all and its consoles name their routes
+	// <name>.<domain>, and the dashboard is dashboard.<domain>. Type the
+	// domain of a wildcard DNS record that points at the ingress IP
+	// (status.ingress.ip): apps.example.com for *.apps.example.com. The
+	// record is yours: k4all neither makes it nor checks it. Empty or left
+	// out, the domain is <ingress IP>.nip.io. While k4all finds no ingress
+	// IP, status.ingress is absent with a domain too, and nothing is
+	// published under it. Routes that you made under another domain stay as
+	// they are.
+	// +optional
+	// +kubebuilder:validation:MaxLength=189
+	// +kubebuilder:validation:XValidation:rule="self == '' || (self.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$') && !self.matches('^[0-9.]+$'))",message="type the domain alone, in small letters, e.g. apps.example.com for the DNS record *.apps.example.com: no *. in front, no IP address, no https://, no port"
+	Domain string `json:"domain,omitempty"` // 189: a name of 63 characters and its dot still fit in front (253)
 }
 
 // NginxIngressConfig configures the NGINX ingress controller (k4all before v2.6.0).
@@ -738,8 +751,8 @@ type IngressStatus struct {
 	// first (any node on a cluster with no control-plane label).
 	// +optional
 	IP string `json:"ip,omitempty"`
-	// The ingress domain: routes are named <name>.<domain>. Today always
-	// <ip>.nip.io.
+	// The ingress domain: routes are named <name>.<domain>. It is
+	// spec.ingress.domain, or else <ip>.nip.io.
 	// +optional
 	Domain string `json:"domain,omitempty"`
 	// The IngressClass of k4all's ingress controller: Traefik's, or nginx
