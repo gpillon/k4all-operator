@@ -438,6 +438,11 @@ NetworkBridge says that k4all does not know its uplink. Nothing is written on th
 interfaces that networks have there stay as they are, and a network that needs a new or a changed one is `Failed`
 there. A veth next to a NIC counts as the port of a pod, and is left out of the list.
 
+A change by hand that gives the bridge a whole port list, as `nmstatectl apply` does, has to name the ports of the
+networks too (`status.interfaceName` of each ClusterNetwork with an interface there). One that it leaves out is gone
+from the node, and its ClusterNetwork still says `Ready`: the status tells what the operator had applied, not what the
+node has now. It comes back when the operator writes the network of that node again.
+
 ### Correcting the note
 
 Nothing rewrites the note. It can be wrong in two cases: the field was edited in the moments before the operator
