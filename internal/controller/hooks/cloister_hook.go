@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
@@ -17,13 +19,15 @@ import (
 )
 
 // +kubebuilder:rbac:groups=cloister.magesgate.com,resources=hostedclusters;hosts;bootmedia,verbs=list
+// +kubebuilder:rbac:groups=cloister.magesgate.com,resources=cloisterconfigs,verbs=create;patch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters,verbs=list
 // +kubebuilder:rbac:groups=kamaji.clastix.io,resources=tenantcontrolplanes,verbs=list
 
 // Cloister runs Kubernetes clusters inside this one. k4all installs it as
 // two components of the gate cloister, from the files of its GitHub
 // Release: the engine (Cluster API's core, its kubeadm bootstrap provider
-// and Kamaji), then Cloister itself on top of it.
+// and Kamaji), then Cloister itself on top of it. The boot server for
+// physical machines is a third one, with a gate of its own (CloisterBootHook).
 const (
 	// CloisterEngineComponent is the component of cloister-engine.yaml.
 	CloisterEngineComponent = "cloister-engine"
@@ -66,6 +70,9 @@ type CloisterHook struct {
 	log    logr.Logger
 	// heldBy are the kinds whose objects refuse the uninstall.
 	heldBy []servedKind
+	// keeps tells whether a removal leaves obj in the cluster, for a component
+	// that shares it (cloister_boot_hook.go). nil: none does.
+	keeps func(obj *unstructured.Unstructured) bool
 }
 
 // NewCloisterHook is the hook of the component cloister.
@@ -131,7 +138,8 @@ func (h *CloisterHook) RemovesByManifests() {}
 //     HostedCluster made since UninstallBlocked looked included, and Cluster
 //     API's may have been there before k4all;
 //   - a namespace that holds objects of Cloister's admins
-//     (cloisterNamespacedKinds), with what is left in it.
+//     (cloisterNamespacedKinds), with what is left in it;
+//   - what another component of Cloister needs (keeps).
 //
 // The APIServices go before everything else, as the guest bridge's: without
 // the server behind one, the cluster's API discovery is incomplete. Without
@@ -142,6 +150,9 @@ func (h *CloisterHook) Remove(ctx context.Context, spec k4allv1alpha1.ComponentS
 	objects, err := engine.ManifestObjects(ctx, spec)
 	if err != nil {
 		return fmt.Errorf("read the component's manifest: %w", err)
+	}
+	if h.keeps != nil {
+		objects = slices.DeleteFunc(objects, func(obj unstructured.Unstructured) bool { return h.keeps(&obj) })
 	}
 	if err := deleteAPIServices(ctx, h.client, objects, "Cloister"); err != nil {
 		return err

@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -144,6 +145,29 @@ func TestCloisterHooks_WithoutTheirCRDsNothingRefuses(t *testing.T) {
 	} {
 		if reason, err := h.UninstallBlocked(context.Background(), name); reason != "" || err != nil {
 			t.Errorf("%s: %q, %v; want no refusal", name, reason, err)
+		}
+	}
+}
+
+// A machine that has begun to install needs the boot server to the end.
+func TestCloisterBootHook_RefusesTheUninstallWhileAMachineInstalls(t *testing.T) {
+	approval := newObject("k4all.cloister.magesgate.com/v1alpha1", "NodeApproval", "cloister-system", "worker-3")
+	for name, tc := range map[string]struct {
+		status  map[string]interface{}
+		refused bool
+	}{
+		"not begun": {map[string]interface{}{"phase": "Accepted"}, false},
+		"begun":     {map[string]interface{}{"phase": "Accepted", "fetchedAt": "2026-12-30T10:00:00Z"}, true},
+		"installs":  {map[string]interface{}{"phase": "Installing", "fetchedAt": "2026-12-30T10:00:00Z"}, true},
+		"installed": {map[string]interface{}{"phase": "Installed", "fetchedAt": "2026-12-30T10:00:00Z"}, false},
+		"failed":    {map[string]interface{}{"phase": "Failed", "fetchedAt": "2026-12-30T10:00:00Z"}, false},
+	} {
+		obj := approval.DeepCopy()
+		obj.Object["status"] = tc.status
+		c := fake.NewClientBuilder().WithObjects(obj).Build()
+		reason, err := NewCloisterBootHook(c, logr.Discard()).UninstallBlocked(context.Background(), CloisterBootComponent)
+		if err != nil || (reason != "") != tc.refused || tc.refused && !strings.Contains(reason, "NodeApproval cloister-system/worker-3") {
+			t.Errorf("%s: %q, %v; want refused %t", name, reason, err, tc.refused)
 		}
 	}
 }

@@ -53,6 +53,14 @@ type reconcileOptions struct {
 	waitUntilReady  bool
 	mutator         ObjectMutator
 	allowValuesDrop func(revision int) bool
+	chosen          func(*unstructured.Unstructured) bool
+}
+
+// OnlyObjects makes a manifest component's apply leave out the objects that
+// chosen refuses: another component has them (cloister-boot beside
+// cloister). They are neither applied nor waited for. nil refuses none.
+func OnlyObjects(chosen func(*unstructured.Unstructured) bool) ReconcileOption {
+	return func(o *reconcileOptions) { o.chosen = chosen }
 }
 
 // WaitUntilReady makes Helm components return only once their resources are
@@ -116,7 +124,7 @@ func (e *Engine) ReconcileComponent(
 	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
 		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop)
 	case k4allv1alpha1.ComponentTypeManifest:
-		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator)
+		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator, o.chosen)
 	case k4allv1alpha1.ComponentTypeBinary:
 		err = e.binary.Install(ctx, name, spec)
 	case k4allv1alpha1.ComponentTypeStaticPod:

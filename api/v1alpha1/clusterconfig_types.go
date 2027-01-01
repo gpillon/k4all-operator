@@ -351,8 +351,9 @@ type FeaturesConfig struct {
 	// enabled, k4all installs no Velero.
 	// +optional
 	Velero *VeleroConfig `json:"velero,omitempty"` // a pointer, as rook: a Go client must not add velero: {}
-	// Hosted Kubernetes clusters, with the Cloister console. Optional:
-	// absent or not enabled, k4all installs no Cloister.
+	// Hosted Kubernetes clusters, with the Cloister console, and Cloister's
+	// boot server for physical machines, each with its own switch. Optional:
+	// absent or with neither enabled, k4all installs no Cloister.
 	// +optional
 	Cloister *CloisterConfig `json:"cloister,omitempty"` // a pointer, as rook: a Go client must not add cloister: {}
 	// The Galleria application store in Headlamp. Optional: absent or not
@@ -642,7 +643,56 @@ type CloisterConfig struct {
 	// objects of its admins: settings, node providers, physical machines.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+	// Cloister's boot server, with or without hosted clusters. Absent or not
+	// enabled: k4all installs none.
+	// +optional
+	BootServer *CloisterBootServerConfig `json:"bootServer,omitempty"` // a pointer: a Go client must not add bootServer: {}
 }
+
+// CloisterBootServerConfig is the boot server of Cloister: physical machines
+// that start from its ISO, or from the network, appear in Cloister's list of
+// hosts and wait there for an admin.
+type CloisterBootServerConfig struct {
+	// Install the boot server. With cloister.enabled false it runs alone: the
+	// boot server, the list of hosts and the console, without hosted clusters,
+	// Cluster API and Kamaji. With cloister.enabled true it runs beside them.
+	// Turning cloister.enabled on or off leaves the hosts and the boot media
+	// as they are. It keeps system images on a volume of 5 GiB, and machines
+	// reach it at the node ports 30443 and, to start from the network, 30080.
+	// Turning it off keeps the hosts, the boot media and their certificate, and
+	// waits for a machine that is installing itself as a node of this cluster.
+	// Needs a k4all release with the component cloister-boot: the condition
+	// CloisterBootServerReady says when it is missing.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+}
+
+// ConditionCloisterBootServerReady reports the boot server of
+// spec.features.cloister.bootServer. Absent while it is off and not
+// installed. Where machines reach it is in status.bootURL of Cloister's
+// CloisterConfig.
+const ConditionCloisterBootServerReady = "CloisterBootServerReady"
+
+// Reasons of the CloisterBootServerReady condition.
+const (
+	// ReasonCloisterBootServerNotInRelease (False): the ReleaseManifest has
+	// no component cloister-boot. The Cloister of this k4all release cannot
+	// run its boot server alone, and k4all installs nothing for the setting.
+	ReasonCloisterBootServerNotInRelease = "NotInRelease"
+	// ReasonCloisterBootServerNotManaged (False): the component has
+	// management Unmanaged or Removed.
+	ReasonCloisterBootServerNotManaged = "NotManaged"
+	// ReasonCloisterBootServerInstalling (False): it is not rolled out yet.
+	// The message has the component's state.
+	ReasonCloisterBootServerInstalling = "Installing"
+	// ReasonCloisterBootServerInstallFailed (False): the message says why.
+	ReasonCloisterBootServerInstallFailed = "InstallFailed"
+	// ReasonCloisterBootServerUninstalling (False): it is off, and its
+	// uninstall is not over.
+	ReasonCloisterBootServerUninstalling = "Uninstalling"
+	// ReasonCloisterBootServerReady (True): it runs.
+	ReasonCloisterBootServerReady = "Ready"
+)
 
 type ArgoCDConfig struct {
 	Enabled bool `json:"enabled,omitempty"`

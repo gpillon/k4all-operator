@@ -126,9 +126,29 @@ spec:
                     type: object
                   cloister:
                     description: |-
-                      Hosted Kubernetes clusters, with the Cloister console. Optional:
-                      absent or not enabled, k4all installs no Cloister.
+                      Hosted Kubernetes clusters, with the Cloister console, and Cloister's
+                      boot server for physical machines, each with its own switch. Optional:
+                      absent or with neither enabled, k4all installs no Cloister.
                     properties:
+                      bootServer:
+                        description: |-
+                          Cloister's boot server, with or without hosted clusters. Absent or not
+                          enabled: k4all installs none.
+                        properties:
+                          enabled:
+                            description: |-
+                              Install the boot server. With cloister.enabled false it runs alone: the
+                              boot server, the list of hosts and the console, without hosted clusters,
+                              Cluster API and Kamaji. With cloister.enabled true it runs beside them.
+                              Turning cloister.enabled on or off leaves the hosts and the boot media
+                              as they are. It keeps system images on a volume of 5 GiB, and machines
+                              reach it at the node ports 30443 and, to start from the network, 30080.
+                              Turning it off keeps the hosts, the boot media and their certificate, and
+                              waits for a machine that is installing itself as a node of this cluster.
+                              Needs a k4all release with the component cloister-boot: the condition
+                              CloisterBootServerReady says when it is missing.
+                            type: boolean
+                        type: object
                       enabled:
                         description: |-
                           Install Cloister, its engine and its console. Turning it off does not

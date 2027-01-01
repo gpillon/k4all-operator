@@ -210,6 +210,13 @@ rules:
   verbs:
   - list
 - apiGroups:
+  - cloister.magesgate.com
+  resources:
+  - cloisterconfigs
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - cluster.x-k8s.io
   resources:
   - clusters
@@ -230,6 +237,12 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - k4all.cloister.magesgate.com
+  resources:
+  - nodeapprovals
+  verbs:
+  - list
 - apiGroups:
   - k4all.magesgate.com
   resources:
