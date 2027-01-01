@@ -1544,7 +1544,10 @@ func (r *NetworkReconciler) announce(ctx context.Context, v networkView) (busy s
 	if err := r.reader().List(ctx, nodes); err != nil {
 		return "", false, fmt.Errorf("list Nodes: %w", err)
 	}
-	return r.nodesBusy(ctx, nodes.Items)
+	// As read does: a mark that stays on an external node would hold the step
+	// for ever, and nothing says so here.
+	k4all, _ := external.Split(nodes.Items)
+	return r.nodesBusy(ctx, k4all)
 }
 
 // sayApplying writes the status of the bridges and networks that say Applying

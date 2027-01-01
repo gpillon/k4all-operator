@@ -38,6 +38,11 @@ uses all nodes takes the empty disks of an external node too.
 An external node that is not Ready holds an upgrade, as any node does: `k4all-upgrade` starts nothing while a node is
 away. Bring it back, or delete its Node.
 
+A k4all node that became external in the middle of an upgrade can keep two annotations, and nothing removes them there.
+They hold the components, the node settings and the next upgrade, and the status names the node. Remove them:
+
+    kubectl annotate node NAME k4all.magesgate.com/upgrade-in-progress- k4all.magesgate.com/upgrade-phase-
+
 The operator writes `k4all.magesgate.com/node-type=external` on the node, and `k4all.magesgate.com/release` with the
 release of the k4all nodes, because `k4all-upgrade` syncs a cluster patch only when every Node has it. It is not the
 release of the external node, and nothing reads it as that.
