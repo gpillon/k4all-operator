@@ -167,6 +167,18 @@ func TestNetwork_AnUndoThatFailsSaysSo(t *testing.T) {
 		}
 		l.reconcile()
 		l.says("the nodes are written again", confirmationConfirmed)
+		// Back to the MTU that nmstate gave up on: a new write, so it tries again.
+		b = l.bridge(labBrlab)
+		b.Spec.MTU = nil
+		l.update(b)
+		for _, node := range []string{undoFirst, undoSecond} {
+			l.reconcile()
+			if s := bridgeNode(l.bridge(labBrlab), node); s.Reason != k4allv1alpha1.NetworkReasonApplying {
+				t.Errorf("%s: %+v, want it written again", node, s)
+			}
+			l.enacts(node, nncpAvailable, "")
+		}
+		l.reconcile()
 		if b := l.bridge(labBrlab).Status; b.Phase != k4allv1alpha1.NetworkPhaseReady || l.upgradeWaits() != "" {
 			t.Errorf("at the end: %s (%s), an upgrade waits: %q", b.Phase, b.Message, l.upgradeWaits())
 		}

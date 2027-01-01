@@ -1415,6 +1415,119 @@ func TestDecide_AnEndedUpgradeStaysSucceededWithoutTheGraph(t *testing.T) {
 	}
 }
 
+// The graph is away from the middle of an upgrade to its end, and again when the
+// spec is edited later (an approval taken out). The path stays all the time, so
+// the upgrade is still known to have ended.
+func TestDecide_AnUpgradeKeepsItsPathWhileTheGraphIsAway(t *testing.T) {
+	const unread = "cannot read the upgrade graph: no route to host"
+	in := Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.4.0"), Graph: graph(t), Now: now, Generation: 3}
+	pass := func(phase k4allv1alpha1.ClusterUpgradePhase, message string, path ...string) {
+		t.Helper()
+		status, _ := Decide(in)
+		expectPhase(t, status, phase, message)
+		if !slices.Equal(hops(status.Path), path) {
+			t.Errorf("path %v, want %v", hops(status.Path), path)
+		}
+		in.Previous, in.Now = status, in.Now.Add(time.Minute)
+	}
+	in.Previous, _ = Decide(in)
+
+	in.Graph, in.GraphErr = nil, errors.New("no route to host")
+	in.Nodes = append(threeNodes("v2.5.0")[:2], threeNodes("v2.4.0")[2])
+	pass(k4allv1alpha1.ClusterUpgradeProgressing, unread, "v2.5.0 minor InProgress", "v2.6.0 minor Pending")
+	in.Nodes = threeNodes("v2.5.0")
+	pass(k4allv1alpha1.ClusterUpgradeProgressing, unread, "v2.5.0 minor Done", "v2.6.0 minor Pending")
+	in.Nodes = threeNodes("v2.6.0")
+	over := in.Now
+	pass(k4allv1alpha1.ClusterUpgradeProgressing, unread, "v2.5.0 minor Done", "v2.6.0 minor Done")
+	pass(k4allv1alpha1.ClusterUpgradeProgressing, unread, "v2.5.0 minor Done", "v2.6.0 minor Done")
+
+	in.Graph, in.GraphErr = graph(t), nil
+	pass(k4allv1alpha1.ClusterUpgradeSucceeded, "", "v2.5.0 minor Done", "v2.6.0 minor Done")
+	for _, h := range in.Previous.Path {
+		if h.Release == firstHop && (h.CompletedAt == nil || !h.CompletedAt.Time.Equal(over)) {
+			t.Errorf("v2.6.0 completed %v, want %v, when the last node had it", h.CompletedAt, over)
+		}
+	}
+
+	in.Graph, in.GraphErr = nil, errors.New("no route to host")
+	for in.Generation = 4; in.Generation <= 5; in.Generation++ {
+		pass(k4allv1alpha1.ClusterUpgradeSucceeded, "", "v2.5.0 minor Done", "v2.6.0 minor Done")
+	}
+	in.Spec = target("v2.7.0")
+	pass(k4allv1alpha1.ClusterUpgradeProgressing, unread)
+}
+
+// An upgrade can have ended with no path in its status: no node had a hop to
+// make, or an older operator lost it. An edit of the spec without the graph then
+// leaves it Succeeded when every node ran the target and still does; any other
+// target waits for the graph.
+func TestDecide_AnEndedUpgradeWithNoPathStaysSucceededThroughASpecChange(t *testing.T) {
+	const unread = "cannot read the upgrade graph: no route to host"
+	ended, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), Graph: graph(t), Now: now, Generation: 3})
+	expectPhase(t, ended, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	if len(ended.Path) != 0 {
+		t.Fatalf("path %v, want none: there was no hop", hops(ended.Path))
+	}
+	edited := func() Input {
+		return Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.0"), GraphErr: errors.New("no route to host"), Now: now, Generation: 4, Previous: ended}
+	}
+	in := edited()
+	for ; in.Generation <= 6; in.Generation++ {
+		status, actions := Decide(in)
+		expectActions(t, actions)
+		expectPhase(t, status, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+		in.Previous = status
+	}
+
+	passed, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.6.1"), Graph: graph(t), Now: now, Generation: 3, Previous: ended})
+	expectPhase(t, passed, k4allv1alpha1.ClusterUpgradeSucceeded, "the cluster runs v2.6.1, past targetRelease v2.6.0: nothing to do")
+	waiting, _ := Decide(Input{Spec: target("v2.6.0"), Nodes: threeNodes("v2.5.0"), GraphErr: errors.New("no route to host"), Now: now, Generation: 3})
+	pending := threeNodes("v2.6.0")
+	pending[0].Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation] = "the ReleaseManifest of v2.6.0 is not synced: its hop was abandoned"
+	for name, change := range map[string]func(*Input){
+		"a later target":      func(in *Input) { in.Spec = target("v2.7.0") },
+		"the next patch":      func(in *Input) { in.Spec = target("v2.6.1") },
+		"an older target":     func(in *Input) { in.Spec = target("v2.5.0") },
+		"an older node":       func(in *Input) { in.Nodes = append(threeNodes("v2.6.0")[:2], threeNodes("v2.5.0")[2]) },
+		"it had not ended":    func(in *Input) { in.Previous = waiting },
+		"an abandoned update": func(in *Input) { in.Nodes = pending },
+		"a later target that the nodes reached another way": func(in *Input) {
+			in.Spec, in.Nodes, in.Previous = target("v2.6.1"), threeNodes("v2.6.1"), passed
+		},
+		"a later target that the nodes reached since": func(in *Input) { in.Spec, in.Nodes = target("v2.6.1"), threeNodes("v2.6.1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := edited()
+			change(&in)
+			for range 2 {
+				status, actions := Decide(in)
+				expectActions(t, actions)
+				expectPhase(t, status, k4allv1alpha1.ClusterUpgradeProgressing, unread)
+				in.Previous = status
+			}
+		})
+	}
+}
+
+// The same with a cluster patch: the one that the nodes' timer synced, or the
+// next one, is another target, and the cluster step of it is not known to have
+// ended.
+func TestDecide_AClusterPatchAsTheNewTargetWaitsForTheGraph(t *testing.T) {
+	ended, _ := Decide(Input{Spec: target(imageRelease), Nodes: threeNodes(imageRelease), ManifestRelease: "v2.8.1", Graph: graph28(t), Now: now, Generation: 3})
+	expectPhase(t, ended, k4allv1alpha1.ClusterUpgradeSucceeded, "")
+	for release, phase := range map[string]k4allv1alpha1.ClusterUpgradePhase{
+		imageRelease: k4allv1alpha1.ClusterUpgradeSucceeded, "v2.8.1": k4allv1alpha1.ClusterUpgradeProgressing, syncedPatch: k4allv1alpha1.ClusterUpgradeProgressing,
+	} {
+		status, actions := Decide(Input{Spec: target(release), Nodes: threeNodes(imageRelease), ManifestRelease: "v2.8.1",
+			GraphErr: errors.New("no route to host"), Now: now, Generation: 4, Previous: ended})
+		expectActions(t, actions)
+		if status.Phase != phase {
+			t.Errorf("target %s: %s (%s), want %s", release, status.Phase, status.Message, phase)
+		}
+	}
+}
+
 // The nodes' timer syncs cluster patches with nobody writing targetRelease: the
 // upgrade to the release before them stays over without the graph too.
 func TestDecide_AClusterPatchAfterAnEndedUpgradeKeepsItEndedWithoutTheGraph(t *testing.T) {

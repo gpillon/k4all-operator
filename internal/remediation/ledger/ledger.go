@@ -528,7 +528,7 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 			case l.accepts(ap, f):
 				a.accepted = true
 			case ap.Decision == k4allv1alpha1.ApprovalAccept:
-				a.refused = "the Accept of " + ap.Remediation + " is older than this pod: approve it again for this one"
+				a.refused = "the Accept of " + ap.Remediation + " is older than this pod: remove that approval, then write it again for this one"
 			case entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
 				a.refused = "the approval of " + ap.Remediation + " needs decision: Accept"
 			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff && !a.skipFailed(l, o, node):
