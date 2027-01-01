@@ -361,13 +361,20 @@ spec:
                     description: |-
                       Waiting (confirm before deadline), Confirmed, Reverting (the spec was
                       put back as last confirmed, and the nodes are being taken back: the
-                      message says which are not there yet) or Reverted (the nodes have
-                      the last confirmed configuration again).
+                      message says which are not there yet), Reverted (the nodes have the
+                      last confirmed configuration again) or RevertFailed (a node could not
+                      be taken back, and none is at work: the message says which, what it has
+                      and what to do). An upgrade and the node settings wait for Waiting,
+                      Reverting and RevertFailed; for the last until the node is taken back
+                      after all, the spec changes, or the annotation confirmed-generation
+                      names the generation the object has now: the nodes are accepted as
+                      they are.
                     enum:
                     - Waiting
                     - Confirmed
                     - Reverting
                     - Reverted
+                    - RevertFailed
                     type: string
                   stoppedAt:
                     description: |-
