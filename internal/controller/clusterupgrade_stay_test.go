@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
@@ -104,19 +105,37 @@ func TestClusterUpgrade_TheOnlyControlPlaneGoesOnWithoutTheOtherNodes(t *testing
 	}
 }
 
-// With a second control plane the drain moves every pod, as before.
-func TestClusterUpgrade_ANodeThatIsNotTheOnlyControlPlaneIsDrainedWhole(t *testing.T) {
-	b, app, pinned, _ := onlyControlPlane(t)
-	n := b.node("cu-w")
-	n.Annotations[k4allv1alpha1.NodeTypeAnnotation] = "control"
-	if err := b.c.Update(context.Background(), n); err != nil {
-		t.Fatal(err)
-	}
-	b.targetNextRelease()
-	b.reconcile()
-	b.reconcile()
-	if !b.evicted(app) || !b.evicted(pinned) {
-		t.Errorf("evicted app %v, pinned %v; want both", b.evicted(app), b.evicted(pinned))
+// With a second control plane the drain moves every pod, as before: an external
+// one counts, as its API server answers too. An external worker is one more node
+// that can take pods, and no control plane.
+func TestClusterUpgrade_TheOtherNodeOfTheDrain(t *testing.T) {
+	controlPlane := func(n *corev1.Node) { metav1.SetMetaDataLabel(&n.ObjectMeta, hooks.ControlPlaneLabel, "") }
+	external := func(n *corev1.Node) { n.Annotations[k4allv1alpha1.NodeExternalAnnotation] = labelTrue }
+	for name, tc := range map[string]struct {
+		other []func(*corev1.Node)
+		whole bool
+	}{
+		"a control plane that k4all-upgrade tells": {whole: true, other: []func(*corev1.Node){
+			func(n *corev1.Node) { n.Annotations[k4allv1alpha1.NodeTypeAnnotation] = "control" }}},
+		"an external control plane": {whole: true, other: []func(*corev1.Node){external, controlPlane}},
+		"an external worker":        {other: []func(*corev1.Node){external}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, app, pinned, _ := onlyControlPlane(t)
+			n := b.node("cu-w")
+			for _, is := range tc.other {
+				is(n)
+			}
+			if err := b.c.Update(context.Background(), n); err != nil {
+				t.Fatal(err)
+			}
+			b.targetNextRelease()
+			b.reconcile()
+			b.reconcile()
+			if !b.evicted(app) || b.evicted(pinned) != tc.whole {
+				t.Errorf("evicted app %v, pinned %v; want app, and pinned %v", b.evicted(app), b.evicted(pinned), tc.whole)
+			}
+		})
 	}
 }
 

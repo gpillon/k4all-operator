@@ -63,3 +63,19 @@ func TestExternal_AStepThereIsLetGo(t *testing.T) {
 		t.Errorf("ext-0 is %s, want Skipped", perNode(r)["ext-0"])
 	}
 }
+
+// It is another node for a drain: the only k4all node is drained before its
+// settings, and has to have room for what stays there, not for all its pods.
+func TestExternal_IsTheOtherNodeOfADrain(t *testing.T) {
+	ext := node("ext-0", k4allv1alpha1.NodeTypeExternal)
+	ext.External = true
+	cp := loaded("cp-0", "bootstrap", 30, 3000, 0)
+	cp.CPUs, cp.Room.CPU = 4, 4000
+	cp.Stays, cp.Keeps = Load{Pods: 12, CPU: 1200}, true
+	expectUnfit(t, input(reservedSpec("0-2"), cp, ext),
+		"reservedSystemCPUs 0-2 leaves 1 CPUs to the pods that a drain leaves on node cp-0, and they request 1200m.")
+	r := Decide(input(reservedSpec("0-1"), cp, ext))
+	if perNode(r)["cp-0"] != PhaseDraining {
+		t.Errorf("cp-0 is %s, want it drained: %s", perNode(r)["cp-0"], r.Condition.Message)
+	}
+}

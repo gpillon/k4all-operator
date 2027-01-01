@@ -36,6 +36,13 @@ func lost(ago time.Duration) func(*corev1.Node) {
 
 func cordoned(n *corev1.Node) { n.Spec.Unschedulable = true }
 
+// foreign makes a node an external one, as its kubelet reports it and the
+// operator marks it.
+func foreign(n *corev1.Node) {
+	n.Status.NodeInfo.OSImage = "CachyOS"
+	n.Annotations[k4allv1alpha1.NodeTypeAnnotation] = k4allv1alpha1.NodeTypeExternal
+}
+
 // apart gives a pod the label app=x and a required anti-affinity to that label.
 func apart(p *corev1.Pod) {
 	p.Labels["app"] = "x"
@@ -177,6 +184,16 @@ func TestStay(t *testing.T) {
 		},
 		"another control plane that only its label tells": {
 			nodes: []corev1.Node{node("cp1", "", withLabel("node-role.kubernetes.io/control-plane", "")), w1}, pods: []corev1.Pod{pod("bare", "boot")},
+		},
+		// An external node is a node like the others here: the scheduler puts
+		// pods there, and its API server answers.
+		"an external worker takes what fits there, and has no hugepages of the node settings": {
+			nodes: []corev1.Node{node("ext", "", foreign)},
+			pods:  []corev1.Pod{pod("web", "boot", replicated), pod("vm", "boot", replicated, requests("hugepages-1Gi", "2Gi"))},
+			want:  "apps/vm", why: "room on 1",
+		},
+		"another control plane that is external": {
+			nodes: []corev1.Node{node("ext", "", foreign, withLabel("node-role.kubernetes.io/control-plane", "")), w1}, pods: []corev1.Pod{pod("bare", "boot")},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
