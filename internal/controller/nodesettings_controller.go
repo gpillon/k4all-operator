@@ -27,6 +27,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
@@ -346,7 +347,7 @@ func (r *NodeSettingsReconciler) clusterConfig(ctx context.Context) (*k4allv1alp
 func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha1.ClusterConfig) (nodesettings.Input, *corev1.ConfigMap, error) {
 	log := logf.FromContext(ctx)
 	in := nodesettings.Input{Spec: config.Spec.Nodes, Now: r.now(), Generation: config.Generation, Pods: map[string][]drain.Pod{},
-		Previous: config.Status.Nodes}
+		Previous: config.Status.Nodes, ApprovedAt: fieldChangedAt(config, "spec", "nodes", "rollout", "approvals")}
 	if rules, err := readiness.Builtin(); err == nil {
 		in.Catalog = rules
 	}
@@ -362,7 +363,7 @@ func (r *NodeSettingsReconciler) input(ctx context.Context, config *k4allv1alpha
 		node := nodesettings.Node{
 			Name: n.Name, Annotations: n.Annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
 			CPUs: n.Status.Capacity.Cpu().Value(), Memory: n.Status.Capacity.Memory().Value(), PodCIDR: n.Spec.PodCIDR,
-			Room: roomOf(n),
+			Room: roomOf(n), External: external.Is(n),
 		}
 		if nodesettings.Pending(node, desired) {
 			pods, err := d.podsOn(ctx, n.Name)

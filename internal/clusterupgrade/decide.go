@@ -13,6 +13,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	drainpkg "github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/nodesettings"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
@@ -34,6 +35,10 @@ type Node struct {
 	Deleting     bool
 	// KubeletVersion: status.nodeInfo.kubeletVersion.
 	KubeletVersion string
+	// External: not installed with k4all. No hop is asked of it, and it has
+	// no release (externalAside); it counts where any node does: for Ready,
+	// and as a place for the pods of a drain.
+	External bool
 }
 
 // ActionKind is a change the controller makes to a Node.
@@ -147,6 +152,9 @@ type Input struct {
 	// the previous status (remediation.Rebuild), with what their conditions
 	// say at this reconcile.
 	Records []remediation.Observed
+	// ApprovedAt is when spec.approvals was last changed, zero when nobody
+	// knows (ledger.Input).
+	ApprovedAt time.Time
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
 	Restore string
@@ -203,13 +211,18 @@ type Input struct {
 // see Input.ManifestHeld.
 const ManifestHeldReason = "ComponentsHeld"
 
+// ManifestInWorkReason is the reason of a ReleaseManifest's Ready condition,
+// False, while the release controller works on the components and has not
+// looked at all of them: see Input.ManifestUnsettled.
+const ManifestInWorkReason = "ComponentsInWork"
+
 // ManifestUnsettled tells whether reason is one the release controller gives
 // a ReleaseManifest's Ready condition, False, while a component failed or
 // still changes: see Input.ManifestUnsettled. UninstallRefused is none: that
 // component waits for a person, and k4all-upgrade takes it as settled.
 func ManifestUnsettled(reason string) bool {
 	switch reason {
-	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling":
+	case "ComponentsFailed", "ComponentsUpgrading", "ComponentsUninstalling", ManifestInWorkReason:
 		return true
 	}
 	return false
@@ -239,6 +252,8 @@ func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 // decide returns the status, the actions and what the conditions need
 // besides the status.
 func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
+	var letGo []Action
+	in.Nodes, letGo = externalAside(in.Nodes)
 	nodes := sortedNodes(in.Nodes, in.SelfNode)
 	status := observe(in, nodes)
 
@@ -260,7 +275,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 	hop := next.hop
 	if hop != "" {
 		for i := range status.Nodes {
-			if older(status.Nodes[i].Release, hop) {
+			if !nodes[i].External && older(status.Nodes[i].Release, hop) {
 				status.Nodes[i].Phase = k4allv1alpha1.NodeUpgradePending
 			}
 		}
@@ -274,7 +289,7 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, slices.Concat(askedNotes(in, nodes, status, actions), rm.actions(), actions), why
+	return status, slices.Concat(letGo, askedNotes(in, nodes, status, actions), rm.actions(), actions), why
 }
 
 // outcome is what the conditions need besides the status: for a Failed
@@ -611,6 +626,9 @@ func observe(in Input, nodes []Node) k4allv1alpha1.ClusterUpgradeStatus {
 			StartedAt:   prev.StartedAt,
 			CompletedAt: completedAt(in, n, prev),
 		})
+		if n.External {
+			status.Nodes[len(status.Nodes)-1].Message = externalMessage(n)
+		}
 		if release != "" && (status.NodeRelease == "" || older(release, status.NodeRelease)) {
 			status.NodeRelease = release
 		}
@@ -730,6 +748,17 @@ func clusterRelease(in Input, nodeRelease string) string {
 	return tag
 }
 
+// ended says, without the graph, that the upgrade is over: it had Succeeded
+// for this target, and the cluster still runs it or a cluster patch after it,
+// with a node that joined since then too. The server of the graph not
+// answering is no reason to call it Progressing, which holds the node settings
+// and a new control plane.
+func ended(in Input, status k4allv1alpha1.ClusterUpgradeStatus) bool {
+	target := in.Spec.TargetRelease
+	return in.Previous.Phase == k4allv1alpha1.ClusterUpgradeSucceeded && accepted(in, target) &&
+		!older(clusterRelease(in, status.NodeRelease), target) && !slices.ContainsFunc(in.Nodes, syncPending)
+}
+
 // syncedRelease is the release the cluster's manifest is at, whatever kind
 // of release that is: the ReleaseManifest's imageTag when it is a version
 // after nodeRelease, else nodeRelease. A cluster patch at or before it has
@@ -780,6 +809,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle, message: noGraph}
 	case target == "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeIdle}
+	case status.NodeRelease == "" && !slices.ContainsFunc(in.Nodes, func(n Node) bool { return !n.External }):
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, reason: "NodeNotReported",
+			message: "no node of the cluster was installed with k4all: nothing can bring it to " + target}
 	case missingAnnotation(in.Nodes) != "":
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeFailed, message: missingAnnotation(in.Nodes), reason: "NodeNotReported"}
 	case older(target, status.NodeRelease) && accepted(in, target):
@@ -789,6 +821,9 @@ func plan(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) nextStep {
 		status.Path = passedPath(in, status.NodeRelease, target)
 		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded, passed: true,
 			message: fmt.Sprintf("the cluster runs %s, past targetRelease %s: nothing to do", status.CurrentRelease, target)}
+	case in.Graph == nil && ended(in, *status):
+		status.Path = reachedPath(in, target)
+		return nextStep{phase: k4allv1alpha1.ClusterUpgradeSucceeded}
 	case in.Graph == nil && begunHop(in) != "":
 		status.Path, status.CurrentHop = slices.Clone(in.Previous.Path), begunHop(in)
 		return nextStep{hop: status.CurrentHop, phase: k4allv1alpha1.ClusterUpgradeProgressing}
@@ -937,7 +972,7 @@ func olderKubernetes(nodes []Node, hops []upgradegraph.Release, target string) s
 		}
 		for _, n := range sortedNodes(nodes, "") {
 			runs, err := semver.NewVersion(n.KubeletVersion)
-			if err != nil || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
+			if err != nil || n.External || !older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop.Version) {
 				continue
 			}
 			if runs.Major() > to.Major() || runs.Major() == to.Major() && runs.Minor() > to.Minor() {
@@ -1006,9 +1041,13 @@ func previousHop(in Input, release string) k4allv1alpha1.Hop {
 // missingAnnotation names the first node k4all-upgrade has not described.
 func missingAnnotation(nodes []Node) string {
 	for _, n := range sortedNodes(nodes, "") {
+		if n.External {
+			continue
+		}
 		for _, key := range []string{k4allv1alpha1.NodeReleaseAnnotation, k4allv1alpha1.NodeTypeAnnotation} {
 			if n.Annotations[key] == "" {
-				return fmt.Sprintf("%s has no %s annotation: is k4all-upgrade v2.4.0 or later running there?", n.Name, key)
+				return fmt.Sprintf("%s has no %s annotation: is k4all-upgrade v2.4.0 or later running there? %s",
+					n.Name, key, external.Undecided(n.Name))
 			}
 		}
 	}

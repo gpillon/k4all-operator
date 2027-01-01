@@ -91,7 +91,7 @@ func TestDrain_LeavesAPodThatDeclaresNoController(t *testing.T) {
 		t.Errorf("outcome %v, evict %v, want Evicting ns/a only", p.Outcome, p.Evict)
 	}
 	want := "2 pods left: ns/a, ns/debug-x; not evicted, they declare no controller: ns/debug-x " +
-		"(delete them, or recreate them under a controller)"
+		"(delete them, recreate them under a controller, or accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made)"
 	if p.Message != want {
 		t.Errorf("message = %q, want %q", p.Message, want)
 	}

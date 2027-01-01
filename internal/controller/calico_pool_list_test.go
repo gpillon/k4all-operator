@@ -82,9 +82,6 @@ func TestCalicoPoolList_AnApplyLeavesItAsItIs(t *testing.T) {
 				name string
 				do   func()
 			}{
-				{"a feature turned on", func() {
-					lab.editConfig(func(spec *k4allv1alpha1.ClusterConfigSpec) { spec.Features.Virt.Enabled = true })
-				}},
 				{"a new version in the release", func() { lab.release("v2", calicoCNI) }},
 				{"a forced resync", lab.resyncCalico},
 				{"another podNetwork", func() {

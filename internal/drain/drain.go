@@ -95,6 +95,10 @@ type Progress struct {
 	Message string
 }
 
+// acceptLoss is how the admin lets a drain delete a pod that declares no
+// controller.
+const acceptLoss = "accept that each is lost: approve acknowledge for it with decision Accept, after the pod was made"
+
 // Drain looks at the drain of a node that started at started: pods are the
 // pods the drain moves that are on the node now. A single node is not
 // drained: its workloads stop with its reboot.
@@ -118,7 +122,7 @@ func Drain(pods []Pod, started, now time.Time, s Settings, single bool) Progress
 		}
 		if len(bare) > 0 {
 			p.Message += "; not evicted, they declare no controller: " + nameSome(bare) +
-				" (delete them, or recreate them under a controller)"
+				" (delete them, recreate them under a controller, or " + acceptLoss + ")"
 		}
 		return p
 	}
@@ -191,8 +195,8 @@ func BlockedMessage(blockers []Blocker, bare []string) string {
 	}
 	if len(bare) > 0 {
 		why = append(why, "runs pods that declare no controller: "+nameSome(bare)+
-			" (a drain would delete them, and nothing recreates them: delete them, or recreate them under a"+
-			" controller; see docs/upgrades.md, Pods that declare no controller)")
+			" (a drain would delete them, and nothing recreates them: delete them, recreate them under a"+
+			" controller, or "+acceptLoss+"; see docs/upgrades.md, Pods that declare no controller)")
 	}
 	if len(why) == 0 {
 		return ""

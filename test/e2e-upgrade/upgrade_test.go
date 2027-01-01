@@ -216,8 +216,9 @@ func (a *fakeAgent) pass() error {
 // step moves the hop of node n on by at most one phase.
 func (a *fakeAgent) step(n corev1.Node, nodes *corev1.NodeList) error {
 	ann := n.Annotations
-	if ann[k4allv1alpha1.NodeReleaseAnnotation] == "" {
-		return annotate(n.Name, k4allv1alpha1.NodeReleaseAnnotation+"="+a.from,
+	if ann[k4allv1alpha1.NodeReleaseAnnotation] == "" || ann[k4allv1alpha1.NodeExternalAnnotation] == "" {
+		// A kind node is no Fedora with CRI-O, and stands for a k4all node.
+		return annotate(n.Name, k4allv1alpha1.NodeExternalAnnotation+"=false", k4allv1alpha1.NodeReleaseAnnotation+"="+a.from,
 			k4allv1alpha1.NodeTypeAnnotation+"="+a.roles[n.Name])
 	}
 	target, release := ann[k4allv1alpha1.NodeUpgradeTargetAnnotation], ann[k4allv1alpha1.NodeReleaseAnnotation]

@@ -130,7 +130,8 @@ func oldAppliedHash(t *testing.T, spec k4allv1alpha1.ComponentSpec, config k4all
 
 // A hook with a values revision (cilium) changes the hash an older operator
 // recorded, so the component is applied again after the operator upgrade;
-// hooks without one (topolvm) keep their hash and are left alone.
+// one without (topolvm) is at the hash that an older operator recorded, and
+// is left alone.
 func TestAppliedHash_HookRevisionReappliesOnlyThatComponent(t *testing.T) {
 	r := &ReleaseReconciler{Log: logr.Discard()}
 	r.hookReg = hooks.NewRegistry(nil, logr.Discard())
@@ -139,23 +140,49 @@ func TestAppliedHash_HookRevisionReappliesOnlyThatComponent(t *testing.T) {
 	config.Features.Virt.Enabled = true
 	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "1.19.8"}
 
-	if r.appliedHash("cilium", spec, config, nil) == oldAppliedHash(t, spec, config) {
-		t.Errorf("cilium: the hash ignores the hook revision, running clusters would keep the old Cilium values")
+	for name, again := range map[string]bool{"cilium": true, "topolvm": false} {
+		hash := r.appliedHash(name, spec, config, nil)
+		st := k4allv1alpha1.ComponentStatus{AppliedHash: oldAppliedHash(t, spec, config)}
+		if err := r.adoptWholeConfigHash(context.Background(), name, spec, config, nil, &st, hash); err != nil {
+			t.Fatal(err)
+		}
+		if (st.AppliedHash != hash) != again {
+			t.Errorf("%s: applied again after the upgrade from an older operator: %t, want %t", name, !again, again)
+		}
 	}
-	if r.appliedHash("topolvm", spec, config, nil) != oldAppliedHash(t, spec, config) {
-		t.Errorf("topolvm: the hash changed without a hook revision, every cluster would re-apply it")
+}
+
+// A binary for one architecture is installed once more after the update of the
+// operator, at the same version: the one that is there can be the build for
+// another architecture (#302). One without an architecture is left alone.
+func TestAppliedHash_ABinaryForAnArchitectureIsInstalledAgain(t *testing.T) {
+	r := &ReleaseReconciler{Log: logr.Discard(), hookReg: hooks.NewRegistry(nil, logr.Discard())}
+	for source, again := range map[string]bool{
+		"https://example.com/{{ version }}/tool-{{ arch }}": true,
+		"https://example.com/{{ version }}/tool.sh":         false,
+	} {
+		spec := k4allv1alpha1.ComponentSpec{Type: k4allv1alpha1.ComponentTypeBinary, Version: "v1", Source: source}
+		raw, err := json.Marshal(map[string]any{"spec": spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		before := hex.EncodeToString(sum[:])
+		if got := r.appliedHash("tool", spec, k4allv1alpha1.ClusterConfigSpec{}, nil); (got != before) != again {
+			t.Errorf("%s: installed again: %v, want %v", source, got != before, again)
+		}
 	}
 }
 
 // hookedComponents are the components with a hook: their appliedHash
-// covers the ClusterConfig spec.
+// covers what the hook reads of the ClusterConfig spec.
 var hookedComponents = []string{"kubevirt", "cdi", "cilium", "headlamp", "ingress-nginx", "traefik", "metallb", "topolvm",
 	"calico", "nmstate", "kubevirt-manager", "hangar-node-agent", "hangar-guest-bridge", "rook-ceph", "snapshot-controller"}
 
 // How the drains treat what they find (spec.upgrades) and the rollout's own
 // controls (spec.nodes.rollout) are no input of any component: a remediation
-// mode, an approval or a paused rollout applies none again. A setting a hook
-// reads still does.
+// mode, an approval or a paused rollout applies none again. What does is in
+// TestAppliedHash_AnEditAppliesOnlyWhatItConcerns.
 func TestAppliedHash_RemediationModesAndRolloutApplyNoComponentAgain(t *testing.T) {
 	r := &ReleaseReconciler{Log: logr.Discard()}
 	r.hookReg = hooks.NewRegistry(nil, logr.Discard())
@@ -172,8 +199,6 @@ func TestAppliedHash_RemediationModesAndRolloutApplyNoComponentAgain(t *testing.
 	rollout.Nodes = &k4allv1alpha1.NodesConfig{Rollout: &k4allv1alpha1.NodeRollout{Paused: true,
 		Approvals: []k4allv1alpha1.NodeRolloutApproval{{Remediation: "pdb-scale-up", SettingsHash: "0011223344556677",
 			Target: k4allv1alpha1.ObjectRef{Group: "apps", Kind: "Deployment", Namespace: "a", Name: "b"}}}}}
-	real := config
-	real.Networking.CNI.Type = calicoCNI
 
 	for _, name := range hookedComponents {
 		if r.hookReg.Get(name) == nil {
@@ -185,9 +210,6 @@ func TestAppliedHash_RemediationModesAndRolloutApplyNoComponentAgain(t *testing.
 		}
 		if got := r.appliedHash(name, spec, rollout, nil); got != base {
 			t.Errorf("%s: a paused rollout or a rollout approval changes its appliedHash", name)
-		}
-		if got := r.appliedHash(name, spec, real, nil); got == base {
-			t.Errorf("%s: a setting it reads leaves its appliedHash", name)
 		}
 	}
 }

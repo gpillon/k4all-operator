@@ -133,7 +133,7 @@ func (s *networkState) uplink(name string) (uplinkNIC, string) {
 		return uplinkNIC{}, fmt.Sprintf("is a port of %s", controller)
 	}
 	for _, iface := range s.interfaces() {
-		if str(iface, "type") == nmstateOVSBridge && slices.Contains(bridgePorts(iface), name) {
+		if str(iface, "type") == nmstateOVSBridge && slices.Contains(ifacePorts(iface), name) {
 			return uplinkNIC{}, fmt.Sprintf("is a port of the OVS bridge %s", str(iface, "name"))
 		}
 	}

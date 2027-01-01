@@ -270,8 +270,13 @@ func (e *Engine) IsInstalled(ctx context.Context, name string, spec k4allv1alpha
 }
 
 func (e *Engine) templateSpec(spec k4allv1alpha1.ComponentSpec, version string) k4allv1alpha1.ComponentSpec {
-	arch := goArchToK8s(runtime.GOARCH)
-	replacer := strings.NewReplacer("{{ version }}", version, "{{ arch }}", arch)
+	templates := []string{"{{ version }}", version}
+	// The Job that installs a binary fills in the architecture of its own
+	// node (forNodeArch): it can be another one than the operator's.
+	if spec.Type != k4allv1alpha1.ComponentTypeBinary {
+		templates = append(templates, archTemplate, goArchToK8s(runtime.GOARCH))
+	}
+	replacer := strings.NewReplacer(templates...)
 
 	spec.Version = version
 	spec.Source = replacer.Replace(spec.Source)

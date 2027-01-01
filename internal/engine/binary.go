@@ -3,11 +3,13 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/external"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -53,13 +55,43 @@ func (b *BinaryInstaller) installSingleBinary(ctx context.Context, name, binaryN
 	return b.runNodeJob(ctx, name, installPath, singleBinaryScript(name, binaryName, spec.Source, installPath))
 }
 
+// archTemplate stands for the architecture in the address of a download.
+const archTemplate = "{{ arch }}"
+
+// BinaryRevision is for the appliedHash of a component: with another one, the
+// operator installs a binary again at the same version. Up to operator v0.8.4 a
+// binary with {{ arch }} in its address could be the build for the operator's
+// node (#302). "" for every other component.
+func BinaryRevision(spec k4allv1alpha1.ComponentSpec) string {
+	if spec.Type != k4allv1alpha1.ComponentTypeBinary || !strings.Contains(spec.Source, archTemplate) {
+		return ""
+	}
+	return "node-arch"
+}
+
+// forNodeArch fills in the {{ arch }} of source with the architecture of the
+// node that the script runs on: script finds it out, address is source for a
+// string of the shell in double quotes. A source without it stays as it is.
+func forNodeArch(name, source string) (script, address string) {
+	if !strings.Contains(source, archTemplate) {
+		return "", source
+	}
+	return fmt.Sprintf(`case "$(uname -m)" in
+x86_64) ARCH=amd64 ;;
+aarch64) ARCH=arm64 ;;
+*) echo "%s is not installed: no build for the architecture of this node, $(uname -m)" >&2; exit 1 ;;
+esac
+`, name), strings.ReplaceAll(source, archTemplate, "${ARCH}")
+}
+
 // singleBinaryScript downloads a program next to the one that is there, and
 // puts it in its place when it is complete: an answer of the server that is an
 // error must not become the program. TARGET is overridable for tests.
 func singleBinaryScript(name, binaryName, source, installPath string) string {
+	arch, source := forNodeArch(name, source)
 	return fmt.Sprintf(`#!/bin/sh
 set -e
-T="${TARGET:-/target}"
+%[5]sT="${TARGET:-/target}"
 N="$T/.%[2]s.new"
 echo "Downloading %[1]s from %[3]s"
 mkdir -p "$T"
@@ -68,22 +100,24 @@ curl -fsSL -o "$N" "%[3]s"
 chmod 0755 "$N"
 mv -f "$N" "$T/%[2]s"
 echo "Installed %[1]s to %[4]s/%[2]s"
-`, name, binaryName, source, installPath)
+`, name, binaryName, source, installPath, arch)
 }
 
 func (b *BinaryInstaller) installTarball(ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, installPath string) error {
+	arch, source := forNodeArch(name, spec.Source)
 	script := fmt.Sprintf(`#!/bin/sh
 set -e
+%sT="${TARGET:-/target}"
 TMPDIR=$(mktemp -d)
 echo "Downloading %s tarball from %s"
 curl -fsSL "%s" | tar xz -C "$TMPDIR"
-mkdir -p /target
-cp -f "$TMPDIR"/* /target/ 2>/dev/null || true
-chmod +x /target/*
+mkdir -p "$T"
+cp -f "$TMPDIR"/* "$T"/ 2>/dev/null || true
+chmod +x "$T"/*
 rm -rf "$TMPDIR"
 echo "Installed %s to %s"
-`, name, spec.Source,
-		spec.Source,
+`, arch, name, source,
+		source,
 		name, installPath)
 
 	return b.runNodeJob(ctx, name, installPath, script)
@@ -102,6 +136,10 @@ func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script
 		time.Sleep(2 * time.Second)
 	}
 
+	affinity, err := keepOffExternal(ctx, b.client)
+	if err != nil {
+		return err
+	}
 	privileged := true
 	dirOrCreate := corev1.HostPathDirectoryOrCreate
 	job := &batchv1.Job{
@@ -126,6 +164,7 @@ func (b *BinaryInstaller) runNodeJob(ctx context.Context, name, hostPath, script
 					NodeSelector: map[string]string{
 						"node-role.kubernetes.io/control-plane": "",
 					},
+					Affinity: affinity,
 					Containers: []corev1.Container{
 						{
 							Name:    "installer",
@@ -191,4 +230,23 @@ func (b *BinaryInstaller) waitForJob(ctx context.Context, name, namespace string
 
 func sanitizeJobName(name string) string {
 	return strings.NewReplacer("_", "-", ".", "-").Replace(strings.ToLower(name))
+}
+
+// keepOffExternal is the affinity of a job that changes files of a control
+// plane's host: not on an external node (internal/external). With external
+// control planes only the job would wait for a node until its timeout, so it
+// is refused.
+func keepOffExternal(ctx context.Context, c client.Reader) (*corev1.Affinity, error) {
+	nodes := &corev1.NodeList{}
+	if err := c.List(ctx, nodes); err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	controlPlanes := slices.DeleteFunc(slices.Clone(nodes.Items), func(n corev1.Node) bool {
+		_, is := n.Labels["node-role.kubernetes.io/control-plane"]
+		return !is
+	})
+	if k4all, others := external.Split(controlPlanes); len(k4all) == 0 && len(others) > 0 {
+		return nil, fmt.Errorf("nothing is installed on the host of node %s: %s", others[0].Name, external.LeftAlone)
+	}
+	return external.KeepOff(nodes.Items), nil
 }
