@@ -199,11 +199,8 @@ func startClusterStep(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgra
 	}
 	if w := clusterStepWait(in, nodes, status, release, syncChoice{node: sync, wait: noSync}, rm); w.message != "" {
 		status.Message = release + ": " + w.message
-		if at >= 0 && status.Nodes[at].Reason == "" {
-			status.Nodes[at].Message, status.Nodes[at].Blockers = cut(w.message), w.blockers
-			if w.answer {
-				status.Nodes[at].Reason = k4allv1alpha1.NodeReasonWaitingForApproval
-			}
+		if at >= 0 {
+			noteWait(&status.Nodes[at], w)
 		}
 		return nil, true
 	}
@@ -266,8 +263,12 @@ func fallbackNote(name string, fallback bool) string {
 	return fmt.Sprintf(" (no Node is annotated as the bootstrap node: %s, the first Ready control plane by name, syncs)", name)
 }
 
-// syncChoice is SyncNode's answer: the sync node, or why there is none.
-type syncChoice struct{ node, wait string }
+// syncChoice is SyncNode's answer: the sync node, or why there is none. syncs:
+// a sync runs on a node already, and what waits is a part of it (operatorTry).
+type syncChoice struct {
+	node, wait string
+	syncs      bool
+}
 
 // stepWait is what the cluster step waits for before the sync node is
 // asked: no message when nothing; the cluster findings among it, which the
@@ -278,10 +279,22 @@ type stepWait struct {
 	answer   bool
 }
 
+// noteWait says in n, the sync node, what the cluster step waits for.
+func noteWait(n *k4allv1alpha1.NodeUpgradeStatus, w stepWait) {
+	if n.Reason != "" {
+		return
+	}
+	n.Message, n.Blockers = cut(w.message), w.blockers
+	if w.answer {
+		n.Reason = k4allv1alpha1.NodeReasonWaitingForApproval
+	}
+}
+
 // clusterStepWait says what the cluster step waits for before the sync node
 // is asked. The checks are an upgrade's without the drain (k4all#300,
 // "Checks: the same as an upgrade, without the drain"): nothing of one
-// node's drain or reboot counts, nor the wait for budgets to settle.
+// node's drain or reboot counts, nor the wait for budgets to settle. With no
+// release, the nodes' releases are not asked.
 func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgradeStatus, release string, sync syncChoice,
 	rm *remediations) stepWait {
 	if wait, i := waitFor(nodes); wait != "" {
@@ -302,7 +315,7 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		}
 		// A node that is behind gets its hops first (the path); one that is
 		// ahead holds cluster patches for the whole cluster.
-		if got := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; !same(got, image) {
+		if got := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" && !same(got, image) {
 			if after(got, image) {
 				// No hop goes back: the cluster patch never comes to this
 				// cluster.
@@ -322,7 +335,8 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		// or says why it cannot.
 		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
 		switch {
-		case phase == "" || phase == hostAbandoned || phase == hostPreflight || (n.Name == sync.node && phase == hostHold):
+		case phase == "" || phase == hostAbandoned || phase == hostPreflight || (n.Name == sync.node && phase == hostHold) ||
+			(sync.syncs && phase == hostSync):
 		case phase == hostHold:
 			return stepWait{message: fmt.Sprintf("node %s is in %s: %s", n.Name, hostHold, holdWayOut)}
 		default:

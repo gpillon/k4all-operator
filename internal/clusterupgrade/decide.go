@@ -86,13 +86,22 @@ const (
 	// that was asked for a cluster patch, and touches nothing else there:
 	// that node was never cordoned, marked or labeled for it.
 	ClearRequest ActionKind = "ClearRequest"
+	// TryOperator allows a try of the k4all-operator's version Release that
+	// did not get Ready: Try is its number, and the release controller makes
+	// it. 0 is a person who retries: the count starts at zero, and the first
+	// try then comes with its number, as the others. It changes no Node.
+	TryOperator ActionKind = "TryOperator"
+	// ForgetTries starts that count at zero for a request that is made now:
+	// the entry that its sync writes is the first try. It changes no Node.
+	ForgetTries ActionKind = "ForgetTries"
 )
 
 // Action is one change to one Node.
 type Action struct {
 	Kind    ActionKind
 	Node    string
-	Release string   // SetTarget, NoteAsked and AskDownload only
+	Release string   // SetTarget, NoteAsked, AskDownload, TryOperator and ForgetTries only
+	Try     int32    // TryOperator only
 	Pods    []string // Evict and EvictSelf only: namespace/name
 	// KeepAsked, for a Finish: the node is let go, and the request that it
 	// gave up still stands.
@@ -203,6 +212,10 @@ type Input struct {
 	// not looked again since (ManifestPausedReason): Components are from
 	// before that hop.
 	ManifestPaused bool
+	// Operator is the version of the k4all-operator that did not get Ready,
+	// with its tries (ReleaseManifest status.operator.wentBack), nil when
+	// there is none, or when the release asks for another one now: operatorTry.
+	Operator *k4allv1alpha1.OperatorWentBack
 	// Ceph is what Rook does with Ceph's daemons, nil without a Ceph of
 	// Rook's, and while it does not matter (ReadsCeph): the next node waits
 	// for it, for a time (waitForCeph).
@@ -298,15 +311,21 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, slices.Concat(letGo, askedNotes(in, nodes, status, actions), forgetDownloads(in, nodes, status, hop, actions),
-		rm.actions(), actions), why
+	actions = slices.Concat(letGo, startsOver(in, actions), askedNotes(in, nodes, status, actions),
+		forgetDownloads(in, nodes, status, hop, actions), rm.actions(), actions)
+	try, failed, waits := operatorTry(in, nodes, &status, rm)
+	if failed {
+		why.failed = k4allv1alpha1.ConditionOperatorWentBack
+	}
+	why.stepWaits = why.stepWaits || waits
+	return status, append(actions, try...), why
 }
 
 // outcome is what the conditions need besides the status: for a Failed
-// upgrade with no failed node, the reason of the Failed condition (failed);
-// and whether the cluster step waits (stepWaits), to start, or after the
-// node's answer for a release that is not settled, which the condition
-// Blocked says.
+// upgrade with no failed node, or for which the operator's own update failed
+// its last try, the reason of the Failed condition (failed); and whether the
+// cluster step waits (stepWaits), to start, or after the node's answer for a
+// release that is not settled, which the condition Blocked says.
 type outcome struct {
 	failed    string
 	stepWaits bool
@@ -500,7 +519,10 @@ func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, why out
 	if status.Phase == k4allv1alpha1.ClusterUpgradeFailed {
 		failed = reason
 		for _, n := range status.Nodes {
-			if n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.Reason != "" {
+			// The HOLD of the node that waited for the operator's version is
+			// not why the upgrade failed: its last try is (operatorTry).
+			if n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.Reason != "" &&
+				(n.Reason != k4allv1alpha1.NodeReasonHostHold || reason != k4allv1alpha1.ConditionOperatorWentBack) {
 				failed = string(n.Reason)
 			}
 		}

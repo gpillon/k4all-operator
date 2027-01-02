@@ -178,8 +178,9 @@ spec:
                 type: string
               paused:
                 description: |-
-                  Paused stops the upgrade before the next node. A node already
-                  upgrading finishes its hop.
+                  Paused stops the upgrade before the next node, and before the next try
+                  of the k4all-operator's own update. A node already upgrading finishes
+                  its hop, and a try that runs comes to its end.
                 type: boolean
               targetRelease:
                 description: |-
@@ -245,7 +246,9 @@ spec:
                   Progressing, Succeeded, Failed, True in the phase of the same name.
                   Their reason is machine-readable: the phase, a NodeUpgradeReason, or
                   for Failed without a node NoPath, Downgrade, OlderKubernetes,
-                  NodeNotReported, NotSynced.
+                  NodeNotReported, NotSynced. OperatorWentBack: the last try of the
+                  k4all-operator's own update failed, also with the node that waited for
+                  it in HOLD.
                   Blocked: True while the next node waits on a blocker or an answer.
                   RulesInvalid: True while a readiness rule does not compile or fails.
                 items:

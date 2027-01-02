@@ -75,6 +75,13 @@ type ReleaseReconciler struct {
 	// Runner runs the scripts that take Multus's CNI configuration off the
 	// nodes (multus_removal.go). Without one Multus is not removed.
 	Runner *NodeRunner
+	// Self is the operator's own pod, and Version the release this binary is
+	// of ("" when it is of none): the update of the operator itself goes back
+	// to them (operator_back.go).
+	Self    types.NamespacedName
+	Version string
+	// AskPod gets what a pod answers at an address; an HTTP request when nil.
+	AskPod func(ctx context.Context, url string) string
 
 	engine  *engine.Engine
 	hookReg *hooks.Registry
@@ -121,6 +128,7 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps;secrets;serviceaccounts;services;pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments;daemonsets;statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings;roles;rolebindings,verbs=get;list;watch;create;update;patch;delete;bind;escalate
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch;create;update;patch;delete
@@ -367,6 +375,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	maps.DeleteFunc(r.late, func(name string, _ bool) bool { _, isActive := active[name]; return !isActive })
 	keepFailedSince(pass.before, rm)
 	pass.over()
+	own := ownUpdate{r, log, rm, config.Spec}
+	own.note()
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
 	setReadySummary(rm, inactiveOK && activeOK && removedOK, len(active))
@@ -396,6 +406,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if veleroComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, veleroReadyPollInterval)
 	}
+	requeue = sooner(requeue, own.soon())
 	requeue = sooner(requeue, r.failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }
@@ -717,6 +728,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 ) (allOK, stepsLeft bool, hookRequeue time.Duration) {
 	allOK = true
 	config = appliedConfig(config, rm.Spec.Components)
+	own := ownUpdate{r, log, rm, config}
 	for _, name := range order {
 		pass.ended(ctx) // the one before
 		spec := active[name]
@@ -736,7 +748,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			stepsLeft = true
 			continue
 		}
-		if leftAlone(name, &currentStatus, hash) {
+		if own.leftAlone(ctx, name, spec, hash, &currentStatus, &allOK) {
 			rm.Status.Components[name] = currentStatus
 			continue
 		}
@@ -760,7 +772,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// whose workloads is gone (again).
 		flags := reconcileFlags{allOK: allOK, stepsLeft: stepsLeft, hookRequeue: hookRequeue}
 		wasRefused := uninstallWasRefused(currentStatus.Message)
-		waits, again := r.awaitWorkloads(ctx, log, rm, name, spec, config, hash, &currentStatus, &flags)
+		waits, again := own.awaitWorkloads(ctx, name, spec, hash, &currentStatus, &flags)
 		allOK, stepsLeft, hookRequeue = flags.allOK, flags.stepsLeft, flags.hookRequeue
 		if waits {
 			rm.Status.Components[name] = currentStatus

@@ -23,7 +23,8 @@ type ReadinessPlan struct {
 	Next string
 	// The node Decide asks for a cluster patch next when nothing holds the
 	// cluster step; "" when no request is due. Its check comes before
-	// Decide too: the cluster findings that block hold the request.
+	// Decide too: the cluster findings that block hold the request. So it is
+	// before the next try of the operator's own update.
 	Sync string
 	// The report's release: targetRelease while the upgrade has a hop to
 	// run, else the newest of availableReleases, "" when nothing is ahead;
@@ -69,7 +70,8 @@ func PlanReadiness(in Input) ReadinessPlan {
 		switch {
 		case a.Kind == Cordon:
 			p.Next = a.Node
-		case a.Kind == SetTarget && a.Release != "" && a.Release == pathClusterPatch(status):
+		case a.Kind == SetTarget && a.Release != "" && a.Release == pathClusterPatch(status),
+			a.Kind == TryOperator && a.Try > 0:
 			p.Sync = a.Node
 		}
 	}

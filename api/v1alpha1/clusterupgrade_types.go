@@ -82,9 +82,12 @@ const (
 	// retries every remediation record that failed, as
 	// ClusterUpgradeRetryRemediationAnnotation does for the records it
 	// names (a fix that an Accept or another approved option answers is
-	// not applied again). The operator removes the annotation after the
-	// reconcile that read it. On the ClusterConfig, it retries the failed
-	// records of the node-settings rollout (status.nodes.remediations), with
+	// not applied again). An update of the k4all-operator itself that was
+	// taken back is tried again from the start, also while its node is in
+	// HOLD; a try of it that runs is the first one then. The operator
+	// removes the annotation after the reconcile that read it. On the
+	// ClusterConfig, it retries the failed records of the node-settings
+	// rollout (status.nodes.remediations), with
 	// the same rules, and no drain starts over (v0.9.0; an older operator
 	// ignores it). It also gives a node that was rolled back by hand the
 	// kernel arguments of its settings again, in a step with its drain.
@@ -170,8 +173,9 @@ type ClusterUpgradeSpec struct {
 	// +optional
 	GraphURL string `json:"graphUrl,omitempty"`
 
-	// Paused stops the upgrade before the next node. A node already
-	// upgrading finishes its hop.
+	// Paused stops the upgrade before the next node, and before the next try
+	// of the k4all-operator's own update. A node already upgrading finishes
+	// its hop, and a try that runs comes to its end.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
@@ -690,7 +694,9 @@ type ClusterUpgradeStatus struct {
 	// Progressing, Succeeded, Failed, True in the phase of the same name.
 	// Their reason is machine-readable: the phase, a NodeUpgradeReason, or
 	// for Failed without a node NoPath, Downgrade, OlderKubernetes,
-	// NodeNotReported, NotSynced.
+	// NodeNotReported, NotSynced. OperatorWentBack: the last try of the
+	// k4all-operator's own update failed, also with the node that waited for
+	// it in HOLD.
 	// Blocked: True while the next node waits on a blocker or an answer.
 	// RulesInvalid: True while a readiness rule does not compile or fails.
 	// +optional
