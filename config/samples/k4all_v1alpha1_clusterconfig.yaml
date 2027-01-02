@@ -36,6 +36,9 @@ spec:
     traefik:
       dedicatedIP: ""
       isDefault: true
+    # The domain of a wildcard DNS record of yours (*.apps.example.com) that
+    # points at the ingress IP; empty: <ingress IP>.nip.io.
+    domain: ""
   proxy:
     httpProxy: ""
     httpsProxy: ""

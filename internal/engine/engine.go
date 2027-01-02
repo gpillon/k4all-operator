@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"helm.sh/helm/v3/pkg/strvals"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,8 +33,23 @@ type Engine struct {
 	resolver  *VersionResolver
 }
 
-func New(c client.Client, restConfig *rest.Config, log logr.Logger, toolsImage string) *Engine {
-	return &Engine{
+// Option tunes an Engine.
+type Option func(*Engine)
+
+// Through sends the engine's downloads through the proxies of source: those
+// of its own process, and those of the Jobs that it makes.
+func Through(source *egress.Source) Option {
+	return func(e *Engine) {
+		e.manifest.through(source)
+		e.resolver.through(source)
+		e.helm.egress, e.binary.egress = source, source
+	}
+}
+
+// New returns an Engine. Without the option Through its own downloads take
+// the proxies of the environment.
+func New(c client.Client, restConfig *rest.Config, log logr.Logger, toolsImage string, opts ...Option) *Engine {
+	e := &Engine{
 		client:     c,
 		restConfig: restConfig,
 		log:        log,
@@ -44,6 +60,11 @@ func New(c client.Client, restConfig *rest.Config, log logr.Logger, toolsImage s
 		patcher:    NewPatchApplier(c, log.WithName("patch")),
 		resolver:   NewVersionResolver(log.WithName("resolver")),
 	}
+	for _, opt := range opts {
+		opt(e)
+	}
+	e.helm.client = c
+	return e
 }
 
 // ReconcileOption tunes a single ReconcileComponent call.
@@ -53,6 +74,16 @@ type reconcileOptions struct {
 	waitUntilReady  bool
 	mutator         ObjectMutator
 	allowValuesDrop func(revision int) bool
+	chosen          func(*unstructured.Unstructured) bool
+	beforeApply     LookAhead
+	crdsLeftAlone   func(what string)
+}
+
+// OnlyObjects makes a manifest component's apply leave out the objects that
+// chosen refuses: another component has them (cloister-boot beside
+// cloister). They are neither applied nor waited for. nil refuses none.
+func OnlyObjects(chosen func(*unstructured.Unstructured) bool) ReconcileOption {
+	return func(o *reconcileOptions) { o.chosen = chosen }
 }
 
 // WaitUntilReady makes Helm components return only once their resources are
@@ -114,9 +145,9 @@ func (e *Engine) ReconcileComponent(
 	var workloads []k4allv1alpha1.WorkloadReference
 	switch spec.Type {
 	case k4allv1alpha1.ComponentTypeHelm, k4allv1alpha1.ComponentTypeHelmOCI:
-		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop)
+		workloads, err = e.helm.Reconcile(ctx, name, spec, values, o.waitUntilReady, o.allowValuesDrop, o.beforeApply, o.crdsLeftAlone)
 	case k4allv1alpha1.ComponentTypeManifest:
-		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator)
+		patches, workloads, err = e.manifest.applyObjects(ctx, name, spec, o.mutator, o.chosen, o.beforeApply)
 	case k4allv1alpha1.ComponentTypeBinary:
 		err = e.binary.Install(ctx, name, spec)
 	case k4allv1alpha1.ComponentTypeStaticPod:
@@ -232,6 +263,13 @@ type VersionReporter interface {
 // RunningVersion is still the one before it.
 type TargetReporter interface {
 	TargetVersion(ctx context.Context) (string, error)
+}
+
+// VersionPinner is a VersionReporter whose component a person can pin to a
+// version in the cluster: an apply then changes the component's operator, and
+// not the version that the component runs.
+type VersionPinner interface {
+	VersionPinned(ctx context.Context) bool
 }
 
 // helmReleaseReporter reports the chart version of a Helm component's release.

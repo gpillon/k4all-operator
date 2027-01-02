@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -233,17 +234,17 @@ func TestAppliedHash_TheUpgradeFromV06AppliesNothingAgain(t *testing.T) {
 	config.Networking.CNI.Type = ciliumCNI
 	spec := k4allv1alpha1.ComponentSpec{Type: "helm", Version: "1.0.0"}
 
-	hash, v06, err := r.appliedHashWithInputs(context.Background(), ciliumCNI, spec, config, nil)
-	if err != nil || v06 != "" || hash != v06AppliedHash(r, ciliumCNI, spec, config) {
-		t.Errorf("no rollout: hash %s, v0.6 %q: want the v0.6 hash itself", hash, v06)
+	hash, _, err := r.appliedHashWithInputs(context.Background(), ciliumCNI, spec, config, nil)
+	if err != nil || hash != v06AppliedHash(r, ciliumCNI, spec, config) {
+		t.Errorf("no rollout: hash %s, %v: want the v0.6 hash itself", hash, err)
 	}
 
 	config.Nodes = &k4allv1alpha1.NodesConfig{Rollout: &k4allv1alpha1.NodeRollout{Paused: false}}
-	hash, v06, err = r.appliedHashWithInputs(context.Background(), ciliumCNI, spec, config, nil)
-	if err != nil || v06 != v06AppliedHash(r, ciliumCNI, spec, config) || hash == v06 {
-		t.Errorf("with a rollout: hash %s, v0.6 %q, want %s", hash, v06, v06AppliedHash(r, ciliumCNI, spec, config))
+	hash, older, err := r.appliedHashWithInputs(context.Background(), ciliumCNI, spec, config, nil)
+	if v06 := v06AppliedHash(r, ciliumCNI, spec, config); err != nil || !slices.Contains(older, v06) || hash == v06 {
+		t.Errorf("with a rollout: hash %s, older %q, want %s among them", hash, older, v06)
 	}
-	if _, v06, _ := r.appliedHashWithInputs(context.Background(), "probe", spec, config, nil); v06 != "" {
-		t.Errorf("a component without a hook has a v0.6 hash %q", v06)
+	if _, older, _ := r.appliedHashWithInputs(context.Background(), "probe", spec, config, nil); len(older) != 0 {
+		t.Errorf("a component without a hook has older hashes %q", older)
 	}
 }

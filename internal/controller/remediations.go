@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -212,6 +214,11 @@ type recordNotes interface {
 // change) leaves it to the next reconcile. records are the records Decide
 // read: a restore that did not go through keeps the phase it had. check
 // gives the facts of an apply (nil: none).
+//
+// The change of an apply that failed is put back only once the status says
+// that it failed, at the next reconcile: put back, the record is gone from
+// its target, and if the status were not written then, nothing would tell the
+// failure and the fix would be applied again.
 func (m remediator) run(ctx context.Context, check *readinessCheck, rec k4allv1alpha1.RemediationRecordStatus, apply bool,
 	notes recordNotes, records []remediation.Observed) {
 	log := logf.FromContext(ctx)
@@ -235,18 +242,32 @@ func (m remediator) run(ctx context.Context, check *readinessCheck, rec k4allv1a
 		}
 		return
 	}
+	cleanup := rec.Phase == k4allv1alpha1.RemediationFailed
+	if cleanup && slices.ContainsFunc(records, func(o remediation.Observed) bool {
+		return o.ID == rec.ID && o.Phase != k4allv1alpha1.RemediationFailed
+	}) {
+		return
+	}
 	out, err := m.act.Restore(ctx, rec)
 	switch {
 	case err == nil:
 		m.started[rec.ID] = metav1.NewTime(m.now)
 		switch {
-		case rec.Phase == k4allv1alpha1.RemediationFailed: // the cleanup of a failed apply
+		case cleanup:
+			failed, _, _ := strings.Cut(rec.Message, remediation.NotPutBackInfix)
+			notes.noteRecord(rec.ID, "", failed)
 		case out.Superseded:
 			notes.noteRecord(rec.ID, k4allv1alpha1.RemediationSuperseded, out.Message)
 		default:
 			notes.noteRecord(rec.ID, "", out.Message)
 		}
-	case remediation.IsRefused(err) && rec.Phase != k4allv1alpha1.RemediationFailed:
+	case remediation.IsRefused(err) && cleanup:
+		log.Info("the change of a failed remediation cannot be put back", "record", rec.ID, "remediation", rec.Remediation, "error", err.Error())
+		if cause := errors.Unwrap(err); cause != nil {
+			err = cause // the record names its target
+		}
+		notes.noteRecord(rec.ID, "", ledger.NotPutBackMessage(rec, err.Error()))
+	case remediation.IsRefused(err):
 		log.Info("a restore failed", "record", rec.ID, "remediation", rec.Remediation, "error", err.Error())
 		notes.restoreFailed(rec.ID, err.Error())
 	default:
@@ -263,23 +284,28 @@ func (m remediator) run(ctx context.Context, check *readinessCheck, rec k4allv1a
 // (regarding) and on the target, for each record of current that previous
 // did not have in its phase: RemediationApplied (a change written),
 // RemediationRestored, RemediationSuperseded, RemediationFailed (Warning).
+// And RemediationNotPutBack (Warning) once the API server refuses to take
+// back the change of one that failed: k4all tries again at every reconcile,
+// and the record's message says so meanwhile.
 func announceRemediations(ctx context.Context, recorder events.EventRecorder, act remediation.Actuator, regarding runtime.Object,
 	previous, current []k4allv1alpha1.RemediationRecordStatus) {
 	if recorder == nil {
 		return
 	}
-	was := map[string]k4allv1alpha1.RemediationPhase{}
+	was := map[string]k4allv1alpha1.RemediationRecordStatus{}
 	for _, p := range previous {
-		was[p.ID] = p.Phase
+		was[p.ID] = p
 	}
 	for _, rec := range current {
-		if was[rec.ID] == rec.Phase {
+		prev := was[rec.ID]
+		refused := remediation.NotPutBack(rec) && !remediation.NotPutBack(prev)
+		if prev.Phase == rec.Phase && !refused {
 			continue
 		}
 		typ, reason := corev1.EventTypeNormal, ""
 		switch rec.Phase {
 		case k4allv1alpha1.RemediationApplying:
-			if prev, ok := was[rec.ID]; ok && !remediation.Done(prev) {
+			if prev.ID != "" && !remediation.Done(prev.Phase) {
 				continue
 			}
 			reason = "RemediationApplied"
@@ -289,6 +315,9 @@ func announceRemediations(ctx context.Context, recorder events.EventRecorder, ac
 			reason = "RemediationSuperseded"
 		case k4allv1alpha1.RemediationFailed:
 			typ, reason = corev1.EventTypeWarning, "RemediationFailed"
+			if refused {
+				reason = "RemediationNotPutBack"
+			}
 		default:
 			continue
 		}
@@ -299,6 +328,20 @@ func announceRemediations(ctx context.Context, recorder events.EventRecorder, ac
 			recorder.Eventf(obj, regarding, typ, reason, remediationEventAction, "%s", note)
 		}
 	}
+}
+
+// putBackSoon is after, or a second when current has a fix that failed and
+// previous did not say so yet: the next reconcile puts its change back
+// (remediator.run).
+func putBackSoon(after time.Duration, previous, current []k4allv1alpha1.RemediationRecordStatus) time.Duration {
+	for _, rec := range current {
+		if remediation.FailedApply(rec) && !slices.ContainsFunc(previous, func(p k4allv1alpha1.RemediationRecordStatus) bool {
+			return p.ID == rec.ID && p.Phase == rec.Phase
+		}) {
+			return min(after, time.Second)
+		}
+	}
+	return after
 }
 
 // nodeBlockers are the blockers a status lists for one node.

@@ -97,6 +97,44 @@ func TestNetwork_ExternalNodeIsLeftAlone(t *testing.T) {
 	}
 }
 
+// The address of a node is on a bridge that k4all made, and the node becomes
+// external: k4all leaves the bridge there, and Cilium, which reads its devices
+// from this status, must go on naming it. It leaves the devices when the node
+// reports that the bridge has no address any more, not when it reports nothing.
+func TestNetwork_TheBridgeOfAnExternalNodeStaysADeviceOfCilium(t *testing.T) {
+	lab := newNetworkLab(t, true, labNode("net-w1", false), labNode("net-ext", false))
+	lab.reports("net-w1", plainNode())
+	lab.reports("net-ext", plainNode())
+	b := testBridge(labBridge, &k4allv1alpha1.BridgeUplink{DefaultRoute: true})
+	lab.create(&b)
+	for _, node := range []string{"net-ext", "net-w1"} {
+		lab.reconcile()
+		lab.enacts(node, nncpAvailable, "")
+		lab.reports(node, carryingNode())
+	}
+	lab.reconcile()
+	ext := &corev1.Node{}
+	if err := lab.c.Get(context.Background(), types.NamespacedName{Name: "net-ext"}, ext); err != nil {
+		t.Fatal(err)
+	}
+	ext.Annotations = map[string]string{k4allv1alpha1.NodeExternalAnnotation: "true"}
+	lab.update(ext)
+	check := func(when string, carries bool) {
+		t.Helper()
+		lab.reconcile()
+		if on := bridgeNode(lab.bridge(labBridge), "net-ext"); on.Phase != k4allv1alpha1.NetworkPhaseSkipped || on.CarriesNodeAddress != carries {
+			t.Errorf("%s: %+v, want Skipped and carriesNodeAddress %v", when, on, carries)
+		}
+	}
+	check("external now", true)
+	lab.unreports("net-ext")
+	check("nmstate does not report it", true)
+	lab.reports("net-ext", plainNode())
+	check("its admin took the bridge away", false)
+	lab.unreports("net-ext")
+	check("not reported after that", false)
+}
+
 // A k4all node that became external in the middle of something keeps its mark,
 // and nobody removes it there: the network of the others changes all the same.
 func TestNetwork_AMarkOnAnExternalNodeHoldsNoChange(t *testing.T) {

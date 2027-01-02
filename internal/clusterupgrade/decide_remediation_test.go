@@ -7,10 +7,12 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
+	"github.com/gpillon/k4all-operator/internal/remediation/ledger"
 )
 
 // The remediations of the readiness spec §6 and §8 (OP-06): how the answers
@@ -451,6 +453,16 @@ func TestRemediation_TheNodeInFlightKeepsItsRecords(t *testing.T) {
 	if r := w.windowRecord(); r.Phase != k4allv1alpha1.RemediationApplied {
 		t.Errorf("drain timed out: %s", r.Phase)
 	}
+	// The node's message names them (#102), the same at the next Decide.
+	message := w.cp0().Message
+	if !strings.Contains(message, "; still in place for it: "+recordText(w)+" (put back after its hop, or when spec.targetRelease is emptied)") ||
+		!strings.Contains(w.status.Message, recordText(w)) || len([]rune(message)) > readiness.MaxMessage {
+		t.Errorf("cp-0 %q, upgrade %q", message, w.status.Message)
+	}
+	w.decide()
+	if got := w.cp0().Message; got != message {
+		t.Errorf("cp-0 %q, then %q", message, got)
+	}
 	// Asked for the hop after a retry, abandoned on the node, then stopped:
 	// the operator finishes it, and puts its records back.
 	w.in.Previous.Nodes[0].Phase, w.in.Previous.Nodes[0].Reason = k4allv1alpha1.NodeUpgradeUpgrading, ""
@@ -466,6 +478,30 @@ func TestRemediation_TheNodeInFlightKeepsItsRecords(t *testing.T) {
 	delete(cp0.Annotations, k4allv1alpha1.NodeUpgradeCordonedAnnotation)
 	w.decide()
 	w.expectKinds(RestoreRemediation)
+}
+
+func recordText(w *world) string { return ledger.RecordText(*w.windowRecord()) }
+
+// A refused put-back: the record says what was refused and what a person can
+// do, and so do its node and the upgrade, at the next Decide too.
+func TestRemediation_ARefusedPutBackSaysWhatToDo(t *testing.T) {
+	w := withApplied(t)
+	w.in.Nodes[2].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = firstHop
+	w.in.Readiness = checked(nil)
+	w.decide()
+	id := w.windowRecord().ID
+	NoteRestoreFailed(w.in, &w.status, id, `clusters "app-pg" is forbidden: `+strings.Repeat("k4all-operator cannot patch it, ", 10))
+	w.onTarget[id] = true // nothing was put back
+	w.in.Previous = w.status
+	for _, when := range []string{"refused", "the next Decide"} {
+		for what, message := range map[string]string{"record": w.windowRecord().Message, "node": w.cp0().Message, "upgrade": w.status.Message} {
+			if !strings.Contains(message, `clusters "app-pg" is forbidden`) ||
+				(what == "record" && !strings.HasSuffix(message, "Let k4all-operator change it, then set the retry annotation")) {
+				t.Errorf("%s: the %s says %q", when, what, message)
+			}
+		}
+		w.decide()
+	}
 }
 
 func TestRemediation_RestoreFailedStopsTheNextNode(t *testing.T) {
@@ -800,25 +836,33 @@ func TestRemediation_AcceptedBarePodIsEvicted(t *testing.T) {
 // there: one made after the approvals were last changed, under the same name,
 // needs its own.
 func TestRemediation_OnlyAnAcceptOfThatPodLetsTheDrainDeleteIt(t *testing.T) {
-	const older = "; the Accept of acknowledge is older than this pod: remove that approval, then write it again for this one"
+	const (
+		older   = "; the Accept of acknowledge is older than this pod: remove that approval, then write it again for this one"
+		another = "; the Accept of acknowledge is for another pod, which had this name before: approve it again for this one"
+	)
 	made := now.Add(-time.Hour)
 	for name, tc := range map[string]struct {
 		decision k4allv1alpha1.ApprovalDecision
 		approved time.Time
+		uid      types.UID
 		held     string // "" when the pod goes
 	}{
-		"left out":                     {"", made.Add(time.Minute), "; the approval of acknowledge needs decision: Accept"},
-		"Apply":                        {k4allv1alpha1.ApprovalApply, made.Add(time.Minute), "; the approval of acknowledge needs decision: Accept"},
-		"Accept":                       {k4allv1alpha1.ApprovalAccept, made.Add(time.Minute), ""},
-		"in the second it was made":    {k4allv1alpha1.ApprovalAccept, made, ""},
-		"nobody knows when":            {k4allv1alpha1.ApprovalAccept, time.Time{}, ""},
-		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute), older},
+		"left out":                     {"", made.Add(time.Minute), "", "; the approval of acknowledge needs decision: Accept"},
+		"Apply":                        {k4allv1alpha1.ApprovalApply, made.Add(time.Minute), "", "; the approval of acknowledge needs decision: Accept"},
+		"its uid without Accept":       {"", made.Add(time.Minute), "u-1", "; the approval of acknowledge needs decision: Accept"},
+		"Accept":                       {k4allv1alpha1.ApprovalAccept, made.Add(time.Minute), "", ""},
+		"in the second it was made":    {k4allv1alpha1.ApprovalAccept, made, "", ""},
+		"nobody knows when":            {k4allv1alpha1.ApprovalAccept, time.Time{}, "", ""},
+		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute), "", older},
+		"with its uid":                 {k4allv1alpha1.ApprovalAccept, made.Add(time.Minute), "u-1", ""},
+		"with another uid":             {k4allv1alpha1.ApprovalAccept, made.Add(time.Minute), "u-0", another},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bare := barePod
-			bare.Created = made
+			bare.Created, bare.UID = made, "u-1"
 			bare.Remediations = []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, bare.Object, k4allv1alpha1.RemediationModeAsk)}
 			answer := approve(readiness.AcknowledgeID, bare.Object, tc.decision, "")
+			answer.UID = tc.uid
 
 			w := newWorld(t, map[string][]readiness.Finding{"cp-0": {bare}}, answer)
 			w.in.ApprovedAt = tc.approved
@@ -836,7 +880,7 @@ func TestRemediation_OnlyAnAcceptOfThatPodLetsTheDrainDeleteIt(t *testing.T) {
 			in := draining(t, now.Add(-time.Minute), 1)
 			in.Catalog, in.ApprovedAt = catalog(t), tc.approved
 			in.Spec.TargetRelease = lastRelease
-			in.Pods["cp-0"] = []Pod{{Namespace: "default", Name: "debug-x", Created: made, NoController: true}}
+			in.Pods["cp-0"] = []Pod{{Namespace: "default", Name: "debug-x", UID: "u-1", Created: made, NoController: true}}
 			in.Spec.Approvals = []k4allv1alpha1.RemediationApproval{answer}
 			_, actions := Decide(in)
 			evicted := false
@@ -845,6 +889,41 @@ func TestRemediation_OnlyAnAcceptOfThatPodLetsTheDrainDeleteIt(t *testing.T) {
 			}
 			if evicted != (tc.held == "") {
 				t.Errorf("the drain evicts default/debug-x: %v, want %v", evicted, tc.held == "")
+			}
+		})
+	}
+}
+
+// The Accept of a VMI that nothing makes again is for that VMI, as the one of a
+// pod is, and a long message leaves room for why it does not count.
+func TestRemediation_AnAcceptOfAVMIIsForThatOne(t *testing.T) {
+	lost := found(k4allv1alpha1.FindingBlocks, readiness.KindVMShutdown, ref("kubevirt.io", "VirtualMachineInstance", "default", "ci"),
+		strings.Repeat("it is lost ", 23), "default/virt-launcher-ci-abcde")
+	lost.Created, lost.UID = now.Add(-time.Hour), "u-1"
+	lost.Remediations = []k4allv1alpha1.RemediationOption{opt(readiness.AcknowledgeID, lost.Object, k4allv1alpha1.RemediationModeAsk)}
+	for name, tc := range map[string]struct {
+		uid      types.UID
+		approved time.Time
+		held     string
+	}{
+		"with its uid":  {"u-1", now, ""},
+		"without":       {"", now, ""},
+		"another uid":   {"u-0", now, "the Accept of acknowledge is for another VirtualMachineInstance, which had this name before: approve it again for this one"},
+		"older, no uid": {"", now.Add(-2 * time.Hour), "the Accept of acknowledge is older than this pod and its VirtualMachineInstance: remove that approval, then write it again for this one"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer := approve(readiness.AcknowledgeID, lost.Object, k4allv1alpha1.ApprovalAccept, "")
+			answer.UID = tc.uid
+			w := newWorld(t, map[string][]readiness.Finding{"cp-0": {lost}}, answer)
+			w.in.ApprovedAt = tc.approved
+			w.decide()
+			if tc.held == "" {
+				w.expectKinds(Cordon)
+				return
+			}
+			w.expectKinds()
+			if got := w.status.Nodes[0].Blockers[0].Message; !strings.HasSuffix(got, tc.held) {
+				t.Errorf("the blocker says %q, want %q at its end", got, tc.held)
 			}
 		})
 	}

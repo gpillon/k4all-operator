@@ -512,3 +512,34 @@ func TestIDIsStable(t *testing.T) {
 		t.Error("the id does not depend on the node and the hop")
 	}
 }
+
+// A retry applied the fix again and its status was not read (its write was
+// lost, or the cache is behind): the record on the target is newer than the
+// one that failed. It is not taken for the change that failed, which is put
+// back.
+func TestRebuildReadsARetryAsApplying(t *testing.T) {
+	b := newTestbed(t, cnpgCluster(map[string]interface{}{"instances": int64(1)}))
+	req := request(t, "cnpg-maintenance-window", ref(readiness.CNPGClusterGVK, "app-pg"))
+	if _, err := b.a.Apply(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	found, _, err := b.a.Read(context.Background())
+	if err != nil || len(found) != 1 {
+		t.Fatal(found, err)
+	}
+	for name, tc := range map[string]struct {
+		failed time.Time
+		want   k4allv1alpha1.RemediationPhase
+	}{
+		"the change that failed": {found[0].Record.At.Time, k4allv1alpha1.RemediationFailed},
+		"applied since":          {found[0].Record.At.Add(-11 * time.Minute), k4allv1alpha1.RemediationApplying},
+	} {
+		at := metav1.NewTime(tc.failed)
+		previous := req.Record
+		previous.Phase, previous.Message, previous.AppliedAt = k4allv1alpha1.RemediationFailed, ApplyFailedPrefix+"not ready", &at
+		got := Rebuild([]k4allv1alpha1.RemediationRecordStatus{previous}, found, nil)
+		if len(got) != 1 || got[0].Phase != tc.want || strings.HasPrefix(got[0].Message, ApplyFailedPrefix) != (tc.want == previous.Phase) {
+			t.Errorf("%s: %+v, want %s", name, got, tc.want)
+		}
+	}
+}

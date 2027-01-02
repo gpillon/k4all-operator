@@ -16,7 +16,8 @@ const (
 	// Blocks: a VM whose eviction strategy wants a live migration that
 	// cannot happen; KubeVirt refuses its eviction for ever.
 	KindVMNotMigratable = "VMNotMigratable"
-	// Disrupts: the drain shuts the VM down.
+	// Disrupts: the drain shuts the VM down. Blocks when nothing makes it
+	// again: the VM is lost, as a BarePod is.
 	KindVMShutdown = "VMShutdown"
 	// Disrupts: a volume whose PV admits only this node.
 	KindNodeBoundVolume = "NodeBoundVolume"

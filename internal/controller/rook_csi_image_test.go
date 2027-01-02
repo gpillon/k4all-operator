@@ -197,10 +197,11 @@ func TestCephCSINodeChange(t *testing.T) {
 		"level written": {change(func(n *corev1.Node) {
 			n.Annotations = map[string]string{k4allv1alpha1.NodeX86LevelAnnotation: "v2"}
 		}), true},
-		"architecture": {change(func(n *corev1.Node) { n.Labels[corev1.LabelArchStable] = "arm64" }), true},
-		"not ready":    {change(func(n *corev1.Node) { n.Status.Conditions[0].Status = corev1.ConditionFalse }), true},
-		"ready again":  {change(func(n *corev1.Node) { n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(at.Add(time.Hour)) }), true},
-		"a heartbeat":  {change(func(n *corev1.Node) { n.Status.Conditions[0].LastHeartbeatTime = metav1.NewTime(at.Add(time.Minute)) }), false},
+		"architecture":    {change(func(n *corev1.Node) { n.Labels[corev1.LabelArchStable] = "arm64" }), true},
+		"a control plane": {change(func(n *corev1.Node) { n.Labels[hooks.ControlPlaneLabel] = "" }), true},
+		"not ready":       {change(func(n *corev1.Node) { n.Status.Conditions[0].Status = corev1.ConditionFalse }), true},
+		"ready again":     {change(func(n *corev1.Node) { n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(at.Add(time.Hour)) }), true},
+		"a heartbeat":     {change(func(n *corev1.Node) { n.Status.Conditions[0].LastHeartbeatTime = metav1.NewTime(at.Add(time.Minute)) }), false},
 		"another annotation": {change(func(n *corev1.Node) {
 			n.Annotations = map[string]string{"k4all.magesgate.com/release": "v2.7.2"}
 		}), false},

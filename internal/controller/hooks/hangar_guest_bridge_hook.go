@@ -91,7 +91,7 @@ func (h *HangarGuestBridgeHook) RemovesByManifests() {}
 // fails it before anything else goes: the component stays, and the next
 // reconcile tries again.
 func (h *HangarGuestBridgeHook) Remove(ctx context.Context, spec k4allv1alpha1.ComponentSpec, _ k4allv1alpha1.ClusterConfigSpec) error {
-	objects, err := engine.ManifestObjects(ctx, spec)
+	objects, err := engine.ManifestObjects(ctx, DownloadSource(h.client), spec)
 	if err != nil {
 		return fmt.Errorf("read the guest bridge's manifest: %w", err)
 	}
@@ -108,7 +108,7 @@ func (h *HangarGuestBridgeHook) Remove(ctx context.Context, spec k4allv1alpha1.C
 			continue
 		case apiServiceGVK.Kind:
 			continue // deleted first
-		case "DaemonSet":
+		case daemonSetKind:
 			if !slices.Contains(bridgeNamespaces, obj.GetNamespace()) {
 				bridgeNamespaces = append(bridgeNamespaces, obj.GetNamespace())
 			}

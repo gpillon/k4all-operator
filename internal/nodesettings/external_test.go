@@ -30,6 +30,28 @@ func TestExternal_GetsNoSettings(t *testing.T) {
 	}
 }
 
+// One that was rolled back before it was made external holds nobody.
+func TestExternal_ARolledBackOneHoldsNobody(t *testing.T) {
+	spec := hugepagesSpec(4)
+	ext := rolledBackNode(node("ext-0", "worker"), spec)
+	ext.External = true
+	in := input(spec, node("cp-0", "bootstrap"), ext)
+	in.Record = rolled(spec)
+	r := Decide(in)
+	if perNode(r)["ext-0"] != PhaseSkipped {
+		t.Errorf("ext-0 is %s, want Skipped", perNode(r)["ext-0"])
+	}
+	if r.Condition.Reason == ReasonNodeRolledBack || len(r.Actions) == 0 {
+		t.Errorf("cp-0 does not get its settings: %s: %s", r.Condition.Reason, r.Condition.Message)
+	}
+	in.Retry = true
+	for _, a := range Decide(in).Actions {
+		if a.Node == "ext-0" {
+			t.Errorf("a retry asks %s of ext-0", a.Kind)
+		}
+	}
+}
+
 // A step that started there before the node was known as external ends.
 func TestExternal_AStepThereIsLetGo(t *testing.T) {
 	spec := maxPodsSpec(200)

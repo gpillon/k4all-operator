@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ClusterUpgradeName is the name of the only ClusterUpgrade. The operator
@@ -42,13 +43,26 @@ const (
 	NodeUpgradeDoneAnnotation    = "k4all.magesgate.com/upgrade-done"    // release of the hop, or of the cluster patch, just finished
 	// Optional, next to HOLD: why, as a NodeUpgradeReason (TargetRejected,
 	// RollbackRebooted). Without it a HOLD is HostHold.
+	// Next to another phase, from v2.8.6 on: ApplyingManifest (SYNC: this node
+	// applies a release manifest now; for the other nodes) or Stopped (no
+	// k4all-upgrade works on the hop; upgrade-message says what goes on with it).
 	NodeUpgradeReasonAnnotation = "k4all.magesgate.com/upgrade-reason"
+	// The answer to upgrade-download, from v2.8.6 on: "<release> Downloading",
+	// "<release> Done" or "<release> Failed: <why>". The
+	// operator removes it with the request.
+	NodeUpgradeDownloadStateAnnotation = "k4all.magesgate.com/upgrade-download-state"
 
 	// Written by the operator. On the sync node, and with no
 	// upgrade-cordoned, upgrade-target names a cluster patch: the manifest
 	// k4all-upgrade must sync, with no drain and no reboot.
 	NodeUpgradeTargetAnnotation   = "k4all.magesgate.com/upgrade-target"   // release of the hop the node must run
 	NodeUpgradeCordonedAnnotation = "k4all.magesgate.com/upgrade-cordoned" // the node is in its hop; values below
+	// The release whose image the node downloads now, before it is cordoned
+	// and drained for the hop to it (k4all#356). It starts no hop. It stays
+	// while the node drains, and goes with the patch that writes
+	// upgrade-target, or once nobody wants that hop any more: k4all-upgrade
+	// then removes the image.
+	NodeUpgradeDownloadAnnotation = "k4all.magesgate.com/upgrade-download"
 	// Written with upgrade-target, in one patch: "<release> for
 	// <targetRelease>". It stays when k4all-upgrade or a person removes
 	// upgrade-target before the step is done, so that a step which was given
@@ -68,8 +82,15 @@ const (
 	// retries every remediation record that failed, as
 	// ClusterUpgradeRetryRemediationAnnotation does for the records it
 	// names (a fix that an Accept or another approved option answers is
-	// not applied again). The operator removes the annotation after the
-	// reconcile that read it.
+	// not applied again). An update of the k4all-operator itself that was
+	// taken back is tried again from the start, also while its node is in
+	// HOLD; a try of it that runs is the first one then. The operator
+	// removes the annotation after the reconcile that read it. On the
+	// ClusterConfig, it retries the failed records of the node-settings
+	// rollout (status.nodes.remediations), with
+	// the same rules, and no drain starts over (v0.9.0; an older operator
+	// ignores it). It also gives a node that was rolled back by hand the
+	// kernel arguments of its settings again, in a step with its drain.
 	ClusterUpgradeRetryAnnotation = "k4all.magesgate.com/retry"
 	// Set by the user (or the UI) on the ClusterUpgrade, to the id of a
 	// remediation record (status.remediations[].id), or several ids
@@ -81,7 +102,8 @@ const (
 	// touched, and an id that names no record retries nothing. While another
 	// failed fix of the node holds it, a fix retried waits, approved, until
 	// that hold is answered. The operator removes the annotation after the
-	// reconcile that read it (v0.7.1; an older operator ignores it).
+	// reconcile that read it (v0.7.1; an older operator ignores it). On the
+	// ClusterConfig, it names records of the node-settings rollout (v0.9.0).
 	ClusterUpgradeRetryRemediationAnnotation = "k4all.magesgate.com/retry-remediation"
 
 	// Set by the user (or the UI) on the ClusterUpgrade, with any value: the
@@ -151,8 +173,9 @@ type ClusterUpgradeSpec struct {
 	// +optional
 	GraphURL string `json:"graphUrl,omitempty"`
 
-	// Paused stops the upgrade before the next node. A node already
-	// upgrading finishes its hop.
+	// Paused stops the upgrade before the next node, and before the next try
+	// of the k4all-operator's own update. A node already upgrading finishes
+	// its hop, and a try that runs comes to its end.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
@@ -221,11 +244,18 @@ type RemediationApproval struct {
 	// acknowledge changes nothing. On a finding that blocks it counts with
 	// Accept only; on one that disrupts every decision means Accept. A pod that
 	// declares no controller is then deleted by the drain, and nothing makes it
-	// again. One that is made later under the same name needs an Accept of its
-	// own. k4all tells it by the last write of the tool that set the approvals,
-	// so take an entry out once its pod is gone.
+	// again. The same goes for a VirtualMachineInstance that no VirtualMachine
+	// and no other controller makes again. One that is made later under the same
+	// name needs an Accept of its own: uid tells the two apart. Without uid, k4all
+	// tells it by the last write of the tool that set the approvals, so take an
+	// entry out once its object is gone.
 	// +optional
 	Decision ApprovalDecision `json:"decision,omitempty"`
+	// The uid of the object that the Accept is for, as the finding shows it. The
+	// approval then counts for that object only, and never for another one of the
+	// same name. Read for a finding that has a uid; left out: see decision.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// The targetRelease it was given for. An approval for another release is
 	// ignored: approvals never carry over to the next upgrade.
 	// +kubebuilder:validation:Pattern=`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`
@@ -319,7 +349,7 @@ const (
 // NodeUpgradeReason says, in a machine-readable way, why a node failed or
 // what the upgrade waits for on it. A reader shows a reason it does not know
 // with the node's message.
-// +kubebuilder:validation:Enum=DrainTimeout;HostHold;Abandoned;TargetRejected;RollbackRebooted;NodeNotReady;DrainBlocked;WaitingForApproval;Remediating;Restoring;RestoreFailed
+// +kubebuilder:validation:Enum=DrainTimeout;HostHold;Abandoned;TargetRejected;RollbackRebooted;NodeNotReady;Downloading;DownloadFailed;DrainBlocked;WaitingForApproval;Remediating;Restoring;RestoreFailed
 type NodeUpgradeReason string
 
 const (
@@ -335,6 +365,12 @@ const (
 	NodeReasonRollbackRebooted NodeUpgradeReason = "RollbackRebooted"
 	// Not failed: the upgrade waits for this node to be Ready.
 	NodeReasonNotReady NodeUpgradeReason = "NodeNotReady"
+	// Pending (not cordoned): the node downloads the image of its hop, and is
+	// drained once it is there.
+	NodeReasonDownloading NodeUpgradeReason = "Downloading"
+	// Pending (not cordoned): that download failed (message); the node tries
+	// again by itself.
+	NodeReasonDownloadFailed NodeUpgradeReason = "DownloadFailed"
 	// Pending (not cordoned), or Draining while an eviction is refused: a
 	// drain blocker holds the node; blockers names it.
 	NodeReasonDrainBlocked NodeUpgradeReason = "DrainBlocked"
@@ -413,6 +449,10 @@ type NodeUpgradeStatus struct {
 	// Why the node failed, or what the upgrade waits for on it.
 	// +optional
 	Reason NodeUpgradeReason `json:"reason,omitempty"`
+	// When the operator asked the node for the image of its next hop. Gone
+	// once the node is cordoned.
+	// +optional
+	DownloadStartedAt *metav1.Time `json:"downloadStartedAt,omitempty"`
 	// When the operator cordoned the node for the current hop. A retry
 	// starts it over.
 	// +optional
@@ -510,6 +550,11 @@ type Finding struct {
 	Kind string `json:"kind"`
 	// The object the finding is about.
 	Object ObjectRef `json:"object"`
+	// The object's uid, when the drain loses the object for good: a pod that
+	// declares no controller, or a VirtualMachineInstance that nothing makes
+	// again. For the uid of its approval.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 	// The remediations that remove or soften the finding.
@@ -649,7 +694,9 @@ type ClusterUpgradeStatus struct {
 	// Progressing, Succeeded, Failed, True in the phase of the same name.
 	// Their reason is machine-readable: the phase, a NodeUpgradeReason, or
 	// for Failed without a node NoPath, Downgrade, OlderKubernetes,
-	// NodeNotReported, NotSynced.
+	// NodeNotReported, NotSynced. OperatorWentBack: the last try of the
+	// k4all-operator's own update failed, also with the node that waited for
+	// it in HOLD.
 	// Blocked: True while the next node waits on a blocker or an answer.
 	// RulesInvalid: True while a readiness rule does not compile or fails.
 	// +optional

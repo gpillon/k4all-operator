@@ -128,7 +128,7 @@ func (h *TopolvmHook) RolloutWaits(ctx context.Context, c client.Reader, _ strin
 	return engine.ImagesWait(ctx, c, sets), false
 }
 
-func (h *TopolvmHook) RolloutLimit() time.Duration { return 10 * time.Minute }
+func (h *TopolvmHook) RolloutLimit(int) time.Duration { return 10 * time.Minute }
 
 // The DaemonSets of TopoLVM's node plugin, as the chart names them for the
 // release "topolvm".

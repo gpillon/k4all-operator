@@ -37,9 +37,19 @@ ClusterUpgrade has both.
 | NetworkBridge, ClusterNetwork, the OVS bridge of the installation | Skipped; what is there stays |
 | FirewallRule | Skipped: open the ports by hand |
 | Tools and static pods on the host of a control plane | not installed there |
+| The certificates for a new control plane (NodeJoinRequest) | uploaded from a control plane of k4all |
 
 Components with pods on every node (the CNI, storage, the load balancer) run there as on the others. A Rook cluster that
 uses all nodes takes the empty disks of an external node too.
+
+**With Cilium,** a NetworkBridge that has the address of an external node stays among Cilium's devices, because Cilium
+does not find an Open vSwitch bridge by itself. Two cases are for the admin:
+
+- **Before you delete such a NetworkBridge,** give the node's address back to its network card. k4all does not do it on an
+  external node, and Cilium no longer knows the bridge once the NetworkBridge is gone.
+- **A bridge that k4all did not make** goes in `networking.cni.cilium.additionalDevices` of the ClusterConfig. Without
+  `features.ovsBridge` and without a NetworkBridge that has a node's address, Cilium then uses only the devices of this
+  list, on every node: name the network card of every other node too.
 
 An external node that is not Ready holds an upgrade, as any node does: `k4all-upgrade` starts nothing while a node is
 away. Bring it back, or delete its Node.

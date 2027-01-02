@@ -118,6 +118,7 @@ func networkNNCPName(node string) string { return "k4all-network-" + node }
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get
 // The Cilium agents: their DaemonSet is read, one pod at a time is deleted
 // (pods, above), which is recorded on cilium-config.
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;patch
@@ -158,7 +159,7 @@ func (r *NetworkReconciler) now() time.Time { return clockNow(r.Now) }
 func (r *NetworkReconciler) reader() client.Reader { return uncached(r.APIReader, r.Client) }
 
 // SetupWithManager watches bridges, networks and nodes; the kinds of
-// nmstate and of Multus are watched once the cluster serves them.
+// nmstate and of Multus are watched while the cluster serves them.
 func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &k4allv1alpha1.NetworkBridge{}}
@@ -189,8 +190,9 @@ func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper())
-	return nil
+	return r.late.set(c, mgr.GetCache(), mgr.GetRESTMapper(), func(context.Context) []reconcile.Request {
+		return []reconcile.Request{networkRequest}
+	})
 }
 
 // nodeReadyChanged passes the Node updates that change whether the node is
@@ -206,13 +208,14 @@ var nodeReadyChanged = predicate.Funcs{
 	GenericFunc: func(event.GenericEvent) bool { return false },
 }
 
-// watchLate starts the watches of the kinds of nmstate and of Multus that
-// the cluster serves now, and tells whether all of them are watched.
+// watchLate watches the kinds of nmstate and of Multus that the cluster
+// serves now, ends the watches of those it does not serve any more, and tells
+// whether all of them are watched.
 func (r *NetworkReconciler) watchLate(ctx context.Context) bool {
 	if !r.late.running() {
 		return true
 	}
-	all, err := r.late.start(func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
+	all, err := r.late.start(ctx, func(c cache.Cache, gvk schema.GroupVersionKind) []source.Source {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(gvk)
 		return []source.Source{source.Kind(c, obj,
@@ -410,8 +413,8 @@ func (w *networkWorld) settlesIn(now time.Time) time.Duration {
 // interface the plan keeps: it removes one that the plan counts as k4all's
 // and does not remove. Such an NNCP is wrong though its hash is the plan's
 // (k4all before v0.8.0 removed the own-name port of a bridge without an
-// uplink, hasOwnPort), and nmstate applies a stored NNCP again, at the
-// latest when its handler starts.
+// uplink, hasOwnPort), and an nmstate before v0.87.1 applies a stored NNCP
+// again, at the latest when its handler starts.
 //
 // One that nmstate failed is wrong too when it writes absent what the plan
 // does not: a leftover, or what the plan removes with its bridge's port list
@@ -901,7 +904,8 @@ func (r *NetworkReconciler) decide(ctx context.Context, w *networkWorld, plan ne
 		}
 	}
 	if p.vip != nil {
-		ready, err := r.armVIP(ctx, w, d.apply, p.vip)
+		_, refused := r.refusals[nncpWrite(d.apply, p.hash)]
+		ready, err := r.armVIP(ctx, w, d.apply, p.vip, wait == "" && !refused)
 		if err != nil {
 			return rolloutDecision{}, err
 		}
@@ -1317,13 +1321,7 @@ func liveCilium(ctx context.Context, live client.Reader, config *k4allv1alpha1.C
 		managed = listed && status.State != k4allv1alpha1.ComponentStateUnmanaged &&
 			(spec.Management == "" || spec.Management == k4allv1alpha1.ComponentManagementManaged)
 	}
-	agents, err := hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
-	if err != nil {
-		return nil, err
-	}
-	// Multus is there with the feature on, and while its removal is refused
-	// (status.features.ovsCniReady, as the release reconcile writes it).
-	return agents.WithMultus(config.Spec.Features.OVSCNI.Enabled || config.Status.Features.OVSCNIReady), nil
+	return hooks.ReadCiliumAgents(ctx, live, namespace, managed, now)
 }
 
 // agentRestartHolds says that k4all restarts the Cilium agent of a node, ""

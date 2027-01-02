@@ -32,7 +32,7 @@ func ingressNode(name, ip string, control, boot bool) *corev1.Node {
 		Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}}},
 	}
 	if control {
-		n.Labels[controlPlaneLabel] = ""
+		n.Labels[ControlPlaneLabel] = ""
 	}
 	if boot {
 		n.Labels["node-role.kubernetes.io/worker"] = ""

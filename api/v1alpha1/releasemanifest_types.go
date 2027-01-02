@@ -202,7 +202,73 @@ type ReleaseManifestStatus struct {
 	// Resolved OS image tag (stamped by CI)
 	// +optional
 	ResolvedOSImageTag string `json:"resolvedOSImageTag,omitempty"`
+	// What the operator notes for the update of itself.
+	// +optional
+	Operator *OperatorStatus `json:"operator,omitempty"`
 }
+
+// ConditionOperatorWentBack, on the ReleaseManifest, is True while the
+// operator runs the version before, because the one that the release asked for
+// did not get Ready.
+const ConditionOperatorWentBack = "OperatorWentBack"
+
+// OperatorStatus is what the operator notes for the update of itself.
+type OperatorStatus struct {
+	// The operator's own entry of spec.components, as it was when that
+	// version was last seen Installed. The operator puts it back when a new
+	// version does not get Ready.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Entry *apiextensionsv1.JSON `json:"entry,omitempty"`
+	// The last version that did not get Ready, and its tries. It is removed
+	// when another version is Installed, or this one after all.
+	// +optional
+	WentBack *OperatorWentBack `json:"wentBack,omitempty"`
+}
+
+// OperatorWentBack is an update of the operator that was taken back, and its
+// tries. They are counted for one entry (hash): another version, or the same
+// one from another entry, starts at zero.
+type OperatorWentBack struct {
+	// The version that did not get Ready.
+	Version string `json:"version"`
+	// The sha256 of the entry that asked for it (as appliedHash of a
+	// component): the same entry is applied for a try only.
+	Hash string `json:"hash"`
+	// The entry that asked for it. The next try writes it again.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Asked *apiextensionsv1.JSON `json:"asked,omitempty"`
+	// The release that the ClusterUpgrade had asked a node for, whose sync
+	// wrote that entry. Empty when no ClusterUpgrade asked.
+	// +optional
+	Release string `json:"release,omitempty"`
+	// How many tries have begun. It is written before a try changes
+	// anything. 0: a person asked to start again, and the first has not begun.
+	Tries int32 `json:"tries"`
+	// With tries at 0: a retry of the ClusterUpgrade asked to start again. The
+	// first try begins when the ClusterUpgrade says so, as every other one,
+	// and not when somebody writes the entry again.
+	// +optional
+	WaitsForUpgrade bool `json:"waitsForUpgrade,omitempty"`
+	// Why each try failed, the first one first: one less than tries while a
+	// try runs. It is written before the operator goes back.
+	// +optional
+	Reasons []string `json:"reasons,omitempty"`
+	// When the last try was given up.
+	At metav1.Time `json:"at"`
+	// When the way back from it was over: the pod template and the entry of
+	// before are in place, and the Deployment is complete on them. An
+	// operator that restarts before that goes on with the way back.
+	// +optional
+	DoneAt *metav1.Time `json:"doneAt,omitempty"`
+	// What failed and what runs, with the reasons.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// Trying tells whether a try runs: it has begun, and did not fail yet.
+func (w *OperatorWentBack) Trying() bool { return int(w.Tries) > len(w.Reasons) }
 
 // UpgradeStep is one intermediate version of a component's upgradePath.
 type UpgradeStep struct {

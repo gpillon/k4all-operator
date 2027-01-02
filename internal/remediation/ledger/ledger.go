@@ -82,8 +82,8 @@ type Input struct {
 	// whose finding an Accept answers, or that has another option
 	// approved. nil: none known.
 	Offered func(node string) []k4allv1alpha1.Finding
-	// RetryRestores: a failed restore is tried again at each Decide, for an
-	// operation without a retry annotation (the rollout).
+	// RetryRestores: a failed restore is tried again at each Decide, without
+	// the retry annotation (the rollout).
 	RetryRestores bool
 	// Restore is the restore annotation: a record id, or "all", to put back
 	// now whatever restoreWhen says; "" when not set.
@@ -362,7 +362,8 @@ func (l *Ledger) restoredWhen(r *record) string {
 // own, and so does a node that is gone (until the restore annotation),
 // unless Input.Gone lets them go. A record no longer on its target is put
 // back already (the restore ran, its status was not written) when it was
-// due, else someone removed it: Superseded.
+// due, or when the restore annotation still names it, else someone removed
+// it: Superseded.
 func (l *Ledger) settle() {
 	for _, r := range l.list {
 		if r.fresh || r.restoring || (r.Phase != k4allv1alpha1.RemediationApplying && r.Phase != k4allv1alpha1.RemediationApplied) {
@@ -375,7 +376,7 @@ func (l *Ledger) settle() {
 			switch {
 			case r.TargetGone:
 				r.Phase, r.Message = k4allv1alpha1.RemediationSuperseded, RefName(r.Target)+" is gone"
-			case due:
+			case due || l.forced(r):
 				l.restore(r, false)
 			default:
 				r.Phase = k4allv1alpha1.RemediationSuperseded
@@ -417,6 +418,18 @@ func (l *Ledger) Gate() string {
 		return "putting back what k4all changed: " + strings.Join(back, "; ")
 	}
 	return ""
+}
+
+// InPlace names the changes made for node that stay on their targets:
+// "<remediation> on <target>, ...". "" when there are none.
+func (l *Ledger) InPlace(node string) string {
+	var names []string
+	for _, r := range l.list {
+		if r.Node == node && !r.restoring && (r.fresh || r.OnTarget) {
+			names = append(names, recordText(r))
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // RestoringMessage is the message of a node whose records k4all puts back.
@@ -528,7 +541,7 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 			case l.accepts(ap, f):
 				a.accepted = true
 			case ap.Decision == k4allv1alpha1.ApprovalAccept:
-				a.refused = "the Accept of " + ap.Remediation + " is older than this pod: remove that approval, then write it again for this one"
+				a.refused = "the Accept of " + ap.Remediation + notForThis(ap, f)
 			case entry != nil && entry.Action.Type == readiness.ActionAcknowledge:
 				a.refused = "the approval of " + ap.Remediation + " needs decision: Accept"
 			case a.chosen == nil && entry.Changes() && o.Mode != k4allv1alpha1.RemediationModeOff && !a.skipFailed(l, o, node):
@@ -559,16 +572,40 @@ func (l *Ledger) answer(f readiness.Finding, node string) answer {
 // accepts tells whether approval ap, which names an option of finding f,
 // goes on without a change: an Accept; of acknowledge any decision, but on a
 // finding that blocks the word Accept, as before a cluster patch: a decision
-// left out reads as Apply, and says nothing about what is lost. The drain
-// deletes a pod that declares no controller for good, so its Accept is for the
-// pod that was there: one made after the approvals were last changed has the
-// name alone in common with it.
+// left out reads as Apply, and says nothing about what is lost. What the drain
+// loses for good (Finding.UID) has an Accept for that object alone: the one
+// that the approval's uid names or, without it, one that was there when the
+// approvals were last changed. A later one has the name alone in common with it.
 func (l *Ledger) accepts(ap remediation.Approval, f readiness.Finding) bool {
 	if ap.Decision != k4allv1alpha1.ApprovalAccept {
 		e := l.entry(ap.Remediation)
 		return e != nil && e.Action.Type == readiness.ActionAcknowledge && f.Severity != k4allv1alpha1.FindingBlocks
 	}
-	return f.Kind != readiness.KindBarePod || l.in.ApprovedAt.IsZero() || !f.Created.After(l.in.ApprovedAt)
+	if ap.UID != "" && f.UID != "" {
+		return ap.UID == f.UID
+	}
+	return l.in.ApprovedAt.IsZero() || !f.Created.After(l.in.ApprovedAt)
+}
+
+// notForThis says why Accept ap, which names the object of finding f, is not
+// for it (accepts), and what makes it so: without a uid the same entry written
+// again changes nothing. The addon of k4all v2.8.5 looks for "is older than
+// this pod".
+func notForThis(ap remediation.Approval, f readiness.Finding) string {
+	const (
+		again   = ": approve it again for this one"
+		rewrite = ": remove that approval, then write it again for this one"
+	)
+	vm := f.Object.Kind == readiness.VirtualMachineInstanceGVK.Kind
+	switch {
+	case ap.UID != "" && vm:
+		return " is for another VirtualMachineInstance, which had this name before" + again
+	case ap.UID != "":
+		return " is for another pod, which had this name before" + again
+	case vm:
+		return " is older than this pod and its VirtualMachineInstance" + rewrite
+	}
+	return " is older than this pod" + rewrite
 }
 
 // acceptedEarlier tells whether an Accept answers finding f of node through
@@ -790,7 +827,7 @@ func (l *Ledger) Next(found []readiness.Finding, node string, holds func(readine
 		case f.Severity == k4allv1alpha1.FindingDisrupts && allOff(f):
 		default:
 			if a.refused != "" {
-				f.Message = Cut(f.Message + "; " + a.refused)
+				f.Message = CutBefore(f.Message, "; "+a.refused)
 			}
 			w.held = append(w.held, f)
 			if f.Severity != k4allv1alpha1.FindingDisrupts && !l.hasAskFix(f) {
@@ -963,9 +1000,18 @@ func RefName(ref k4allv1alpha1.ObjectRef) string {
 
 // Cut keeps a status message within readiness.MaxMessage characters.
 func Cut(msg string) string {
+	return cutAt(msg, readiness.MaxMessage)
+}
+
+// CutBefore is Cut of msg and tail, where msg makes room for tail.
+func CutBefore(msg, tail string) string {
+	return Cut(cutAt(msg, max(readiness.MaxMessage-len([]rune(tail)), readiness.MaxMessage/3)) + tail)
+}
+
+func cutAt(msg string, n int) string {
 	r := []rune(msg)
-	if len(r) <= readiness.MaxMessage {
+	if len(r) <= n {
 		return msg
 	}
-	return string(r[:readiness.MaxMessage-1]) + "…"
+	return string(r[:n-1]) + "…"
 }

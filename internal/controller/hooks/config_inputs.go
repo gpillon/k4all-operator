@@ -31,14 +31,13 @@ type ConfigReader interface {
 const anyDedicatedIP = "any"
 
 // ConfigInputs implements ConfigReader: the Cilium settings, the features
-// that change its values, the pod network, and whether k4all runs MetalLB
+// that change its values (not ovsCni: BuildCiliumValues), the pod network, and whether k4all runs MetalLB
 // next to it (engine.MetalLBWanted), not at which address.
 func (h *CiliumHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
 	var in k4allv1alpha1.ClusterConfigSpec
 	in.Networking.CNI = config.Networking.CNI
 	in.Cluster.PodNetwork = config.Cluster.PodNetwork
 	in.Features.OVSBridge.Enabled = config.Features.OVSBridge.Enabled
-	in.Features.OVSCNI.Enabled = config.Features.OVSCNI.Enabled
 	in.Features.Virt.Enabled = config.Features.Virt.Enabled
 	if engine.MetalLBWanted(config) {
 		in.Ingress.Cilium.DedicatedIP = anyDedicatedIP
@@ -99,7 +98,8 @@ func (h *HeadlampHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4al
 	if engine.FeatureEnabled(engine.FeatureVelero, config) {
 		in.Features.Velero = &k4allv1alpha1.VeleroConfig{Enabled: true}
 	}
-	if engine.FeatureEnabled(engine.FeatureCloister, config) {
+	// Hosted clusters or the boot server: the same plugin.
+	if engine.FeatureEnabled(engine.FeatureCloister, config) || engine.FeatureEnabled(engine.FeatureCloisterBootServer, config) {
 		in.Features.Cloister = &k4allv1alpha1.CloisterConfig{Enabled: true}
 	}
 	if engine.FeatureEnabled(engine.FeatureGalleria, config) {
@@ -173,6 +173,11 @@ func (h *CDIHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alp
 }
 
 // ConfigInputs implements ConfigReader: nothing.
+func (h *MultusHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
+	return none
+}
+
+// ConfigInputs implements ConfigReader: nothing.
 func (h *NMStateHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
 	return none
 }
@@ -210,4 +215,13 @@ func (h *CloisterHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4all
 // ConfigInputs implements ConfigReader: nothing. The settings are Sync's.
 func (h *MetadataHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
 	return none
+}
+
+// ConfigInputs implements ConfigReader: whether hosted clusters are on, which
+// decides what of the manifest is applied (AppliesObject).
+func (h *CloisterBootHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) (in k4allv1alpha1.ClusterConfigSpec) {
+	if engine.FeatureEnabled(engine.FeatureCloister, config) {
+		in.Features.Cloister = &k4allv1alpha1.CloisterConfig{Enabled: true}
+	}
+	return in
 }

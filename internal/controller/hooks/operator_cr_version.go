@@ -78,8 +78,7 @@ func operatorCRWaits(
 	if err != nil {
 		return fmt.Sprintf("%s is being installed: its operator has not reported a version yet", kind), false
 	}
-	pinned, _, _ := unstructured.NestedString(cr.Object, "spec", "imageTag")
-	if order, ok := engine.CompareVersions(running, version); ok && order < 0 && pinned == "" {
+	if order, ok := engine.CompareVersions(running, version); ok && order < 0 && pinnedVersion(cr) == "" {
 		return fmt.Sprintf("%s runs %s, and its operator is rolling out %s", kind, running, version), false
 	}
 	if !ready {
@@ -89,6 +88,12 @@ func operatorCRWaits(
 		return fmt.Sprintf("the operator of %s has not finished with the last change of its resource", kind), false
 	}
 	return "", false
+}
+
+// pinnedVersion is the version that a person pinned in the CR, "" for none.
+func pinnedVersion(cr *unstructured.Unstructured) string {
+	pinned, _, _ := unstructured.NestedString(cr.Object, "spec", "imageTag")
+	return pinned
 }
 
 // getOperatorCR reads an operator's CR; found is false when neither the CR

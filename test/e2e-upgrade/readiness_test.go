@@ -370,7 +370,7 @@ func (s *readiness) heldForTheDatabase() {
 	s.expectMetrics(map[string]float64{
 		series("k4all_upgrade_node_blocked", "node", s.first, "reason", "WaitingForApproval"):  1,
 		series("k4all_upgrade_node_blocked", "node", s.second, "reason", "WaitingForApproval"): 0,
-		"k4all_remediations_active": 0,
+		upgradeRemediations: 0,
 	})
 }
 
@@ -392,7 +392,7 @@ func (s *readiness) appliesTheWindow() {
 	Eventually(func(g Gomega) {
 		g.Expect(recordStatus(s.running(g), rec.ID).Phase).To(Equal(k4allv1alpha1.RemediationApplied))
 	}, 3*time.Minute, pollInterval).Should(Succeed())
-	s.expectMetrics(map[string]float64{"k4all_remediations_active": 1})
+	s.expectMetrics(map[string]float64{upgradeRemediations: 1})
 
 	By("draining it: the instance waits for the node, its volume bound there")
 	hop := s.hopOf(approvalsRelease, s.first)
@@ -433,7 +433,7 @@ func (s *readiness) heldForTheBudget() {
 		"the bare pod has no fix to approve, only an answer: the node is DrainBlocked")
 	s.expectMetrics(map[string]float64{
 		series("k4all_upgrade_node_blocked", "node", s.second, "reason", "DrainBlocked"): 1,
-		"k4all_remediations_active": 0,
+		upgradeRemediations: 0,
 	})
 	s.expectEvent("DrainBlocked", bareRef, "node "+s.second+": BarePod")
 
@@ -507,7 +507,7 @@ func (s *readiness) succeeds(release string) func() {
 		for _, n := range []string{s.bootstrap, s.first, s.second} {
 			Expect(cordoned(n)).To(BeFalse(), "%s left cordoned", n)
 		}
-		want := map[string]float64{"k4all_remediations_active": 0}
+		want := map[string]float64{upgradeRemediations: 0}
 		for _, n := range []string{s.first, s.second} {
 			for _, reason := range []string{"DrainBlocked", "WaitingForApproval", "Remediating", "Restoring"} {
 				want[series("k4all_upgrade_node_blocked", "node", n, "reason", reason)] = 0
@@ -1010,6 +1010,10 @@ func (s *readiness) expectEvent(reason string, regarding k4allv1alpha1.ObjectRef
 		g.Expect(notes).To(ContainElement(ContainSubstring(note)), "%s Events of %s", reason, refText(regarding))
 	}, 2*time.Minute, pollInterval).Should(Succeed())
 }
+
+// upgradeRemediations is the series of the ClusterUpgrade's active
+// remediations: its operation is empty.
+var upgradeRemediations = series("k4all_remediations_active", "operation", "")
 
 // expectMetrics waits until the operator's metrics have the values of want.
 func (s *readiness) expectMetrics(want map[string]float64) {

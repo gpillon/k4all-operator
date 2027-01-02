@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 )
@@ -276,14 +277,17 @@ func (c *checker) podFindings(p *simPod, pl *plan, node string, f Facts) []Findi
 		f := one(k4allv1alpha1.FindingBlocks, KindBarePod, podKey(p.pod).ref(),
 			"declares no controller: a drain would delete it for good, and nothing recreates it; "+
 				"delete it, or recreate it under a controller")
-		f.Created = p.pod.CreationTimestamp.Time
+		f.UID, f.Created = p.pod.UID, p.pod.CreationTimestamp.Time
 		return []Finding{f}
 	case p.vm != nil:
 		v := p.vm
 		if (v.strategy == strategyLiveMigrate || v.strategy == strategyExternal) && !pl.canMigrate {
-			return []Finding{one(k4allv1alpha1.FindingBlocks, KindVMNotMigratable, v.key.ref(),
-				fmt.Sprintf("eviction strategy %s, but it cannot migrate live: %s; KubeVirt refuses its eviction for ever",
-					v.strategy, c.whyNoMigration(pl)))}
+			msg := fmt.Sprintf("eviction strategy %s, but it cannot migrate live: %s; KubeVirt refuses its eviction for ever",
+				v.strategy, c.whyNoMigration(pl))
+			if v.lost() {
+				msg += ", and nothing makes it again once it stops"
+			}
+			return []Finding{v.about(one(k4allv1alpha1.FindingBlocks, KindVMNotMigratable, v.key.ref(), msg))}
 		}
 		return nil
 	}
@@ -412,9 +416,16 @@ func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []F
 		msg += " (it cannot migrate live: " + c.whyNoMigration(pl) + ")"
 	}
 	res.VMShutdowns = append(res.VMShutdowns, v.key.String())
+	severity := k4allv1alpha1.FindingDisrupts
 	switch {
 	case v.vm == nil:
 		msg += "; it stays off: no VirtualMachine starts it again"
+		if ref := metav1.GetControllerOfNoCopy(v.vmi); ref != nil && ref.Kind != VirtualMachineGVK.Kind {
+			msg = "the drain shuts the VM down, and its " + ref.Kind + " makes another"
+		}
+		if v.lost() {
+			severity, msg = k4allv1alpha1.FindingBlocks, c.lostMessage(pl)
+		}
 		st.leave(p)
 		p.gone = true
 	case !v.restarts():
@@ -433,10 +444,20 @@ func (c *checker) drainVM(p *simPod, pl *plan, node string, res *NodeResult) []F
 			res.VMsDownUntilNodeBack = append(res.VMsDownUntilNodeBack, v.key.String())
 		}
 	}
-	f := finding(k4allv1alpha1.FindingDisrupts, KindVMShutdown, v.key.ref(), msg)
+	f := v.about(finding(severity, KindVMShutdown, v.key.ref(), msg))
 	f.Pods = []string{p.key}
 	f.Remediations = c.offers(KindVMShutdown, nil, c.cur[p.key], p, v.key.ref())
 	return []Finding{f}
+}
+
+// lostMessage says that the drain loses the VM for good, and what to do
+// instead: k4all migrates the VMs of a VirtualMachine only.
+func (c *checker) lostMessage(pl *plan) string {
+	const lost = "a drain would shut the VM down for good: no VirtualMachine and no other controller makes it again; "
+	if pl.canMigrate {
+		return lost + "migrate it live, stop it yourself, or accept that it is lost"
+	}
+	return lost + "stop it yourself, or accept that it is lost (it cannot migrate live: " + c.whyNoMigration(pl) + ")"
 }
 
 func (c *checker) whyNoRestart(pl *plan) string {

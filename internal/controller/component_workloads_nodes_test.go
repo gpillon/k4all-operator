@@ -150,7 +150,7 @@ func TestReconcile_ADaemonSetIsInstalledWithANodeThatIsDown(t *testing.T) {
 	reconcileRelease(t, r)
 	st := componentOf(t, c, "probe")
 	if st.State != k4allv1alpha1.ComponentStateInstalling ||
-		!strings.Contains(st.Message, "1 of 2 pods on the nodes that are up are updated and available (nodes that are down: 1)") {
+		!strings.Contains(st.Message, "1 of 2 pods on the nodes that are up are updated and available (down: down)") {
 		t.Fatalf("a node that is up still starts its pod: %s (%s), want Installing, counting the nodes that are up", st.State, st.Message)
 	}
 

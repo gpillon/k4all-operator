@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,6 +50,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
+	"github.com/gpillon/k4all-operator/internal/version"
 )
 
 // GraphSource returns the upgrade graph published at a URL: Get the one it
@@ -104,6 +106,10 @@ func offers(g *upgradegraph.Graph, target string) bool {
 	return ok && !r.Blocked
 }
 
+// operatorTryLook is how often it is asked whether the next try of the
+// operator's own update starts.
+const operatorTryLook = 30 * time.Second
+
 // leavingRequeue is how soon a leader that evicted its own pod looks again,
 // should its pod not be stopped.
 const leavingRequeue = 10 * time.Second
@@ -118,6 +124,7 @@ const leavingRequeue = 10 * time.Second
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=releasemanifests,verbs=get;list;watch
 // +kubebuilder:rbac:groups=k4all.magesgate.com,resources=networkbridges;clusternetworks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=k4all.magesgate.com,resources=nodejoinrequests,verbs=get;list;watch
 
 // Reconcile moves the ClusterUpgrade one step on. Before each node's cordon
 // it checks that node's readiness, with dry-run evictions, and refreshes the
@@ -128,17 +135,8 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if req.Name != k4allv1alpha1.ClusterUpgradeName {
 		return ctrl.Result{}, nil
 	}
-	cu := &k4allv1alpha1.ClusterUpgrade{}
-	// Past the cache, as the Nodes: the status is Decide's Previous. A cached
-	// copy from before the reconcile that finished a node (its Finish queues
-	// the next one at once) would write that node back without completedAt,
-	// and the Node no longer tells when it finished (k4all-operator#120).
-	if err := r.liveReader().Get(ctx, req.NamespacedName, cu); apierrors.IsNotFound(err) {
-		cu = &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName}}
-		if err := r.Create(ctx, cu); err != nil {
-			return ctrl.Result{}, fmt.Errorf("create ClusterUpgrade %s: %w", cu.Name, err)
-		}
-	} else if err != nil {
+	cu, err := r.clusterUpgrade(ctx)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -196,7 +194,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	in.SelfEvictTried = inFlight != "" && r.selfEvictTried == inFlight
 
-	if err := r.clusterState(ctx, d, &in); err != nil {
+	if err := r.clusterState(ctx, d, nodeList.Items, &in); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -207,7 +205,6 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	m := r.remediator(in)
 	var rollout []remediation.Found
-	var err error
 	if in.Records, rollout, err = m.read(ctx, cu.Status.Remediations,
 		remediation.UpgradeApprovals(cu.Spec.Approvals, cu.Spec.TargetRelease), remediation.UpgradeHop); err != nil {
 		return ctrl.Result{}, err
@@ -259,24 +256,56 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		restore: askedRestore}); err != nil {
 		return ctrl.Result{}, err
 	}
-	after := requeueAfter(status)
+	return ctrl.Result{RequeueAfter: nextLook(in, plan, base.Status, status)}, nil
+}
+
+// clusterUpgrade is the ClusterUpgrade named k4all, which is created when there
+// is none.
+//
+// It is read past the cache, as the Nodes: the status is Decide's Previous. A
+// cached copy from before the reconcile that finished a node (its Finish queues
+// the next one at once) would write that node back without completedAt, and the
+// Node no longer tells when it finished (k4all-operator#120).
+func (r *ClusterUpgradeReconciler) clusterUpgrade(ctx context.Context) (*k4allv1alpha1.ClusterUpgrade, error) {
+	cu := &k4allv1alpha1.ClusterUpgrade{}
+	err := r.liveReader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu)
+	if !apierrors.IsNotFound(err) {
+		return cu, err
+	}
+	cu = &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName}}
+	if err := r.Create(ctx, cu); err != nil {
+		return nil, fmt.Errorf("create ClusterUpgrade %s: %w", cu.Name, err)
+	}
+	return cu, nil
+}
+
+// nextLook is how soon to look again after a reconcile that changed the status
+// from before to status: as soon as the upgrade itself needs it (requeueAfter),
+// a record that is put back, the next try of the operator's own update, or the
+// next periodic readiness check of plan.
+func nextLook(in clusterupgrade.Input, plan clusterupgrade.ReadinessPlan, before, status k4allv1alpha1.ClusterUpgradeStatus) time.Duration {
+	after := putBackSoon(requeueAfter(status), before.Remediations, status.Remediations)
+	if clusterupgrade.OperatorTryAhead(in) {
+		after = min(after, operatorTryLook)
+	}
 	if plan.Periodic && status.Readiness != nil {
 		if next := clusterupgrade.NextCheck(status.Readiness).Sub(in.Now); next < after {
 			after = max(next, time.Second)
 		}
 	}
-	return ctrl.Result{RequeueAfter: after}, nil
+	return after
 }
 
 // runActions runs Decide's actions on the Nodes and notes in status the
 // evictions refused. It returns the checks it ran to read the refusals.
 //
-// Before a cordon, and before it asks a node for a release (a cluster patch
-// cordons none), it reads the network once more: the readiness check took its
-// time since the last look, and a change may have begun
-// (NetworkReconciler.announce). Decide then answers again, with that. A change
-// that waits to be confirmed holds the sync on the node, and the request holds
-// the change on the other nodes: asked for then, neither would end.
+// Before a cordon, before it asks a node for a release (a cluster patch
+// cordons none) and before a try of the operator's own update, it reads the
+// network once more: the readiness check took its time since the last look, and
+// a change may have begun (NetworkReconciler.announce). Decide then answers
+// again, with that. A change that waits to be confirmed holds the sync on the
+// node, and the request holds the change on the other nodes: asked for then,
+// neither would end.
 func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input, nodes []corev1.Node,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
@@ -287,7 +316,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 	}
 	log := logf.FromContext(ctx)
 	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool {
-		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget
+		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget || a.Kind == clusterupgrade.TryOperator
 	}) {
 		var err error
 		if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
@@ -316,7 +345,7 @@ func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m 
 			}
 			m.run(ctx, live, *a.Record, a.Kind == clusterupgrade.ApplyRemediation, upgradeNotes{in: in, status: status}, in.Records)
 		case clusterupgrade.Evict:
-			refused, err := d.evictions(ctx, a.Pods)
+			refused, err := d.evictions(ctx, a.Pods, in.Pods[a.Node])
 			if err != nil {
 				return checks, fmt.Errorf("%s %s: %w", a.Kind, a.Node, err)
 			}
@@ -369,28 +398,38 @@ func recordIDs(value string) []string {
 // consumeAsks removes the admin's asks this reconcile answered: the retry,
 // retry-remediation, check-readiness and restore annotations.
 func (r *ClusterUpgradeReconciler) consumeAsks(ctx context.Context, cu *k4allv1alpha1.ClusterUpgrade, a asks) error {
-	consumed := map[string]interface{}{}
+	var consumed []string
 	if a.retry {
-		consumed[k4allv1alpha1.ClusterUpgradeRetryAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeRetryAnnotation)
 	}
 	if a.retryRecords {
-		consumed[k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeRetryRemediationAnnotation)
 	}
 	if a.check {
-		consumed[k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeCheckReadinessAnnotation)
 	}
 	if a.restore {
-		consumed[k4allv1alpha1.ClusterUpgradeRestoreAnnotation] = nil
+		consumed = append(consumed, k4allv1alpha1.ClusterUpgradeRestoreAnnotation)
 	}
-	if len(consumed) == 0 {
+	return removeAnnotations(ctx, r.Client, cu, consumed)
+}
+
+// removeAnnotations removes the annotations names of obj, an admin's asks
+// that were answered.
+func removeAnnotations(ctx context.Context, c client.Client, obj client.Object, names []string) error {
+	if len(names) == 0 {
 		return nil
+	}
+	consumed := map[string]interface{}{}
+	for _, name := range names {
+		consumed[name] = nil
 	}
 	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": consumed}})
 	if err != nil {
 		return err
 	}
-	if err := r.Patch(ctx, cu, client.RawPatch(types.MergePatchType, patch)); err != nil {
-		return fmt.Errorf("remove the retry, check-readiness and restore annotations: %w", err)
+	if err := c.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return fmt.Errorf("remove the annotations %s: %w", strings.Join(names, ", "), err)
 	}
 	return nil
 }
@@ -474,9 +513,9 @@ func (u upgradeNotes) dropRecord(id string) { clusterupgrade.DropRecord(u.status
 // clusterState fills in what Decide needs of the cluster besides its Nodes:
 // the PodDisruptionBudgets short of healthy pods, the release and the
 // components of the cluster's manifest, the DaemonSet pods that are not back
-// on the node that finished last, Rook's work on Ceph, and the network change
-// in work.
-func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, in *clusterupgrade.Input) error {
+// on the node that finished last, Rook's work on Ceph, the network change in
+// work, and the control plane that joins.
+func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, nodes []corev1.Node, in *clusterupgrade.Input) error {
 	var err error
 	if in.UnhealthyPDBs, err = d.unhealthyPDBs(ctx); err != nil {
 		return err
@@ -492,7 +531,10 @@ func (r *ClusterUpgradeReconciler) clusterState(ctx context.Context, d drainer, 
 			return err
 		}
 	}
-	in.NetworkBusy, err = r.networkBusy(ctx)
+	if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
+		return err
+	}
+	in.JoinBusy, err = controlPlaneJoins(ctx, r.liveReader(), r.Self.Namespace, nodes, in.Now)
 	return err
 }
 
@@ -628,24 +670,13 @@ func syncInWork(nodes []corev1.Node) string {
 //   - ManifestUnsettled, the reason and message of that condition while a
 //     component failed or still changes;
 //   - Components, those that are not Installed, and ManifestPaused, when
-//     their states are from before a hop.
-//
-// Read past the cache, as the Nodes: the status must not name a cluster patch
-// before the manifest says it. A cluster has one ReleaseManifest; of several,
-// the first by name counts.
+//     their states are from before a hop;
+//   - Operator, its status.operator.wentBack, while that is what it asks for
+//     or went back from.
 func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *clusterupgrade.Input) error {
-	list := &k4allv1alpha1.ReleaseManifestList{}
-	if err := r.liveReader().List(ctx, list); err != nil {
-		return fmt.Errorf("list ReleaseManifests: %w", err)
-	}
-	if len(list.Items) == 0 {
-		return nil
-	}
-	first := &list.Items[0]
-	for i := range list.Items {
-		if list.Items[i].Name < first.Name {
-			first = &list.Items[i]
-		}
+	first, err := r.releaseManifest(ctx)
+	if first == nil || err != nil {
+		return err
 	}
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil && c.Status == metav1.ConditionFalse &&
 		c.Reason == clusterupgrade.ManifestHeldReason {
@@ -659,9 +690,39 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil {
 		in.ManifestPaused = c.Status == metav1.ConditionFalse && c.Reason == clusterupgrade.ManifestPausedReason
 	}
+	if !asksForAnotherOperator(first) {
+		in.Operator = wentBack(first)
+	}
 	in.ManifestRelease = first.Spec.OSImage.ImageTag
 	in.Components = clusterupgrade.Components(first.Status.Components)
 	return nil
+}
+
+// releaseManifest is the cluster's ReleaseManifest, nil when there is none.
+// Read past the cache, as the Nodes: the status must not name a cluster patch
+// before the manifest says it. A cluster has one ReleaseManifest; of several,
+// the first by name counts.
+func (r *ClusterUpgradeReconciler) releaseManifest(ctx context.Context) (*k4allv1alpha1.ReleaseManifest, error) {
+	list := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.liveReader().List(ctx, list); err != nil {
+		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
+	}
+	var first *k4allv1alpha1.ReleaseManifest
+	for i := range list.Items {
+		if first == nil || list.Items[i].Name < first.Name {
+			first = &list.Items[i]
+		}
+	}
+	return first, nil
+}
+
+// wentBack is the update of the operator itself that was taken back, nil when
+// there is none.
+func wentBack(rm *k4allv1alpha1.ReleaseManifest) *k4allv1alpha1.OperatorWentBack {
+	if rm.Status.Operator == nil {
+		return nil
+	}
+	return rm.Status.Operator.WentBack
 }
 
 // announceNotInstalled records an Event when a node was cordoned while
@@ -826,10 +887,15 @@ func nodeReady(n *corev1.Node) bool {
 	return false
 }
 
-// run applies one action of Decide to its Node. target is the request it was
-// decided for, spec.targetRelease.
+// run applies one action of Decide to its Node, and TryOperator and ForgetTries
+// to the ReleaseManifest. target is the request it was decided for,
+// spec.targetRelease.
 func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action, target string) error {
 	switch a.Kind {
+	case clusterupgrade.TryOperator:
+		return r.allowTry(ctx, a.Release, retryOperator(a.Release, a.Try))
+	case clusterupgrade.ForgetTries:
+		return r.allowTry(ctx, a.Release, a.Release)
 	case clusterupgrade.Cordon:
 		node := &corev1.Node{}
 		if err := r.Get(ctx, types.NamespacedName{Name: a.Node}, node); err != nil {
@@ -847,8 +913,19 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			},
 			"spec": map[string]interface{}{"unschedulable": true},
 		})
+	case clusterupgrade.AskDownload, clusterupgrade.ForgetDownload:
+		var release interface{}
+		if a.Kind == clusterupgrade.AskDownload {
+			release = a.Release
+		}
+		return r.patchNode(ctx, a.Node, map[string]interface{}{
+			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
+				k4allv1alpha1.NodeUpgradeDownloadAnnotation:      release,
+				k4allv1alpha1.NodeUpgradeDownloadStateAnnotation: nil, // of an earlier request
+			}},
+		})
 	case clusterupgrade.Evict:
-		_, err := r.drainer().evict(ctx, a.Pods)
+		_, err := r.drainer().evict(ctx, a.Pods, nil)
 		return err
 	case clusterupgrade.Uncordon:
 		// From here a cordon on the node is the admin's: Finish leaves it.
@@ -864,6 +941,9 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			"metadata": map[string]interface{}{"annotations": map[string]interface{}{
 				k4allv1alpha1.NodeUpgradeTargetAnnotation: a.Release,
 				k4allv1alpha1.NodeUpgradeAskedAnnotation:  clusterupgrade.Asked(a.Release, target),
+				// The hop takes over the image that is there.
+				k4allv1alpha1.NodeUpgradeDownloadAnnotation:      nil,
+				k4allv1alpha1.NodeUpgradeDownloadStateAnnotation: nil,
 			}},
 		})
 	case clusterupgrade.Finish:
@@ -875,6 +955,9 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 			k4allv1alpha1.NodeUpgradeCordonedAnnotation: nil,
 			k4allv1alpha1.NodeUpgradeTargetAnnotation:   nil,
 			k4allv1alpha1.NodeUpgradeDoneAnnotation:     nil,
+			// Of a drain that a Stop ended.
+			k4allv1alpha1.NodeUpgradeDownloadAnnotation:      nil,
+			k4allv1alpha1.NodeUpgradeDownloadStateAnnotation: nil,
 		}
 		if !a.KeepAsked {
 			annotations[k4allv1alpha1.NodeUpgradeAskedAnnotation] = nil
@@ -914,6 +997,24 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 	return fmt.Errorf("unknown action %q", a.Kind)
 }
 
+// allowTry tells the release controller to start a try of the operator's version
+// failed, or at zero: value is for RetryOperatorAnnotation. A person's word to
+// start at zero that it has not read yet stays: the next try does not take its
+// place, and a retry here does not take the place of the word that asks nothing.
+func (r *ClusterUpgradeReconciler) allowTry(ctx context.Context, failed, value string) error {
+	rm, err := r.releaseManifest(ctx)
+	if rm == nil || err != nil {
+		return err
+	}
+	unread := rm.Annotations[RetryOperatorAnnotation]
+	if value != failed && (version.Same(unread, failed) || unread == retryOperator(failed, 0)) {
+		return nil
+	}
+	base := rm.DeepCopy()
+	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, value)
+	return r.Patch(ctx, rm, client.MergeFrom(base))
+}
+
 func (r *ClusterUpgradeReconciler) patchNode(ctx context.Context, name string, patch map[string]interface{}) error {
 	data, err := json.Marshal(patch)
 	if err != nil {
@@ -925,7 +1026,8 @@ func (r *ClusterUpgradeReconciler) patchNode(ctx context.Context, name string, p
 
 // SetupWithManager sets up the controller with the Manager. Every Node
 // change reaches the ClusterUpgrade, as k4all-upgrade reports through the
-// Node annotations, and so does every change of a ReleaseManifest's spec.
+// Node annotations, and so does every change of a ReleaseManifest's spec, and
+// of the proxy that the graph is read through.
 func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toUpgrade := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}}}
@@ -940,8 +1042,37 @@ func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			UpdateFunc: func(e event.UpdateEvent) bool { return !onlyDrainReadinessChanged(e.ObjectOld, e.ObjectNew) },
 		})).
 		// The cluster's release is the ReleaseManifest's imageTag: a sync
-		// moves it, and the status follows at once.
-		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// moves it, and the status follows at once. So it does when the
+		// operator's own update is taken back.
+		Watches(&k4allv1alpha1.ReleaseManifest{}, toUpgrade, builder.WithPredicates(
+			predicate.Or(predicate.GenerationChangedPredicate{}, wentBackChange))).
+		Watches(&k4allv1alpha1.ClusterConfig{}, toUpgrade, builder.WithPredicates(proxyChange)).
 		Named("clusterupgrade").
 		Complete(r)
+}
+
+// wentBackChange passes a change of what the ReleaseManifest says of a way
+// back of the operator's own update, and of its tries.
+var wentBackChange = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*k4allv1alpha1.ReleaseManifest)
+		after, okAfter := e.ObjectNew.(*k4allv1alpha1.ReleaseManifest)
+		return okBefore && okAfter && !equality.Semantic.DeepEqual(wentBack(before), wentBack(after))
+	},
+}
+
+// proxyChange passes a change of the ClusterConfig's proxy, and nothing else
+// of it: a graph that could not be read is read again at once.
+var proxyChange = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*k4allv1alpha1.ClusterConfig)
+		after, okAfter := e.ObjectNew.(*k4allv1alpha1.ClusterConfig)
+		return okBefore && okAfter && !equality.Semantic.DeepEqual(before.Spec.Proxy, after.Spec.Proxy)
+	},
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -26,6 +27,7 @@ type ManifestApplier struct {
 	client     client.Client
 	log        logr.Logger
 	httpClient *http.Client
+	egress     *egress.Source
 	retries    retries
 	kept       keptSources
 }
@@ -37,6 +39,11 @@ func NewManifestApplier(c client.Client, log logr.Logger) *ManifestApplier {
 		httpClient: &http.Client{Timeout: 2 * time.Minute},
 		retries:    downloadRetries,
 	}
+}
+
+// through sends the applier's downloads through the proxies of source.
+func (m *ManifestApplier) through(source *egress.Source) {
+	m.egress, m.httpClient.Transport = source, source.Transport()
 }
 
 // ObjectMutator changes objects of a manifest component before their
@@ -65,14 +72,17 @@ type ObjectMutator interface {
 func (m *ManifestApplier) Apply(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
 ) ([]k4allv1alpha1.ComponentPatch, error) {
-	patches, _, err := m.applyObjects(ctx, name, spec, mutator)
+	patches, _, err := m.applyObjects(ctx, name, spec, mutator, nil, nil)
 	return patches, err
 }
 
-// applyObjects is Apply. It also names the workloads among the objects it
-// applied (workloadsOf), for the rollout that follows.
+// applyObjects is Apply for the objects chosen accepts (OnlyObjects), all of
+// them when it is nil. It also names the workloads among the objects it
+// applied (workloadsOf), for the rollout that follows. before is asked with all
+// of them first (BeforeApply).
 func (m *ManifestApplier) applyObjects(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, mutator ObjectMutator,
+	chosen func(*unstructured.Unstructured) bool, before LookAhead,
 ) ([]k4allv1alpha1.ComponentPatch, []k4allv1alpha1.WorkloadReference, error) {
 	urls := spec.Sources
 	if len(urls) == 0 && spec.Source != "" {
@@ -87,25 +97,21 @@ func (m *ManifestApplier) applyObjects(
 	// The workloads among the objects applied, for the rollout that follows.
 	var applied []unstructured.Unstructured
 	patches := newPatchFolder(spec.Patches, m.client.Scheme())
-	// prepare fills in the component's namespace and folds the patches into
-	// obj, once: the inline manifests' apply is retried with the same object.
-	prepare := func(obj *unstructured.Unstructured) error {
-		manifestNamespace := obj.GetNamespace()
-		if spec.Namespace != "" && obj.GetNamespace() == "" && isNamespaced(*obj) {
-			obj.SetNamespace(spec.Namespace)
+	read := m.sourceReader(ctx, name, spec)
+	if before != nil {
+		if objects, err := m.applyWrites(spec, urls, read, chosen); err != nil {
+			m.log.Info("what the apply would write cannot be read", "component", name, "error", err.Error())
+		} else if err := before(ctx, spec, objects); err != nil {
+			return nil, nil, err
 		}
-		return patches.fold(obj, manifestNamespace)
 	}
 
 	// Apply URL-sourced manifests first
 	for _, url := range urls {
 		m.log.Info("applying manifest", "component", name, "url", url)
-		body, kept := m.kept.get(name, spec, url)
-		if !kept {
-			var err error
-			if body, err = m.fetch(ctx, url); err != nil {
-				return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
-			}
+		body, err := read(url)
+		if err != nil {
+			return nil, nil, fmt.Errorf("fetch %s: %w", url, err)
 		}
 		objects, err := decodeMultiDoc(body)
 		if err != nil {
@@ -113,8 +119,11 @@ func (m *ManifestApplier) applyObjects(
 		}
 
 		for _, obj := range objects {
-			if err := prepare(&obj); err != nil {
+			if err := prepareObject(&obj, spec, patches); err != nil {
 				return nil, nil, fmt.Errorf("%s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+			}
+			if chosen != nil && !chosen(&obj) {
+				continue
 			}
 			if err := m.serverSideApply(ctx, &obj, spec, mutator); err != nil {
 				return nil, nil, fmt.Errorf("apply %s %s/%s: %w",
@@ -138,8 +147,11 @@ func (m *ManifestApplier) applyObjects(
 		}
 
 		for _, obj := range objects {
-			if err := prepare(&obj); err != nil {
+			if err := prepareObject(&obj, spec, patches); err != nil {
 				return nil, nil, fmt.Errorf("inline %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+			}
+			if chosen != nil && !chosen(&obj) {
+				continue
 			}
 			if err := m.serverSideApplyWithRetry(ctx, &obj, spec, mutator); err != nil {
 				return nil, nil, fmt.Errorf("apply inline %s %s/%s: %w",
@@ -153,6 +165,76 @@ func (m *ManifestApplier) applyObjects(
 
 	m.kept.forget(name)
 	return patches.unfolded(), workloadsOf(applied, spec.Namespace), nil
+}
+
+// prepareObject fills in the component's namespace and folds the patches into
+// obj, once: the inline manifests' apply is retried with the same object.
+func prepareObject(obj *unstructured.Unstructured, spec k4allv1alpha1.ComponentSpec, patches *patchFolder) error {
+	manifestNamespace := obj.GetNamespace()
+	if spec.Namespace != "" && obj.GetNamespace() == "" && isNamespaced(*obj) {
+		obj.SetNamespace(spec.Namespace)
+	}
+	return patches.fold(obj, manifestNamespace)
+}
+
+// sourceReader reads the sources of one apply: what the try before kept of
+// them (keptSources), and each of the others once, also when it fails.
+func (m *ManifestApplier) sourceReader(
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec,
+) func(url string) ([]byte, error) {
+	type answer struct {
+		body []byte
+		err  error
+	}
+	answers := map[string]answer{}
+	return func(url string) ([]byte, error) {
+		if body, kept := m.kept.get(name, spec, url); kept {
+			return body, nil
+		}
+		a, asked := answers[url]
+		if !asked {
+			a.body, a.err = m.fetch(ctx, url)
+			answers[url] = a
+		}
+		return a.body, a.err
+	}
+}
+
+// applyWrites are the objects as applyObjects is about to write them, but for
+// what its mutator changes. It folds the patches with a folder of its own: in
+// the one of the apply a patch counts as folded once its object is written.
+func (m *ManifestApplier) applyWrites(
+	spec k4allv1alpha1.ComponentSpec, urls []string, read func(url string) ([]byte, error),
+	chosen func(*unstructured.Unstructured) bool,
+) ([]unstructured.Unstructured, error) {
+	bodies := make([][]byte, 0, len(urls)+len(spec.InlineManifests))
+	for _, url := range urls {
+		body, err := read(url)
+		if err != nil {
+			return nil, fmt.Errorf("fetch %s: %w", url, err)
+		}
+		bodies = append(bodies, body)
+	}
+	for _, raw := range spec.InlineManifests {
+		bodies = append(bodies, []byte(raw))
+	}
+	patches := newPatchFolder(spec.Patches, m.client.Scheme())
+	var writes []unstructured.Unstructured
+	for _, body := range bodies {
+		objects, err := decodeMultiDoc(body)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range objects {
+			if err := prepareObject(&obj, spec, patches); err != nil {
+				return nil, err
+			}
+			if chosen == nil || chosen(&obj) {
+				writes = append(writes, obj)
+			}
+		}
+	}
+	return writes, nil
 }
 
 func (m *ManifestApplier) serverSideApplyWithRetry(
@@ -232,13 +314,14 @@ func (m *ManifestApplier) fetchAndDecode(ctx context.Context, url string) ([]uns
 	return decodeMultiDoc(body)
 }
 
-// fetch reads what is at url, with the applier's retries.
+// fetch reads what is at url, with the applier's retries. The error says
+// which way it went when a proxy is set.
 func (m *ManifestApplier) fetch(ctx context.Context, url string) (body []byte, err error) {
 	err = m.retries.do(ctx, func() error {
 		body, err = m.fetchOnce(ctx, url)
 		return err
 	})
-	return body, err
+	return body, m.egress.Explain(ctx, url, err)
 }
 
 func (m *ManifestApplier) fetchOnce(ctx context.Context, url string) ([]byte, error) {
@@ -332,7 +415,7 @@ func (m *ManifestApplier) serverSideApply(
 			if err := mutator.Mutate(ctx, spec, desired, live); err != nil {
 				return err
 			}
-		} else if err := keepLiveEntries(desired, live); err != nil {
+		} else if err := KeepLiveEntries(desired, live); err != nil {
 			return err
 		}
 		return m.apply(ctx, desired)
@@ -342,6 +425,7 @@ func (m *ManifestApplier) serverSideApply(
 // FieldManager is the field manager of every write of the operator: its
 // server-side applies, and its creates, updates and patches through the
 // manager's client (spec R3, §16.2). Consoles tell what k4all owns from it.
+// The CRDs of a chart's crds/ have one of their own (chartCRDFieldManager).
 const FieldManager = "k4all-operator"
 
 // apply server-side applies obj as the k4all-operator, taking over the fields

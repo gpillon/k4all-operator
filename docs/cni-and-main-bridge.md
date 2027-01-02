@@ -5,8 +5,8 @@ Two fields of the ClusterConfig say what a cluster is installed with: `spec.netw
 it has no safe way to carry the change out: an earlier operator acted on the edit at once and left the cluster
 without a pod network, or moved every node's address at the same moment.
 
-From v0.8.0 it also refuses to turn `spec.features.ovsCni.enabled` off on a cluster that has Multus, because an
-earlier operator removed Multus and left the nodes unable to start a pod.
+Turning `spec.features.ovsCni.enabled` off is carried out node by node, and waits while something uses the secondary
+networks or a node is not `Ready` ([below](#turned-off)).
 
 This page says what the operator reads, what it writes when it refuses, and what to do in each state.
 
@@ -139,6 +139,21 @@ pool in it stays, and so does another pool that you moved the pods to.
 change of a feature, and the other pools were deleted. There set `calico` to `Unmanaged` in the ReleaseManifest before
 you add a pool, and to `Managed` again only after the update.
 
+### How long a new version of Calico takes
+
+The tigera operator replaces `calico-node` on one node after the other, and the component `calico` is `Installed` when
+the last one runs the new version. A node takes 10 seconds to a minute. The component is `Failed` after 30 minutes, and
+after one minute more for each node over 20, 45 minutes at most; it is `Installed` by itself when the rollout ends.
+
+`k4all-upgrade` waits 45 minutes for all components of a cluster patch or a hop (`componentsTimeoutMinutes`), and then
+stops in HOLD. At a minute for each node that is enough **up to about 40 nodes**, and up to about 20 when the release
+has a step for Calico (`upgradePath`), because then every node is replaced twice. On a larger cluster, or with a slow
+registry, raise `componentsTimeoutMinutes` on the nodes first.
+
+A node that is down is left out: the component waits for the nodes that are up. But that node is also the one pod that
+may be missing, so the others can stop where they are. The message of the component names it. Bring the node back, or
+delete its Node when it is gone for good, and the rollout goes on.
+
 ### Calico's address of a node
 
 Calico keeps one address for each node, and the pods' traffic between nodes goes there. From v0.8.2 the operator
@@ -252,125 +267,174 @@ uninstalls MetalLB at once.
 
 ## Secondary networks (`features.ovsCni`)
 
-Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI. Of the components that are there, the operator
-applies only `cilium` again, on a cluster with Cilium, and none on a cluster with Calico. It is the same with every
-field of the ClusterConfig: an edit applies the components that read the field, in the order of their dependencies, and
-the others stay `Installed` as they are.
+Turning `spec.features.ovsCni.enabled` on installs Multus and OVS CNI, and applies no other component again, with
+Cilium or with Calico. It is the same with every field of the ClusterConfig: an edit applies the components that read
+the field, in the order of their dependencies, and the others stay `Installed` as they are.
 
-### Turned on over a running Cilium
+### After a boot
 
-`spec.features.ovsCni.enabled` installs Multus and OVS CNI. On Cilium it also gives Cilium the Helm value
-`cni.exclusive: false`, which is `cni-exclusive: "false"` in `cilium-config`. The operator does not restart the Cilium
-agents, and an agent reads `cilium-config` only when it starts. On a cluster installed with the feature on, the
-agents start with the value and nothing more is needed. Turned on later, this happens:
+Multus asks the API server for each new pod, by default at the address of the `kubernetes` Service. That address answers
+only once kube-proxy or Cilium runs, and the pods of a node that boots do not wait for that.
 
-- An agent from before still runs with `cni-exclusive` on. It watches `/etc/cni/net.d` and renames every CNI
-  configuration that is not its own: Multus's `00-multus.conflist` becomes `00-multus.conflist.cilium_bak` a moment
-  after Multus wrote it.
-- Multus writes that file once, when its pod starts.
-- The agents that restart later no longer rename anything, and nothing writes the file again.
+- **With one control plane** the operator gives Multus the API server's own endpoint, the one the Cilium agents use: the
+  `controlPlaneEndpoint` of `kube-system/kubeadm-config`, or the address of the control plane.
+  `KUBERNETES_SERVICE_HOST` on the container `kube-multus` of `ds/kube-multus-ds` shows it.
+- **With several control planes** Multus keeps the Service. It reaches every API server, while the address that the
+  control planes share answers nobody for 15 to 20 seconds when the node that holds it loses its API server. The first
+  pods of a node that boots can fail once then, and the kubelet starts them again.
 
-Every component then says `Installed`, and a pod that asks for a secondary network runs with its first interface
-only, without the annotation `k8s.v1.cni.cncf.io/network-status`. Seen with v0.7.5 and with v0.8.0-rc.1.
+A control plane is a node with the label `node-role.kubernetes.io/control-plane`, `Ready` or not. When a second one
+joins, or the last but one is deleted from the cluster, Multus's pods are replaced once. Multus also keeps the Service
+when no node has the label, or when the cluster does not tell the endpoint.
 
-What to do: restart cilium-operator, then the agents, then Multus. From v0.8.0 the message of the `cilium` component,
-which waits for the agents' restart, gives the whole command when `cni-exclusive` turned off is among what the agents
-have not read:
+With Cilium, the operator also sets the Helm value `apiRateLimit: endpoint-create=rate-limit:10/s`, which is
+`api-rate-limit` in `cilium-config`: the rate at which an agent starts to make the networks of new pods. With Cilium's
+own, 0.5 a second, the pods of a node that boots wait for each other, and an agent refuses the ones that would wait more
+than 60 seconds (`429 putEndpointIdTooManyRequests`). `componentOverrides.cilium` can set another value. An agent reads
+it when it starts, and k4all asks for no restart for it.
+
+### Cilium leaves other CNI configurations alone
+
+Multus works through a CNI configuration of its own, `/etc/cni/net.d/00-multus.conflist`. By default Cilium renames
+every configuration in that directory that is not its own to `*.cilium_bak`. The operator gives Cilium the Helm value
+`cni.exclusive: false` on every cluster, with `features.ovsCni` or without, which is `cni-exclusive: "false"` in
+`cilium-config`. An agent reads it only when it starts. All agents of a cluster installed with operator v0.9.0 or later
+have it from the start: there the feature can be turned on at any time, and nothing of Cilium restarts.
+
+On a cluster that comes from an older operator, Cilium is applied once with the value. That changes `cilium-config`
+and no pod template, so no agent, no Envoy and no cilium-operator restarts. Each agent takes the value at its next
+restart, which an upgrade that restarts the node brings. Without the feature nothing waits for that, and no message
+asks for it.
+
+**The feature turned on before all agents have restarted.** An agent from before still renames Multus's file a moment
+after Multus wrote it. On its node a pod that asks for a secondary network runs with its first interface only, without
+the annotation `k8s.v1.cni.cncf.io/network-status`. The message of the `cilium` component then names these nodes, and
+gives the command that restarts cilium-operator and the agents. It is the quick way; restarting the nodes does it too:
 
 ```sh
 kubectl -n kube-system delete pods -l io.cilium/app=operator --timeout=2m && \
   kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m && \
   kubectl -n kube-system rollout restart ds/cilium && \
-  kubectl -n kube-system rollout status ds/cilium --timeout=30m && \
-  kubectl -n kube-system rollout restart ds/kube-multus-ds && \
-  kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=10m
+  kubectl -n kube-system rollout status ds/cilium --timeout=30m
 ```
 
-Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary network; those
-that asked for one before then must be made again. For a VM that means a stop and a start.
+- **The operator does not restart the agents for this.** While an agent restarts, pods whose network policies have DNS
+  rules (`toFQDNs`) can lose DNS, and new pods on the node wait.
+- **The operator restarts Multus.** Multus writes its file once, when its pod starts. On each node where the agent
+  restarted after Multus, the operator deletes Multus's pod, and the new one writes the file. Running pods and VMs
+  notice nothing. It does this once for each change of the value: the annotation
+  `k4all.magesgate.com/multus-after-agents` of `cilium-config` says for which one it is done. A Multus that k4all did
+  not apply is left alone.
+- **Pods and VMs that asked for a secondary network before that must be made again.** For a VM that means a stop and a
+  start.
 
 The command is the same on a cluster of one node and on one of several:
 
 - **cilium-operator's pods are deleted, and the command goes on once one of them is available.** The agents need one
   cilium-operator that runs the new configuration: it registers the CRDs they wait for. The wait is a floor, not a
   proof: it can be met before the new pod is ready. An agent waits five minutes for its CRDs, and cilium-operator
-  registers them in seconds.
+  registers them in seconds. A rollout of its Deployment cannot end on one node: the chart runs two replicas and keeps
+  them on different nodes, so the new pods find no place next to the old one.
 - **Every step that waits has a timeout.** A step that times out ends the command with an error, and the steps after
-  it have not run. The whole command is safe to run again: cilium-operator, the agents and Multus restart once more.
-- **The agents get 30 minutes.** On a cluster where their restart takes longer, the fourth step times out while the
+  it have not run. The whole command is safe to run again: cilium-operator and the agents restart once more.
+- **The agents get 30 minutes.** On a cluster where their restart takes longer, the last step times out while the
   agents go on restarting. Do not start again from the top then: wait for them
-  (`kubectl -n kube-system rollout status ds/cilium`), then run the last two commands.
+  (`kubectl -n kube-system rollout status ds/cilium`).
 
-Before v0.8.0 the command began with `kubectl rollout restart deploy/cilium-operator` and waited for that rollout.
-On a cluster of one node that rollout cannot end: the chart runs two replicas and keeps them on different nodes, so the
-new pods find no place next to the old one, and the old one stays while no new one is available. Seen on one node
-with v0.8.0-rc.2: after ten minutes the command ended with
-`error: deployment "cilium-operator" exceeded its progress deadline`, cilium-operator, the agents and Multus had not
-restarted, and two more cilium-operator pods were left `Pending`. The command above is also the repair after that
-one: its first step deletes those pods too.
+### Another CNI installed by hand
 
-What the operator does not do:
+The container runtime uses the first configuration in `/etc/cni/net.d`, by name, and Cilium's is `05-cilium.conflist`.
+As Cilium does not rename other files, one that sorts before it (`00-...`, `01-...`) is used for every new pod on the
+node. k4all does not look for such files. Whoever installed another CNI or a CNI plugin by hand has to know:
 
-- **It does not restart Multus.** The command does.
-- **It does not see whether Multus restarted.** Once the agents have restarted, the message is gone and the component
-  is `Installed` as before, with or without Multus's restart. After a restart of the agents alone, run the last two
-  commands. On a node, `ls /etc/cni/net.d` tells: `00-multus.conflist.cilium_bak` without `00-multus.conflist` means
-  Multus has still to restart there.
-- **It names Multus only when it knows that `cni-exclusive` changed.** The annotation
-  `k4all.magesgate.com/config-changed-keys` of `cilium-config` says what it recorded. When it could not see what an
-  apply changed, the annotation says `unknown` and the command stops at the agents: restart Multus after them all the
-  same, if the feature was turned on since the agents started.
+- **Remove what is left of a CNI that is no longer used**, on every node, before the node or its agent restarts:
+  `ls /etc/cni/net.d`. A file whose name sorts after `05-cilium.conflist` is not used, and does no harm.
+- **A file that an older agent renamed stays renamed** (`*.cilium_bak`), and is not used. A program that writes its file
+  again, at its own start or at the node's, is used from then on, if its file comes first.
+- **A plugin that is meant to work with Cilium**, such as a Multus of your own, needs exactly this, and no setting.
+- **To give Cilium the directory for itself**, set the value back. Your own value always wins over k4all's. Do not do it
+  with `features.ovsCni`: no pod gets a secondary network then. The agents take it when they restart, and the message
+  of the `cilium` component asks for that.
 
-A NetworkBridge that waits for the same restart of the agents gives the same command in its status.
+  ```yaml
+  spec:
+    componentOverrides:
+      cilium:
+        values:
+          cni:
+            exclusive: true
+  ```
 
-### Turned off: refused
+### Turned off
 
-From v0.8.0 the operator refuses to turn `features.ovsCni` off on a cluster where Multus is installed. Multus and
-OVS CNI stay installed and managed, the ClusterConfig gets the condition `SecondaryNetworks` with reason `Refused`,
-and setting the field back to `true` clears it. An earlier operator removed Multus and left its CNI configuration on
-every node, where no new pod could start afterwards.
+Multus's pod writes `/etc/cni/net.d/00-multus.conflist` on its node, first in the directory, and a token for the API
+server beside it. Every pod start on the node goes through Multus then, also of a pod that asks for no secondary
+network, and the token is refused as soon as Multus's pod is deleted. A node with that file and without Multus starts
+no new pod, while its running pods go on and it is `Ready`. So with `features.ovsCni.enabled: false` the operator takes
+the file off every node first, and removes Multus after that.
 
-Why the removal is not safe yet:
+**What holds the removal.** While one of these is there, Multus and OVS CNI stay `Installed` and are upgraded with the
+release, and the ClusterConfig has the condition `SecondaryNetworks`, `False` with reason `Refused`, which names it.
+The operator looks again every minute, and starts by itself when nothing holds any more. The field set back to `true`
+clears the condition.
 
-- Multus's pod writes `/etc/cni/net.d/00-multus.conflist` on its node, first in the directory, and a token for the
-  API server beside it (`multus.d/multus.kubeconfig`). From then on every pod start on the node goes through Multus,
-  also for a pod that asks for no secondary network.
-- The uninstall deleted the DaemonSet and Multus's ServiceAccount and left both files. The API server then refuses
-  that token, and every new pod stays in `ContainerCreating` with `error waiting for pod: Unauthorized`. The pods
-  that run go on, the node is `Ready` and every component says `Skipped`, so nothing shows before the next pod start.
-- The operator cannot clean a node's directory yet.
-
-While the edit is refused:
-
-| What | State |
+| Holds | Why |
 |---|---|
-| ClusterConfig condition `SecondaryNetworks` | `False`, reason `Refused`, with the message below |
-| `multus-cni`, `ovs-cni` in the ReleaseManifest | `Installed`, upgraded with the release as before |
-| `status.features.ovsCniReady` | as before the edit |
-| Cilium's `cni.exclusive` | stays `false` |
-| ReleaseManifest `Ready` | `True` |
+| A pod that has not ended, with an annotation `k8s.v1.cni.cncf.io/networks` or `v1.multus-cni.io/default-network`, or with a resource of OVS CNI | made again, it would not have that network |
+| A VirtualMachine with a Multus network, running or not | the same |
+| A NetworkAttachmentDefinition that k4all did not make | the removal deletes the kind with every object. Save it and delete it |
+| A node that is not `Ready` | its files cannot be reached, and it would come back with Multus's file and without Multus. Start it, or delete the Node when the machine does not come back |
 
-The message: "features.ovsCni.enabled cannot be turned off on a running cluster yet: Multus is installed, and removing
-it would leave its CNI configuration on every node, where no new pod could start. Multus and OVS CNI stay installed
-and managed. The removal comes in a later release. Set the field back to true."
+**What does not hold it.** The NetworkAttachmentDefinitions that k4all makes for a ClusterNetwork with
+`workloadAccess`, when no pod or VM uses them. They go with Multus; the ClusterNetwork is `Failed` then, with "workload
+access waits for the NetworkAttachmentDefinition API", its bridge and addresses work on, and with the feature on again
+k4all makes them again. A Deployment or a CronJob that asks for a network and has no pod at that moment is not seen:
+its next pod starts without that network.
 
-What counts as "Multus is installed": the DaemonSet `kube-system/kube-multus-ds` is there, and it is k4all's (the
-ReleaseManifest says `multus-cni` is `Installed`, or k4all applied the DaemonSet). So:
+**The order.** The condition has the reason `Removing` and names the nodes that are not done, and why; the component
+in the ReleaseManifest (`ovs-cni`, then `multus-cni`) is `Uninstalling` with the same message.
 
-- Turning the feature **on** is never refused.
-- A cluster whose feature is off and that has no such DaemonSet is left as it is. The operator never installs Multus
-  there, whatever the ReleaseManifest's status says.
-- A Multus that somebody else installed, or a `multus-cni` that the release marks `Unmanaged`, is not held.
+1. On the first node, with Multus running, a pod of the operator deletes `00-multus.conflist`. It deletes nothing
+   when the file is not Multus's, or when the configuration that comes next in the directory is not the one of Calico
+   or Cilium. Then an ordinary pod starts on the node, to see that it gets a network without Multus.
+2. The same on all the other nodes. A node that cannot be done keeps Multus on the cluster: nothing is broken, and the
+   operator tries that node again every minute.
+3. OVS CNI is uninstalled, and Multus's DaemonSet deleted.
+4. When Multus's pods are gone, each node is looked at once more, for a Multus that started again in the last moment.
+5. The rest is deleted: the ServiceAccount, the roles, the NetworkAttachmentDefinition kind. Both components are
+   `Skipped`, and the condition is gone.
 
-Three ways around the refusal, to keep away from:
+It takes about two minutes. The pods of the removal are `k4all-multus-*` in the operator's namespace, and are deleted at
+the end. An operator that restarts goes on from them.
 
-- **Do not delete `ds/kube-multus-ds` by hand while the edit is refused**, for example to restart Multus. Without
-  the DaemonSet nothing is held: the next reconcile uninstalls the rest, the NetworkAttachmentDefinition kind with
-  every attachment included. Set the field back to `true` first.
-- **Set the field back to `true` before a rollback of the operator.** While the edit is refused the spec still says
-  `false`, and an operator before v0.8.0 acts on it: it uninstalls Multus.
-- **`management: Removed` set by hand on `multus-cni` in the ReleaseManifest still uninstalls it**, with the same
-  result on the nodes. The operator does not hold a Multus marked so, and the ClusterConfig gets no condition.
+**Changed your mind.** The field set to `true` at any point brings Multus back at once: the operator restarts Multus's
+pod on each node that was done, and it writes its file again. Until then `multus-cni` says on which nodes a new pod gets
+no secondary network. The same happens when something of the table above appears before Multus's DaemonSet is deleted. A
+node that goes off after that is looked at when it is back, and the removal is over only then.
+
+**What the CNI does.** Calico's `10-calico.conflist` and Cilium's `05-cilium.conflist` are not touched: they are first
+in the directory again, and CRI-O takes them without a restart. That is so with Cilium's `cni.exclusive` off, k4all's
+setting, and with an override that turns it on: Cilium has then renamed Multus's file to
+`00-multus.conflist.cilium_bak`, and that one is deleted.
+
+**What stays.**
+
+- The bridges, OVS on the host, the ClusterNetworks and their addresses: they do not come from this feature.
+- `/opt/cni/bin/multus` and OVS CNI's binaries, and `/etc/cni/net.d/multus.d` with a kubeconfig whose token is not valid
+  any more. The runtime ends a pod with the plugin it was started with, so the pods from before need them. Once
+  those pods are gone nothing uses them.
+
+**`management: Removed` on `multus-cni`** in the ReleaseManifest goes the same way, with the feature on or off. What
+holds it is in the component's message, after "uninstall refused: "; the ClusterConfig has the condition while the nodes
+are being done.
+
+What counts as Multus here is the DaemonSet `kube-system/kube-multus-ds` when it is k4all's (the ReleaseManifest says
+`multus-cni` is `Installed`, or k4all applied the DaemonSet). A Multus that somebody else installed, or one marked
+`Unmanaged`, is left alone. A cluster whose feature is off and that has no such DaemonSet never gets Multus from the
+operator.
+
+**Before a rollback to an operator older than v0.9.0** set the field to what the cluster has: `true` while Multus is
+installed. An operator before v0.8.0 removes Multus at once and leaves its file on the nodes, and v0.8 refuses.
 
 ### A cluster an earlier operator left without Multus
 

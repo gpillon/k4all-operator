@@ -30,7 +30,7 @@ const (
 // MutatesManifest implements ManifestMutator: the speaker's DaemonSet.
 func (h *MetalLBHook) MutatesManifest(obj *unstructured.Unstructured) bool {
 	gvk := obj.GroupVersionKind()
-	return gvk.Group == "apps" && gvk.Kind == "DaemonSet" &&
+	return gvk.Group == "apps" && gvk.Kind == daemonSetKind &&
 		obj.GetNamespace() == metalLBNamespace && obj.GetName() == speakerName
 }
 

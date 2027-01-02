@@ -403,6 +403,77 @@ spec:
                   - type
                   type: object
                 type: array
+              operator:
+                description: What the operator notes for the update of itself.
+                properties:
+                  entry:
+                    description: |-
+                      The operator's own entry of spec.components, as it was when that
+                      version was last seen Installed. The operator puts it back when a new
+                      version does not get Ready.
+                    x-kubernetes-preserve-unknown-fields: true
+                  wentBack:
+                    description: |-
+                      The last version that did not get Ready, and its tries. It is removed
+                      when another version is Installed, or this one after all.
+                    properties:
+                      asked:
+                        description: The entry that asked for it. The next try writes
+                          it again.
+                        x-kubernetes-preserve-unknown-fields: true
+                      at:
+                        description: When the last try was given up.
+                        format: date-time
+                        type: string
+                      doneAt:
+                        description: |-
+                          When the way back from it was over: the pod template and the entry of
+                          before are in place, and the Deployment is complete on them. An
+                          operator that restarts before that goes on with the way back.
+                        format: date-time
+                        type: string
+                      hash:
+                        description: |-
+                          The sha256 of the entry that asked for it (as appliedHash of a
+                          component): the same entry is applied for a try only.
+                        type: string
+                      message:
+                        description: What failed and what runs, with the reasons.
+                        type: string
+                      reasons:
+                        description: |-
+                          Why each try failed, the first one first: one less than tries while a
+                          try runs. It is written before the operator goes back.
+                        items:
+                          type: string
+                        type: array
+                      release:
+                        description: |-
+                          The release that the ClusterUpgrade had asked a node for, whose sync
+                          wrote that entry. Empty when no ClusterUpgrade asked.
+                        type: string
+                      tries:
+                        description: |-
+                          How many tries have begun. It is written before a try changes
+                          anything. 0: a person asked to start again, and the first has not begun.
+                        format: int32
+                        type: integer
+                      version:
+                        description: The version that did not get Ready.
+                        type: string
+                      waitsForUpgrade:
+                        description: |-
+                          With tries at 0: a retry of the ClusterUpgrade asked to start again. The
+                          first try begins when the ClusterUpgrade says so, as every other one,
+                          and not when somebody writes the entry again.
+                        type: boolean
+                    required:
+                    - at
+                    - hash
+                    - tries
+                    - version
+                    type: object
+                type: object
               resolvedOSImageTag:
                 description: Resolved OS image tag (stamped by CI)
                 type: string

@@ -24,8 +24,9 @@ func NewTraefikHook(c client.Client, log logr.Logger) *TraefikHook {
 
 // traefikValuesRevision changes whenever PreInstall's values change for the
 // same ClusterConfig. 1: the websecure read timeout (websecureReadTimeout,
-// k4all-operator #138).
-const traefikValuesRevision = "1"
+// k4all-operator #138). 2: the values are the same, and the apply brings the
+// CRDs of the chart to a cluster installed with an older one (#189).
+const traefikValuesRevision = "2"
 
 // ValuesRevision implements ValuesRevisioner: every cluster applies Traefik
 // again once after the operator upgrade (traefikValuesRevision).

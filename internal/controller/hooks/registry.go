@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -73,6 +74,14 @@ type ClusterInputs interface {
 	ClusterInputs(ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec) (string, error)
 }
 
+// Noter is implemented by a hook whose installed component has something to
+// say that is neither a fault nor a wait (CDI: who can read the password of
+// its proxy). The reconciler asks at every reconcile, and puts it after the
+// message of an installed component; "" when there is nothing.
+type Noter interface {
+	Note(ctx context.Context) string
+}
+
 // RolloutSkipper is implemented by a hook whose component has workloads
 // that do not roll out on every cluster k4all supports (TopoLVM: the
 // DaemonSets of its node plugin get ready only on a node that has the volume
@@ -85,18 +94,40 @@ type RolloutSkipper interface {
 }
 
 // RolloutReporter is implemented by a hook whose component is an operator
-// that makes the real workloads itself, after the apply (KubeVirt, CDI), or
-// has workloads it skips and still asks something of (TopoLVM). The
-// workloads of the apply do not say it all. Once they are
+// that makes the real workloads itself, after the apply (KubeVirt, CDI,
+// Calico, nmstate), or what such an operator makes them from
+// (ceph-csi-drivers: the apply writes no workload at all), or has workloads
+// it skips and still asks something of (TopoLVM). The workloads of the apply
+// do not say it all. Once they are
 // rolled out, the reconciler asks RolloutWaits at every look: what the
 // rollout of version still waits for, "" when it is over, and gone when what
 // the operator reads is no longer in the cluster, so that only an apply
 // brings it back. c reads the API server, not a cache. RolloutLimit is how
 // long after the apply the whole rollout may take before the component is
-// Failed, its own workloads included.
+// Failed, its own workloads included, on a cluster of nodes nodes.
 type RolloutReporter interface {
 	RolloutWaits(ctx context.Context, c client.Reader, version string) (waits string, gone bool)
-	RolloutLimit() time.Duration
+	RolloutLimit(nodes int) time.Duration
+}
+
+// ImagesFirst is implemented by a hook whose component makes pods restart that
+// are in none of its manifests, with an image that the component names
+// (rook-ceph: Ceph's own). The nodes of these pods load it before the apply, as
+// they do for the component's DaemonSets. spec is the component about to be
+// applied; nothing is returned when its pods have the image, or there are none.
+// c reads the API server, not a cache.
+type ImagesFirst interface {
+	NewPodImages(ctx context.Context, c client.Reader, spec k4allv1alpha1.ComponentSpec) ([]engine.PodImages, error)
+}
+
+// OtherOperatorsRollout is a RolloutReporter whose component applies no
+// workload: what it applies is for the operator of another component, which
+// makes them (ceph-csi-drivers: Driver resources, for rook-ceph's ceph-csi
+// operator). The reconciler asks its RolloutWaits although the apply has no
+// rollout of its own.
+type OtherOperatorsRollout interface {
+	RolloutReporter
+	AwaitsOtherOperator() bool
 }
 
 // UpgradeGuard is implemented by a hook whose component must not go to a
@@ -155,6 +186,22 @@ type SpecUninstallGuard interface {
 // reports how far it got.
 type UninstallPreparer interface {
 	PrepareUninstall(ctx context.Context, name string) (pending string, err error)
+}
+
+// UninstallCanceler is an UninstallPreparer whose work can be taken back at
+// any point (Multus). A component that is wanted again while it is
+// Uninstalling is applied at once, and the hook's Sync puts back what
+// PrepareUninstall took away; the others finish the uninstall first.
+type UninstallCanceler interface {
+	UninstallPreparer
+	CancelsUninstall()
+}
+
+// UninstallOnly is implemented by a hook that takes no part in the apply of
+// its component (Multus): the component's appliedHash is the one it has
+// without a hook, so an operator that brings the hook applies nothing again.
+type UninstallOnly interface {
+	UninstallOnly()
 }
 
 // Remover is implemented by a hook that removes its component itself: once
@@ -230,6 +277,28 @@ type OverrideMerger interface {
 	// depend on (Headlamp: those with a console). The reconciler puts them
 	// in the component's appliedHash: it is applied again when they change.
 	HeldFeaturesUsed(held HeldFeatures) HeldFeatures
+}
+
+// ObjectChooser is implemented by a hook whose manifest component shares
+// objects with another one, and leaves them to it while that one is
+// installed (cloister-boot and cloister). The reconciler asks at every apply
+// of the component; HeldFeaturesUsed must name the held features the answer
+// follows, so that the component is applied again when they change.
+type ObjectChooser interface {
+	OverrideMerger
+	// AppliesObject tells whether the component's apply writes obj, an object
+	// of its manifests.
+	AppliesObject(config k4allv1alpha1.ClusterConfigSpec, held HeldFeatures, obj *unstructured.Unstructured) bool
+}
+
+// ChosenObjects is the component's hook as an ObjectChooser, for
+// engine.OnlyObjects. nil when the hook is none: all objects are applied.
+func ChosenObjects(hook Hook, config k4allv1alpha1.ClusterConfigSpec, held HeldFeatures) func(*unstructured.Unstructured) bool {
+	chooser, ok := hook.(ObjectChooser)
+	if !ok {
+		return nil
+	}
+	return func(obj *unstructured.Unstructured) bool { return chooser.AppliesObject(config, held, obj) }
 }
 
 // ManifestMutator is implemented by a hook that folds ClusterConfig settings
@@ -315,6 +384,8 @@ func WithToolsImage(image string) Option {
 	return func(o *options) { o.toolsImage = image }
 }
 
+// NewRegistry has the hooks of this package. The one of Multus is a part of
+// another, which the release controller registers (MultusHook).
 func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	var o options
 	for _, opt := range opts {
@@ -323,48 +394,59 @@ func NewRegistry(c client.Client, log logr.Logger, opts ...Option) *Registry {
 	r := &Registry{
 		hooks: make(map[string]Hook),
 	}
-	r.hooks["kubevirt"] = NewVirtHook(c, log.WithName("hook-virt"))
-	r.hooks["cdi"] = NewCDIHook(c, log.WithName("hook-cdi"))
+	r.Register("kubevirt", NewVirtHook(c, log.WithName("hook-virt")))
+	r.Register("cdi", NewCDIHook(c, log.WithName("hook-cdi")))
 	cilium := NewCiliumHook(c, log.WithName("hook-cilium"))
 	cilium.recorder, cilium.reader = o.recorder, o.apiReader
-	r.hooks["cilium"] = cilium
-	r.hooks["headlamp"] = NewHeadlampHook(c, log.WithName("hook-headlamp"))
+	r.Register("cilium", cilium)
+	r.Register("headlamp", NewHeadlampHook(c, log.WithName("hook-headlamp")))
 	nginx := NewIngressNginxHook(c, log.WithName("hook-ingress-nginx"))
 	nginx.restConfig = o.restConfig
-	r.hooks["ingress-nginx"] = nginx
-	r.hooks["traefik"] = NewTraefikHook(c, log.WithName("hook-traefik"))
-	r.hooks["metallb"] = NewMetalLBHook(c, log.WithName("hook-metallb"))
-	r.hooks["topolvm"] = NewTopolvmHook(c, log.WithName("hook-topolvm"))
-	r.hooks["calico"] = NewCalicoHook(c, log.WithName("hook-calico"))
-	r.hooks["nmstate"] = NewNMStateHook(c, log.WithName("hook-nmstate"))
+	r.Register("ingress-nginx", nginx)
+	r.Register("traefik", NewTraefikHook(c, log.WithName("hook-traefik")))
+	r.Register("metallb", NewMetalLBHook(c, log.WithName("hook-metallb")))
+	r.Register("topolvm", NewTopolvmHook(c, log.WithName("hook-topolvm")))
+	r.Register("calico", NewCalicoHook(c, log.WithName("hook-calico")))
+	r.Register("nmstate", NewNMStateHook(c, log.WithName("hook-nmstate")))
 	kvm := NewKubevirtManagerHook(c, log.WithName("hook-kubevirt-manager"))
 	kvm.restConfig = o.restConfig
-	r.hooks["kubevirt-manager"] = kvm
+	r.Register("kubevirt-manager", kvm)
 	agent := NewHangarNodeAgentHook(c, log.WithName("hook-hangar-node-agent"))
 	agent.restConfig = o.restConfig
-	r.hooks["hangar-node-agent"] = agent
+	r.Register("hangar-node-agent", agent)
 	bridge := NewHangarGuestBridgeHook(c, log.WithName("hook-hangar-guest-bridge"))
 	bridge.restConfig = o.restConfig
-	r.hooks["hangar-guest-bridge"] = bridge
-	r.hooks["rook-ceph"] = NewRookHook(c, log.WithName("hook-rook"))
-	r.hooks[CephCSIDriversComponent] = NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers"))
-	r.hooks["snapshot-controller"] = NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller"))
+	r.Register("hangar-guest-bridge", bridge)
+	r.Register("rook-ceph", NewRookHook(c, log.WithName("hook-rook")))
+	r.Register(CephCSIDriversComponent, NewCephCSIDriversHook(c, log.WithName("hook-ceph-csi-drivers")))
+	r.Register("snapshot-controller", NewSnapshotControllerHook(c, log.WithName("hook-snapshot-controller")))
 	nfs := NewNFSHook(c, log.WithName("hook-nfs"))
 	if o.toolsImage != "" {
 		nfs.toolsImage = o.toolsImage
 	}
-	r.hooks[NFSComponent] = nfs
-	r.hooks[VeleroComponent] = NewVeleroHook(c, log.WithName("hook-velero"))
-	r.hooks[CloisterEngineComponent] = NewCloisterEngineHook(c, log.WithName("hook-cloister-engine"))
-	r.hooks[CloisterComponent] = NewCloisterHook(c, log.WithName("hook-cloister"))
+	r.Register(NFSComponent, nfs)
+	r.Register(VeleroComponent, NewVeleroHook(c, log.WithName("hook-velero")))
+	r.Register(CloisterEngineComponent, NewCloisterEngineHook(c, log.WithName("hook-cloister-engine")))
+	r.Register(CloisterComponent, hostedClustersHook{NewCloisterHook(c, log.WithName("hook-cloister"))})
+	r.Register(CloisterBootComponent, NewCloisterBootHook(c, log.WithName("hook-cloister-boot")))
 	md := NewMetadataHook(c, log.WithName("hook-metadata"))
 	md.restConfig = o.restConfig
-	r.hooks[MetadataComponent] = md
+	r.Register(MetadataComponent, md)
 	return r
 }
 
-// Register sets the hook of a component, replacing the built-in one.
+// Register sets the hook of a component. A component has one hook: a second
+// one would take the place of the first without a word, so it panics.
 func (r *Registry) Register(componentName string, h Hook) {
+	if first, ok := r.hooks[componentName]; ok {
+		panic(fmt.Sprintf("component %s has a hook (%T) and gets a second one (%T): make them one", componentName, first, h))
+	}
+	r.hooks[componentName] = h
+}
+
+// Replace sets the hook of a component in the place of the one it has, for
+// the tests.
+func (r *Registry) Replace(componentName string, h Hook) {
 	r.hooks[componentName] = h
 }
 

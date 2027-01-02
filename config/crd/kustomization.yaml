@@ -10,6 +10,7 @@ resources:
 - bases/k4all.magesgate.com_clusternetworks.yaml
 - bases/k4all.magesgate.com_networktests.yaml
 - bases/k4all.magesgate.com_firewallrules.yaml
+- bases/k4all.magesgate.com_nodejoinrequests.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

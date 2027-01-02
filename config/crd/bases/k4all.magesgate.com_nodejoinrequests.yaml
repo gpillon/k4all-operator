@@ -1,0 +1,417 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: nodejoinrequests.k4all.magesgate.com
+spec:
+  group: k4all.magesgate.com
+  names:
+    kind: NodeJoinRequest
+    listKind: NodeJoinRequestList
+    plural: nodejoinrequests
+    singular: nodejoinrequest
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.role
+      name: Role
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.nodeName
+      name: Node
+      type: string
+    - jsonPath: .status.expiresAt
+      name: Expires
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NodeJoinRequest opens the cluster for one new node, for a limited time.
+          The operator makes a bootstrap token, and a Secret with the code that
+          join_cluster.sh takes on the new node. It deletes both when a node has
+          joined, when the time is over, and when the request is deleted.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: NodeJoinRequestSpec opens the cluster for one new node. It
+              cannot change.
+            properties:
+              form:
+                default: command
+                description: |-
+                  How the new node gets the join. command: a code, which an admin gives
+                  to join_cluster.sh on the new node. profile: a join volume, with which
+                  the ISO of k4all installs the new node and joins it, and asks nothing.
+                  machine: a machine that waits in Cloister is installed and joined.
+                enum:
+                - command
+                - profile
+                - machine
+                type: string
+              machine:
+                description: |-
+                  The machine, and what the installer needs to know. Only with the form
+                  machine.
+                properties:
+                  allowNetworkStart:
+                    description: |-
+                      Accept a machine that started over the network, or through its baseboard
+                      controller (the Host's status.startedFrom). Nobody can tell whether
+                      somebody on the way changed what such a machine runs, and it gets the
+                      join data of the cluster. Only for a network that you trust, and only
+                      for a worker: a control plane is refused all the same.
+                    type: boolean
+                  disk:
+                    description: The disk that is ERASED and gets the system.
+                    properties:
+                      path:
+                        description: |-
+                          Its byID, or one of its aliases. When another disk of the machine has
+                          the same serial and size, only a name under /dev/disk/by-path counts.
+                        maxLength: 255
+                        pattern: ^/dev/disk/by-(id|path)/[A-Za-z0-9][A-Za-z0-9+=@_.:-]*$
+                        type: string
+                      serial:
+                        description: Its serial. Left out only when the inventory
+                          has none.
+                        maxLength: 128
+                        type: string
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: Its size, as the inventory writes it.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    required:
+                    - path
+                    - size
+                    type: object
+                  host:
+                    description: The name of the Host.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$
+                    type: string
+                  name:
+                    description: |-
+                      The name of the node. Without it k4all makes one, such as
+                      kube-worker-1a2b3.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                    type: string
+                  network:
+                    description: |-
+                      The network. Without it, or without an address, DHCP. An address
+                      without an interface is for the card through which the machine reached
+                      Cloister.
+                    properties:
+                      address:
+                        description: IPv4 with its prefix, such as 192.0.2.20/24.
+                        maxLength: 18
+                        type: string
+                      dns:
+                        items:
+                          maxLength: 15
+                          type: string
+                        maxItems: 3
+                        type: array
+                      gateway:
+                        maxLength: 15
+                        type: string
+                      interface:
+                        description: |-
+                          The card, by its name or its MAC address. Without it, the first one
+                          with a link.
+                        maxLength: 17
+                        pattern: ^([A-Za-z0-9][A-Za-z0-9_.-]{0,14}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})$
+                        type: string
+                    type: object
+                  start:
+                    description: |-
+                      The Host's status.start, as the person who asks saw it. A machine that
+                      started again since is another case: somebody has to look at it again.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  user:
+                    description: How an admin logs in to the node, as the user core.
+                    properties:
+                      passwordHash:
+                        description: |-
+                          The hash of a password, as `mkpasswd` or `openssl passwd -6` writes
+                          it, never the password. Who can read the request can read it: an SSH
+                          key is better.
+                        maxLength: 256
+                        pattern: ^\$(y|6|5|2[aby])\$[A-Za-z0-9./$=,]{20,200}$
+                        type: string
+                      sshKeys:
+                        description: Public SSH keys, one line each.
+                        items:
+                          maxLength: 2048
+                          pattern: ^(ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/]+={0,3}(
+                            [A-Za-z0-9@._+:/ -]*)?$
+                          type: string
+                        maxItems: 10
+                        type: array
+                    type: object
+                    x-kubernetes-validations:
+                    - message: 'user: an SSH key or a password hash, or nobody can
+                        log in'
+                      rule: size(self.sshKeys) > 0 || size(self.passwordHash) > 0
+                required:
+                - disk
+                - host
+                - start
+                - user
+                type: object
+              profile:
+                description: What the installer needs to know. Only with the form
+                  profile.
+                properties:
+                  disk:
+                    description: |-
+                      The disk that is ERASED and gets the system: /dev/sda, or better a
+                      name that does not change, below /dev/disk/by-id/. When the machine
+                      does not have it, the installer stops and writes nothing.
+                    maxLength: 255
+                    pattern: ^/dev/[A-Za-z0-9][A-Za-z0-9/_.:+=@-]*$
+                    type: string
+                  name:
+                    description: |-
+                      The name of the node. Without it k4all makes one, such as
+                      kube-worker-1a2b3.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+                    type: string
+                  network:
+                    description: The network. Without it, or without an address, DHCP.
+                    properties:
+                      address:
+                        description: IPv4 with its prefix, such as 192.0.2.20/24.
+                        maxLength: 18
+                        type: string
+                      dns:
+                        items:
+                          maxLength: 15
+                          type: string
+                        maxItems: 3
+                        type: array
+                      gateway:
+                        maxLength: 15
+                        type: string
+                      interface:
+                        description: |-
+                          The card, by its name or its MAC address. Without it, the first one
+                          with a link.
+                        maxLength: 17
+                        pattern: ^([A-Za-z0-9][A-Za-z0-9_.-]{0,14}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})$
+                        type: string
+                    type: object
+                  user:
+                    description: How an admin logs in to the node, as the user core.
+                    properties:
+                      passwordHash:
+                        description: |-
+                          The hash of a password, as `mkpasswd` or `openssl passwd -6` writes
+                          it, never the password. Who can read the request can read it: an SSH
+                          key is better.
+                        maxLength: 256
+                        pattern: ^\$(y|6|5|2[aby])\$[A-Za-z0-9./$=,]{20,200}$
+                        type: string
+                      sshKeys:
+                        description: Public SSH keys, one line each.
+                        items:
+                          maxLength: 2048
+                          pattern: ^(ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/]+={0,3}(
+                            [A-Za-z0-9@._+:/ -]*)?$
+                          type: string
+                        maxItems: 10
+                        type: array
+                    type: object
+                    x-kubernetes-validations:
+                    - message: 'user: an SSH key or a password hash, or nobody can
+                        log in'
+                      rule: size(self.sshKeys) > 0 || size(self.passwordHash) > 0
+                required:
+                - disk
+                - user
+                type: object
+              role:
+                description: 'What the new node is: worker or control (a control plane).'
+                enum:
+                - worker
+                - control
+                type: string
+              ttl:
+                default: 30m
+                description: |-
+                  How long the join is open, from the moment the code is there: hours
+                  and minutes, such as 45m or 1h30m. 5m to 24h for a worker, at most 2h
+                  for a control plane. With the form machine it runs from the moment the
+                  request is made and is at least 2h, so for a control plane exactly 2h:
+                  the machine has to begin an hour and a half before the end.
+                maxLength: 8
+                minLength: 2
+                pattern: ^([0-9]{1,2}h)?([0-9]{1,4}m)?$
+                type: string
+            required:
+            - role
+            type: object
+            x-kubernetes-validations:
+            - message: 'a join request cannot change: make a new one'
+              rule: self == oldSelf
+            - message: 'ttl: at least 5m'
+              rule: duration(self.ttl) >= duration('5m')
+            - message: 'ttl: at most 24h'
+              rule: duration(self.ttl) <= duration('24h')
+            - message: 'profile: with the form profile, and only with it'
+              rule: (self.form == 'profile') == has(self.profile)
+            - message: 'machine: with the form machine, and only with it'
+              rule: (self.form == 'machine') == has(self.machine)
+            - message: 'ttl: at least 2h for a machine: its last hour and a half is
+                kept for the installation'
+              rule: self.form != 'machine' || duration(self.ttl) >= duration('2h')
+            - message: 'ttl: at most 2h for a control plane'
+              rule: self.role != 'control' || duration(self.ttl) <= duration('2h')
+          status:
+            description: NodeJoinRequestStatus is where the join stands. It has nothing
+              secret.
+            properties:
+              completionTime:
+                description: 'When the join was closed: Joined, Expired or Failed.'
+                format: date-time
+                type: string
+              expiresAt:
+                description: When the join closes by itself. Set with the phase Ready.
+                format: date-time
+                type: string
+              machine:
+                description: The machine of the form machine, as Cloister tells it.
+                properties:
+                  approval:
+                    description: The NodeApproval in the namespace cloister-system.
+                    type: string
+                  beginBefore:
+                    description: |-
+                      The machine must have begun before this time (fetchedAt). What is left
+                      until expiresAt is kept for the installation.
+                    format: date-time
+                    type: string
+                  fetchedAt:
+                    description: When the machine got the join data. Until then nothing
+                      was erased.
+                    format: date-time
+                    type: string
+                  installedAt:
+                    description: When the operator saw that the disk is written.
+                    format: date-time
+                    type: string
+                  manufacturer:
+                    type: string
+                  message:
+                    description: What Cloister or the installer says.
+                    type: string
+                  phase:
+                    description: |-
+                      The approval's phase: Refused (nothing was given to the machine),
+                      Accepted, Installing (the machine has the join data), Installed (the
+                      disk is written) or Failed. Empty until Cloister has looked at it.
+                    type: string
+                  product:
+                    type: string
+                  progress:
+                    description: 0 to 100.
+                    format: int32
+                    type: integer
+                  release:
+                    description: 'The release of k4all that is installed: the one
+                      of the nodes.'
+                    type: string
+                  serialNumber:
+                    description: |-
+                      The machine's serial number, maker and model, as its Host had them when
+                      the join opened. They stay when the Host is gone.
+                    type: string
+                required:
+                - approval
+                - release
+                type: object
+              message:
+                description: What the request waits for, or why it failed and what
+                  to do.
+                type: string
+              nodeName:
+                description: The Node that joined.
+                type: string
+              nodeReady:
+                description: |-
+                  The Node that joined has been Ready; a control plane also has its
+                  etcd and its API server.
+                type: boolean
+              otherNodeNames:
+                description: |-
+                  More Nodes that used the same code. The code is for one node: a name
+                  here that you do not know is a machine that should not be in the
+                  cluster.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              phase:
+                description: Pending, Ready, Joined, Expired or Failed.
+                type: string
+              secretRef:
+                description: |-
+                  The Secret that has the code, under the key code, and with the form
+                  profile the join volume, under k4allnode.iso and as the file
+                  node.json. Only while the phase is Ready: the Secret is deleted when
+                  the join closes. With the form machine there is none to read.
+                properties:
+                  name:
+                    type: string
+                  namespace:
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
+              tokenID:
+                description: The public half of the bootstrap token.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

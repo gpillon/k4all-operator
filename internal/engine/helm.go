@@ -2,16 +2,20 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	goerrors "errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
@@ -23,16 +27,22 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/repo"
 	"helm.sh/helm/v3/pkg/storage/driver"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/rest"
+	"oras.land/oras-go/v2/registry/remote/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // HelmInstaller manages Helm chart installations using the Helm Go SDK.
 type HelmInstaller struct {
+	client     client.Client // for the CRDs of a chart (applyCRDs)
+	crdsWait   time.Duration // crdsEstablishedWait
 	restConfig *rest.Config
 	log        logr.Logger
 	cacheDir   string
 	retries    retries
+	egress     *egress.Source // the environment's proxies when nil
 	// configFor builds the Helm action configuration of a namespace.
 	configFor func(namespace string) (*action.Configuration, error)
 	// fieldManager is the field manager of this operator's Helm writes, and
@@ -49,6 +59,7 @@ func NewHelmInstaller(restConfig *rest.Config, log logr.Logger) *HelmInstaller {
 		restConfig: restConfig,
 		log:        log,
 		cacheDir:   cacheDir,
+		crdsWait:   crdsEstablishedWait,
 		retries:    downloadRetries,
 	}
 	h.configFor = h.actionConfig
@@ -82,10 +93,14 @@ func (h *HelmInstaller) RunningVersion(_ context.Context, name, namespace string
 // drop none of its values, or allowValuesDrop allows it (checkTakeover);
 // nothing is done to it otherwise, not even the recovery of a pending
 // revision. It returns the workloads of the release it wrote
-// (releaseWorkloads), for the rollout that follows.
+// (releaseWorkloads), for the rollout that follows. before is asked with what
+// the upgrade of an installed release is about to write (BeforeApply). The CRDs
+// in the chart's crds/ are applied before that (applyCRDs): an upgrade with
+// objects of a new kind can only be rendered when the kind is served. crdsLeft
+// is told which of them somebody else owns.
 func (h *HelmInstaller) Reconcile(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, values map[string]interface{}, wait bool,
-	allowValuesDrop func(revision int) bool,
+	allowValuesDrop func(revision int) bool, before LookAhead, crdsLeft func(string),
 ) ([]k4allv1alpha1.WorkloadReference, error) {
 	cfg, err := h.actionConfig(spec.Namespace)
 	if err != nil {
@@ -108,10 +123,62 @@ func (h *HelmInstaller) Reconcile(
 		return nil, fmt.Errorf("load chart %s: %w", chartPath, err)
 	}
 
+	_, running, err := h.getRelease(cfg, name)
+	if err != nil {
+		return nil, err
+	}
+	left, err := h.applyCRDs(ctx, name, spec, chartPath, values, running)
+	if err != nil {
+		return nil, err
+	}
+	if left != "" {
+		h.log.Info("CRDs of the chart left alone, others own them", "name", name, "version", spec.Version, "crds", left)
+		if crdsLeft != nil {
+			crdsLeft(left)
+		}
+	}
+
+	if before != nil {
+		objects, err := h.upgradeWrites(ctx, cfg, name, spec, chartPath, values)
+		if err != nil {
+			h.log.Info("what the upgrade would write cannot be rendered", "name", name, "error", err.Error())
+		} else if objects != nil {
+			if err := before(ctx, spec, objects); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	if err := h.installOrUpgrade(ctx, cfg, name, spec, ch, values, wait); err != nil {
 		return nil, err
 	}
 	return h.releaseWorkloads(cfg, name, spec.Namespace)
+}
+
+// upgradeWrites are the objects that an upgrade of the release would write: a
+// dry run of it, with the lookups of the chart in the cluster. nil when the
+// release is not installed. It loads the chart anew, as Helm changes the one it
+// renders.
+func (h *HelmInstaller) upgradeWrites(
+	ctx context.Context, cfg *action.Configuration, name string, spec k4allv1alpha1.ComponentSpec, chartPath string,
+	values map[string]interface{},
+) ([]unstructured.Unstructured, error) {
+	installed, _, err := h.getRelease(cfg, name)
+	if err != nil || !installed {
+		return nil, err
+	}
+	ch, err := loader.Load(chartPath)
+	if err != nil {
+		return nil, err
+	}
+	upgrade := action.NewUpgrade(cfg)
+	upgrade.Namespace = spec.Namespace
+	upgrade.DryRunOption = "server"
+	rel, err := upgrade.RunWithContext(ctx, name, ch, NormalizeHelmValues(values))
+	if err != nil {
+		return nil, err
+	}
+	return decodeMultiDoc([]byte(rel.Manifest))
 }
 
 // releaseWorkloads names the workloads in the rendered manifest of the
@@ -297,7 +364,11 @@ func (h *HelmInstaller) pullFromRepo(ctx context.Context, spec k4allv1alpha1.Com
 	settings := cli.New()
 	settings.RepositoryCache = h.cacheDir
 	settings.RepositoryConfig = filepath.Join(h.cacheDir, "repositories.yaml")
-	getters := h.retries.getters(ctx, getter.All(settings))
+	// Helm's own transport, but for the proxy. A chart must arrive as it is
+	// packed: with compression Go would unpack it on the way.
+	transport := h.egress.Follow(&http.Transport{DisableCompression: true})
+	defer transport.CloseIdleConnections()
+	getters := h.retries.getters(ctx, getter.All(settings, getter.WithTransport(transport)), h.egress)
 
 	chartURL, err := repo.FindChartInRepoURL(spec.Repo, spec.Chart, spec.Version, "", "", "", getters)
 	if err != nil {
@@ -334,6 +405,9 @@ func (h *HelmInstaller) pullOCI(ctx context.Context, spec k4allv1alpha1.Componen
 
 	registryClient, err := registry.NewClient(
 		registry.ClientOptEnableCache(true),
+		// What Helm makes itself, but for the proxy.
+		registry.ClientOptHTTPClient(&http.Client{
+			Transport: &plainFallback{base: retry.NewTransport(h.egress.Transport())}}),
 	)
 	if err != nil {
 		return "", fmt.Errorf("create OCI registry client: %w", err)
@@ -359,10 +433,32 @@ func (h *HelmInstaller) pullOCI(ctx context.Context, spec k4allv1alpha1.Componen
 		return err
 	})
 	if err != nil {
-		return "", fmt.Errorf("pull OCI chart %s: %w", ref, err)
+		return "", fmt.Errorf("pull OCI chart %s: %w", ref, h.egress.Explain(ctx, ref, err))
 	}
 
 	return chartDir, nil
+}
+
+// plainFallback asks a registry that answers without TLS over http, as Helm's
+// own transport does, which is not exported (registry.fallbackTransport).
+type plainFallback struct {
+	base  http.RoundTripper
+	plain atomic.Bool
+}
+
+func (f *plainFallback) RoundTrip(r *http.Request) (*http.Response, error) {
+	if f.plain.Load() {
+		r.URL.Scheme = "http"
+		return f.base.RoundTrip(r)
+	}
+	answer, err := f.base.RoundTrip(r)
+	var noTLS tls.RecordHeaderError
+	if r.URL.Scheme == "https" && goerrors.As(err, &noTLS) && string(noTLS.RecordHeader[:]) == "HTTP/" {
+		f.plain.Store(true)
+		r.URL.Scheme = "http"
+		return f.base.RoundTrip(r)
+	}
+	return answer, err
 }
 
 func (h *HelmInstaller) actionConfig(namespace string) (*action.Configuration, error) {

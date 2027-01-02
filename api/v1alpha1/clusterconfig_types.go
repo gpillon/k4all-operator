@@ -20,6 +20,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ClusterConfigSpec defines the desired state of the k4all cluster
@@ -34,9 +35,12 @@ type ClusterConfigSpec struct {
 	// Ingress controller configuration
 	// +optional
 	Ingress IngressConfig `json:"ingress,omitempty"`
-	// Proxy configuration for cluster-wide HTTP(S) proxy settings.
-	// Pre-boot scripts read these before the cluster starts; the operator
-	// also exposes them for in-cluster components that need proxy awareness.
+	// The HTTP proxy that is the way to the internet. Each node has its own
+	// from its file; here it is for what runs in the cluster: the operator's
+	// downloads, those of its Jobs, and CDI's imports of disk images
+	// (importProxy of the CDI resource, unless somebody else wrote it). A
+	// change needs no restart. The operator never asks a proxy for the API
+	// server.
 	// +optional
 	Proxy *ProxyConfig `json:"proxy,omitempty"`
 	// Per-component value overrides (component name -> Helm values or custom config).
@@ -163,11 +167,18 @@ type NodeRolloutApproval struct {
 	// acknowledge changes nothing. On a finding that blocks it counts with
 	// Accept only; on one that disrupts every decision means Accept. A pod that
 	// declares no controller is then deleted by the drain, and nothing makes it
-	// again. One that is made later under the same name needs an Accept of its
-	// own. k4all tells it by the last write of the tool that set the approvals,
-	// so take an entry out once its pod is gone.
+	// again. The same goes for a VirtualMachineInstance that no VirtualMachine
+	// and no other controller makes again. One that is made later under the same
+	// name needs an Accept of its own: uid tells the two apart. Without uid, k4all
+	// tells it by the last write of the tool that set the approvals, so take an
+	// entry out once its object is gone.
 	// +optional
 	Decision ApprovalDecision `json:"decision,omitempty"`
+	// The uid of the object that the Accept is for, as the finding shows it. The
+	// approval then counts for that object only, and never for another one of the
+	// same name. Read for a finding that has a uid; left out: see decision.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// The status.nodes.settingsHash it was given for. An approval for another
 	// hash is ignored: approvals never carry over to the next change of
 	// spec.nodes.
@@ -217,6 +228,19 @@ type IngressConfig struct {
 	// nginx settings, so clusters installed earlier keep their IP and default.
 	// +optional
 	Traefik *TraefikIngressConfig `json:"traefik,omitempty"`
+	// The ingress domain: k4all and its consoles name their routes
+	// <name>.<domain>, and the dashboard is dashboard.<domain>. Type the
+	// domain of a wildcard DNS record that points at the ingress IP
+	// (status.ingress.ip): apps.example.com for *.apps.example.com. The
+	// record is yours: k4all neither makes it nor checks it. Empty or left
+	// out, the domain is <ingress IP>.nip.io. While k4all finds no ingress
+	// IP, status.ingress is absent with a domain too, and nothing is
+	// published under it. Routes that you made under another domain stay as
+	// they are.
+	// +optional
+	// +kubebuilder:validation:MaxLength=189
+	// +kubebuilder:validation:XValidation:rule="self == '' || (self.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$') && !self.matches('^[0-9.]+$'))",message="type the domain alone, in small letters, e.g. apps.example.com for the DNS record *.apps.example.com: no *. in front, no IP address, no https://, no port"
+	Domain string `json:"domain,omitempty"` // 189: a name of 63 characters and its dot still fit in front (253)
 }
 
 // NginxIngressConfig configures the NGINX ingress controller (k4all before v2.6.0).
@@ -250,10 +274,24 @@ type CiliumIngressConfig struct {
 
 // ProxyConfig holds cluster-wide HTTP(S) proxy settings.
 type ProxyConfig struct {
+	// The proxy for http:// addresses, like http://proxy.example.com:3128. A
+	// user and password in it are no secret: who can read this resource, the
+	// Jobs of k4all-operator-system or the CDI resource reads them. With
+	// Virtualization on it is every account of the cluster, that of any pod
+	// too: CDI imports disk images through this proxy, and shows it in the
+	// CDIConfig, which all may read. Give the proxy a user for this alone.
 	// +optional
 	HTTPProxy string `json:"httpProxy,omitempty"`
+	// The proxy for https:// addresses, most often the same one, with http://
+	// too: nearly every download is https. Empty: these go without a proxy. Who
+	// can read a user and password in it: see httpProxy.
 	// +optional
 	HTTPSProxy string `json:"httpsProxy,omitempty"`
+	// What goes without the proxy: names, domains such as .example.com, and
+	// networks, separated by commas. In the cluster the operator adds what is
+	// missing of localhost, .svc, .cluster.local, the networks of the Services,
+	// the pods and the nodes (the /24 of each node's address), and the API
+	// endpoint. The file of a node needs all of them written out.
 	// +optional
 	NoProxy string `json:"noProxy,omitempty"`
 }
@@ -307,8 +345,11 @@ type CNIConfig struct {
 
 // CiliumConfig holds the Cilium options exposed by the k4all installer.
 type CiliumConfig struct {
-	// Interfaces Cilium attaches to, in addition to ovs-bridge when the OVS
-	// bridge feature is enabled.
+	// Interfaces Cilium works on. With the OVS bridge feature, or with a
+	// NetworkBridge that carries a node's address, they are in addition to
+	// those bridges and to what Cilium finds by itself. Without either, Cilium
+	// uses only the interfaces of this list, on every node: name one of each
+	// node, or a node without any of them has no network for its pods.
 	// +optional
 	AdditionalDevices []string `json:"additionalDevices,omitempty"`
 	// Announce LoadBalancer IPs on the local network (L2 announcements).
@@ -351,8 +392,9 @@ type FeaturesConfig struct {
 	// enabled, k4all installs no Velero.
 	// +optional
 	Velero *VeleroConfig `json:"velero,omitempty"` // a pointer, as rook: a Go client must not add velero: {}
-	// Hosted Kubernetes clusters, with the Cloister console. Optional:
-	// absent or not enabled, k4all installs no Cloister.
+	// Hosted Kubernetes clusters, with the Cloister console, and Cloister's
+	// boot server for physical machines, each with its own switch. Optional:
+	// absent or with neither enabled, k4all installs no Cloister.
 	// +optional
 	Cloister *CloisterConfig `json:"cloister,omitempty"` // a pointer, as rook: a Go client must not add cloister: {}
 	// The Galleria application store in Headlamp. Optional: absent or not
@@ -642,7 +684,56 @@ type CloisterConfig struct {
 	// objects of its admins: settings, node providers, physical machines.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+	// Cloister's boot server, with or without hosted clusters. Absent or not
+	// enabled: k4all installs none.
+	// +optional
+	BootServer *CloisterBootServerConfig `json:"bootServer,omitempty"` // a pointer: a Go client must not add bootServer: {}
 }
+
+// CloisterBootServerConfig is the boot server of Cloister: physical machines
+// that start from its ISO, or from the network, appear in Cloister's list of
+// hosts and wait there for an admin.
+type CloisterBootServerConfig struct {
+	// Install the boot server. With cloister.enabled false it runs alone: the
+	// boot server, the list of hosts and the console, without hosted clusters,
+	// Cluster API and Kamaji. With cloister.enabled true it runs beside them.
+	// Turning cloister.enabled on or off leaves the hosts and the boot media
+	// as they are. It keeps system images on a volume of 5 GiB, and machines
+	// reach it at the node ports 30443 and, to start from the network, 30080.
+	// Turning it off keeps the hosts, the boot media and their certificate, and
+	// waits for a machine that is installing itself as a node of this cluster.
+	// Needs a k4all release with the component cloister-boot: the condition
+	// CloisterBootServerReady says when it is missing.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+}
+
+// ConditionCloisterBootServerReady reports the boot server of
+// spec.features.cloister.bootServer. Absent while it is off and not
+// installed. Where machines reach it is in status.bootURL of Cloister's
+// CloisterConfig.
+const ConditionCloisterBootServerReady = "CloisterBootServerReady"
+
+// Reasons of the CloisterBootServerReady condition.
+const (
+	// ReasonCloisterBootServerNotInRelease (False): the ReleaseManifest has
+	// no component cloister-boot. The Cloister of this k4all release cannot
+	// run its boot server alone, and k4all installs nothing for the setting.
+	ReasonCloisterBootServerNotInRelease = "NotInRelease"
+	// ReasonCloisterBootServerNotManaged (False): the component has
+	// management Unmanaged or Removed.
+	ReasonCloisterBootServerNotManaged = "NotManaged"
+	// ReasonCloisterBootServerInstalling (False): it is not rolled out yet.
+	// The message has the component's state.
+	ReasonCloisterBootServerInstalling = "Installing"
+	// ReasonCloisterBootServerInstallFailed (False): the message says why.
+	ReasonCloisterBootServerInstallFailed = "InstallFailed"
+	// ReasonCloisterBootServerUninstalling (False): it is off, and its
+	// uninstall is not over.
+	ReasonCloisterBootServerUninstalling = "Uninstalling"
+	// ReasonCloisterBootServerReady (True): it runs.
+	ReasonCloisterBootServerReady = "Ready"
+)
 
 type ArgoCDConfig struct {
 	Enabled bool `json:"enabled,omitempty"`
@@ -738,8 +829,8 @@ type IngressStatus struct {
 	// first (any node on a cluster with no control-plane label).
 	// +optional
 	IP string `json:"ip,omitempty"`
-	// The ingress domain: routes are named <name>.<domain>. Today always
-	// <ip>.nip.io.
+	// The ingress domain: routes are named <name>.<domain>. It is
+	// spec.ingress.domain, or else <ip>.nip.io.
 	// +optional
 	Domain string `json:"domain,omitempty"`
 	// The IngressClass of k4all's ingress controller: Traefik's, or nginx

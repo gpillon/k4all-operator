@@ -1,9 +1,11 @@
 package hooks
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/engine"
 )
 
 // seedFieldManager is the field manager of the objects k4all creates and
@@ -277,6 +280,48 @@ func (h *RookHook) keepOwnedFields(ctx context.Context, record *corev1.ConfigMap
 		}
 		return h.applyOwnedFields(ctx, live, image, monitoring, singleCopy)
 	})
+}
+
+// NewPodImages is Ceph's image, for the nodes that run Ceph's daemons, when the
+// apply of rook-ceph is about to change it in the CephCluster k4all created
+// (keepOwnedFields). Rook then stops one daemon after the other, monitors
+// first, and the node downloads 1.5 GB while it is gone.
+func (h *RookHook) NewPodImages(ctx context.Context, c client.Reader, spec k4allv1alpha1.ComponentSpec) ([]engine.PodImages, error) {
+	record, err := h.seedRecord(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(record.Data[seedKey(cephClusterKind, cephClusterName)], seedCreated) {
+		return nil, nil
+	}
+	cluster := &unstructured.Unstructured{}
+	cluster.SetAPIVersion(cephAPIVersion)
+	cluster.SetKind(cephClusterKind)
+	if err := c.Get(ctx, types.NamespacedName{Namespace: rookNamespace, Name: cephClusterName}, cluster); err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get CephCluster %s/%s: %w", rookNamespace, cephClusterName, err)
+	}
+	image := cmp.Or(spec.Image, defaultCephImage)
+	runs, _, _ := unstructured.NestedString(cluster.Object, "spec", "cephVersion", "image")
+	if runs == image {
+		return nil, nil
+	}
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(rookNamespace)); err != nil {
+		return nil, fmt.Errorf("the pods of %s: %w", rookNamespace, err)
+	}
+	images := engine.PodImages{Namespace: rookNamespace, Images: []string{image}}
+	images.Nodes = engine.NodesOfReadyPods(pods.Items, func(pod *corev1.Pod) bool {
+		ceph := slices.ContainsFunc(pod.Spec.Containers, func(c corev1.Container) bool { return c.Image == runs })
+		if ceph {
+			images.HostNetwork = images.HostNetwork || pod.Spec.HostNetwork
+			images.PullSecrets = pod.Spec.ImagePullSecrets
+		}
+		return ceph
+	})
+	return []engine.PodImages{images}, nil
 }
 
 // applyOwnedFields applies the fields k4all owns (keepOwnedFields) to live,

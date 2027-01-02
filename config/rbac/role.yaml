@@ -195,6 +195,14 @@ rules:
   - list
   - watch
 - apiGroups:
+  - certificates.k8s.io
+  resources:
+  - certificatesigningrequests
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - cilium.io
   resources:
   - ciliumnodes
@@ -206,8 +214,22 @@ rules:
   resources:
   - bootmedia
   - hostedclusters
+  verbs:
+  - list
+- apiGroups:
+  - cloister.magesgate.com
+  resources:
+  - cloisterconfigs
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - cloister.magesgate.com
+  resources:
   - hosts
   verbs:
+  - delete
+  - get
   - list
 - apiGroups:
   - cluster.x-k8s.io
@@ -231,6 +253,21 @@ rules:
   - create
   - patch
 - apiGroups:
+  - k4all.cloister.magesgate.com
+  resources:
+  - nodeapprovals
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+- apiGroups:
+  - k4all.cloister.magesgate.com
+  resources:
+  - nodeapprovals/status
+  verbs:
+  - patch
+- apiGroups:
   - k4all.magesgate.com
   resources:
   - clusterconfigs
@@ -250,6 +287,7 @@ rules:
   - networkbridges/status
   - networktests/status
   - nodeconfigs/status
+  - nodejoinrequests/status
   - releasemanifests/status
   verbs:
   - get
@@ -304,6 +342,15 @@ rules:
   - networktests
   verbs:
   - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - k4all.magesgate.com
+  resources:
+  - nodejoinrequests
+  verbs:
   - get
   - list
   - patch

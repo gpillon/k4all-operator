@@ -64,8 +64,8 @@ type Finding struct {
 	Node string
 	// The pods it is about (namespace/name).
 	Pods []string
-	// When the pod it is about was made: of a BarePod only, whose Accept is
-	// for that pod and not for the next one of its name.
+	// When the object with the finding's UID was made: its Accept is for that
+	// one and not for the next one of its name.
 	Created time.Time
 }
 

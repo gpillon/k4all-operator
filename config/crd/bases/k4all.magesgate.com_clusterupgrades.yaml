@@ -83,9 +83,11 @@ spec:
                         acknowledge changes nothing. On a finding that blocks it counts with
                         Accept only; on one that disrupts every decision means Accept. A pod that
                         declares no controller is then deleted by the drain, and nothing makes it
-                        again. One that is made later under the same name needs an Accept of its
-                        own. k4all tells it by the last write of the tool that set the approvals,
-                        so take an entry out once its pod is gone.
+                        again. The same goes for a VirtualMachineInstance that no VirtualMachine
+                        and no other controller makes again. One that is made later under the same
+                        name needs an Accept of its own: uid tells the two apart. Without uid, k4all
+                        tells it by the last write of the tool that set the approvals, so take an
+                        entry out once its object is gone.
                       enum:
                       - Apply
                       - Accept
@@ -120,6 +122,12 @@ spec:
                       - kind
                       - name
                       type: object
+                    uid:
+                      description: |-
+                        The uid of the object that the Accept is for, as the finding shows it. The
+                        approval then counts for that object only, and never for another one of the
+                        same name. Read for a finding that has a uid; left out: see decision.
+                      type: string
                   required:
                   - release
                   - remediation
@@ -170,8 +178,9 @@ spec:
                 type: string
               paused:
                 description: |-
-                  Paused stops the upgrade before the next node. A node already
-                  upgrading finishes its hop.
+                  Paused stops the upgrade before the next node, and before the next try
+                  of the k4all-operator's own update. A node already upgrading finishes
+                  its hop, and a try that runs comes to its end.
                 type: boolean
               targetRelease:
                 description: |-
@@ -237,7 +246,9 @@ spec:
                   Progressing, Succeeded, Failed, True in the phase of the same name.
                   Their reason is machine-readable: the phase, a NodeUpgradeReason, or
                   for Failed without a node NoPath, Downgrade, OlderKubernetes,
-                  NodeNotReported, NotSynced.
+                  NodeNotReported, NotSynced. OperatorWentBack: the last try of the
+                  k4all-operator's own update failed, also with the node that waited for
+                  it in HOLD.
                   Blocked: True while the next node waits on a blocker or an answer.
                   RulesInvalid: True while a readiness rule does not compile or fails.
                 items:
@@ -461,6 +472,12 @@ spec:
                             - Disrupts
                             - Info
                             type: string
+                          uid:
+                            description: |-
+                              The object's uid, when the drain loses the object for good: a pod that
+                              declares no controller, or a VirtualMachineInstance that nothing makes
+                              again. For the uid of its approval.
+                            type: string
                         required:
                         - kind
                         - object
@@ -471,6 +488,12 @@ spec:
                       description: |-
                         When the operator let the node go after its latest hop, or after a
                         drain that a Stop ended (Finish).
+                      format: date-time
+                      type: string
+                    downloadStartedAt:
+                      description: |-
+                        When the operator asked the node for the image of its next hop. Gone
+                        once the node is cordoned.
                       format: date-time
                       type: string
                     drainStartedAt:
@@ -507,6 +530,8 @@ spec:
                       - TargetRejected
                       - RollbackRebooted
                       - NodeNotReady
+                      - Downloading
+                      - DownloadFailed
                       - DrainBlocked
                       - WaitingForApproval
                       - Remediating
@@ -688,6 +713,12 @@ spec:
                           - Disrupts
                           - Info
                           type: string
+                        uid:
+                          description: |-
+                            The object's uid, when the drain loses the object for good: a pod that
+                            declares no controller, or a VirtualMachineInstance that nothing makes
+                            again. For the uid of its approval.
+                          type: string
                       required:
                       - kind
                       - object
@@ -810,6 +841,12 @@ spec:
                                 - Blocks
                                 - Disrupts
                                 - Info
+                                type: string
+                              uid:
+                                description: |-
+                                  The object's uid, when the drain loses the object for good: a pod that
+                                  declares no controller, or a VirtualMachineInstance that nothing makes
+                                  again. For the uid of its approval.
                                 type: string
                             required:
                             - kind

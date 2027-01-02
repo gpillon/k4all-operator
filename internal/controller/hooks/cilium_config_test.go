@@ -2,8 +2,8 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -272,10 +272,6 @@ func TestCiliumHook_NamesTheClusterConfigFieldOfAValue(t *testing.T) {
 
 // The advice names the component's namespace in each command.
 func TestCiliumRestartCommand(t *testing.T) {
-	if got, want := MultusRestartCommand(), "kubectl -n kube-system rollout restart ds/kube-multus-ds && "+
-		"kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=10m"; got != want {
-		t.Errorf("Multus: %q, want %q", got, want)
-	}
 	if got := CiliumRestartCommand("kube-system"); got != restartCilium {
 		t.Errorf("command %q, want %q", got, restartCilium)
 	}
@@ -293,40 +289,39 @@ func TestCiliumRestartCommand(t *testing.T) {
 // it deletes the pods the operator itself deletes for LB IPAM. No wait is
 // without a timeout: nothing hangs silently.
 func TestCiliumRestartCommand_WorksOnOneNodeAndEveryWaitEnds(t *testing.T) {
-	for name, command := range map[string]string{
-		"Cilium":             CiliumRestartCommand("kube-system"),
-		"Cilium then Multus": ciliumRestartCommand("kube-system", true),
-	} {
-		t.Run(name, func(t *testing.T) {
-			for _, step := range strings.Split(command, " && ") {
-				if strings.Contains(step, "rollout") && strings.Contains(step, "deploy/") {
-					t.Errorf("%q is a rollout of a Deployment: with two replicas kept apart it does not end on one node", step)
-				}
-				waits := strings.Contains(step, " rollout status ") || strings.Contains(step, " wait ") || strings.Contains(step, " delete ")
-				if waits != strings.Contains(step, " --timeout=") {
-					t.Errorf("%q: waits %t, and has a timeout %t", step, waits, !waits)
-				}
-			}
-			if want := "kubectl -n kube-system delete pods -l " + ciliumOperatorLabel + "=" + ciliumOperatorLabelValue + " --timeout=2m && " +
-				"kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m && " +
-				"kubectl -n kube-system rollout restart ds/cilium && "; !strings.HasPrefix(command, want) {
-				t.Errorf("command %q, want it to start with %q", command, want)
-			}
-		})
+	command := CiliumRestartCommand("kube-system")
+	for _, step := range strings.Split(command, " && ") {
+		if strings.Contains(step, "rollout") && strings.Contains(step, "deploy/") {
+			t.Errorf("%q is a rollout of a Deployment: with two replicas kept apart it does not end on one node", step)
+		}
+		waits := strings.Contains(step, " rollout status ") || strings.Contains(step, " wait ") || strings.Contains(step, " delete ")
+		if waits != strings.Contains(step, " --timeout=") {
+			t.Errorf("%q: waits %t, and has a timeout %t", step, waits, !waits)
+		}
+	}
+	if want := "kubectl -n kube-system delete pods -l " + ciliumOperatorLabel + "=" + ciliumOperatorLabelValue + " --timeout=2m && " +
+		"kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m && " +
+		"kubectl -n kube-system rollout restart ds/cilium && "; !strings.HasPrefix(command, want) {
+		t.Errorf("command %q, want it to start with %q", command, want)
 	}
 }
 
 // The Event of a change says all of the message on a cluster of 999 nodes,
-// where it is longest (Multus must restart after the agents): the API server
+// where it is longest (Multus runs next to agents from before): the API server
 // refuses a note of more than 1024 bytes, and the Event would be lost. Past
 // that the note is cut, not refused.
 func TestCiliumHook_TheEventOfAChangeFitsTheNote(t *testing.T) {
-	message := staleAgentsMessage(999, 999, configChange, "kube-system", true)
+	nodes := make([]string, 999)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf("worker-%03d", i)
+	}
+	message := staleAgentsMessage(999, 999, configChange, "kube-system", nodes)
 	note := "kube-system/cilium-config changed: " + message
 	if len(note) > EventNoteLimit || EventNote(note) != note {
 		t.Errorf("the note has %d bytes, more than the %d an Event takes: %q", len(note), EventNoteLimit, note)
 	}
-	if !strings.HasSuffix(message, multusNote+". "+retryNote) {
+	if !strings.Contains(message, "on these nodes: worker-000, worker-001, worker-002, worker-003, worker-004, worker-005, 993 more. ") ||
+		!strings.HasSuffix(message, multusNote+". "+retryNote) {
 		t.Errorf("message %q", message)
 	}
 
@@ -351,7 +346,7 @@ func TestCiliumHook_AnEventLongerThanANoteIsCut(t *testing.T) {
 	before := map[string]string{"cni-exclusive": "true", "enable-hubble": "true"}
 	h, c, rec := ciliumConfigHook(
 		in(ciliumConfigMap(before, map[string]string{ciliumConfigHashAnnotation: configHash(before)})),
-		in(ciliumAgent("cilium-a", agentsStart)), in(ciliumAgent("cilium-b", agentsStart)))
+		in(agentOn("n1", "a", agentsStart)), in(agentOn("n2", "b", agentsStart)))
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "cilium-config"}, cm); err != nil {
 		t.Fatal(err)
@@ -368,7 +363,7 @@ func TestCiliumHook_AnEventLongerThanANoteIsCut(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	whole := namespace + "/cilium-config changed: " + staleAgentsMessage(2, 2, configChange, namespace, true)
+	whole := namespace + "/cilium-config changed: " + staleAgentsMessage(2, 2, configChange, namespace, []string{"n1", "n2"})
 	got := recorded(rec)
 	if len(got) != 1 {
 		t.Fatalf("Events %q", got)
@@ -378,7 +373,7 @@ func TestCiliumHook_AnEventLongerThanANoteIsCut(t *testing.T) {
 		!strings.HasPrefix(whole, strings.TrimSuffix(note, "...")) {
 		t.Errorf("a note of %d bytes is recorded as %d bytes: %q", len(whole), len(note), note)
 	}
-	if !strings.Contains(note, "(`"+ciliumRestartCommand(namespace, true)+"`)") {
+	if !strings.Contains(note, "(`"+CiliumRestartCommand(namespace)+"`)") {
 		t.Errorf("the note that was cut does not have the whole command: %q", note)
 	}
 	_, err := h.Sync(ctx, component, ciliumConfig(false, true))
@@ -426,14 +421,11 @@ func TestCiliumAgentChange(t *testing.T) {
 	}
 }
 
-// restartThenMultus is restartCilium, then Multus's restart.
-const restartThenMultus = restartCilium + " && kubectl -n kube-system rollout restart ds/kube-multus-ds && " +
-	"kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=10m"
-
-// multusNote is what the messages say when Multus must restart after the
-// agents, as docs/cni-and-main-bridge.md gives it.
-const multusNote = "Until Multus has restarted after the agents (the last two commands), pods and VMs get no secondary " +
-	"network; those that asked for one before then must be made again"
+// multusNote is what the messages say after the nodes whose agent renames
+// Multus's configuration.
+const multusNote = "The agents there started with cni-exclusive on, and rename Multus's CNI configuration. The command is the quick " +
+	"way; a restart of the node, as in an upgrade, does it too. k4all then restarts Multus there; pods and VMs that asked for a " +
+	"secondary network before that must be made again"
 
 // exclusiveConfig is a cilium-config with cni-exclusive at value, changed at
 // configChange, which records keys (the annotation's JSON; "" for none).
@@ -464,127 +456,154 @@ func syncReason(t *testing.T, h *CiliumHook, config k4allv1alpha1.ClusterConfigS
 	return waiting.Reason
 }
 
-// features.ovsCni turned on over a running Cilium: cni-exclusive goes off in
-// cilium-config, and the agents from before still rename Multus's CNI
-// configuration, which Multus writes only when it starts. The command for the
-// agents ends with Multus's restart, and the message says what does not work
-// until then. Once the agents restarted nothing is said any more, whether
-// Multus was restarted or not: the operator does not see that.
-func TestCiliumHook_WithCNIExclusiveToReadTheCommandEndsWithMultus(t *testing.T) {
+// features.ovsCni turned on over agents from before cni-exclusive went off:
+// they rename Multus's CNI configuration. The message names their nodes, and
+// not the others, until each has a new agent; Multus is not in the command,
+// k4all restarts it.
+func TestCiliumHook_WithMultusTheNodesOfAgentsFromBeforeAreNamed(t *testing.T) {
 	ctx := context.Background()
 	h, c, _ := ciliumConfigHook(exclusiveConfig("false", `{"cni-exclusive":"2026-11-28T10:30:00Z"}`),
-		ciliumAgent("cilium-a", agentsStart), ciliumAgent("cilium-b", agentsStart))
-
-	want := "2 of 2 Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new " +
-		"one at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartThenMultus + "`). " +
-		"cni-exclusive is among what has not been read: these agents rename Multus's CNI configuration, " +
-		"and Multus writes it only when it starts. " + multusNote + ". " + retryNote
-	if got := syncReason(t, h, ciliumConfig(false, true)); got != want {
+		agentOn("n2", "b", agentsStart), agentOn("n1", "a", agentsStart), agentOn("n3", "c", configChange.Add(time.Hour)))
+	message := func(stale, nodes string) string {
+		return stale + " Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new " +
+			"one at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartCilium + "`). " +
+			"Until then pods and VMs get no secondary network on these nodes: " + nodes + ". " + multusNote + ". " + retryNote
+	}
+	if got, want := syncReason(t, h, ciliumConfig(false, true)), message("2 of 3", "n1, n2"); got != want {
 		t.Errorf("reason %q, want %q", got, want)
 	}
-
-	// One agent restarted: the other one still renames the file on its node.
-	if err := c.Delete(ctx, ciliumAgent("cilium-a", agentsStart)); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Create(ctx, ciliumAgent("cilium-a-new", configChange.Add(time.Hour))); err != nil {
-		t.Fatal(err)
-	}
-	if got := syncReason(t, h, ciliumConfig(false, true)); !strings.HasPrefix(got, "1 of 2 Cilium agents") ||
-		!strings.Contains(got, "(`"+restartThenMultus+"`)") || !strings.HasSuffix(got, multusNote+". "+retryNote) {
-		t.Errorf("with one agent left: %q", got)
-	}
-
-	if err := c.Delete(ctx, ciliumAgent("cilium-b", agentsStart)); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Create(ctx, ciliumAgent("cilium-b-new", configChange.Add(time.Hour))); err != nil {
-		t.Fatal(err)
-	}
-	if got := syncReason(t, h, ciliumConfig(false, true)); got != "" {
-		t.Errorf("after the agents' restart: %q, want nothing", got)
+	for _, step := range []struct{ node, old, want string }{{"n1", "a", message("1 of 3", "n2")}, {"n2", "b", ""}} {
+		if err := c.Delete(ctx, agentOn(step.node, step.old, agentsStart)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Create(ctx, agentOn(step.node, step.old+"-new", configChange.Add(time.Hour))); err != nil {
+			t.Fatal(err)
+		}
+		if got := syncReason(t, h, ciliumConfig(false, true)); got != step.want {
+			t.Errorf("after the restart on %s: %q, want %q", step.node, got, step.want)
+		}
 	}
 }
 
-// Without cni-exclusive turned off among what the agents have not read, or
-// without a Multus of k4all's, the message and its command are as they were,
-// word for word.
-func TestCiliumHook_TheCommandIsAsBeforeWithoutCNIExclusiveToRead(t *testing.T) {
+// What the message says next to cni-exclusive: nothing while no Multus of
+// k4all's needs it, and as for any other key when it is turned on, or when
+// other keys are what the agents have not read.
+func TestCiliumHook_CNIExclusiveOffAsksForNoRestartWithoutMultus(t *testing.T) {
 	const atChange = `"2026-11-28T10:30:00Z"`
 	for name, tc := range map[string]struct {
-		cm     *corev1.ConfigMap
-		ovsCni bool
+		value, keys string
+		ovsCni      bool
+		want        string
 	}{
+		"off, no Multus": {"false", `{"cni-exclusive":` + atChange + `}`, false, ""},
+		"off with another key, no Multus": {
+			"false", `{"cni-exclusive":` + atChange + `,"enable-hubble":` + atChange + `}`, false, staleTwoOfTwo},
 		"another key, cni-exclusive read long ago": {
-			exclusiveConfig("false", `{"cni-exclusive":"2026-11-01T00:00:00Z","enable-hubble":`+atChange+`}`), true},
-		"k4all runs no Multus":                {exclusiveConfig("false", `{"cni-exclusive":`+atChange+`}`), false},
-		"cni-exclusive turned back on":        {exclusiveConfig("true", `{"cni-exclusive":`+atChange+`}`), true},
-		"turned back on, features.ovsCni off": {exclusiveConfig("true", `{"cni-exclusive":`+atChange+`}`), false},
-		"a change that records no keys":       {exclusiveConfig("false", ""), true},
-		"a change k4all has no record of":     {exclusiveConfig("false", `{"unknown":`+atChange+`}`), true},
-		"no cni-exclusive in cilium-config": {func() *corev1.ConfigMap {
-			cm := exclusiveConfig("false", `{"cni-exclusive":`+atChange+`}`)
-			delete(cm.Data, "cni-exclusive")
-			cm.Annotations[ciliumConfigHashAnnotation] = configHash(cm.Data)
-			return cm
-		}(), true},
+			"false", `{"cni-exclusive":"2026-11-01T00:00:00Z","enable-hubble":` + atChange + `}`, true, staleTwoOfTwo},
+		"turned back on, with Multus":     {"true", `{"cni-exclusive":` + atChange + `}`, true, staleTwoOfTwo},
+		"turned back on, no Multus":       {"true", `{"cni-exclusive":` + atChange + `}`, false, staleTwoOfTwo},
+		"a change that records no keys":   {"false", "", true, staleTwoOfTwo},
+		"a change k4all has no record of": {"false", `{"unknown":` + atChange + `}`, true, staleTwoOfTwo},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h, _, _ := ciliumConfigHook(tc.cm, ciliumAgent("cilium-a", agentsStart), ciliumAgent("cilium-b", agentsStart))
-			if got := syncReason(t, h, ciliumConfig(false, tc.ovsCni)); got != staleTwoOfTwo {
-				t.Errorf("reason %q, want %q", got, staleTwoOfTwo)
+			// cilium-operator started before too, and does not use the key.
+			operator := ciliumOperatorPod("operator-a", agentsStart)
+			operator.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: ciliumOperatorContainer,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(agentsStart)}}}}
+			h, _, _ := ciliumConfigHook(exclusiveConfig(tc.value, tc.keys), operator,
+				agentOn("n1", "a", agentsStart), agentOn("n2", "b", agentsStart))
+			if got := syncReason(t, h, ciliumConfig(false, tc.ovsCni)); got != tc.want {
+				t.Errorf("reason %q, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-// The apply that turns cni-exclusive off records the key by its name, and
-// its Event carries the same command and the same words as the message.
-func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffNamesMultus(t *testing.T) {
-	ctx := context.Background()
-	before := map[string]string{"cni-exclusive": "true", "enable-hubble": "true"}
-	h, c, rec := ciliumConfigHook(
-		ciliumConfigMap(before, map[string]string{ciliumConfigHashAnnotation: configHash(before)}),
-		ciliumAgent("cilium-a", agentsStart), ciliumAgent("cilium-b", agentsStart))
-	h.remember(readCiliumConfig(t, c), nil)
-	setData(t, c, map[string]string{"cni-exclusive": "false", "enable-hubble": "true"})
-
-	if err := h.PostInstall(ctx, ciliumComponent, ciliumConfig(false, true)); err != nil {
-		t.Fatal(err)
-	}
-
-	keys := map[string]string{}
-	if err := json.Unmarshal([]byte(readCiliumConfig(t, c).Annotations[ciliumConfigChangedKeysAnnotation]), &keys); err != nil {
-		t.Fatal(err)
-	}
-	if keys["cni-exclusive"] != "2026-11-28T10:30:00Z" {
-		t.Errorf("recorded keys %v, want cni-exclusive at the change", keys)
-	}
-	got := recorded(rec)
-	if len(got) != 1 || !strings.Contains(got[0], "(`"+restartThenMultus+"`)") || !strings.HasSuffix(got[0], multusNote+". "+retryNote) {
-		t.Errorf("Events %q", got)
+// The rate at which an agent makes new endpoints asks for no restart: it is
+// for the boot of a node, and an agent that boots reads it. A rate of the
+// user's does, as any other key.
+func TestCiliumHook_TheEndpointRateAsksForNoRestart(t *testing.T) {
+	const atChange = `"2026-11-28T10:30:00Z"`
+	for name, tc := range map[string]struct{ rate, keys, want string }{
+		"k4all's": {"endpoint-create=rate-limit:10/s", `{"api-rate-limit":` + atChange + `,"cni-exclusive":` + atChange + `}`, ""},
+		"k4all's with another key": {
+			"endpoint-create=rate-limit:10/s", `{"api-rate-limit":` + atChange + `,"enable-hubble":` + atChange + `}`, staleTwoOfTwo},
+		"the user's": {"endpoint-create=rate-limit:1/s", `{"api-rate-limit":` + atChange + `}`, staleTwoOfTwo},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cm := exclusiveConfig("false", tc.keys)
+			cm.Data["api-rate-limit"] = tc.rate
+			h, _, _ := ciliumConfigHook(cm, agentOn("n1", "a", agentsStart), agentOn("n2", "b", agentsStart))
+			if got := syncReason(t, h, ciliumConfig(false, false)); got != tc.want {
+				t.Errorf("reason %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
-// Agents that have not read different keys: one misses cni-exclusive and
-// another only a later change. Multus must restart after the agents as soon
-// as one of them misses it, whichever the API server lists last.
-func TestCiliumHook_OneAgentThatMissesCNIExclusiveIsEnoughForMultus(t *testing.T) {
-	const keys = `{"cni-exclusive":"2026-11-25T00:00:00Z","enable-hubble":"2026-11-28T10:30:00Z"}`
-	missesBoth, missesHubble := agentsStart, time.Date(2026, 11, 26, 8, 0, 0, 0, time.UTC)
-	want := "2 of 2 Cilium agents run the configuration from before 2026-11-28T10:30:00Z; they take the new " +
-		"one at their next restart, after cilium-operator's: it registers the CRDs the new one may need (`" + restartThenMultus + "`). " +
-		"cni-exclusive is among what has not been read: these agents rename Multus's CNI configuration, " +
-		"and Multus writes it only when it starts. " + multusNote + ". " + retryNote
-	for name, started := range map[string][2]time.Time{
-		"the one that misses it is listed first": {missesBoth, missesHubble},
-		"the one that misses it is listed last":  {missesHubble, missesBoth},
+// The apply that turns cni-exclusive off on a cluster that exists records the
+// key by its name. Its Event asks for a restart only where Multus runs.
+func TestCiliumHook_TheApplyThatTurnsCNIExclusiveOffIsRecorded(t *testing.T) {
+	ctx := context.Background()
+	for _, multus := range []bool{false, true} {
+		before := map[string]string{"cni-exclusive": "true", "enable-hubble": "true"}
+		h, c, rec := ciliumConfigHook(ciliumConfigMap(before, map[string]string{ciliumConfigHashAnnotation: configHash(before)}),
+			agentOn("n1", "a", agentsStart))
+		h.remember(readCiliumConfig(t, c), nil)
+		h.before.writtenAt = agentsStart.Add(-time.Hour)
+		setData(t, c, map[string]string{"cni-exclusive": "false", "enable-hubble": "true"})
+
+		if err := h.PostInstall(ctx, ciliumComponent, ciliumConfig(false, multus)); err != nil {
+			t.Fatal(err)
+		}
+
+		if at := changesOf(readCiliumConfig(t, c))[ciliumExclusiveKey]; !at.Equal(configChange) {
+			t.Errorf("cni-exclusive is recorded at %s, want %s", at, configChange)
+		}
+		got := recorded(rec)
+		if len(got) != 1 || strings.Contains(got[0], "kubectl") != multus || strings.Contains(got[0], "on these nodes: n1. ") != multus {
+			t.Errorf("with Multus %t: Events %q", multus, got)
+		}
+	}
+}
+
+// k4all-operator#102: only ds/cilium was restarted. The component goes on
+// waiting until cilium-operator has the new configuration too, and says how
+// to restart it alone. A change of the bridges among the devices is not
+// cilium-operator's.
+func TestCiliumHook_ACiliumOperatorOnTheOldConfigurationIsNamed(t *testing.T) {
+	const at = "2026-11-28T10:30:00Z"
+	operator := func(name string, started time.Time) *corev1.Pod {
+		p := ciliumOperatorPod(name, agentsStart)
+		status := corev1.ContainerStatus{Name: "cilium-operator"}
+		if !started.IsZero() {
+			status.State.Running = &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{status}
+		return p
+	}
+	const want = "1 of 2 cilium-operator pods run the configuration from before " + at + "; the agents have the new one, " +
+		"and cilium-operator takes it at its next restart (`kubectl -n kube-system delete pods -l io.cilium/app=operator --timeout=2m && " +
+		"kubectl -n kube-system wait --for=condition=Available deploy/cilium-operator --timeout=5m`). " + retryNote
+	for name, tc := range map[string]struct {
+		key     string
+		started time.Time
+		want    string
+	}{
+		"started before the change": {"enable-hubble", agentsStart, want},
+		"restarted":                 {"enable-hubble", configChange.Add(time.Minute), ""},
+		"a change of the bridges":   {ciliumBridgeKey, agentsStart, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h, _, _ := ciliumConfigHook(exclusiveConfig("false", keys),
-				ciliumAgent("cilium-a", started[0]), ciliumAgent("cilium-b", started[1]))
-			if got := syncReason(t, h, ciliumConfig(false, true)); got != want {
-				t.Errorf("reason %q, want %q", got, want)
+			h, _, _ := ciliumConfigHook(ciliumConfigMap(hubbleOn, map[string]string{
+				ciliumConfigHashAnnotation:        configHash(hubbleOn),
+				ciliumConfigChangedAtAnnotation:   at,
+				ciliumConfigChangedKeysAnnotation: `{"` + tc.key + `":"` + at + `"}`,
+			}), ciliumAgent("cilium-a", configChange.Add(time.Minute)), operator("op-a", tc.started), operator("op-pending", time.Time{}))
+			_, err := h.Sync(context.Background(), ciliumComponent, ciliumConfig(false, false))
+			var waiting Waiting
+			if errors.As(err, &waiting); waiting.Reason != tc.want {
+				t.Errorf("Sync = %v, want %q", err, tc.want)
 			}
 		})
 	}

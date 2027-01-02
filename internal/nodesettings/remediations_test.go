@@ -6,6 +6,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/drain"
@@ -336,6 +337,26 @@ func TestRollout_ANetworkChangePutsTheChangeBack(t *testing.T) {
 	expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonNetworkChangeInWork)
 }
 
+// w-1, done before, is rolled back by hand: nothing goes on until a person
+// decides, and the change made for w-0 does not stay meanwhile.
+func TestRollout_ARolledBackNodePutsTheChangeOfAnotherBack(t *testing.T) {
+	spec := hugepagesSpec(4)
+	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
+		approve(scaleUp(FromSpec(spec).Hash())).decide()
+	expectKinds(t, w.r.Actions, "ApplyRemediation w-0")
+	w.ready = true
+	*w.node("w-1") = rolledBackNode(*w.node("w-1"), spec)
+	for range 5 {
+		w.decide()
+	}
+	expectKinds(t, w.r.Actions)
+	for id, on := range w.onTarget {
+		if on {
+			t.Errorf("%s stays on its target while a person decides on w-1", id)
+		}
+	}
+}
+
 // The restart of a Cilium agent holds the step for a minute, and one can come
 // after the other: the change is not put back, and not made again in between.
 func TestRollout_AnAgentsRestartLeavesTheChange(t *testing.T) {
@@ -355,7 +376,7 @@ func TestRollout_AnAgentsRestartLeavesTheChange(t *testing.T) {
 }
 
 // A restore that fails holds the rollout, RestoreFailed, and is tried
-// again at the next Decide: the rollout has no retry annotation.
+// again at the next Decide, without the retry annotation.
 func TestRollout_AFailedRestoreHoldsAndIsTriedAgain(t *testing.T) {
 	spec := hugepagesSpec(4)
 	w := newWorld(t, spec, map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}}).
@@ -425,25 +446,27 @@ func TestRollout_ABarePodWithoutItsAcceptStays(t *testing.T) {
 	for name, tc := range map[string]struct {
 		decision k4allv1alpha1.ApprovalDecision
 		approved time.Time
+		uid      types.UID
 	}{
-		"left out":                     {"", now},
-		"Apply":                        {k4allv1alpha1.ApprovalApply, now},
-		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute)},
+		"left out":                     {"", now, ""},
+		"Apply":                        {k4allv1alpha1.ApprovalApply, now, ""},
+		"for the last pod of its name": {k4allv1alpha1.ApprovalAccept, made.Add(-time.Minute), ""},
+		"with the uid of another":      {k4allv1alpha1.ApprovalAccept, now, "u-0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bare := barePod()
-			bare.Created = made
+			bare.Created, bare.UID = made, "u-1"
 			w := newWorld(t, spec, map[string][]readiness.Finding{w0: {bare}})
 			w.in.ApprovedAt = tc.approved
 			w.approve(k4allv1alpha1.NodeRolloutApproval{Remediation: readiness.AcknowledgeID, Target: bare.Object, Node: w0,
-				Decision: tc.decision, SettingsHash: FromSpec(spec).Hash()}).decide()
+				Decision: tc.decision, UID: tc.uid, SettingsHash: FromSpec(spec).Hash()}).decide()
 			expectKinds(t, w.r.Actions)
 			expectRollout(t, w.r, k4allv1alpha1.NodeRolloutBlocked, ReasonDrainBlocked)
 
 			w.in.Readiness = nil // cordoned without a look at its pods
 			w.decide()
 			expectKinds(t, w.r.Actions, "Start w-0")
-			w.in.Pods = map[string][]drain.Pod{w0: {{Namespace: "default", Name: "debug-x", Created: made, NoController: true}}}
+			w.in.Pods = map[string][]drain.Pod{w0: {{Namespace: "default", Name: "debug-x", UID: "u-1", Created: made, NoController: true}}}
 			w.decide()
 			for _, a := range w.r.Actions {
 				if len(a.Pods) > 0 {
@@ -644,8 +667,8 @@ func (w *world) expectFailedHold() {
 
 // gpillon/k4all-operator#96 in the rollout: a fix that fails its readyWhen
 // is put back and holds the node before its step with RemediationFailed;
-// the failed fix is not chosen again. The rollout has no retry
-// annotation: an Accept, or an approval of another option, lets it go.
+// the failed fix is not chosen again. An Accept, or an approval of another
+// option, lets it go.
 func TestRollout_AReadyWhenFailureHoldsTheNode(t *testing.T) {
 	w, hash := scaledNeverReady(t)
 	w.decide()
@@ -735,5 +758,44 @@ func TestRollout_AcceptWinsOverAuto(t *testing.T) {
 	}
 	if len(w.r.Actions) == 0 || w.r.Actions[0].Kind != Start {
 		t.Errorf("actions %+v, want the start of the step", w.r.Actions)
+	}
+}
+
+// k4all-operator#102: the retry annotations of the ClusterConfig apply a fix
+// that failed again, with the ClusterUpgrade's rules: of every record or of
+// the one named, and not one that an Accept answers.
+func TestRollout_ARetryAppliesAFailedFixAgain(t *testing.T) {
+	accept := func(hash string) k4allv1alpha1.NodeRolloutApproval {
+		return k4allv1alpha1.NodeRolloutApproval{Remediation: "pdb-relax-for-node", Target: shopBudget, Node: w0,
+			Decision: k4allv1alpha1.ApprovalAccept, SettingsHash: hash}
+	}
+	for name, tc := range map[string]struct {
+		ask      func(w *world, id string)
+		accepted bool
+		want     string
+	}{
+		"retry":              {ask: func(w *world, _ string) { w.in.Retry = true }, want: "ApplyRemediation w-0"},
+		"the record's retry": {ask: func(w *world, id string) { w.in.RetryRecords = []string{id} }, want: "ApplyRemediation w-0"},
+		"another record's":   {ask: func(w *world, _ string) { w.in.RetryRecords = []string{"rm-0000000000"} }},
+		"accepted":           {ask: func(w *world, _ string) { w.in.Retry = true }, accepted: true, want: "Start w-0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, hash := scaledNeverReady(t)
+			w.decide()
+			w.in.Readiness = checked(map[string][]readiness.Finding{w0: {apiBudget(k4allv1alpha1.RemediationModeAsk)}})
+			w.decide()
+			w.expectFailedHold()
+			if tc.accepted {
+				w.approve(scaleUp(hash), accept(hash))
+			}
+			tc.ask(w, w.r.Status.Remediations[0].ID)
+			w.decide()
+			if tc.want == "" {
+				expectKinds(t, w.r.Actions)
+				w.expectFailedHold()
+				return
+			}
+			expectKinds(t, w.r.Actions, tc.want)
+		})
 	}
 }

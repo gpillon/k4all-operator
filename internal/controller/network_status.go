@@ -368,14 +368,7 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 	entry.Phase, entry.Message, entry.Reason, moving = v.removalOn(node, ifaceKey(nmstateOVSBridge, bridge), reason)
 	// Until it is gone it may carry the node's addresses still: Cilium
 	// keeps it among its devices meanwhile.
-	// A node nmstate does not report keeps what the status said of it: the
-	// bridge leaves the devices only once no node is known to have it.
-	// Nor does it while its report may be without it for a moment.
-	if state, p := v.world.states[node], v.plan.nodes[node]; state != nil && (p == nil || !slices.Contains(p.unsure, ifaceKey(nmstateOVSBridge, bridge))) {
-		entry.CarriesNodeAddress = addressed(state.iface(bridge, nmstateOVSInterface))
-	} else {
-		entry.CarriesNodeAddress = v.carried(bridge, node)
-	}
+	entry.CarriesNodeAddress = v.carriesStill(bridge, node)
 	if p := v.plan.nodes[node]; p != nil && slices.Contains(p.stuck, bridge) {
 		entry.Phase, entry.Reason = k4allv1alpha1.NetworkPhaseFailed, k4allv1alpha1.NetworkReasonStuck
 		entry.Message = "the bridge carries the node's addresses and has no single uplink to give them back to: " +
@@ -383,6 +376,19 @@ func (v networkView) bridgeRemoval(bridge, node, reason string) (entry k4allv1al
 		return entry, false
 	}
 	return entry, moving
+}
+
+// carriesStill tells whether a bridge that k4all does not make on a node (any
+// more) carries the node's addresses there.
+// A node nmstate does not report keeps what the status said of it: the
+// bridge leaves Cilium's devices only once no node is known to have it.
+// Nor does it while its report may be without it for a moment.
+func (v networkView) carriesStill(bridge, node string) bool {
+	state, p := v.world.states[node], v.plan.nodes[node]
+	if state == nil || (p != nil && slices.Contains(p.unsure, ifaceKey(nmstateOVSBridge, bridge))) {
+		return v.carried(bridge, node)
+	}
+	return addressed(state.iface(bridge, nmstateOVSInterface))
 }
 
 // carried is what the status of a bridge said last of a node: whether the
@@ -492,8 +498,11 @@ func (v networkView) bridgeStatus(b *k4allv1alpha1.NetworkBridge) (status k4allv
 	}
 	for _, node := range v.world.external {
 		if !deleting {
+			// What is there stays, and may have the node's address: Cilium does
+			// not find such a bridge by itself, so it stays among its devices.
 			status.Nodes = append(status.Nodes, k4allv1alpha1.BridgeNodeStatus{Name: node.Name, Phase: k4allv1alpha1.NetworkPhaseSkipped,
-				Reason: k4allv1alpha1.NetworkReasonOutsideSelector, Message: external.LeftAlone})
+				Reason: k4allv1alpha1.NetworkReasonOutsideSelector, Message: external.LeftAlone,
+				CarriesNodeAddress: v.carriesStill(b.Name, node.Name)})
 		}
 	}
 	status.Phase = networkPhaseOf(phases)

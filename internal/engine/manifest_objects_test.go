@@ -55,7 +55,7 @@ func TestManifestObjects_SourcesThenInlineManifests(t *testing.T) {
 		},
 	}
 
-	objects, err := ManifestObjects(context.Background(), spec)
+	objects, err := ManifestObjects(context.Background(), nil, spec)
 	if err != nil {
 		t.Fatalf("ManifestObjects: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestManifestObjects_InlineManifestsOnly(t *testing.T) {
 		InlineManifests: []string{"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: only\n  namespace: default\n"},
 	}
 
-	objects, err := ManifestObjects(context.Background(), spec)
+	objects, err := ManifestObjects(context.Background(), nil, spec)
 	if err != nil {
 		t.Fatalf("ManifestObjects: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestManifestObjects_ABrokenInlineManifestFails(t *testing.T) {
 		InlineManifests: []string{"apiVersion: v1\nkind: ConfigMap\nmetadata: [not, a, map\n"},
 	}
 
-	if _, err := ManifestObjects(context.Background(), spec); err == nil ||
+	if _, err := ManifestObjects(context.Background(), nil, spec); err == nil ||
 		!strings.Contains(err.Error(), "inline manifest 0") {
 		t.Errorf("ManifestObjects = %v, want the inline manifest's decode error", err)
 	}

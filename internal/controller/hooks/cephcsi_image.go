@@ -660,10 +660,11 @@ func componentOverrideValues(config k4allv1alpha1.ClusterConfigSpec, component s
 	return values
 }
 
-// ClusterInputs names the image set the drivers must name, and whether the
-// CephFS driver runs: the component is applied again when the image rule
-// chooses another build, or the CephFS driver comes or goes. Empty while
-// k4all sets no image and no CephFS driver, or the install waits.
+// ClusterInputs names the image set the drivers must name, whether the CephFS
+// driver runs, and the lease of the controllers (shortLeaseWanted): the
+// component is applied again when the image rule chooses another build, the
+// CephFS driver comes or goes, or the cluster gets a second node. Empty while
+// k4all sets none of them.
 func (h *CephCSIDriversHook) ClusterInputs(
 	ctx context.Context, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 ) (string, error) {
@@ -682,6 +683,13 @@ func (h *CephCSIDriversHook) ClusterInputs(
 	if cephFS {
 		inputs = append(inputs, "cephfs=on")
 	}
+	short, err := h.shortLeaseWanted(ctx)
+	if err != nil {
+		return "", err
+	}
+	if short {
+		inputs = append(inputs, fmt.Sprintf("lease=%d/%d/%d", cephCSILeaseSeconds, cephCSIRenewSeconds, cephCSIRetrySeconds))
+	}
 	return strings.Join(inputs, ";"), nil
 }
 
@@ -690,7 +698,8 @@ func (h *CephCSIDriversHook) ClusterInputs(
 // image rule chooses, and names it as the imageSet of the RBD and CephFS
 // drivers (a driver that is off renders no Driver, and ignores it). It
 // waits (Waiting) while no driver runs and a node has not reported its level
-// yet. A componentOverride that sets the image: no image set.
+// yet. A componentOverride that sets the image: no image set. With more than
+// one node the controllers get k4all's lease (cephCSILeaseValues).
 func (h *CephCSIDriversHook) PreInstall(
 	ctx context.Context, _ string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	values map[string]interface{},
@@ -708,6 +717,13 @@ func (h *CephCSIDriversHook) PreInstall(
 	}
 	if cephFS {
 		cephFSDriverValues(values)
+	}
+	short, err := h.shortLeaseWanted(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if short {
+		cephCSILeaseValues(values)
 	}
 	if image.Variant == "" {
 		return values, nil

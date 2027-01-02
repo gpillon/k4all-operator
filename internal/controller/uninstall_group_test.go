@@ -147,7 +147,7 @@ func standInHooks(t *testing.T, r *ReleaseReconciler) {
 	if _, ok := hook.(hooks.Remover); !ok {
 		t.Fatalf("snapshot-controller's built-in hook is %T, no Remover: standInHooks stands in for one", hook)
 	}
-	r.hookReg.Register("snapshot-controller", &standInRemover{Hook: hook, name: "snapshot-controller", client: r.Client})
+	r.hookReg.Replace("snapshot-controller", &standInRemover{Hook: hook, name: "snapshot-controller", client: r.Client})
 }
 
 // builtInRemover fails the test unless the component name has its built-in
@@ -484,7 +484,7 @@ func TestReconcile_ARemovedComponentIsNotHeldByItsFeature(t *testing.T) {
 			createAll(t, c, kubevirtObject("VirtualMachine", "vm1"))
 			probe := &removeProbe{}
 			r.hookReg = hooks.NewRegistry(c, logr.Discard())
-			r.hookReg.Register("kubevirt-manager", probe)
+			r.hookReg.Replace("kubevirt-manager", probe)
 
 			reconcileProbe(t, r)
 

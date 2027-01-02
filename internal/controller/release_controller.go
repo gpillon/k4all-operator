@@ -24,6 +24,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"github.com/gpillon/k4all-operator/internal/engine"
 	"github.com/gpillon/k4all-operator/internal/migrations"
 	corev1 "k8s.io/api/core/v1"
@@ -70,6 +72,16 @@ type ReleaseReconciler struct {
 	// Recorder writes the ReleaseManifest's Events (events.k8s.io/v1); none
 	// when nil.
 	Recorder events.EventRecorder
+	// Runner runs the scripts that take Multus's CNI configuration off the
+	// nodes (multus_removal.go). Without one Multus is not removed.
+	Runner *NodeRunner
+	// Self is the operator's own pod, and Version the release this binary is
+	// of ("" when it is of none): the update of the operator itself goes back
+	// to them (operator_back.go).
+	Self    types.NamespacedName
+	Version string
+	// AskPod gets what a pod answers at an address; an HTTP request when nil.
+	AskPod func(ctx context.Context, url string) string
 
 	engine  *engine.Engine
 	hookReg *hooks.Registry
@@ -87,6 +99,13 @@ type ReleaseReconciler struct {
 	// late are the components of the release whose rollout went late since
 	// the operator started, and has not ended (rolloutLate).
 	late map[string]bool
+	// imagesSpent is how long the nodes loaded images for the release
+	// (imagesFirst), and imagesLook the time between two looks at them
+	// (engine.ImageLoader.Every).
+	imagesSpent imagesTime
+	imagesLook  time.Duration
+	// imageLoadsRemoved: no pod that loads images is left (removeImageLoads).
+	imageLoadsRemoved bool
 	// leftoversAsked is when leftovers last looked, by component.
 	leftoversAsked map[string]time.Time
 	// veleroLocations are the storage locations VeleroReady was last
@@ -109,6 +128,7 @@ type ReleaseReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps;secrets;serviceaccounts;services;pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments;daemonsets;statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings;roles;rolebindings,verbs=get;list;watch;create;update;patch;delete;bind;escalate
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch;create;update;patch;delete
@@ -125,8 +145,8 @@ const forceResyncAll = "all"
 // AllowDowngradeAnnotation on the ReleaseManifest names the downgrades a
 // person allows, as "component=version" entries separated by commas.
 // Without one the operator never applies a version lower than the one a
-// component has installed (k4all ADR-0010): the entry allows exactly that
-// version, so a stale annotation allows nothing else.
+// component has installed, or reports to run (k4all ADR-0010): the entry
+// allows exactly that version, so a stale annotation allows nothing else.
 const AllowDowngradeAnnotation = "k4all.magesgate.com/allow-downgrade"
 
 // UpgradeInProgressAnnotation is set by the host tool k4all-upgrade on its own
@@ -251,6 +271,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if upgrading != "" {
 		log.Info("component reconcile paused", "upgrading", upgrading)
+		r.removeImageLoads(ctx, log)
 		engine.SetReadyCondition(rm, metav1.ConditionFalse, pausedReason,
 			"node upgrade in progress: "+upgrading)
 		if err := r.patchStatus(ctx, rm); err != nil {
@@ -262,11 +283,13 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	restartRolloutsAfterPause(rm, time.Now())
 
 	if r.engine == nil {
-		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage)
+		r.engine = engine.New(r.Client, r.RestConfig, r.Log.WithName("engine"), r.ToolsImage,
+			engine.Through(hooks.DownloadSource(r.Client)))
 	}
 	if r.hookReg == nil {
 		r.hookReg = hooks.NewRegistry(r.Client, r.Log, hooks.WithRestConfig(r.RestConfig),
 			hooks.WithEventRecorder(r.Recorder), hooks.WithToolsImage(r.ToolsImage), hooks.WithAPIReader(r.APIReader))
+		r.registerMultusHooks()
 	}
 
 	// The release may need the ClusterConfig in a new shape before its
@@ -345,12 +368,15 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	held := heldFeatures(rm, active)
 	activeOK, stepsLeft, hookRequeue := r.reconcileActiveComponents(ctx, log, rm, order, active, config.Spec, held, pass,
 		func(name string, state k4allv1alpha1.ComponentState) { r.veleroInstallStarts(ctx, config, name, state) })
+	r.removeImageLoads(ctx, log)
 	dropUnreadRollouts(rm, active)
 	hookRequeue = sooner(hookRequeue, r.keepFailureTexts(pass.before, rm))
 	r.noteFailedTries(rm)
 	maps.DeleteFunc(r.late, func(name string, _ bool) bool { _, isActive := active[name]; return !isActive })
 	keepFailedSince(pass.before, rm)
 	pass.over()
+	own := ownUpdate{r, log, rm, config.Spec}
+	own.note()
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
 	setReadySummary(rm, inactiveOK && activeOK && removedOK, len(active))
@@ -371,7 +397,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if anyUninstalling(rm) {
 		requeue = sooner(requeue, uninstallPollInterval)
 	}
-	if anyUninstallRefused(rm) {
+	if anyUninstallRefused(rm) || cni.secondary.refused != "" {
 		requeue = sooner(requeue, uninstallRefusedPollInterval)
 	}
 	if rookComingUp(config.Status.Conditions) {
@@ -380,6 +406,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if veleroComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, veleroReadyPollInterval)
 	}
+	requeue = sooner(requeue, own.soon())
 	requeue = sooner(requeue, r.failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }
@@ -429,7 +456,7 @@ func (r *ReleaseReconciler) handleForceResync(
 			LastTransitionTime: metav1.Now(),
 		}
 		// At a step that was not seen rolled out: that step again.
-		if _, atStep := awaitedStep(spec, st); atStep {
+		if keepsRollout(spec, st) {
 			pending.Rollout = st.Rollout
 		} else if betweenSteps(st) {
 			pending.AppliedHash = nextStepHash
@@ -700,11 +727,13 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 	pass *passStatus, applying func(name string, state k4allv1alpha1.ComponentState),
 ) (allOK, stepsLeft bool, hookRequeue time.Duration) {
 	allOK = true
+	config = appliedConfig(config, rm.Spec.Components)
+	own := ownUpdate{r, log, rm, config}
 	for _, name := range order {
 		pass.ended(ctx) // the one before
 		spec := active[name]
 		currentStatus := rm.Status.Components[name]
-		hash, v06, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
+		hash, older, inputsErr := r.appliedHashWithInputs(ctx, name, spec, config, held)
 		if inputsErr != nil {
 			// The values cannot be told from the cluster now: nothing is
 			// applied, and the reconcile comes back soon.
@@ -712,23 +741,24 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			stepsLeft = true
 			continue
 		}
-		adoptV06Hash(&currentStatus, hash, v06)
+		adoptOlderHash(&currentStatus, hash, older)
 
 		if err := r.adoptWholeConfigHash(ctx, name, spec, config, held, &currentStatus, hash); err != nil {
 			log.Error(err, "reading what the component's values follow failed", "name", name)
 			stepsLeft = true
 			continue
 		}
-		if leftAlone(name, &currentStatus, hash) {
+		if own.leftAlone(ctx, name, spec, hash, &currentStatus, &allOK) {
 			rm.Status.Components[name] = currentStatus
 			continue
 		}
 		// Back in the release while its operator uninstalls it (KubeVirt,
 		// CDI): the install waits until that is over, then starts afresh.
 		// Applied to the CR being deleted, it would be Installed once the
-		// operator is done, with nothing running.
+		// operator is done, with nothing running. A hook that can take it back
+		// has the install at once (Multus).
 		if uninstallStarted(currentStatus) {
-			if st := r.prepareUninstall(ctx, log, name, currentStatus); st != nil {
+			if st := r.finishUninstall(ctx, log, name, currentStatus); st != nil {
 				rm.Status.Components[name] = *st
 				allOK = allOK && st.State != k4allv1alpha1.ComponentStateFailed
 				continue
@@ -742,7 +772,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		// whose workloads is gone (again).
 		flags := reconcileFlags{allOK: allOK, stepsLeft: stepsLeft, hookRequeue: hookRequeue}
 		wasRefused := uninstallWasRefused(currentStatus.Message)
-		waits, again := r.awaitWorkloads(ctx, log, rm, name, spec, config, hash, &currentStatus, &flags)
+		waits, again := own.awaitWorkloads(ctx, name, spec, hash, &currentStatus, &flags)
 		allOK, stepsLeft, hookRequeue = flags.allOK, flags.stepsLeft, flags.hookRequeue
 		if waits {
 			rm.Status.Components[name] = currentStatus
@@ -767,21 +797,15 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 
-		if why := downgradeRefused(rm, name, spec, currentStatus); why != "" {
+		if refuseDowngrade(rm, name, spec, currentStatus) {
 			allOK = false
-			if currentStatus.State != k4allv1alpha1.ComponentStateFailed {
-				currentStatus.State = k4allv1alpha1.ComponentStateFailed
-				currentStatus.LastTransitionTime = metav1.Now()
-			}
-			currentStatus.Message = why
-			rm.Status.Components[name] = currentStatus
 			continue
 		}
 
-		toApply, intermediate, ok := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
+		toApply, intermediate, ok, found := r.nextStep(ctx, log, rm, name, spec, config, currentStatus, &allOK, &stepsLeft)
 		// After nextStep: a step that a hook refuses is asked at every
 		// reconcile. A workload that is gone has a pause of its own (again).
-		if !ok || r.retryNotDue(rm, name, hash, currentStatus, again != nil, &allOK) {
+		if !ok || r.retryNotDue(rm, name, hash+proxyInputs(config.Proxy), currentStatus, again != nil, &allOK) {
 			continue
 		}
 		log.Info("reconciling component", "name", name, "type", spec.Type, "version", toApply.Version,
@@ -811,8 +835,12 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			continue
 		}
 
+		notLoaded, otherCRDs := "", ""
 		opts := []engine.ReconcileOption{
+			engine.BeforeApply(r.imagesFirst(log, rm, pass, name, &notLoaded)),
+			engine.CRDsLeftAlone(r.crdsLeftAlone(rm, name, &otherCRDs)),
 			engine.MutateObjects(hooks.ObjectMutator(r.hookReg.Get(name), config)),
+			engine.OnlyObjects(hooks.ChosenObjects(r.hookReg.Get(name), config, held)),
 			engine.AllowValuesDrop(func(revision int) bool {
 				return valuesDropAllowed(rm.GetAnnotations()[AllowValuesDropAnnotation], name, revision)
 			}),
@@ -832,9 +860,10 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			rm.Status.Components[name] = refusedTakeover(currentStatus, name, dropped)
 			continue
 		}
-		if goerrors.Is(err, engine.ErrHelmReleaseBusy) {
+		if applyWaits(err) {
 			// A helm operation that may still run (a previous leader
-			// finishing it): come back soon, as on an upgrade step.
+			// finishing it), or a node upgrade that began before the apply:
+			// come back soon, as on an upgrade step.
 			stepsLeft = true
 			if currentStatus.State != k4allv1alpha1.ComponentStatePending {
 				currentStatus.State = k4allv1alpha1.ComponentStatePending
@@ -850,7 +879,7 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 			// Keep the version still running: the next attempt resumes the path from it.
 			st.InstalledVersion = currentStatus.InstalledVersion
 			// A step that was not seen rolled out is tried again, not left.
-			if _, atStep := awaitedStep(spec, currentStatus); atStep {
+			if keepsRollout(spec, currentStatus) {
 				st.Rollout = currentStatus.Rollout
 			}
 			if intermediate {
@@ -865,6 +894,11 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 		after, rolledOut := r.afterApply(ctx, log, rm, name, spec, config, st, toApply.Version, intermediate, again)
 		hookRequeue = sooner(hookRequeue, after)
 		stepsLeft = stepsLeft || intermediate || !rolledOut
+		if !rolledOut {
+			sayFound(st, notLoaded)
+			sayFound(st, otherCRDs)
+			sayFound(st, found)
+		}
 		rm.Status.Components[name] = *st
 	}
 	return allOK, stepsLeft, hookRequeue
@@ -875,7 +909,8 @@ func (r *ReleaseReconciler) reconcileActiveComponents(
 // its Sync, when the hook is a Syncer. It returns how soon Sync wants to run
 // again (0: at the periodic reconcile). The first failure, or wait
 // (hooks.Waiting), goes into st's message; when neither fails nor waits, an
-// installed component's earlier hook failure or wait is cleared.
+// installed component's earlier hook failure or wait is cleared, and a Noter
+// has its say.
 func (r *ReleaseReconciler) runHooks(
 	ctx context.Context, log logr.Logger, name string, spec k4allv1alpha1.ComponentSpec,
 	config k4allv1alpha1.ClusterConfigSpec, st *k4allv1alpha1.ComponentStatus, postInstall bool,
@@ -911,8 +946,14 @@ func (r *ReleaseReconciler) runHooks(
 	switch {
 	case unfinished != nil:
 		st.Message = hookMessage(unfinished)
-	case st.State == k4allv1alpha1.ComponentStateInstalled && hookUnfinished(st.Message):
+	case st.State == k4allv1alpha1.ComponentStateInstalled &&
+		(hookUnfinished(st.Message) || strings.HasPrefix(st.Message, engine.InstalledMessage)):
 		st.Message = engine.InstalledMessage
+		if noter, ok := hook.(hooks.Noter); ok {
+			if note := noter.Note(ctx); note != "" {
+				st.Message += ". " + note
+			}
+		}
 	}
 	return after
 }
@@ -939,11 +980,11 @@ func (w waitForStep) Error() string { return w.reason }
 // not run a ready version to go on from yet. Running past the recorded step
 // is fine: the status write after a step can be lost. Any other error means
 // nothing may be applied: what runs cannot be read, or it is newer than the
-// release (no downgrades). A CR whose operator has not reported a version yet
+// release (no downgrades, unless mayGoDown). A CR whose operator has not reported a version yet
 // is waited on too: on a fresh install the first apply can fail after the CR
 // is in, and its operator is then still starting (gpillon/k4all#81).
 func (r *ReleaseReconciler) upgradePathStart(
-	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus,
+	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, st k4allv1alpha1.ComponentStatus, mayGoDown bool,
 ) (string, error) {
 	switchedToManaged := st.InstalledVersion == ""
 	if len(spec.UpgradePath) == 0 ||
@@ -964,8 +1005,8 @@ func (r *ReleaseReconciler) upgradePathStart(
 		return "", waitForStep{fmt.Sprintf("upgrade step %s applied, waiting for it to run: %v", st.InstalledVersion, err)}
 	case switchedToManaged && running == "":
 		return "", nil // nothing runs: a fresh install
-	case newerVersion(running, spec.Version):
-		return "", fmt.Errorf("%s runs %s, newer than the release's %s: not downgrading it", name, running, spec.Version)
+	case !mayGoDown && newerVersion(running, spec.Version):
+		return "", goerrors.New(newerThanRelease(name, running, spec.Version))
 	case switchedToManaged && !ready:
 		return "", waitForStep{fmt.Sprintf("%s runs %s but is not ready: waiting before upgrading it towards %s",
 			name, running, spec.Version)}
@@ -1000,6 +1041,28 @@ func downgradeRefused(rm *k4allv1alpha1.ReleaseManifest, name string, spec k4all
 	return fmt.Sprintf("%sthe release pins %s, older than the installed %s "+
 		"(to allow it, annotate the ReleaseManifest with %s: %s=%s)",
 		downgradeRefusedPrefix, spec.Version, st.InstalledVersion, AllowDowngradeAnnotation, name, spec.Version)
+}
+
+// refuseDowngrade records in rm that the component is left at the version it
+// has installed, when downgradeRefused says why, and tells whether it did.
+// Back at the release that it was on, the component goes on from the step it
+// was at (nextStepHash, keepsRollout).
+func refuseDowngrade(rm *k4allv1alpha1.ReleaseManifest, name string, spec k4allv1alpha1.ComponentSpec,
+	st k4allv1alpha1.ComponentStatus) bool {
+	why := downgradeRefused(rm, name, spec, st)
+	if why == "" {
+		return false
+	}
+	if betweenSteps(st) {
+		st.AppliedHash = nextStepHash
+	}
+	if st.State != k4allv1alpha1.ComponentStateFailed {
+		st.State = k4allv1alpha1.ComponentStateFailed
+		st.LastTransitionTime = metav1.Now()
+	}
+	st.Message = why
+	rm.Status.Components[name] = st
+	return true
 }
 
 // downgradeAllowed tells whether the AllowDowngradeAnnotation value has the
@@ -1523,10 +1586,26 @@ func (r *ReleaseReconciler) prepareUninstall(
 	st.Message = pending
 	if st.State == k4allv1alpha1.ComponentStateFailed {
 		log.Info("the operator's uninstall is stuck", "name", name, "pending", pending)
-		st.Message = fmt.Sprintf("%s%s, for more than %d minutes: k4all-operator keeps the operator "+
-			"until it is done; to recover see %s", uninstallStuckPrefix, pending, int(uninstallWait.Minutes()), uninstallRecovery)
+		kept, recovery := "the operator", uninstallRecovery
+		if name == multusComponent || name == ovsCNIComponent {
+			kept, recovery = "what is left of "+name, cniDocs
+		}
+		st.Message = fmt.Sprintf("%s%s, for more than %d minutes: k4all-operator keeps %s "+
+			"until it is done; to recover see %s", uninstallStuckPrefix, pending, int(uninstallWait.Minutes()), kept, recovery)
 	}
 	return &st
+}
+
+// finishUninstall is prepareUninstall for a component that is wanted again
+// while it is uninstalled: nil when it may be applied, at once when its hook can
+// take the uninstall back (hooks.UninstallCanceler).
+func (r *ReleaseReconciler) finishUninstall(
+	ctx context.Context, log logr.Logger, name string, prev k4allv1alpha1.ComponentStatus,
+) *k4allv1alpha1.ComponentStatus {
+	if _, cancels := r.hookReg.Get(name).(hooks.UninstallCanceler); cancels {
+		return nil
+	}
+	return r.prepareUninstall(ctx, log, name, prev)
 }
 
 // uninstallWithCleanup uninstalls a component and runs its Cleanup hook (if any),
@@ -1673,6 +1752,7 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionMainBridge)
 	}
+	cni.secondary.removing = multusRemoving(rm, config.Spec.Features.OVSCNI.Enabled)
 	if cond, ok := cni.secondary.condition(config.Generation); ok {
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
@@ -1745,6 +1825,11 @@ func (r *ReleaseReconciler) updateClusterConfigStatus(
 		meta.SetStatusCondition(&config.Status.Conditions, cond)
 	} else {
 		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionVeleroReady)
+	}
+	if cond, ok := cloisterBootServerCondition(config, rm); ok {
+		meta.SetStatusCondition(&config.Status.Conditions, cond)
+	} else {
+		meta.RemoveStatusCondition(&config.Status.Conditions, k4allv1alpha1.ConditionCloisterBootServerReady)
 	}
 
 	r.patchClusterConfigStatus(ctx, config)
@@ -1873,39 +1958,65 @@ func (r *ReleaseReconciler) appliedHash(
 // hashed per component; spec.upgrades says how the drains treat what they
 // find, and spec.nodes.rollout drives the node-settings rollout (paused,
 // approvals): a remediation mode, an approval or a paused rollout applies
-// no component again.
+// no component again. spec.proxy says how the operator downloads, not what:
+// a proxy leaves it out. CDI, whose object has the proxy, adds it with its
+// ClusterInputs. Without a proxy it stays as it is, absent or with its fields
+// empty: the hash is then the one that operator v0.8.x wrote.
 func hookedConfig(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
 	config.ComponentOverrides = nil
 	config.Upgrades = nil
+	config.Ingress.Domain = "" // it applies Headlamp alone again, whose ClusterInputs have it
 	if config.Nodes != nil {
 		nodes := *config.Nodes
 		nodes.Rollout = nil
 		config.Nodes = &nodes
 	}
+	if egress.IsSet(config.Proxy) {
+		config.Proxy = nil
+	}
 	return config
 }
 
-// v06HookedConfig is the spec a hooked component's appliedHash covered up
-// to operator v0.6.x, which hashed spec.nodes.rollout too (and knew no
-// spec.upgrades); false when that is hookedConfig's (no rollout set), so
-// there is no older hash to read.
-func v06HookedConfig(config k4allv1alpha1.ClusterConfigSpec) (k4allv1alpha1.ClusterConfigSpec, bool) {
-	if config.Nodes == nil || config.Nodes.Rollout == nil {
-		return k4allv1alpha1.ClusterConfigSpec{}, false
+// olderHookedConfigs are the specs that say the same as hookedConfig's, itself
+// among them: a component that was applied from one of them needs no apply.
+//   - The proxy in each form: absent, empty, and as it is, which operators up
+//     to v0.8.x hashed. So no change from one to the other applies anything.
+//   - Each of these with spec.nodes.rollout, when it is set: operators up to
+//     v0.6.x hashed it too (and knew no spec.upgrades).
+func olderHookedConfigs(config k4allv1alpha1.ClusterConfigSpec) []k4allv1alpha1.ClusterConfigSpec {
+	forms := []k4allv1alpha1.ClusterConfigSpec{hookedConfig(config)}
+	if config.Nodes != nil && config.Nodes.Rollout != nil {
+		withRollout := forms[0]
+		withRollout.Nodes = config.Nodes
+		forms = append(forms, withRollout)
 	}
-	config.ComponentOverrides = nil
-	config.Upgrades = nil
-	return config, true
+	older := make([]k4allv1alpha1.ClusterConfigSpec, 0, 3*len(forms))
+	for _, form := range forms {
+		for _, proxy := range []*k4allv1alpha1.ProxyConfig{nil, {}, config.Proxy} {
+			form.Proxy = proxy
+			older = append(older, form)
+		}
+	}
+	return older
 }
 
-// adoptV06Hash records hash for a component operator v0.6.x applied from
-// the same inputs (its appliedHash is v06, which hashed spec.nodes.rollout
-// too): the same apply, under the hash that leaves the rollout out, so the
-// upgrade from v0.6.x applies nothing again.
-func adoptV06Hash(st *k4allv1alpha1.ComponentStatus, hash, v06 string) {
-	if v06 != "" && st.AppliedHash == v06 {
+// adoptOlderHash records hash for a component that was applied from the same
+// inputs under an older hash (olderHookedConfigs): the same apply, so the
+// upgrade from the operator that wrote it applies nothing again, and neither
+// does a proxy that is set, changed or removed.
+func adoptOlderHash(st *k4allv1alpha1.ComponentStatus, hash string, older []string) {
+	if slices.Contains(older, st.AppliedHash) {
 		st.AppliedHash = hash
 	}
+}
+
+// proxyInputs is what a failed try depended on besides its hash: with another
+// proxy the next one comes at once (retryNotDue). It is kept in memory only.
+func proxyInputs(proxy *k4allv1alpha1.ProxyConfig) string {
+	if !egress.IsSet(proxy) {
+		return ""
+	}
+	return fmt.Sprintf(" %q", *proxy)
 }
 
 // hashInputs is appliedHash with hookConfig as the hooked config.
@@ -1930,7 +2041,8 @@ func (r *ReleaseReconciler) hashInputs(
 	if override, ok := config.ComponentOverrides[name]; ok {
 		inputs.Override = &override
 	}
-	if hook := r.hookReg.Get(name); hook != nil {
+	hook := r.hookReg.Get(name)
+	if _, uninstallOnly := hook.(hooks.UninstallOnly); hook != nil && !uninstallOnly {
 		inputs.Config = &hookConfig
 		if rev, ok := hook.(hooks.ValuesRevisioner); ok {
 			inputs.HookRevision = rev.ValuesRevision()
@@ -1949,34 +2061,35 @@ func (r *ReleaseReconciler) hashInputs(
 
 // appliedHashWithInputs is appliedHash with, for a hook that is a
 // hooks.ClusterInputs, what its values follow in the cluster: a change there
-// applies the component again. v06 is the same hash as operator v0.6.x
-// computed it (v06HookedConfig), "" when it is hash: a component v0.6.x
-// applied from the same inputs adopts hash without being applied again. An
-// error: the inputs cannot be read now.
+// applies the component again. older are the hashes that stand for the same
+// inputs (olderHookedConfigs): a component with one of them adopts hash
+// without being applied again. An error: the inputs cannot be read now.
 func (r *ReleaseReconciler) appliedHashWithInputs(
 	ctx context.Context, name string, spec k4allv1alpha1.ComponentSpec, config k4allv1alpha1.ClusterConfigSpec,
 	held hooks.HeldFeatures,
-) (hash, v06 string, err error) {
+) (hash string, older []string, err error) {
 	hash = r.appliedHash(name, spec, config, held)
-	if older, ok := v06HookedConfig(config); ok && r.hookReg.Get(name) != nil {
-		v06 = r.hashInputs(name, spec, config, held, older)
+	if r.hookReg.Get(name) != nil {
+		for _, same := range olderHookedConfigs(config) {
+			older = append(older, r.hashInputs(name, spec, config, held, same))
+		}
 	}
 	reader, ok := r.hookReg.Get(name).(hooks.ClusterInputs)
 	if !ok {
-		return hash, v06, nil
+		return hash, older, nil
 	}
 	inputs, err := reader.ClusterInputs(ctx, spec, config)
 	if err != nil || inputs == "" {
-		return hash, v06, err
+		return hash, older, err
 	}
 	mix := func(h string) string {
-		if h == "" {
-			return ""
-		}
 		sum := sha256.Sum256([]byte(h + "\n" + inputs))
 		return hex.EncodeToString(sum[:])
 	}
-	return mix(hash), mix(v06), nil
+	for i := range older {
+		older[i] = mix(older[i])
+	}
+	return mix(hash), older, nil
 }
 
 // valuesFailed is the status of a component whose values cannot be prepared.
@@ -2098,8 +2211,10 @@ func (r *ReleaseReconciler) allReleaseManifests(ctx context.Context, _ client.Ob
 
 // cephCSINodeChange passes the Node events the cephcsi image rule follows
 // (gpillon/k4all#121): a node added or removed, its x86-64 level, its
-// architecture, its Ready condition turning. Not the status updates in
-// between, which come every few minutes per node.
+// architecture, its Ready condition turning; and a node that becomes a control
+// plane, or is none any more: kubeadm labels it after it was added
+// (hooks.MultusHook counts them). Not the status updates in between, which come
+// every few minutes per node.
 var cephCSINodeChange = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return true },
 	DeleteFunc:  func(event.DeleteEvent) bool { return true },
@@ -2110,7 +2225,10 @@ var cephCSINodeChange = predicate.Funcs{
 		if !okBefore || !okAfter {
 			return false
 		}
-		return before.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] != after.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] ||
+		_, controlBefore := before.Labels[hooks.ControlPlaneLabel]
+		_, controlAfter := after.Labels[hooks.ControlPlaneLabel]
+		return controlBefore != controlAfter ||
+			before.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] != after.Annotations[k4allv1alpha1.NodeX86LevelAnnotation] ||
 			before.Labels[corev1.LabelArchStable] != after.Labels[corev1.LabelArchStable] ||
 			readyTurn(before) != readyTurn(after)
 	},

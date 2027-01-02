@@ -309,7 +309,7 @@ func headline(res *Result, s k4allv1alpha1.ReadinessSummary, hops int32) string 
 	other := s.Disrupts
 	for _, n := range res.Nodes {
 		for _, f := range n.Findings {
-			if f.Kind == KindVMShutdown {
+			if f.Kind == KindVMShutdown && f.Severity == k4allv1alpha1.FindingDisrupts {
 				other--
 			}
 		}

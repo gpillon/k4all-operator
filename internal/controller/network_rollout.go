@@ -37,14 +37,21 @@ import (
 // NNCP is written again between two tries, if it is the node's turn
 // (replaces).
 //
-// nmstate runs a node's NNCP again when its handler starts, so a node that
-// was passed by would come back with the NNCP of an old spec, outside the
-// order and maybe while another node applies. Such an NNCP is parked: its
-// nodeSelector matches no node, which changes nothing anywhere, and what it
-// remembers stays. The node gets the current one in its turn, as any other.
+// nmstate runs a node's NNCP when its handler starts, unless it has applied
+// it already (kubernetes-nmstate since v0.87.1; an older one runs it again), so
+// a node that was passed by would come back with the NNCP of an old spec,
+// outside the order and maybe while another node applies. Such an NNCP is
+// parked: its nodeSelector matches no node, which changes nothing anywhere, and
+// what it remembers stays. The node gets the current one in its turn, as any
+// other.
 // (Writing the current one at once would have the node apply it outside its
 // turn; holding the others until it is back could hold them for ever.) An
 // NNCP that is up to date stays as it is: run again, it changes nothing.
+//
+// It stays too when somebody gave a bridge that k4all did not make another
+// uplink by hand, and it names the old one (k4all-operator#290). nmstate has
+// applied it, and leaves it alone; written again, it would be applied for
+// nothing. The NNCP of the next change names the uplink the node has then.
 //
 // No node gives its address to a bridge while the API VIP could not follow
 // the address of a control plane that is to do the same (vipStays): half of

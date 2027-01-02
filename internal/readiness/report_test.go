@@ -202,6 +202,16 @@ func TestHeadline(t *testing.T) {
 			}
 		})
 	}
+	// A VM that is lost stops the upgrade: it is not one of those that disrupt.
+	s = &Snapshot{Nodes: kvNodes()}
+	vm(s, "lost", "boot", alone, strategy("None"))
+	s.VMs = nil
+	boundClaim(s, "data", "topolvm", "topolvm.io", corev1.LabelHostname, "boot")
+	s.Pods = append(s.Pods, pod("db", "boot", ownedBy("apps/v1", "StatefulSet", "db"), claim("data")))
+	const want = "1 thing will stop the upgrade; 1 VM will shut down; 1 other finding disrupts workloads"
+	if got := evaluate(t, s, Options{Order: []string{"boot"}}).Report.Message; got != want {
+		t.Errorf("%q", got)
+	}
 	if got := evaluate(t, &Snapshot{Nodes: three()}, Options{}).Report.Message; got != "nothing will stop the upgrade" {
 		t.Errorf("%q", got)
 	}

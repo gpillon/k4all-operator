@@ -8,6 +8,8 @@ import (
 
 	"github.com/go-logr/logr"
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/engine"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -307,6 +309,47 @@ func (h *CalicoHook) syncNodeAddress(ctx context.Context) error {
 	}
 	h.log.Info(message, "before", method)
 	return nil
+}
+
+// The DaemonSet of Calico's agent, which the tigera operator makes from the
+// Installation, and its container.
+const (
+	calicoNamespace     = "calico-system"
+	calicoNodeDaemonSet = "calico-node"
+)
+
+// RolloutWaits and RolloutLimit implement RolloutReporter: the tigera
+// operator replaces calico-node, one node after the other, once it runs
+// itself. The tag of calico-node's image is Calico's version; an image with
+// none (an ImageSet names digests) is not compared.
+//
+// The Installation's status.calicoVersion is not the sign: the tigera operator
+// writes it only while everything of Calico is available, so never while a
+// node is down. Without an Installation there is nothing to wait for.
+func (h *CalicoHook) RolloutWaits(ctx context.Context, c client.Reader, version string) (string, bool) {
+	_, found, err := getOperatorCR(ctx, c, "operator.tigera.io/v1", "Installation", types.NamespacedName{Name: "default"})
+	if err != nil {
+		return err.Error(), false
+	}
+	if !found {
+		return "", false
+	}
+	return madeDaemonSetWaits(ctx, c, calicoNamespace, calicoNodeDaemonSet, func(pods corev1.PodSpec) string {
+		for _, container := range pods.Containers {
+			tag := imageTag(container.Image)
+			if order, ok := engine.CompareVersions(tag, version); ok && order < 0 && container.Name == calicoNodeDaemonSet {
+				return fmt.Sprintf("it is of %s, and its operator is rolling out %s", tag, version)
+			}
+		}
+		return ""
+	}, false), false
+}
+
+// RolloutLimit is 30 minutes, and a minute more for each node over 20: the
+// pods are replaced one node after the other. It ends at the 45 minutes that
+// k4all-upgrade waits for all components (componentsTimeoutMinutes).
+func (h *CalicoHook) RolloutLimit(nodes int) time.Duration {
+	return min(30*time.Minute+time.Duration(max(nodes-20, 0))*time.Minute, 45*time.Minute)
 }
 
 // Cleanup removes Calico CRs so the Tigera operator can tear down child resources.
