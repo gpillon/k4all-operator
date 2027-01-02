@@ -81,12 +81,12 @@ const operatorComponent = "k4all-operator"
 const RetryOperatorAnnotation = "k4all.magesgate.com/retry-operator"
 
 // retryOperator is the value of RetryOperatorAnnotation for the try number try
-// of version, 0 for a start at zero.
-func retryOperator(version string, try int32) string {
+// of the version failed, 0 for a start at zero.
+func retryOperator(failed string, try int32) string {
 	if try == 0 {
-		return version
+		return failed
 	}
-	return fmt.Sprintf("%s %d", version, try)
+	return fmt.Sprintf("%s %d", failed, try)
 }
 
 // releaseFieldManager is the field manager of the entry that is put back:

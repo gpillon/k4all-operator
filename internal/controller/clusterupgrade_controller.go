@@ -132,17 +132,8 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if req.Name != k4allv1alpha1.ClusterUpgradeName {
 		return ctrl.Result{}, nil
 	}
-	cu := &k4allv1alpha1.ClusterUpgrade{}
-	// Past the cache, as the Nodes: the status is Decide's Previous. A cached
-	// copy from before the reconcile that finished a node (its Finish queues
-	// the next one at once) would write that node back without completedAt,
-	// and the Node no longer tells when it finished (k4all-operator#120).
-	if err := r.liveReader().Get(ctx, req.NamespacedName, cu); apierrors.IsNotFound(err) {
-		cu = &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName}}
-		if err := r.Create(ctx, cu); err != nil {
-			return ctrl.Result{}, fmt.Errorf("create ClusterUpgrade %s: %w", cu.Name, err)
-		}
-	} else if err != nil {
+	cu, err := r.clusterUpgrade(ctx)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -211,7 +202,6 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	m := r.remediator(in)
 	var rollout []remediation.Found
-	var err error
 	if in.Records, rollout, err = m.read(ctx, cu.Status.Remediations,
 		remediation.UpgradeApprovals(cu.Spec.Approvals, cu.Spec.TargetRelease), remediation.UpgradeHop); err != nil {
 		return ctrl.Result{}, err
@@ -263,7 +253,35 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		restore: askedRestore}); err != nil {
 		return ctrl.Result{}, err
 	}
-	after := putBackSoon(requeueAfter(status), base.Status.Remediations, status.Remediations)
+	return ctrl.Result{RequeueAfter: nextLook(in, plan, base.Status, status)}, nil
+}
+
+// clusterUpgrade is the ClusterUpgrade named k4all, which is created when there
+// is none.
+//
+// It is read past the cache, as the Nodes: the status is Decide's Previous. A
+// cached copy from before the reconcile that finished a node (its Finish queues
+// the next one at once) would write that node back without completedAt, and the
+// Node no longer tells when it finished (k4all-operator#120).
+func (r *ClusterUpgradeReconciler) clusterUpgrade(ctx context.Context) (*k4allv1alpha1.ClusterUpgrade, error) {
+	cu := &k4allv1alpha1.ClusterUpgrade{}
+	err := r.liveReader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu)
+	if !apierrors.IsNotFound(err) {
+		return cu, err
+	}
+	cu = &k4allv1alpha1.ClusterUpgrade{ObjectMeta: metav1.ObjectMeta{Name: k4allv1alpha1.ClusterUpgradeName}}
+	if err := r.Create(ctx, cu); err != nil {
+		return nil, fmt.Errorf("create ClusterUpgrade %s: %w", cu.Name, err)
+	}
+	return cu, nil
+}
+
+// nextLook is how soon to look again after a reconcile that changed the status
+// from before to status: as soon as the upgrade itself needs it (requeueAfter),
+// a record that is put back, the next try of the operator's own update, or the
+// next periodic readiness check of plan.
+func nextLook(in clusterupgrade.Input, plan clusterupgrade.ReadinessPlan, before, status k4allv1alpha1.ClusterUpgradeStatus) time.Duration {
+	after := putBackSoon(requeueAfter(status), before.Remediations, status.Remediations)
 	if clusterupgrade.OperatorTryAhead(in) {
 		after = min(after, operatorTryLook)
 	}
@@ -272,7 +290,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			after = max(next, time.Second)
 		}
 	}
-	return ctrl.Result{RequeueAfter: after}, nil
+	return after
 }
 
 // runActions runs Decide's actions on the Nodes and notes in status the

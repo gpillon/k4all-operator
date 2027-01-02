@@ -231,15 +231,23 @@ func (u *operatorUpdate) isBack() {
 	}
 }
 
-// An update whose pod never gets Ready: at the Deployment's deadline the old
-// operator puts its pod template and its entry back and says why, and it stays
-// so. The entry that failed, written again, is not applied and not fought
-// over; a person starts it again, and a later version needs nobody.
-func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
+// operatorWentBack is a cluster whose update to opBad just went back: the
+// template and the entry of opRuns are in place, and the Deployment is not
+// complete on them yet.
+func operatorWentBack(t *testing.T) *operatorUpdate {
+	t.Helper()
 	u := installedOperator(t)
 	u.fails()
 	reconcileRelease(t, u.r)
 	u.isBack()
+	return u
+}
+
+// An update whose pod never gets Ready: at the Deployment's deadline the old
+// operator puts its pod template and its entry back and says why, and it stays
+// so.
+func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
+	u := operatorWentBack(t)
 	message := u.component().Message
 	for _, want := range []string{opBad + " did not get Ready", "(" + opRuns + ")", "ImagePullBackOff", "try 1 of 3"} {
 		if !strings.Contains(message, want) {
@@ -257,7 +265,6 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 
 	// It stays so, and the way back is over when the Deployment is complete on
 	// the old template, which is looked at soon.
-	generation := webDeployment(t, u.c).Generation
 	if after := reconcileRelease(t, u.r).RequeueAfter; after > upgradeStepInterval {
 		t.Errorf("the next look at the way back is after %s", after)
 	}
@@ -265,10 +272,16 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 	if back := wentBack(releaseOf(t, u.c)); back == nil || back.DoneAt != nil {
 		t.Errorf("the way back is over before the Deployment is complete: %+v", back)
 	}
+	u.complete()
+	u.isBack()
+}
 
-	// The same entry again (a sync that goes on, a GitOps tool): nothing is
-	// applied, the entry is left, no try is added, and the component says why.
-	// So it is before the way back is over, and after.
+// The entry that failed, written again (a sync that goes on, a GitOps tool), is
+// not applied and not fought over: the entry is left, no try is added, and the
+// component says why. So it is before the way back is over, and after.
+func TestReconcile_TheEntryThatWentBackWrittenAgainIsNoTry(t *testing.T) {
+	u := operatorWentBack(t)
+	generation := webDeployment(t, u.c).Generation
 	u.ask(opBad)
 	for over := range 2 {
 		if over == 1 {
@@ -293,9 +306,13 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 	if got := webDeployment(t, u.c).Generation; got != generation {
 		t.Errorf("the Deployment changed (generation %d, was %d)", got, generation)
 	}
+}
 
-	// A person starts that version again; the annotation of another one allows
-	// nothing.
+// A person starts that version again, at zero; the annotation of another one
+// allows nothing.
+func TestReconcile_APersonStartsTheOperatorThatWentBackAgain(t *testing.T) {
+	u := operatorWentBack(t)
+	u.complete()
 	for _, tc := range []struct{ allowed, image string }{{opLater, opRuns}, {opBad, opBad}} {
 		rm := releaseOf(t, u.c)
 		metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, tc.allowed)
@@ -320,9 +337,13 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 	if back := wentBack(releaseOf(t, u.c)); back.Tries != 1 || len(back.Reasons) != 1 {
 		t.Errorf("a person did not start the count at zero: %+v", back)
 	}
-	u.complete()
+}
 
-	// A later version is applied, and ends all of it once it is Installed.
+// A later version needs nobody: it is applied, and ends all of it once it is
+// Installed.
+func TestReconcile_ALaterOperatorEndsTheWayBack(t *testing.T) {
+	u := operatorWentBack(t)
+	u.complete()
 	u.ask(opLater)
 	reconcileRelease(t, u.r)
 	if c := u.condition(); c == nil {
