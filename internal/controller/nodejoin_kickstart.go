@@ -111,10 +111,20 @@ func machineKickstart(request, role string, m *k4allv1alpha1.NodeJoinHost, image
 	}
 	var out bytes.Buffer
 	err = machineKickstartTemplate.Execute(&out, map[string]any{"Request": request, "Role": role, "User": user, "SSHKeys": m.User.SSHKeys,
-		"Network": network, "Image": image, "Disk": m.Disk.Path, "Bytes": m.Disk.Size.Value(),
+		"Network": network, "Image": image, "Registry": registryOf(image), "Disk": m.Disk.Path, "Bytes": m.Disk.Size.Value(),
 		// The machine named it: nothing of it is read by a shell.
 		"Serial": base64.StdEncoding.EncodeToString([]byte(m.Disk.Serial)), "Addon": string(addon)})
 	return out.Bytes(), err
+}
+
+// registryOf is the host of the registry that has image. Docker Hub answers under
+// another name than the one in its images.
+func registryOf(image string) string {
+	host, _, _ := strings.Cut(image, "/")
+	if host == "docker.io" {
+		return "registry-1.docker.io"
+	}
+	return host
 }
 
 // kickstartValue: value has the pattern, and no word that Cloister would

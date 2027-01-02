@@ -100,6 +100,12 @@ Cloister that has the kind `NodeApproval`, and nodes with the OS image of k4all 
 **The disk that the request names is erased**, all of it. One thing stays, as with every k4all installer: a volume group
 `vg_data` of an earlier k4all on that disk. No other disk is touched.
 
+**The machine needs a direct way to the registry of the OS image.** It gets no proxy, also when the ClusterConfig has one in
+`spec.proxy`: that one is for the downloads of the operator. The image of k4all is at `ghcr.io`, which sends the machine to
+`pkg-containers.githubusercontent.com` for the layers, both on port 443. The installer asks the registry before it writes to the
+disk, and stops when it gets no answer. It does not ask the second host: when a firewall lets through only the first, the
+installation fails after the disk was erased.
+
 ```yaml
 apiVersion: k4all.magesgate.com/v1alpha1
 kind: NodeJoinRequest
@@ -162,8 +168,9 @@ begins, so no disk is erased for a join that ends too early.
    `status.machine` has the phase of Cloister, what the installer says, its progress, and `fetchedAt`: until that time nothing
    was erased. It also has `beginBefore`, the last moment to begin, and the serial number, maker and model of the machine,
    which stay there when the Host is gone.
-4. The installer asks Cloister once more, and writes to the disk only after a yes. It also stops, with nothing written, when
-   the disk is not there, has another size or serial number, or when another disk has a `vg_data` of an earlier k4all.
+4. The installer looks whether it reaches the registry of the OS image, and tries for a minute. Then it asks Cloister once more,
+   and writes to the disk only after a yes. It stops, with nothing written, when the registry does not answer, when the disk is not
+   there or has another size or serial number, and when another disk has a `vg_data` of an earlier k4all.
 5. The machine starts from its disk and joins by itself. The phase is `Joined`, and `nodeReady` is true when the node is
    Ready. Cloister is told, and shows the machine as `Joined`.
 
@@ -229,11 +236,12 @@ Host yourself before you start the machine from its boot media again.
 | The cluster cannot take the machine as a control plane any more | The message has the reason. Make a new request when it is over |
 | No such network card; a gateway, address or name that cannot work | Correct it in a new request |
 | The release has not published the files of its installer, or none for the architecture | Upgrade the nodes to k4all v2.8.6 or later, or install the machine from an ISO |
-| The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub with `HTTPS_PROXY`, `NO_PROXY` and the CA certificates of its own Deployment |
+| The operator cannot read which files the installer has (`Pending`) | It tries every minute until the machine could not begin any more. It reaches GitHub through `spec.proxy` of the ClusterConfig, or without one through `HTTPS_PROXY` of its own Deployment, and with the CA certificates of that Deployment |
 | The nodes run more than one release (`Pending`) | It waits until the upgrade is over |
 | Cloister does not answer | `kubectl -n cloister-system get pods` |
 | Cloister does not give the machine yet | The message has Cloister's reason. Cloister looks again until the time to begin is over |
-| The installation failed | The message has the reason of the installer. The disk can be partly written, and the join data are not valid any more. Start the machine from its boot media, and make a new request |
+| The installation failed: this machine cannot reach the registry | Nothing was erased. The message has the answer that the machine got. Give it a [direct way to the registry](#a-machine-that-waits-in-cloister), or correct its gateway or DNS server, start it from its boot media again, and make a new request |
+| The installation failed, for another reason | The message has the reason of the installer. The disk can be partly written, and the join data are not valid any more. Start the machine from its boot media, and make a new request |
 | The disk was written, and no node has asked to join | The machine does not start from its disk, or cannot reach the API server. Its login prompt says why, and so do `k4all-upgrade status` and `journalctl -u k4all-join` |
 
 The `NodeApproval` of a machine that got its data stays as a record, and goes with the request.

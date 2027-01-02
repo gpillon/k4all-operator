@@ -15,6 +15,7 @@ import (
 	"time"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/egress"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
@@ -41,11 +42,12 @@ type installerList struct {
 var errNoInstaller = errors.New("no installer")
 
 // InstallerLists reads the lists of the installer's files. It reaches GitHub
-// as the rest of the operator does: through the proxy and with the CA
-// certificates of its environment.
+// as the rest of the operator does: through the proxy of its downloads, and
+// with the CA certificates of its environment.
 type InstallerLists struct {
-	Client *http.Client // http.Client with a 30 s timeout when nil
-	Base   string       // k4allReleases when empty
+	Client *http.Client   // one with a 30 s timeout, through Egress, when nil
+	Egress *egress.Source // the proxies of the reads; the environment's when nil
+	Base   string         // k4allReleases when empty
 }
 
 // get is the list for the OS image of a release. A cluster patch has none of
@@ -87,7 +89,7 @@ func (l *InstallerLists) get(ctx context.Context, release string) (*installerLis
 func (l *InstallerLists) read(ctx context.Context, release, name string) ([]byte, string, error) {
 	client, base := l.Client, l.Base
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: l.Egress.Transport()}
 	}
 	if base == "" {
 		base = k4allReleases
@@ -99,7 +101,7 @@ func (l *InstallerLists) read(ctx context.Context, release, name string) ([]byte
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, url, err
+		return nil, url, l.Egress.Explain(ctx, url, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
@@ -107,11 +109,11 @@ func (l *InstallerLists) read(ctx context.Context, release, name string) ([]byte
 	case http.StatusNotFound:
 		return nil, url, errNoInstaller
 	default:
-		return nil, url, fmt.Errorf("GET %s: %s", url, resp.Status)
+		return nil, url, l.Egress.Explain(ctx, url, fmt.Errorf("GET %s: %s", url, resp.Status))
 	}
 	const most = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, most))
-	return data, url, err
+	return data, url, l.Egress.Explain(ctx, url, err)
 }
 
 func parseInstallerList(data []byte, release, url string) (*installerList, error) {

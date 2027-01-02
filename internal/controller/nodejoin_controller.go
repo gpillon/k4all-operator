@@ -93,8 +93,8 @@ type NodeJoinReconciler struct {
 	// Lock is that of the ClusterUpgrade and the node settings: a control
 	// plane joins, or a node is in its step (certificateKey).
 	Lock *NodeLock
-	// Installers reads what a release says of its installer: from GitHub
-	// when nil.
+	// Installers reads what a release says of its installer: from GitHub,
+	// through the proxy of the operator's downloads, when nil.
 	Installers *InstallerLists
 	// Now is time.Now unless a test sets it.
 	Now func() time.Time
