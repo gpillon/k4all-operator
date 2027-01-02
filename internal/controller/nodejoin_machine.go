@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
 )
 
 // A machine that waits in Cloister becomes a node (gpillon/k4all#560). The
@@ -520,7 +521,7 @@ func (r *NodeJoinReconciler) machineInstaller(ctx context.Context, architecture 
 	}
 	lists := r.Installers
 	if lists == nil {
-		lists = &InstallerLists{}
+		lists = &InstallerLists{Egress: hooks.DownloadSource(r.Client)}
 	}
 	list, err = lists.get(ctx, release)
 	switch {
@@ -528,8 +529,8 @@ func (r *NodeJoinReconciler) machineInstaller(ctx context.Context, architecture 
 		return nil, fmt.Sprintf("The installer of this cluster's release is not known: %s. Use an ISO of k4all for this machine.",
 			strings.TrimPrefix(err.Error(), errNoInstaller.Error()+": ")), false, nil
 	case err != nil:
-		return nil, fmt.Sprintf("The operator cannot read which files the installer of k4all %s has: %v. It uses the proxy and the CA certificates "+
-			"of its own Deployment. It tries again every minute.", release, err), true, nil
+		return nil, fmt.Sprintf("The operator cannot read which files the installer of k4all %s has: %v. Its proxy is that of the ClusterConfig, or "+
+			"without one that of its own Deployment, which also has its CA certificates. It tries again every minute.", release, err), true, nil
 	case !list.has(architecture):
 		return nil, fmt.Sprintf("k4all %s has no installer for the architecture of the machine (%q).", list.release, architecture), false, nil
 	}

@@ -81,6 +81,22 @@ stop() {
 [ -s /tmp/k4all-ca.crt ] || stop 'The certificate of Cloister cannot be read.'
 serial=$(decode <<< 'RVhBTVBMRSAxMjM0') || stop 'The serial number of the disk cannot be read.'
 
+# The image comes from this registry, and the machine has no proxy. 200 and 401 are
+# what a registry answers to who has no login: with anything else the image would
+# not come either, and the disk would be empty by then.
+registry='ghcr.io'
+while :; do
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://$registry/v2/" 2> /tmp/k4all-registry.err)
+  case $code in
+    200 | 401) break ;;
+  esac
+  if [ "$SECONDS" -ge 60 ]; then
+    why=$(sed -n 1p /tmp/k4all-registry.err)
+    stop "This machine cannot reach the registry $registry, which has the system for its disk (answer $code${why:+, $why}). It needs a direct way there, without a proxy: look at its DNS server, its gateway and the firewall."
+  fi
+  sleep 5
+done
+
 # Only the answer 200 allows a write to a disk.
 while :; do
   code=$(bash /tmp/k4all-report started 'The installer runs.')

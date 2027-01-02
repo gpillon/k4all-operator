@@ -2,11 +2,16 @@ package controller
 
 import (
 	"bytes"
+	"encoding/pem"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,19 +207,27 @@ func newInstallerLab(t *testing.T) *installerLab {
 	}
 	l := &installerLab{t: t, dir: t.TempDir()}
 	l.ks = strings.NewReplacer("/tmp/", l.dir+"/", "/sys/class/tty/console/active", l.dir+"/consoles", "'"+testDiskPath+"'", l.dir+"/disk",
-		"/usr/share/anaconda/addons/com_k4all_installer", l.dir, "/sys/block/", l.dir+"/block/", "[ -b ", "[ -e ", "real#/dev/", "real#"+l.dir+"/", "-lt 155", "-lt $LIMIT",
+		"/usr/share/anaconda/addons/com_k4all_installer", l.dir, "/sys/block/", l.dir+"/block/", "[ -b ", "[ -e ", "real#/dev/", "real#"+l.dir+"/", "-lt 155", "-lt $LIMIT", "-ge 60", "-ge $REGISTRYLIMIT",
 		"@CLOISTER_CA@", "Q0EK", "@CLOISTER_TOKEN@", "ONETIME", "@CLOISTER_URL@", "https://192.0.2.5:30443").Replace(string(ks))
 	l.write("disk", "")
 	l.write("consoles", "")
 	l.write("answers", "200\n")
+	l.write("registry", "401\n")
 	l.write("layout", "ignoredisk --only-use=disk\nclearpart --all --drives=disk\npart / --ondisk=disk\n")
 	for name, script := range map[string]string{
-		// Each call takes the next answer; the last one stays.
+		// Each call takes the next answer of Cloister, or of the registry; the
+		// last one stays.
 		"curl": `for a; do url=$a; done
-case " $* " in *" -H @$LAB/k4all-auth "*) ;; *) echo "no token" >> $LAB/said ;; esac
-echo "${url##*/v1/} $(/usr/bin/cat)" >> $LAB/said
-/usr/bin/head -n 1 $LAB/answers | /usr/bin/tr -d '\n'
-[ "$(/usr/bin/wc -l < $LAB/answers)" -le 1 ] || /usr/bin/sed -i 1d $LAB/answers`,
+if [ "$url" = https://ghcr.io/v2/ ]; then
+  from=$LAB/registry
+  case "$*" in *k4all-auth*) echo "the token for the registry" >> $LAB/said ;; esac
+else
+  from=$LAB/answers
+  case " $* " in *" -H @$LAB/k4all-auth "*) ;; *) echo "no token" >> $LAB/said ;; esac
+  echo "${url##*/v1/} $(/usr/bin/cat)" >> $LAB/said
+fi
+/usr/bin/head -n 1 $from | /usr/bin/tr -d '\n'
+[ "$(/usr/bin/wc -l < $from)" -le 1 ] || /usr/bin/sed -i 1d $from`,
 		// The loop of the progress goes round once for each file round, a
 		// second try does not wait.
 		"sleep":      `[ "$1" != 30 ] || /usr/bin/rm $LAB/round 2> /dev/null`,
@@ -241,7 +254,7 @@ echo "python3 ${1##*/} $(/usr/bin/tr '\n' '|' < $LAB/said)" >> $LAB/ran
 			t.Fatal(err)
 		}
 	}
-	l.env = []string{"LAB=" + l.dir, "LIMIT=155", "HOME=" + l.dir, "PATH=" + l.dir + "/bin"}
+	l.env = []string{"LAB=" + l.dir, "LIMIT=155", "REGISTRYLIMIT=60", "HOME=" + l.dir, "PATH=" + l.dir + "/bin"}
 	return l
 }
 
@@ -329,6 +342,123 @@ func TestMachineKickstart_WritesOnlyAfterCloisterSaidYes(t *testing.T) {
 		}
 		if said := l.read("said"); !strings.Contains(said, "failed ") || !strings.Contains(said, tc.says) || !strings.Contains(said, "Nothing was erased.") {
 			t.Errorf("%s: said %q, want %q", name, said, tc.says)
+		}
+	}
+}
+
+// The registry is asked before Cloister, and its answers that are no yes or a
+// login are tried again.
+func TestMachineKickstart_RegistryBeforeTheDisk(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answers string
+		good    bool
+	}{
+		"a login":            {answers: "401\n", good: true},
+		"no login":           {answers: "200\n", good: true},
+		"after some tries":   {answers: "000\n503\n401\n", good: true},
+		"no answer":          {answers: "000\n"},
+		"another page":       {answers: "302\n"},
+		"refused on the way": {answers: "403\n"},
+		"an ill registry":    {answers: "503\n"},
+	} {
+		l := newInstallerLab(t)
+		l.write("k4all-disk.ks", "clearpart --all\n") // of an earlier try
+		l.write("registry", tc.answers)
+		limit := "REGISTRYLIMIT=0"
+		if tc.good {
+			limit = "REGISTRYLIMIT=60"
+		}
+		if got := l.run(preSection, limit); got != tc.good {
+			t.Errorf("%s: %%pre ended well: %t", name, got)
+		}
+		said := l.read("said")
+		if strings.Contains(said, "the token for the registry") {
+			t.Errorf("%s: the registry got the token of Cloister", name)
+		}
+		if tc.good {
+			if l.read("k4all-disk.ks") != "clearpart --all --drives=disk\npart / --ondisk=disk\n" {
+				t.Errorf("%s: no layout: %q", name, said)
+			}
+			continue
+		}
+		if want := "failed This machine cannot reach the registry ghcr.io, which has the system for its disk (answer " + strings.TrimSpace(tc.answers) + ")."; !strings.HasPrefix(said, want) ||
+			!strings.HasSuffix(said, "Nothing was erased.\n") || l.read("ran") != "" {
+			t.Errorf("%s: said %q, want first %q; ran %q", name, said, want, l.read("ran"))
+		}
+		if _, err := os.Stat(filepath.Join(l.dir, "k4all-disk.ks")); !os.IsNotExist(err) {
+			t.Errorf("%s: the installer can go on: %v", name, err)
+		}
+	}
+}
+
+// The same with the real curl, and a registry that listens here.
+func TestMachineKickstart_AsksARegistry(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skip("no curl here")
+	}
+	var answer atomic.Int32
+	asked := make(chan string, 10)
+	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- r.Method + " " + r.URL.Path + r.Header.Get("Authorization")
+		w.WriteHeader(int(answer.Load()))
+	}))
+	defer registry.Close()
+	silent, err := net.Listen("tcp", "127.0.0.1:0") // it takes the connection, and says nothing
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = silent.Close() }()
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gone.Close()
+	here := strings.TrimPrefix(registry.URL, "https://")
+	for name, tc := range map[string]struct {
+		host   string
+		answer int32
+		says   string // "" when the installation goes on
+	}{
+		"200":                     {host: here, answer: http.StatusOK},
+		"401":                     {host: here, answer: http.StatusUnauthorized},
+		"404":                     {host: here, answer: http.StatusNotFound, says: "(answer 404)"},
+		"nothing":                 {host: silent.Addr().String(), says: "(answer 000, curl: (28) "},
+		"nobody listens":          {host: gone.Addr().String(), says: "(answer 000, curl: (7) "},
+		"a name without a server": {host: "registry.invalid", says: "(answer 000, curl: ("},
+	} {
+		l := newInstallerLab(t)
+		l.write("ca.crt", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: registry.Certificate().Raw})))
+		l.write("bin/cloister", l.read("bin/curl"))
+		l.write("bin/curl", `#!/bin/bash
+case "$*" in *"/v2/") exec `+curl+` --noproxy '*' --cacert $LAB/ca.crt "$@" ;; esac
+exec cloister "$@"
+`)
+		l.ks = strings.NewReplacer("registry='ghcr.io'", "registry='"+tc.host+"'", `--max-time 20 "https://$registry`, `--max-time 2 "https://$registry`).Replace(l.ks)
+		answer.Store(tc.answer)
+		good := l.run(preSection, "REGISTRYLIMIT=0")
+		if good != (tc.says == "") || !strings.Contains(l.read("said"), tc.says) {
+			t.Errorf("%s: %%pre ended well: %t, said %q, want %q", name, good, l.read("said"), tc.says)
+		}
+		if layout := l.read("k4all-disk.ks"); (layout != "") != good {
+			t.Errorf("%s: the layout %q", name, layout)
+		}
+		if tc.answer != 0 {
+			if got := <-asked; got != "GET /v2/" || len(asked) > 0 {
+				t.Errorf("%s: the registry was asked %q, and %d times more", name, got, len(asked))
+			}
+		}
+	}
+}
+
+func TestRegistryOf(t *testing.T) {
+	for image, want := range map[string]string{
+		testImage: "ghcr.io",
+		"mirror.example:5000/k4all/k4all-bootc@sha256:" + strings.Repeat("a", 64): "mirror.example:5000",
+		"docker.io/k4all/k4all-bootc@sha256:" + strings.Repeat("a", 64):           "registry-1.docker.io",
+	} {
+		if got := registryOf(image); got != want {
+			t.Errorf("%s: %q, want %q", image, got, want)
 		}
 	}
 }

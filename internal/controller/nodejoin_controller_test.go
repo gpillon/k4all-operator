@@ -663,6 +663,64 @@ func TestNodeJoin_Control(t *testing.T) {
 	}
 }
 
+// The pod that uploads the certificates runs on a control plane, told by its role
+// label. Without a Ready one there is no pod.
+func TestNodeJoin_TheUploadRunsOnAControlPlane(t *testing.T) {
+	l := newJoinLab(t)
+	l.shares()
+	for i, nodeType := range []string{"control", "bootstrap"} {
+		worker := labNode(fmt.Sprintf("a-worker-%d", i), false)
+		worker.Labels["node-role.kubernetes.io/worker"] = ""
+		worker.Annotations = map[string]string{k4allv1alpha1.NodeTypeAnnotation: nodeType}
+		l.create(worker)
+		setNodeReady(t, l.c, worker.Name, true, time.Now())
+	}
+	ready := func(is bool) {
+		t.Helper()
+		for _, n := range []string{"cp-b", "cp-c"} {
+			setNodeReady(t, l.c, n, is, time.Now())
+		}
+	}
+	waits := func(step string, join *k4allv1alpha1.NodeJoinRequest) {
+		t.Helper()
+		if pod := l.pod(); pod != nil {
+			t.Fatalf("%s: the pod is on %s", step, pod.Spec.NodeName)
+		}
+		if join.Status.Phase != k4allv1alpha1.NodeJoinPending {
+			t.Errorf("%s: %+v", step, join.Status)
+		}
+	}
+
+	ready(false)
+	join := l.request("c", "control")
+	waits("no control plane is Ready", join)
+	if codes := l.secrets(joinNamespace); len(codes) != 0 || !strings.Contains(join.Status.Message, "Waits for a control plane that is Ready") ||
+		!strings.Contains(join.Status.Message, "node-role.kubernetes.io/control-plane") {
+		t.Errorf("no control plane is Ready: %d Secrets, %q", len(codes), join.Status.Message)
+	}
+	forAPerson(t, join.Status.Message)
+
+	ready(true)
+	l.reconcile("c")
+	pod := l.pod()
+	if pod == nil || pod.Spec.NodeName != "cp-b" {
+		t.Fatalf("the upload is not on the first Ready control plane: %+v", pod)
+	}
+
+	// The pod is gone, and the key is there still.
+	ready(false)
+	if err := l.c.Delete(context.Background(), pod, client.GracePeriodSeconds(0)); err != nil {
+		t.Fatal(err)
+	}
+	waits("no control plane is Ready any more", l.reconcile("c"))
+	l.skew = nodeJoinUpload + time.Minute
+	join = l.reconcile("c")
+	l.gone(join, k4allv1alpha1.NodeJoinFailed)
+	if !strings.Contains(join.Status.Message, "no control plane could do it") || l.pod() != nil {
+		t.Errorf("too late: %+v", join.Status)
+	}
+}
+
 func TestNodeJoin_ControlUploadFails(t *testing.T) {
 	l := newJoinLab(t)
 	l.shares()

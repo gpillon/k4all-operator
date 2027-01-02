@@ -25,6 +25,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/egress/proxytest"
 )
 
 const testRelease = "v2.8.6"
@@ -574,7 +576,7 @@ func TestNodeJoinMachine_Refusals(t *testing.T) {
 		"a list of another release": {files: map[string]string{testRelease + "/installer-files.json": testInstallerList("v2.8.5", "x86_64")},
 			says: "is not the list of v2.8.6"},
 		"a list that has another format": {files: map[string]string{testRelease + "/installer-files.json": `{"schema": 2}`}, says: "update the operator"},
-		"no way to GitHub":               {files: map[string]string{testRelease + "/installer-files.json": ""}, says: "502 Bad Gateway. It uses the proxy", pending: true},
+		"no way to GitHub":               {files: map[string]string{testRelease + "/installer-files.json": ""}, says: "502 Bad Gateway. Its proxy is that of the ClusterConfig", pending: true},
 	} {
 		t.Run(strings.ReplaceAll(name, " ", "-"), func(t *testing.T) {
 			outer := l.t
@@ -669,6 +671,53 @@ func TestInstallerLists(t *testing.T) {
 	join := l.ask("patch")
 	if join.Status.Phase != k4allv1alpha1.NodeJoinReady || join.Status.Machine.Release != testRelease || !strings.Contains(l.kickstart(), testImage) {
 		t.Errorf("a cluster patch: %+v", join.Status)
+	}
+}
+
+// The list comes through the proxy of the ClusterConfig, as the operator's other
+// downloads.
+func TestInstallerLists_ThroughTheProxyOfTheCluster(t *testing.T) {
+	l := newMachineLab(t)
+	l.host()
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		t.Setenv(name, "")
+	}
+	place := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		text, ok := l.files[strings.TrimPrefix(r.URL.Path, "/")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		_, _ = w.Write([]byte(text))
+	}))
+	t.Cleanup(place.Close)
+	proxy := proxytest.New(t, map[string]string{"releases.example:80": strings.TrimPrefix(place.URL, "http://")})
+	login := proxy.WantLogin("operator", "pa55word")
+	l.create(&k4allv1alpha1.ClusterConfig{ObjectMeta: metav1.ObjectMeta{Name: "k4all-cluster-config"}, Spec: k4allv1alpha1.ClusterConfigSpec{
+		Proxy: proxyOf(login), Networking: k4allv1alpha1.NetworkingConfig{CNI: k4allv1alpha1.CNIConfig{Type: calicoCNI}}}})
+
+	// As cmd/main.go makes the reconciler. This proxy does not let it to GitHub.
+	releases := l.r.Installers
+	l.r.Installers = nil
+	join := l.ask("m")
+	proxy.WantAsked(t, "the releases of k4all", "CONNECT github.com:443")
+	if m := join.Status.Message; join.Status.Phase != k4allv1alpha1.NodeJoinPending || !strings.Contains(m, "through the proxy "+proxy.Host()+" of the ClusterConfig") ||
+		strings.Contains(m, "pa55word") {
+		t.Errorf("no way to GitHub: %s %q", join.Status.Phase, m)
+	}
+
+	lists := &InstallerLists{Egress: hooks.DownloadSource(l.c), Base: "http://releases.example/"}
+	if list, err := lists.get(context.Background(), testRelease); err != nil || list.image != testImage {
+		t.Errorf("the list: %+v, %v", list, err)
+	}
+	proxy.WantAsked(t, "the list", "GET http://releases.example/"+testRelease+"/installer-files.json")
+
+	// The machine itself gets no proxy.
+	l.r.Installers = releases
+	if join = l.reconcile("m"); join.Status.Phase != k4allv1alpha1.NodeJoinReady {
+		t.Fatalf("with the list: %+v", join.Status)
+	}
+	if ks := l.kickstart(); strings.Contains(ks, proxy.Host()) || !strings.Contains(ks, "\nregistry='ghcr.io'\n") {
+		t.Error("the kickstart has the proxy, or not the registry")
 	}
 }
 

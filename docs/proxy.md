@@ -20,3 +20,6 @@ Event and no error message of the operator: these name the proxy's host only.
 So give the proxy a user that is for this cluster alone and can do nothing else, or let the proxy know the cluster by
 its addresses, without a password. An `HTTPProxy` and an `HTTPSProxy` that somebody writes by hand into
 `spec.config.importProxy` of the CDI resource stay as they are: so the imports can have a proxy of their own.
+
+The proxy is not for the machines. One that waits in Cloister and is installed by a `NodeJoinRequest` gets none: it
+[needs a direct way to the registry](node-join-request.md#a-machine-that-waits-in-cloister) of the OS image.
