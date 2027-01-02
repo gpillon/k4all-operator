@@ -542,7 +542,8 @@ spec:
                     role:
                       description: |-
                         bootstrap, control or worker (the node-type annotation). Nodes are
-                        upgraded in this order, one at a time.
+                        upgraded in this order, one at a time. external: not installed with
+                        k4all, and never upgraded.
                       type: string
                     startedAt:
                       description: When the operator started the node's latest hop

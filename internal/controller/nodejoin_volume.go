@@ -35,6 +35,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/engine"
+	"github.com/gpillon/k4all-operator/internal/external"
 )
 
 // The join volume: a small filesystem with one file, which the installer of
@@ -127,7 +128,8 @@ func isHostOf(network netip.Prefix, a netip.Addr) bool {
 // one that a new node is installed with. While the nodes have more than one,
 // it is "", with all of them and their nodes. A node that is not Ready counts
 // only while an upgrade is under way: one that is gone for good, on an older
-// release, must not stop the machine that takes its place.
+// release, must not stop the machine that takes its place. An external node
+// runs no release: its annotation is the operator's (markExternal).
 func (r *NodeJoinReconciler) clusterOSRelease(ctx context.Context) (string, []string, error) {
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
@@ -137,9 +139,10 @@ func (r *NodeJoinReconciler) clusterOSRelease(ctx context.Context) (string, []st
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, upgrade); client.IgnoreNotFound(err) != nil {
 		return "", nil, err
 	}
-	counted := slices.DeleteFunc(slices.Clone(nodes.Items), func(n corev1.Node) bool { return !nodeReady(&n) })
+	k4all, _ := external.Split(nodes.Items)
+	counted := slices.DeleteFunc(slices.Clone(k4all), func(n corev1.Node) bool { return !nodeReady(&n) })
 	if len(counted) == 0 || upgradeBusy(upgrade, counted) != "" {
-		counted = nodes.Items
+		counted = k4all
 	}
 	running := map[string][]string{}
 	for i := range counted {

@@ -156,6 +156,10 @@ func (s *StaticPodManager) runNodeJob(ctx context.Context, jobName, script strin
 		time.Sleep(2 * time.Second)
 	}
 
+	affinity, err := keepOffExternal(ctx, s.client)
+	if err != nil {
+		return err
+	}
 	privileged := true
 	dirOrCreate := corev1.HostPathDirectoryOrCreate
 	job := &batchv1.Job{
@@ -179,6 +183,7 @@ func (s *StaticPodManager) runNodeJob(ctx context.Context, jobName, script strin
 					NodeSelector: map[string]string{
 						"node-role.kubernetes.io/control-plane": "",
 					},
+					Affinity: affinity,
 					Containers: []corev1.Container{
 						{
 							Name:    "worker",

@@ -29,6 +29,9 @@ const (
 // request of the operator.
 func SyncRequest(nodes []Node) string {
 	for _, n := range byName(nodes) {
+		if n.External {
+			continue // no k4all-upgrade runs there
+		}
 		phase := n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation]
 		if target := n.Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; target != "" && (phase == hostSync || phase == hostHold) {
 			return target

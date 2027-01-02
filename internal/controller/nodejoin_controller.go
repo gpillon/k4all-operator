@@ -32,6 +32,7 @@ import (
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/controller/hooks"
+	"github.com/gpillon/k4all-operator/internal/external"
 )
 
 const (
@@ -750,15 +751,17 @@ func isControlPlane(n *corev1.Node) bool {
 	return labelled
 }
 
-// firstControlPlane is the first Ready control plane by name.
+// firstControlPlane is the first Ready control plane by name that was
+// installed with k4all: kubeadm runs there, on the host.
 func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Node, error) {
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
 		return nil, err
 	}
 	var first *corev1.Node
-	for i := range nodes.Items {
-		n := &nodes.Items[i]
+	k4all, _ := external.Split(nodes.Items)
+	for i := range k4all {
+		n := &k4all[i]
 		role := n.Annotations[k4allv1alpha1.NodeTypeAnnotation]
 		if (role == "bootstrap" || role == "control" || isControlPlane(n)) && nodeReady(n) && n.DeletionTimestamp.IsZero() &&
 			(first == nil || n.Name < first.Name) {

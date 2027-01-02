@@ -86,8 +86,9 @@ func downloadFirst(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgradeS
 
 // forgetDownloads takes upgrade-download back from the nodes that need the
 // image no more: the upgrade was stopped, wants another hop or has failed, or
-// the node runs the release. An older operator leaves one behind too. A node in
-// its hop keeps the request until upgrade-target or its Finish replaces it.
+// the node runs the release or is external. An older operator leaves one behind
+// too. A node in its hop keeps the request until upgrade-target or its Finish
+// replaces it.
 func forgetDownloads(in Input, nodes []Node, status k4allv1alpha1.ClusterUpgradeStatus, hop string, actions []Action) []Action {
 	if graphUnreadable(in) {
 		return nil
@@ -97,7 +98,7 @@ func forgetDownloads(in Input, nodes []Node, status k4allv1alpha1.ClusterUpgrade
 	for _, n := range nodes {
 		asked := n.Annotations[k4allv1alpha1.NodeUpgradeDownloadAnnotation]
 		if asked == "" || n.Annotations[k4allv1alpha1.NodeUpgradeCordonedAnnotation] != "" ||
-			goesOn && same(asked, hop) && older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop) ||
+			goesOn && !n.External && same(asked, hop) && older(n.Annotations[k4allv1alpha1.NodeReleaseAnnotation], hop) ||
 			slices.ContainsFunc(actions, func(a Action) bool { return a.Kind == AskDownload && a.Node == n.Name }) {
 			continue
 		}

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -45,6 +46,7 @@ import (
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
 	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/drain"
+	"github.com/gpillon/k4all-operator/internal/external"
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
@@ -228,7 +230,7 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	status, actions := clusterupgrade.Decide(in)
 	// Actions first: the status must never claim a step the Nodes do not show.
-	more, err := r.runActions(ctx, d, m, in, plan, report, &status, actions)
+	more, err := r.runActions(ctx, d, m, in, nodeList.Items, plan, report, &status, actions)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -304,9 +306,14 @@ func nextLook(in clusterupgrade.Input, plan clusterupgrade.ReadinessPlan, before
 // again, with that. A change that waits to be confirmed holds the sync on the
 // node, and the request holds the change on the other nodes: asked for then,
 // neither would end.
-func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input,
+func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input, nodes []corev1.Node,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
+	// Before a node is asked for a cluster patch: its k4all-upgrade looks for
+	// the release on every Node.
+	if err := r.markExternal(ctx, nodes, status.NodeRelease); err != nil {
+		return nil, err
+	}
 	log := logf.FromContext(ctx)
 	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool {
 		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget || a.Kind == clusterupgrade.TryOperator
@@ -455,8 +462,14 @@ func (r *ClusterUpgradeReconciler) readinessCheck(ctx context.Context, d drainer
 	default:
 		return nil, nil
 	}
+	kubernetes := ""
+	if in.Graph != nil {
+		if release, ok := in.Graph.Find(plan.Release); ok {
+			kubernetes = release.Kubernetes
+		}
+	}
 	return d.check(ctx, dryRun, readiness.Options{Release: plan.Release, Hops: plan.Hops, Done: plan.Done, Now: in.Now,
-		ClusterOnly: clusterOnly})
+		ClusterOnly: clusterOnly, Kubernetes: kubernetes})
 }
 
 // upgradeBlockers are the blockers of status, by node.
@@ -813,11 +826,56 @@ func (r *ClusterUpgradeReconciler) now() time.Time {
 // decideNode is a Node as Decide reads it.
 func decideNode(n *corev1.Node) clusterupgrade.Node {
 	_, controlPlane := n.Labels["node-role.kubernetes.io/control-plane"]
+	isExternal, annotations := external.Is(n), n.Annotations
+	if !isExternal && annotations[k4allv1alpha1.NodeTypeAnnotation] == k4allv1alpha1.NodeTypeExternal {
+		// It was external until now: the operator wrote these two
+		// (markExternal), and the node has reported nothing.
+		annotations = maps.Clone(annotations)
+		delete(annotations, k4allv1alpha1.NodeTypeAnnotation)
+		delete(annotations, k4allv1alpha1.NodeReleaseAnnotation)
+	}
 	return clusterupgrade.Node{
-		Name: n.Name, Annotations: n.Annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
+		External: isExternal,
+		Name:     n.Name, Annotations: annotations, Ready: nodeReady(n), Unschedulable: n.Spec.Unschedulable,
 		ControlPlane: controlPlane, Deleting: n.DeletionTimestamp != nil,
 		KubeletVersion: n.Status.NodeInfo.KubeletVersion,
 	}
+}
+
+// markExternal writes on each external node the node-type external and, in
+// place of the k4all-upgrade that does not run there, release: the oldest one
+// of the k4all nodes, all the time, so it is there when a cluster patch is
+// asked for, by the operator or on a node. The two go from a node that is no
+// longer taken for external. Decide reads neither (externalAside, decideNode).
+func (r *ClusterUpgradeReconciler) markExternal(ctx context.Context, nodes []corev1.Node, release string) error {
+	for i := range nodes {
+		n, want := &nodes[i], map[string]string{}
+		switch {
+		case external.Is(n):
+			want[k4allv1alpha1.NodeTypeAnnotation] = k4allv1alpha1.NodeTypeExternal
+			if release != "" {
+				want[k4allv1alpha1.NodeReleaseAnnotation] = release
+			}
+		case n.Annotations[k4allv1alpha1.NodeTypeAnnotation] == k4allv1alpha1.NodeTypeExternal:
+			want[k4allv1alpha1.NodeTypeAnnotation], want[k4allv1alpha1.NodeReleaseAnnotation] = "", ""
+		}
+		change := map[string]interface{}{}
+		for key, value := range want {
+			if value == n.Annotations[key] {
+				continue
+			}
+			if change[key] = value; value == "" {
+				change[key] = nil // a merge patch removes it
+			}
+		}
+		if len(change) == 0 {
+			continue
+		}
+		if err := r.patchNode(ctx, n.Name, map[string]interface{}{"metadata": map[string]interface{}{"annotations": change}}); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("mark the external node %s: %w", n.Name, err)
+		}
+	}
+	return nil
 }
 
 func nodeReady(n *corev1.Node) bool {

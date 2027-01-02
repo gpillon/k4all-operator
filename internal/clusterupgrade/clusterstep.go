@@ -35,7 +35,8 @@ const (
 //
 //  1. The candidates are the Nodes annotated node-type: bootstrap. When
 //     there is none, they are all the control planes: the Nodes annotated
-//     bootstrap or control, and those the control-plane label names.
+//     bootstrap or control, and those the control-plane label names. An
+//     external node is none.
 //  2. The sync node is the first Ready candidate by name. A Node that is
 //     being deleted is not Ready.
 //  3. With no Ready candidate there is no sync node (name is ""), and wait
@@ -51,6 +52,9 @@ const (
 func SyncNode(nodes []Node) (name string, fallback bool, wait string) {
 	var bootstrap, control []Node
 	for _, n := range byName(nodes) {
+		if n.External {
+			continue // no k4all-upgrade runs there
+		}
 		role := n.Annotations[k4allv1alpha1.NodeTypeAnnotation]
 		if role == nodeTypeBootstrap {
 			bootstrap = append(bootstrap, n)
@@ -306,6 +310,9 @@ func clusterStepWait(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgrad
 		}
 	}
 	for _, n := range nodes {
+		if n.External {
+			continue
+		}
 		// A node that is behind gets its hops first (the path); one that is
 		// ahead holds cluster patches for the whole cluster.
 		if got := n.Annotations[k4allv1alpha1.NodeReleaseAnnotation]; release != "" && !same(got, image) {
