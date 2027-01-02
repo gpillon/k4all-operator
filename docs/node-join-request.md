@@ -217,8 +217,17 @@ and when the request ends or is deleted. An operator that was away then does it 
 The Host of the machine stays in Cloister as long as the node is in the cluster, so that nobody takes the machine for a free
 one. Administrators of Cloister cannot delete it. When you delete the Node for good, the operator deletes the Host an hour
 later: a Node that comes back within that hour keeps it. After that the machine is as any other: started from a boot media it
-waits for a new decision, and until then nothing erases it. When a machine was installed and no node ever joined, delete its
-Host yourself before you start the machine from its boot media again.
+waits for a new decision, and until then nothing erases it. The request that made the node can stay in the list.
+
+**Within that hour the machine still counts as installed.** Started from its boot media, it is sent on to its disk, and the node
+comes back, without the role `worker`. To use the machine again at once, delete its Host as an administrator of the cluster,
+before you start it:
+
+```bash
+kubectl -n cloister-system delete host NAME
+```
+
+The same is to do when a machine was installed and no node ever joined.
 
 ### When it does not go on
 
