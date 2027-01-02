@@ -2,6 +2,7 @@ package clusterupgrade
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,8 @@ func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
 	trying.Tries = 2
 	goingBack := backAgo(wantedPatch, 1, time.Hour)
 	goingBack.DoneAt = nil
+	startedAgain := backAgo(wantedPatch, 0, 0)
+	startedAgain.DoneAt = nil
 	for _, tc := range []struct {
 		name    string
 		in      Input
@@ -71,7 +74,9 @@ func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
 		actions []Action
 	}{
 		{"the way back is not over", syncing(t, hostSync, goingBack), k4allv1alpha1.ClusterUpgradeProgressing,
-			[]string{"try 2 of 3", "is not over"}, nil},
+			[]string{"try 2 of 3", "starts 15 minutes after the way back, which is not over"}, nil},
+		{"the way back is not over, and a person started again", syncing(t, hostSync, startedAgain), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 1 of 3 of k4all-operator v0.10.1 starts when the way back is over"}, nil},
 		{"the pause", syncing(t, hostSync, backAgo(wantedPatch, 1, 14*time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
 			[]string{"try 2 of 3 of k4all-operator v0.10.1 starts at 2026-11-21T02:31:00Z"}, nil},
 		{"the pause is over", syncing(t, hostSync, backAgo(wantedPatch, 1, 15*time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
@@ -212,6 +217,36 @@ func TestDecide_TheTriesGoOnWhileTheNodeIsInHold(t *testing.T) {
 	in.Retry = true
 	_, actions = Decide(in)
 	expectActions(t, actions, fromZero)
+}
+
+// Only the node that was asked for the release waited for the version. A HOLD of
+// another node holds the try, says nothing of k4all-upgrade there, and does not
+// end the tries.
+func TestDecide_TheHoldOfAnotherNodeIsNotOfTheTries(t *testing.T) {
+	const stopped = "k4all-upgrade on %s has stopped waiting for it"
+	for _, phase := range []string{hostSync, hostHold} {
+		// Other is before opNode, and after it, in the order of the upgrade.
+		for _, other := range []string{"cp-1", "w-0"} {
+			in := syncing(t, phase, backAgo(wantedPatch, 1, time.Hour))
+			in.Now = in.Now.Add(2 * time.Minute) // the agent has read the request
+			if other == "cp-1" {
+				// The bootstrap node is lost, and the operator runs on opNode.
+				in.SelfNode = opNode
+				annotate(t, &in, opNode, k4allv1alpha1.NodeTypeAnnotation, nodeTypeControl)
+			}
+			annotate(t, &in, other, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold)
+			status, actions := Decide(in)
+			if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(status.Message, "try 2 of 3") ||
+				!strings.Contains(status.Message, "waits: node "+other+" is in HOLD") {
+				t.Errorf("%s in %s, %s in HOLD: %s: %s", opNode, phase, other, status.Phase, status.Message)
+			}
+			if strings.Contains(status.Message, fmt.Sprintf(stopped, other)) ||
+				strings.Contains(status.Message, fmt.Sprintf(stopped, opNode)) != (phase == hostHold) {
+				t.Errorf("%s in %s, %s in HOLD: who stopped waiting: %s", opNode, phase, other, status.Message)
+			}
+			expectActions(t, actions)
+		}
+	}
 }
 
 // A person starts at zero: with a retry, and with a new request, which comes

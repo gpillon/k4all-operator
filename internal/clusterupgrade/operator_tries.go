@@ -139,15 +139,20 @@ func (u triedUpdate) spokenOf() bool {
 	case k4allv1alpha1.ClusterUpgradeProgressing:
 		return u.mine() && u.inPhase(hostSync) >= 0
 	case k4allv1alpha1.ClusterUpgradeFailed:
-		return u.asked >= 0 && u.stoppedWaiting() == u.asked
+		return u.asked >= 0 && u.stoppedWaiting() >= 0
 	}
 	return false
 }
 
 // stoppedWaiting is the node whose k4all-upgrade waited for the version up to
-// its time limit, and is in HOLD since; -1 when none is.
+// its time limit, and is in HOLD since; -1 when none is. It is the node that is
+// asked for the release: another one is in HOLD for a reason of its own. When
+// k4all-upgrade took the release by itself, nothing tells on which node.
 func (u triedUpdate) stoppedWaiting() int {
-	if !u.mine() {
+	switch {
+	case u.asked >= 0 && u.nodes[u.asked].Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostHold:
+		return u.asked
+	case u.asked >= 0 || !u.mine():
 		return -1
 	}
 	return u.inPhase(hostHold)
@@ -185,6 +190,8 @@ func (u triedUpdate) over() string {
 func (u triedUpdate) notDue() (k4allv1alpha1.ClusterUpgradePhase, string) {
 	in, o := u.in, u.in.Operator
 	switch {
+	case o.DoneAt == nil && o.Tries == 0:
+		return k4allv1alpha1.ClusterUpgradeProgressing, "starts when the way back is over"
 	case o.DoneAt == nil:
 		return k4allv1alpha1.ClusterUpgradeProgressing, fmt.Sprintf("starts %d minutes after the way back, which is not over",
 			int(OperatorTryPause.Minutes()))

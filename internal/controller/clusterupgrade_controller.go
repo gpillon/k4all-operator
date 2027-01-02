@@ -48,6 +48,7 @@ import (
 	"github.com/gpillon/k4all-operator/internal/readiness"
 	"github.com/gpillon/k4all-operator/internal/remediation"
 	"github.com/gpillon/k4all-operator/internal/upgradegraph"
+	"github.com/gpillon/k4all-operator/internal/version"
 )
 
 // GraphSource returns the upgrade graph published at a URL: Get the one it
@@ -831,13 +832,7 @@ func nodeReady(n *corev1.Node) bool {
 func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action, target string) error {
 	switch a.Kind {
 	case clusterupgrade.TryOperator:
-		rm, err := r.releaseManifest(ctx)
-		if rm == nil || err != nil {
-			return err
-		}
-		base := rm.DeepCopy()
-		metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, retryOperator(a.Release, a.Try))
-		return r.Patch(ctx, rm, client.MergeFrom(base))
+		return r.allowTry(ctx, a.Release, a.Try)
 	case clusterupgrade.Cordon:
 		node := &corev1.Node{}
 		if err := r.Get(ctx, types.NamespacedName{Name: a.Node}, node); err != nil {
@@ -937,6 +932,22 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 		})
 	}
 	return fmt.Errorf("unknown action %q", a.Kind)
+}
+
+// allowTry tells the release controller to start the try number try of the
+// operator's version failed, or at zero (0). A person's word to start at zero
+// that it has not read yet stays: the next try does not take its place.
+func (r *ClusterUpgradeReconciler) allowTry(ctx context.Context, failed string, try int32) error {
+	rm, err := r.releaseManifest(ctx)
+	if rm == nil || err != nil {
+		return err
+	}
+	if try > 0 && version.Same(rm.Annotations[RetryOperatorAnnotation], failed) {
+		return nil
+	}
+	base := rm.DeepCopy()
+	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, retryOperator(failed, try))
+	return r.Patch(ctx, rm, client.MergeFrom(base))
 }
 
 func (r *ClusterUpgradeReconciler) patchNode(ctx context.Context, name string, patch map[string]interface{}) error {

@@ -681,6 +681,30 @@ func TestOperatorTries_ThreeAndThenAPerson(t *testing.T) {
 	u.counted(1, 0, true)
 }
 
+// A person's word that the release controller has not read yet stays, when the
+// next try is due just then: the count starts at zero.
+func TestOperatorTries_APersonIsNotOvertakenByTheNextTry(t *testing.T) {
+	for _, where := range []string{"ClusterUpgrade", "ReleaseManifest"} {
+		t.Run(where, func(t *testing.T) {
+			u := triedOperator(t)
+			if where == "ClusterUpgrade" {
+				u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) {
+					metav1.SetMetaDataAnnotation(&cu.ObjectMeta, k4allv1alpha1.ClusterUpgradeRetryAnnotation, "now")
+				})
+				u.up.reconcile()
+			} else {
+				u.allow(0)
+			}
+			u.ahead = clusterupgrade.OperatorTryPause
+			u.up.reconcile()
+			reconcileRelease(t, u.r)
+			u.counted(0, 0, false)
+			u.pass()
+			u.counted(1, 0, true)
+		})
+	}
+}
+
 // A try that is counted and whose entry is not written yet, because the
 // operator stopped there, goes on and is counted once.
 func TestOperatorTries_ATryThatIsInterruptedAtItsStart(t *testing.T) {
