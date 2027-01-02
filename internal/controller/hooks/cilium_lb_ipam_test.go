@@ -46,8 +46,8 @@ func managedClient(objs ...client.Object) client.Client {
 func TestCiliumHook_LBIPAMLeavesTheServicesWithoutAClassToMetalLB(t *testing.T) {
 	kubeVIP := dedicatedIP(ciliumConfig(false, false))
 	kubeVIP.Cluster.HA.Type = haTypeKubeVIP
-	nginx := ciliumConfig(false, false)
-	nginx.Ingress.Nginx = &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "192.0.2.30"}
+	ciliumsOwn := ciliumConfig(false, false)
+	ciliumsOwn.Ingress.Cilium.DedicatedIP = "192.0.2.30"
 
 	// Its last pods still go, and Cilium does not wait for them.
 	going := metalLBDeployment(engine.FieldManager)
@@ -65,7 +65,7 @@ func TestCiliumHook_LBIPAMLeavesTheServicesWithoutAClassToMetalLB(t *testing.T) 
 		{"a dedicated IP, MetalLB not there yet", dedicatedIP(ciliumConfig(false, false)), nil, "none", ""},
 		{"a dedicated IP, MetalLB there", dedicatedIP(ciliumConfig(false, false)),
 			[]client.Object{metalLBDeployment(engine.FieldManager)}, "none", ""},
-		{"the nginx settings of an old ClusterConfig", nginx, nil, "none", ""},
+		{"a dedicated IP of Cilium's ingress", ciliumsOwn, nil, "none", ""},
 		// kube-vip announces Traefik's address, but MetalLB runs, and clears
 		// what others give to a Service without a class.
 		{"a dedicated IP that kube-vip announces", kubeVIP, nil, "none", ""},

@@ -406,11 +406,7 @@ func (h *HeadlampHook) ClusterInputs(ctx context.Context, _ k4allv1alpha1.Compon
 	if config.Ingress.Domain != "" {
 		return ingressDomainInputs(ctx, h.client, config)
 	}
-	class, err := traefikClass(ctx, h.client)
-	if err != nil {
-		return "", err
-	}
-	if ingressDedicatedIP(config, class != "") != "" {
+	if ingressDedicatedIP(config) != "" {
 		return "", nil
 	}
 	return ingressNodeInputs(ctx, h.client)
@@ -442,7 +438,7 @@ func dashboardNames(ctx context.Context, c client.Reader, config k4allv1alpha1.C
 	endpoint ingressEndpoint) (ipHosts []string, nodeHost string, err error) {
 	ips := []string{endpoint.ip}
 	if ha := config.Cluster.HA; ha.Type == haTypeKubeVIP && traefikConfig(config.Ingress).IsDefault &&
-		ingressDedicatedIP(config, endpoint.onTraefik) == "" {
+		ingressDedicatedIP(config) == "" {
 		ips = append(ips, ha.ApiControlEndpoint)
 	}
 	for _, ip := range ips {

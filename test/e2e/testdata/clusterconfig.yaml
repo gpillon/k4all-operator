@@ -1,3 +1,5 @@
+# The default ClusterConfig, as the installer writes it: ingress.traefik
+# without a dedicated IP, so the ingress controller is on the node's ports.
 apiVersion: k4all.magesgate.com/v1alpha1
 kind: ClusterConfig
 metadata:
@@ -25,7 +27,8 @@ spec:
     ha:
       type: none
   ingress:
-    nginx:
+    traefik:
+      dedicatedIP: ""
       isDefault: true
   proxy:
     httpProxy: ""

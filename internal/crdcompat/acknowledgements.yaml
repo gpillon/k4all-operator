@@ -24,4 +24,13 @@
 # An entry that matches no change is stale, and an error. So is every entry
 # once its release is tagged: the first commit after the release removes it,
 # and the tests of every pull request are red until then.
-acknowledgements: []
+acknowledgements:
+  - crd: clusterconfigs.k4all.magesgate.com
+    release: v0.10.0
+    change: 'v1alpha1 .spec.ingress.nginx: the field is removed'
+    reason: >-
+      Deprecated since k4all v2.4.0, a stop no cluster skips, where the operator
+      moved it to ingress.traefik. The API server drops one that was written
+      after that and with it Traefik's settings, unless ingress.traefik is there
+      too: the k4all v2.9.0 upgrade copies it there before it applies this CRD.
+    decidedBy: "#267"

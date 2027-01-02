@@ -64,23 +64,11 @@ func (h *MetalLBHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4all
 	return in
 }
 
-// ConfigInputs implements ConfigReader: Traefik's settings, NGINX's where
-// they stand for them (traefikConfig), and whether kube-vip runs.
+// ConfigInputs implements ConfigReader: Traefik's settings, and whether
+// kube-vip runs.
 func (h *TraefikHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
 	var in k4allv1alpha1.ClusterConfigSpec
 	in.Ingress.Traefik = config.Ingress.Traefik
-	if in.Ingress.Traefik == nil {
-		in.Ingress.Nginx = config.Ingress.Nginx
-	}
-	in.Cluster.HA.Type = config.Cluster.HA.Type
-	return in
-}
-
-// ConfigInputs implements ConfigReader: NGINX's settings, and whether
-// kube-vip runs.
-func (h *IngressNginxHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4allv1alpha1.ClusterConfigSpec {
-	var in k4allv1alpha1.ClusterConfigSpec
-	in.Ingress.Nginx = config.Ingress.Nginx
 	in.Cluster.HA.Type = config.Cluster.HA.Type
 	return in
 }
@@ -150,22 +138,23 @@ func (h *VeleroHook) ConfigInputs(config k4allv1alpha1.ClusterConfigSpec) k4allv
 	return in
 }
 
-// ingressAddresses is ingress with only the dedicated IPs of Traefik and
-// NGINX, each absent where it was: without ingress.traefik, NGINX's stand for
-// Traefik's (traefikConfig).
+// ingressAddresses is ingress with only Traefik's dedicated IP, absent where
+// ingress.traefik was.
 func ingressAddresses(ingress k4allv1alpha1.IngressConfig) k4allv1alpha1.IngressConfig {
 	var out k4allv1alpha1.IngressConfig
 	if ingress.Traefik != nil {
 		out.Traefik = &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: ingress.Traefik.DedicatedIP}
-	}
-	if ingress.Nginx != nil {
-		out.Nginx = &k4allv1alpha1.NginxIngressConfig{DedicatedIP: ingress.Nginx.DedicatedIP}
 	}
 	return out
 }
 
 // The hooks below read nothing of the ClusterConfig at an apply: at most
 // their Sync does.
+
+// ConfigInputs implements ConfigReader: nothing.
+func (h *IngressNginxHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {
+	return none
+}
 
 // ConfigInputs implements ConfigReader: nothing.
 func (h *CDIHook) ConfigInputs(k4allv1alpha1.ClusterConfigSpec) (none k4allv1alpha1.ClusterConfigSpec) {

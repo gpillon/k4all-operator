@@ -198,8 +198,7 @@ type ingressEndpoint struct {
 	// className is k4all's IngressClass: Traefik's when the cluster has one
 	// (onTraefik), else nginx.
 	className string
-	// onTraefik: the cluster has Traefik's IngressClass, so Traefik's
-	// settings apply, not NGINX's.
+	// onTraefik: the cluster has Traefik's IngressClass.
 	onTraefik bool
 	// elsewhere are the InternalIPs of the nodes the controller does not
 	// run on (ingressNodes), when it has no dedicated IP.
@@ -227,13 +226,12 @@ func nipDomain(ip string) string {
 }
 
 // ingressDedicatedIP is the ingress controller's dedicated IP, where it
-// answers when it has one: Traefik's once the cluster has Traefik's
-// IngressClass (onTraefik), NGINX's before. "" without one.
-func ingressDedicatedIP(config k4allv1alpha1.ClusterConfigSpec, onTraefik bool) string {
-	if onTraefik {
-		return traefikConfig(config.Ingress).DedicatedIP
-	}
-	return config.Ingress.NginxSettings().DedicatedIP
+// answers when it has one: ingress.traefik's, "" without one. Also before the
+// cluster has Traefik's IngressClass: an ingress-nginx that still serves (a
+// cluster restored from 1.x) had its address in ingress.nginx, and what moved
+// that key copied the address.
+func ingressDedicatedIP(config k4allv1alpha1.ClusterConfigSpec) string {
+	return traefikConfig(config.Ingress).DedicatedIP
 }
 
 // ingressIPUnknown: err is readIngressEndpoint's for an ingress IP it could
@@ -256,7 +254,7 @@ func readIngressEndpoint(ctx context.Context, c client.Reader, config k4allv1alp
 	if !ep.onTraefik {
 		ep.className = nginxClass
 	}
-	if ep.ip = ingressDedicatedIP(config, ep.onTraefik); ep.ip != "" {
+	if ep.ip = ingressDedicatedIP(config); ep.ip != "" {
 		return ep, nil
 	}
 	nodes, err := readIngressNodes(ctx, c)

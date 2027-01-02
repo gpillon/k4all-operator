@@ -117,19 +117,6 @@ func TestMetalLBHook_NoPoolWhenKubeVIPAnnouncesTheOnlyAddress(t *testing.T) {
 	}
 }
 
-// Before the migration to ingress.traefik the nginx IP stays MetalLB's:
-// ingress-nginx's Service has no class.
-func TestMetalLBHook_KeepsTheNginxAddressOnKubeVIP(t *testing.T) {
-	got, _ := poolAfterPostInstall(t, kubeVIPConfig(k4allv1alpha1.IngressConfig{
-		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.201", IsDefault: true},
-	}))
-
-	if want := []interface{}{"198.51.100.201/32"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("k4all-ingress-pool addresses = %v, want %v", got, want)
-	}
-}
-
-// The installer writes ingress.traefik from k4all v2.6.0 on, with no nginx key.
 func TestMetalLBHook_AnnouncesTraefikDedicatedIP(t *testing.T) {
 	got := ingressPoolAddresses(t, k4allv1alpha1.IngressConfig{
 		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
@@ -140,17 +127,20 @@ func TestMetalLBHook_AnnouncesTraefikDedicatedIP(t *testing.T) {
 	}
 }
 
-// A ClusterConfig can carry the same IP under nginx and traefik, as when the
-// nginx settings are copied over. MetalLB refuses a pool whose CIDRs overlap.
+// A ClusterConfig can carry the same IP under traefik and cilium. MetalLB
+// refuses a pool whose CIDRs overlap.
 func TestMetalLBHook_AnnouncesASharedIPOnce(t *testing.T) {
-	got := ingressPoolAddresses(t, k4allv1alpha1.IngressConfig{
-		Nginx:   &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
-		Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
-		Cilium:  k4allv1alpha1.CiliumIngressConfig{DedicatedIP: "198.51.100.194"},
-	})
-
-	if want := []interface{}{"198.51.100.193/32", "198.51.100.194/32"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("k4all-ingress-pool addresses = %v, want %v", got, want)
+	for cilium, want := range map[string][]interface{}{
+		"198.51.100.193": {"198.51.100.193/32"},
+		"198.51.100.194": {"198.51.100.193/32", "198.51.100.194/32"},
+	} {
+		got := ingressPoolAddresses(t, k4allv1alpha1.IngressConfig{
+			Traefik: &k4allv1alpha1.TraefikIngressConfig{DedicatedIP: "198.51.100.193", IsDefault: true},
+			Cilium:  k4allv1alpha1.CiliumIngressConfig{DedicatedIP: cilium},
+		})
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("ingress.cilium on %s: k4all-ingress-pool addresses = %v, want %v", cilium, got, want)
+		}
 	}
 }
 

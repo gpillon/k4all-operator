@@ -149,9 +149,7 @@ func nginxAnnotations(ing *networkingv1.Ingress) []string {
 }
 
 func TestHeadlampHook_DashboardOnNginxBeforeTraefik(t *testing.T) {
-	ing := dashboard(t, k4allv1alpha1.ClusterConfigSpec{Ingress: k4allv1alpha1.IngressConfig{
-		Nginx: &k4allv1alpha1.NginxIngressConfig{IsDefault: true},
-	}}, releaseManifest("ingress-nginx"))
+	ing := dashboard(t, traefikOn(""), releaseManifest("ingress-nginx"))
 
 	if class(ing) != nginxClass {
 		t.Errorf("ingressClassName = %q, want nginx", class(ing))
@@ -185,12 +183,11 @@ func TestHeadlampHook_DashboardOnTraefik(t *testing.T) {
 	}
 }
 
-// With a dedicated IP ingress-nginx is not on the node's ports: the dashboard
-// host names the IP that serves it, as update-routes.sh does.
-func TestHeadlampHook_DashboardOnTheNginxDedicatedIP(t *testing.T) {
-	ing := dashboard(t, k4allv1alpha1.ClusterConfigSpec{Ingress: k4allv1alpha1.IngressConfig{
-		Nginx: &k4allv1alpha1.NginxIngressConfig{DedicatedIP: "10.11.12.13", IsDefault: false},
-	}}, releaseManifest("ingress-nginx"))
+// An ingress-nginx that still serves (a cluster restored from 1.x) had its
+// dedicated IP in ingress.nginx, which moved to ingress.traefik (#267): the
+// dashboard host names it also before Traefik's IngressClass.
+func TestHeadlampHook_DashboardOnTheDedicatedIPBeforeTraefik(t *testing.T) {
+	ing := dashboard(t, traefikOn("10.11.12.13"), releaseManifest("ingress-nginx"))
 
 	if want := []string{"dashboard.10.11.12.13.nip.io", dashboardNode}; !reflect.DeepEqual(hosts(ing), want) {
 		t.Errorf("hosts = %v, want %v", hosts(ing), want)

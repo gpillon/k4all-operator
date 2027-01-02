@@ -2,7 +2,9 @@
 # at v2.2.4, 27c9dcb), limited to the components the e2e suite installs: the
 # set clusters run before the operator syncs v2.4.0. Calico, cert-manager and
 # metrics-server as the e2e suite needs them on kind (pod network, pinned
-# metrics-server); metallb, ingress-nginx and headlamp as released.
+# metrics-server); metallb and headlamp as released. ingress-nginx has in its
+# values what the operator of that release added to them: the node's ports and
+# the default class. The operator only removes ingress-nginx now.
 apiVersion: k4all.magesgate.com/v1alpha1
 kind: ReleaseManifest
 metadata:
@@ -89,6 +91,13 @@ spec:
           allowSnippetAnnotations: true
           ingressClassResource:
             enabled: true
+            default: true
+          hostPort:
+            enabled: true
+          service:
+            type: ClusterIP
+            labels:
+              k4all-ingress: nginx
           kind: DaemonSet
           nodeSelector:
             kubernetes.io/os: linux
