@@ -757,6 +757,40 @@ func TestNodeJoinMachine_OneRequestForAMachine(t *testing.T) {
 	}
 }
 
+// The node is gone and so is the Host, and the request that made it is still
+// in the list with its approval: the machine waits again, and is free.
+func TestNodeJoinMachine_AgainAfterItsNode(t *testing.T) {
+	l := newMachineLab(t)
+	l.host()
+	old := l.ask("old")
+	l.says("Installed", "", 100, true)
+	l.issue(l.asks(old, "worker-7"))
+	node := labNode("worker-7", false)
+	l.create(node)
+	setNodeReady(t, l.c, "worker-7", true, time.Now())
+	l.closed(l.reconcile("old"), k4allv1alpha1.NodeJoinJoined, "worker-7 joined", 1)
+	for _, gone := range []client.Object{node, l.cloisterHost(testMachine().Host)} {
+		if err := l.c.Delete(context.Background(), gone); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	l.host(func(_, status map[string]any) { status["start"] = "0123456789abcdef" })
+	again := func(j *k4allv1alpha1.NodeJoinRequest) { j.Spec.Machine.Start = "0123456789abcdef" }
+	join := l.ask("new", again)
+	if join.Status.Phase != k4allv1alpha1.NodeJoinReady || len(l.approvals()) != 2 {
+		t.Fatalf("%d approvals, and the new request: %+v", len(l.approvals()), join.Status)
+	}
+	// The new approval does keep the machine.
+	if third := l.ask("third", again); third.Status.Phase != k4allv1alpha1.NodeJoinFailed ||
+		!strings.Contains(third.Status.Message, "taken already, by the NodeApproval "+join.Status.Machine.Approval) {
+		t.Errorf("the third: %+v", third.Status)
+	}
+	if old = l.reconcile("old"); old.Status.Phase != k4allv1alpha1.NodeJoinJoined {
+		t.Errorf("the old request: %+v", old.Status)
+	}
+}
+
 func TestNodeJoinMachine_Ends(t *testing.T) {
 	for name, tc := range map[string]struct {
 		do        func(l *machineLab, join *k4allv1alpha1.NodeJoinRequest)

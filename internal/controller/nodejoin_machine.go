@@ -463,6 +463,13 @@ func (r *NodeJoinReconciler) machineTaken(ctx context.Context, join *k4allv1alph
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(approvals[i].Object, a); err != nil {
 			return "", fmt.Errorf("read the NodeApproval %s: %w", approvals[i].GetName(), err)
 		}
+		if a.Spec.Start != host.Status.Start {
+			// For another start of the machine: Cloister gives nothing for it.
+			// What it gave before is in the Host, which was looked at above. So
+			// the approval of a node that is gone, which stays as long as its
+			// request, holds nothing.
+			continue
+		}
 		if a.Spec.HostName == name && a.Name != nodeJoinObject(join) && a.Status.Phase != approvalFailed {
 			return fmt.Sprintf("The machine %s is taken already, by the NodeApproval %s.", name, a.Name), nil
 		}
