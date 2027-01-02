@@ -752,7 +752,9 @@ func isControlPlane(n *corev1.Node) bool {
 }
 
 // firstControlPlane is the first Ready control plane by name that was
-// installed with k4all: kubeadm runs there, on the host.
+// installed with k4all: kubeadm runs there, on the host. The pod that uploads
+// the certificates runs on it. Its role label alone tells it (isControlPlane):
+// the annotation with the type of the node does not count.
 func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Node, error) {
 	nodes := &corev1.NodeList{}
 	if err := r.reader().List(ctx, nodes); err != nil {
@@ -762,9 +764,7 @@ func (r *NodeJoinReconciler) firstControlPlane(ctx context.Context) (*corev1.Nod
 	k4all, _ := external.Split(nodes.Items)
 	for i := range k4all {
 		n := &k4all[i]
-		role := n.Annotations[k4allv1alpha1.NodeTypeAnnotation]
-		if (role == "bootstrap" || role == "control" || isControlPlane(n)) && nodeReady(n) && n.DeletionTimestamp.IsZero() &&
-			(first == nil || n.Name < first.Name) {
+		if isControlPlane(n) && nodeReady(n) && n.DeletionTimestamp.IsZero() && (first == nil || n.Name < first.Name) {
 			first = n
 		}
 	}
@@ -818,7 +818,8 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 	}
 	if mine == nil {
 		if node == nil {
-			return pending("Waits for a control plane that is Ready: it has the certificates that the new one needs.", nodeJoinPoll*5)
+			return pending("Waits for a control plane that is Ready: it has the certificates that the new one needs. A control plane is a node with the label "+
+				hooks.ControlPlaneLabel+".", nodeJoinPoll*5)
 		}
 		key, err := newCertificateKey()
 		if err != nil {
@@ -881,7 +882,7 @@ func (r *NodeJoinReconciler) controlPlaneKey(ctx context.Context, join *k4allv1a
 		}
 	case late:
 		return fail(fmt.Sprintf("The certificates of the cluster were not uploaded in %s: no control plane could do it. "+
-			"Look whether the control planes are Ready, and make a new request.", nodeJoinUpload))
+			"Look whether the control planes are Ready and have the label %s, and make a new request.", nodeJoinUpload, hooks.ControlPlaneLabel))
 	}
 	stillUploads(join)
 	return "", nodeJoinPoll, nil

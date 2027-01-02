@@ -295,7 +295,8 @@ time is over.
 - An upgrade and the rollout of node settings wait in turn: see
   [An upgrade while a control plane joins](#an-upgrade-while-a-control-plane-joins).
 - The new node needs the certificates of the cluster. The operator makes a key for this request, and a pod on the first
-  Ready control plane runs `kubeadm init phase upload-certs` with it. This takes the place of an upload by
+  Ready control plane runs `kubeadm init phase upload-certs` with it. The label `node-role.kubernetes.io/control-plane` tells a
+  control plane, and nothing else does: without a Ready node that has it, the request waits. This takes the place of an upload by
   `generate_join.sh control`, whose code then no longer works. The pod gets the key as a file from the Secret of the
   code.
 - A machine that waits in Cloister has [more conditions](#a-control-plane-from-a-waiting-machine), and is looked at until it
