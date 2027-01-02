@@ -345,8 +345,11 @@ type CNIConfig struct {
 
 // CiliumConfig holds the Cilium options exposed by the k4all installer.
 type CiliumConfig struct {
-	// Interfaces Cilium attaches to, in addition to ovs-bridge when the OVS
-	// bridge feature is enabled.
+	// Interfaces Cilium works on. With the OVS bridge feature, or with a
+	// NetworkBridge that carries a node's address, they are in addition to
+	// those bridges and to what Cilium finds by itself. Without either, Cilium
+	// uses only the interfaces of this list, on every node: name one of each
+	// node, or a node without any of them has no network for its pods.
 	// +optional
 	AdditionalDevices []string `json:"additionalDevices,omitempty"`
 	// Announce LoadBalancer IPs on the local network (L2 announcements).
