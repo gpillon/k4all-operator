@@ -34,6 +34,8 @@ const (
 	opRuns  = "v0.10.0"
 	opBad   = "v0.10.1"
 	opLater = "v0.10.2"
+	// opNewPod is the pod of opBad.
+	opNewPod = "web-new-1"
 	// opEnv is a variable that only the manifest of opRuns has.
 	opEnv = "ONLY_IN_THE_FIRST"
 )
@@ -192,7 +194,7 @@ func (u *operatorUpdate) fails() {
 		u.t.Fatalf("the Deployment has the image %s: the new version was not applied", got)
 	}
 	u.replicaSet("web-new")
-	u.podWaits("web-new-1", "ImagePullBackOff")
+	u.podWaits(opNewPod, "ImagePullBackOff")
 	u.late(true)
 }
 
@@ -378,7 +380,7 @@ func TestReconcile_WhatIsNoReasonToGoBack(t *testing.T) {
 	}
 
 	u.late(true)
-	u.r.Self.Name = "web-new-1"
+	u.r.Self.Name = opNewPod
 	u.r.Version = opBad
 	reconcileRelease(t, u.r)
 	if webImage(t, u.c) != webImageAt(opBad) || u.condition() != nil {
@@ -417,7 +419,7 @@ func TestReconcile_TheWayBackSaysWhatTheNewPodAnswers(t *testing.T) {
 	}
 	u.replicaSet("web-new")
 	pod := &corev1.Pod{}
-	if err := u.c.Get(context.Background(), types.NamespacedName{Namespace: webNamespace, Name: "web-new-1"}, pod); err != nil {
+	if err := u.c.Get(context.Background(), types.NamespacedName{Namespace: webNamespace, Name: opNewPod}, pod); err != nil {
 		t.Fatal(err)
 	}
 	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.7", PodIPs: []corev1.PodIP{{IP: "10.0.0.7"}}}
@@ -625,7 +627,7 @@ func (u *operatorTries) says(status k4allv1alpha1.ClusterUpgradeStatus, phase k4
 // its way back.
 func (u *operatorTries) failsAgain(reason string) {
 	u.t.Helper()
-	u.podWaits("web-new-1", reason)
+	u.podWaits(opNewPod, reason)
 	u.late(true)
 	reconcileRelease(u.t, u.r)
 	u.isBack()
@@ -686,6 +688,84 @@ func TestOperatorTries_ThreeAndThenAPerson(t *testing.T) {
 	}
 	u.pass()
 	u.counted(1, 0, true)
+}
+
+// k4all-upgrade stops waiting after the second try, in HOLD with what the
+// component said then. After the third the upgrade is Failed because of the
+// tries, without that text. What it says to do works in that order: the retry
+// with the node in HOLD, and there clear-hold and resume once the version runs.
+func TestOperatorTries_TheNodeIsInHold(t *testing.T) {
+	u := triedOperator(t)
+	u.ahead = clusterupgrade.OperatorTryPause + time.Minute
+	u.pass()
+	u.failsAgain("ImagePullBackOff")
+	u.counted(2, 2, false)
+	u.up.report("op-cp", k4allv1alpha1.NodeUpgradePhaseAnnotation, "HOLD", k4allv1alpha1.NodeUpgradeMessageAnnotation,
+		"cluster patch "+opRelease+": k4all-operator "+opBad+" not running after 45 minutes (state Installed): "+u.component().Message)
+	if said := u.up.node("op-cp").Annotations[k4allv1alpha1.NodeUpgradeMessageAnnotation]; !strings.Contains(said, "That was try 2 of 3: the next one starts") {
+		t.Fatalf("the node says: %s", said)
+	}
+	// The agent has read the request.
+	u.ahead += 2 * time.Minute
+	const onTheNode = "k4all-upgrade on op-cp has stopped waiting for k4all-operator " + opBad + " (HOLD): once that version runs, " +
+		"run there: sudo k4all-upgrade clear-hold && sudo k4all-upgrade resume"
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "try 3 of 3", onTheNode)
+	u.counted(3, 2, true)
+	u.failsAgain("ImagePullBackOff")
+	u.counted(3, 3, false)
+
+	status := u.pass()
+	u.says(status, k4allv1alpha1.ClusterUpgradeFailed)
+	want := wentBack(releaseOf(t, u.c)).Message + "; it is not tried again by itself; a newer version is. To try it again, once the cause is gone: " +
+		"kubectl annotate clusterupgrade k4all " + k4allv1alpha1.ClusterUpgradeRetryAnnotation + "=now --overwrite; " + onTheNode
+	failed := meta.FindStatusCondition(status.Conditions, k4allv1alpha1.ConditionFailed)
+	if failed == nil || failed.Status != metav1.ConditionTrue || failed.Reason != k4allv1alpha1.ConditionOperatorWentBack ||
+		failed.Message != want || status.Message != want {
+		t.Errorf("after the third try: %s\ncondition %+v\nwant %s", status.Message, failed, want)
+	}
+	if n := status.Nodes[0]; n.Reason != k4allv1alpha1.NodeReasonHostHold || n.Message != onTheNode {
+		t.Errorf("the node after the third try: %+v", n)
+	}
+
+	u.retry()
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, onTheNode)
+	u.counted(0, 0, false)
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "try 1 of 3", onTheNode)
+	u.counted(1, 0, true)
+	// A retry while it runs is of that try.
+	u.retry()
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "that runs is the first one now")
+	u.counted(1, 0, true)
+	rollOut(t, u.c, webKey)
+	u.r.Self.Name, u.r.Version = opNewPod, opBad
+	u.restart()
+	seenTwice(t, u.c, u.r)
+	if back := wentBack(releaseOf(t, u.c)); back != nil {
+		t.Fatalf("the version runs, and %+v", back)
+	}
+
+	// clear-hold and resume: the sync goes on, finds the version there and
+	// writes the rest of the release.
+	u.up.report("op-cp", k4allv1alpha1.NodeUpgradePhaseAnnotation, "SYNC", k4allv1alpha1.NodeUpgradeMessageAnnotation, "")
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing)
+	u.up.setImageTag(releaseOf(t, u.c), opRelease)
+	u.up.report("op-cp", k4allv1alpha1.NodeUpgradePhaseAnnotation, "", k4allv1alpha1.NodeUpgradeDoneAnnotation, opRelease)
+	u.pass()
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeSucceeded)
+}
+
+// A retry while the second try runs makes it the first: two more follow.
+func TestOperatorTries_ARetryWhileATryRuns(t *testing.T) {
+	u := triedOperator(t)
+	u.ahead = clusterupgrade.OperatorTryPause + time.Minute
+	u.pass()
+	u.counted(2, 1, true)
+	u.retry()
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "that runs is the first one now")
+	u.counted(1, 0, true)
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "try 1 of 3", " runs")
+	u.failsAgain("ImagePullBackOff")
+	u.counted(1, 1, false)
 }
 
 // A person's word that the release controller has not read yet stays, when the
@@ -839,7 +919,7 @@ func TestOperatorTries_TheSecondSucceeds(t *testing.T) {
 	u.pass()
 	u.counted(2, 1, true)
 	rollOut(t, u.c, webKey)
-	u.r.Self.Name, u.r.Version = "web-new-1", opBad
+	u.r.Self.Name, u.r.Version = opNewPod, opBad
 	u.restart()
 	seenTwice(t, u.c, u.r)
 	rm := releaseOf(t, u.c)

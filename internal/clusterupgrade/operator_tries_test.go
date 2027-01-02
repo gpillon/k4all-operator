@@ -3,6 +3,7 @@ package clusterupgrade
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -204,32 +205,163 @@ func TestDecide_ATryInTheSyncOfAHop(t *testing.T) {
 	expectActions(t, actions, tryNumber(2))
 }
 
-// k4all-upgrade stops waiting before the third try, in HOLD. The tries go on,
-// and the upgrade says what is left to do there; after the last one it is
-// Failed, and a retry starts at zero.
-func TestDecide_TheTriesGoOnWhileTheNodeIsInHold(t *testing.T) {
-	hold := func(tries int32) Input {
+// notRunning is what k4all-upgrade says of the HOLD after its time limit, which
+// is between the second try and the third.
+const notRunning = "k4all-operator " + badOperator + " not running after 45 minutes (state Installed): " + whyBad +
+	". That was try 2 of 3: the next one starts 15 minutes after the way back"
+
+// inHold is the sync of wantedPatch, or with hop that of the node release
+// nodePatch, in HOLD for why, after tries tries that failed.
+func inHold(t *testing.T, hop bool, tries int32, why string) Input {
+	t.Helper()
+	if !hop {
 		in := syncing(t, hostHold, backAgo(wantedPatch, tries, time.Hour))
 		in.Now = in.Now.Add(2 * time.Minute) // the agent has read the request
-		annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeMessageAnnotation, "k4all-operator v0.10.1 not running after 45 minutes")
+		annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeMessageAnnotation, "cluster patch "+wantedPatch+": "+why)
 		return in
 	}
-	status, actions := Decide(hold(2))
-	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(status.Message, "run there: sudo k4all-upgrade clear-hold && sudo k4all-upgrade resume") {
-		t.Errorf("before the third try: %s: %s", status.Phase, status.Message)
-	}
-	expectActions(t, actions, tryNumber(3))
+	in := clusterStepInput(t)
+	in.Spec = target(nodePatch)
+	in.Nodes = nodesAt(nodePatch, imageRelease, imageRelease)
+	in.Operator = backAgo(nodePatch, tries, time.Hour)
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, nodePatch, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold,
+		k4allv1alpha1.NodeUpgradeCordonedAnnotation, k4allv1alpha1.NodeCordonReleased, k4allv1alpha1.NodeUpgradeMessageAnnotation, why)
+	return in
+}
 
-	status, actions = Decide(hold(3))
-	if status.Phase != k4allv1alpha1.ClusterUpgradeFailed || !strings.Contains(status.Message, "after 45 minutes") ||
-		!strings.Contains(status.Message, whyBad) {
-		t.Errorf("after the third: %s: %s", status.Phase, status.Message)
+// expectNoOldText checks that nothing in the status is from what k4all-upgrade
+// said of its HOLD.
+func expectNoOldText(t *testing.T, status k4allv1alpha1.ClusterUpgradeStatus) {
+	t.Helper()
+	said := status.Message + "\n" + nodeStatus(t, status, opNode).Message
+	for _, c := range status.Conditions {
+		said += "\n" + c.Message
 	}
-	expectActions(t, actions)
+	if strings.Contains(said, "45 minutes") || strings.Contains(said, "the next one starts") {
+		t.Errorf("the text of k4all-upgrade is still there: %s", said)
+	}
+}
 
-	in := hold(3)
-	in.Retry = true
-	_, actions = Decide(in)
+// k4all-upgrade stops waiting before the third try, in HOLD. The tries go on,
+// and the upgrade says what is left to do there. After the last one it is
+// Failed because of them and not of the HOLD, and says what a person does, in
+// that order; a retry starts at zero with the node in HOLD.
+func TestDecide_TheTriesGoOnWhileTheNodeIsInHold(t *testing.T) {
+	const onTheNode = "k4all-upgrade on " + opNode + " has stopped waiting for k4all-operator v0.10.1 (HOLD): once that version runs, " +
+		"run there: sudo k4all-upgrade clear-hold && sudo k4all-upgrade resume"
+	for _, hop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hop %v", hop), func(t *testing.T) {
+			status, actions := Decide(inHold(t, hop, 2, notRunning))
+			if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(status.Message, "try 3 of 3") ||
+				!strings.HasSuffix(status.Message, "; "+onTheNode) {
+				t.Errorf("before the third try: %s: %s", status.Phase, status.Message)
+			}
+			expectNoOldText(t, status)
+			expectActions(t, actions, tryNumber(3))
+
+			in := inHold(t, hop, 3, notRunning)
+			status, actions = Decide(in)
+			const want = whyBad + "; it is not tried again by itself; a newer version is. To try it again, once the cause is gone: " +
+				"kubectl annotate clusterupgrade k4all k4all.magesgate.com/retry=now --overwrite; " + onTheNode
+			if status.Phase != k4allv1alpha1.ClusterUpgradeFailed || status.Message != want {
+				t.Errorf("after the third: %s: %s\nwant %s", status.Phase, status.Message, want)
+			}
+			if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionTrue ||
+				c.Reason != k4allv1alpha1.ConditionOperatorWentBack || c.Message != want {
+				t.Errorf("condition Failed after the third: %+v", c)
+			}
+			if n := nodeStatus(t, status, opNode); n.Phase != k4allv1alpha1.NodeUpgradeFailed ||
+				n.Reason != k4allv1alpha1.NodeReasonHostHold || n.Message != onTheNode {
+				t.Errorf("the node after the third: %+v", n)
+			}
+			expectNoOldText(t, status)
+			expectActions(t, actions)
+
+			in.Retry = true
+			status, actions = Decide(in)
+			if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
+				t.Errorf("a retry: %s: %s", status.Phase, status.Message)
+			}
+			expectActions(t, actions, retried)
+			in.Retry, in.Operator = false, startedAgain()
+			in.Operator.Release = in.Spec.TargetRelease
+			_, actions = Decide(in)
+			expectActions(t, actions, tryNumber(1))
+		})
+	}
+}
+
+// A HOLD for another cause is shown as it is with no way back on record.
+func TestDecide_AHoldForAnotherCauseIsNotOfTheTries(t *testing.T) {
+	rejected := string(k4allv1alpha1.NodeReasonTargetRejected)
+	for _, tc := range []struct{ name, why, reason string }{
+		{"the API server", "kubectl get releasemanifest failed: connection refused", ""},
+		{"another version", "k4all-operator v0.10.2 not running after 45 minutes (state Upgrading)", ""},
+		{"other components", "components failed after the sync: cilium", ""},
+		{"no message", "", ""},
+		{"the request is refused", "upgrade-target: not for this node", rejected},
+	} {
+		for _, hop := range []bool{false, true} {
+			for _, tries := range []int32{0, 1, 3} {
+				t.Run(fmt.Sprintf("%s, hop %v, %d tries", tc.name, hop, tries), func(t *testing.T) {
+					in := inHold(t, hop, tries, tc.why)
+					want := string(k4allv1alpha1.NodeReasonHostHold)
+					if tc.reason != "" {
+						annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeReasonAnnotation, tc.reason)
+						want = tc.reason
+					}
+					status, actions := Decide(in)
+					expectActions(t, actions)
+					in.Operator = nil
+					if without, _ := Decide(in); !reflect.DeepEqual(status, without) {
+						t.Errorf("%+v\nwithout a way back: %+v", status, without)
+					}
+					if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Status != metav1.ConditionTrue || c.Reason != want {
+						t.Errorf("condition Failed: %+v, want %s", c, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Nothing tries a release again that is blocked, or that nobody asks for any
+// more: the HOLD of its hop, which stays, is not said to wait for a version.
+func TestDecide_AHopInHoldWhoseTriesEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, says, reason string
+		change             func(*Input)
+	}{
+		{"blocked", "not tried again: the upgrade graph blocks " + nodePatch + " now", k4allv1alpha1.ConditionOperatorWentBack,
+			func(in *Input) { in.Graph = blocked283(t) }},
+		{"stopped", "nothing asks for " + nodePatch + " any more", string(k4allv1alpha1.NodeReasonHostHold),
+			func(in *Input) { in.Spec.TargetRelease = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := inHold(t, true, 2, notRunning)
+			tc.change(&in)
+			status, actions := Decide(in)
+			if status.Phase != k4allv1alpha1.ClusterUpgradeFailed || !strings.HasPrefix(status.Message, whyBad) ||
+				!strings.Contains(status.Message, tc.says) || !strings.HasSuffix(status.Message, "node "+opNode+" is in HOLD: "+holdWayOut) {
+				t.Errorf("%s: %s", status.Phase, status.Message)
+			}
+			if c := condition(status, k4allv1alpha1.ConditionFailed); c == nil || c.Reason != tc.reason {
+				t.Errorf("condition Failed: %+v, want %s", c, tc.reason)
+			}
+			expectNoOldText(t, status)
+			expectActions(t, actions)
+		})
+	}
+}
+
+// A retry while a try runs is of that one: it is the first then.
+func TestDecide_ARetryWhileATryRuns(t *testing.T) {
+	in := syncing(t, hostSync, backAgo(wantedPatch, 1, time.Hour))
+	in.Operator.Tries, in.Retry = 2, true
+	status, actions := Decide(in)
+	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(status.Message, "that runs is the first one now") {
+		t.Errorf("%s: %s", status.Phase, status.Message)
+	}
 	expectActions(t, actions, retried)
 }
 
@@ -237,7 +369,7 @@ func TestDecide_TheTriesGoOnWhileTheNodeIsInHold(t *testing.T) {
 // another node holds the try, says nothing of k4all-upgrade there, and does not
 // end the tries.
 func TestDecide_TheHoldOfAnotherNodeIsNotOfTheTries(t *testing.T) {
-	const stopped = "k4all-upgrade on %s has stopped waiting for it"
+	const stopped = "k4all-upgrade on %s has stopped waiting for"
 	for _, phase := range []string{hostSync, hostHold} {
 		// Other is before opNode, and after it, in the order of the upgrade.
 		for _, other := range []string{"cp-1", "w-0"} {
@@ -247,6 +379,9 @@ func TestDecide_TheHoldOfAnotherNodeIsNotOfTheTries(t *testing.T) {
 				// The bootstrap node is lost, and the operator runs on opNode.
 				in.SelfNode = opNode
 				annotate(t, &in, opNode, k4allv1alpha1.NodeTypeAnnotation, nodeTypeControl)
+			}
+			for _, n := range []string{opNode, other} {
+				annotate(t, &in, n, k4allv1alpha1.NodeUpgradeMessageAnnotation, notRunning)
 			}
 			annotate(t, &in, other, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostHold)
 			status, actions := Decide(in)

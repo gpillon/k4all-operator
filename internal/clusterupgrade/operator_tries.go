@@ -68,10 +68,13 @@ func operatorTry(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgradeSta
 	switch {
 	case !u.spokenOf():
 		return nil, false, false
+	case o.Trying() && !u.wanted():
+		return nil, false, false
+	case o.Trying() && in.Retry:
+		u.say(k4allv1alpha1.ClusterUpgradeProgressing, "the try of k4all-operator "+o.Version+" that runs is the first one now: a person asked for it again")
+		return []Action{{Kind: TryOperator, Release: o.Version}}, false, false
 	case o.Trying():
-		if u.wanted() {
-			u.say(k4allv1alpha1.ClusterUpgradeProgressing, fmt.Sprintf("try %d of %d of k4all-operator %s runs", o.Tries, OperatorTries, o.Version))
-		}
+		u.say(k4allv1alpha1.ClusterUpgradeProgressing, fmt.Sprintf("try %d of %d of k4all-operator %s runs", o.Tries, OperatorTries, o.Version))
 		return nil, false, false
 	case u.stopped():
 		if len(o.Reasons) > 0 || o.WaitsForUpgrade {
@@ -149,17 +152,21 @@ func (u triedUpdate) spokenOf() bool {
 
 // stoppedWaiting is the node whose k4all-upgrade waited for the version up to
 // its time limit, and is in HOLD since; -1 when none is. It is the node that is
-// asked for the release: another one is in HOLD for a reason of its own. When
-// k4all-upgrade took the release by itself, nothing tells on which node.
+// asked for the release, or any one when k4all-upgrade took it by itself. Only
+// its message tells this HOLD from one for another cause, which is not of the
+// tries: that one is shown as every HOLD is.
 func (u triedUpdate) stoppedWaiting() int {
-	switch {
-	case u.asked >= 0 && u.nodes[u.asked].Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostHold:
-		return u.asked
-	case u.asked >= 0 || !u.mine():
-		return -1
-	}
-	return u.inPhase(hostHold)
+	return slices.IndexFunc(u.nodes, func(n Node) bool {
+		return u.mine() && (u.asked < 0 || n.Name == u.nodes[u.asked].Name) &&
+			n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostHold &&
+			strings.Contains(hostMessage(n, ""), fmt.Sprintf(hostNotRunning, u.in.Operator.Version))
+	})
 }
+
+// hostNotRunning is how k4all-upgrade says that it waited for a version of the
+// k4all-operator up to its time limit: "k4all-operator v0.10.1 not running
+// after 45 minutes (state Failed): ...", all its releases (_wait_operator).
+const hostNotRunning = "k4all-operator %s not running after "
 
 // wanted tells whether the upgrade still asks for the release of that version,
 // as far as it is known.
@@ -230,20 +237,40 @@ func (u triedUpdate) held(rm *remediations) (sync, why string) {
 }
 
 // say adds what, after the message of the version that failed, to the message
-// of a phase that stays, and makes it the message of another one.
+// of a phase that stays, and makes it the message of another one. It takes the
+// place of what k4all-upgrade says of its HOLD: that is from the try before.
 func (u triedUpdate) say(phase k4allv1alpha1.ClusterUpgradePhase, what string) {
 	if message := u.in.Operator.Message; message != "" {
 		what = message + "; " + what
 	}
-	if i := u.stoppedWaiting(); i >= 0 && !u.stopped() {
-		what += fmt.Sprintf("; k4all-upgrade on %s has stopped waiting for it (%s): once the new version runs, "+
-			"run there: sudo k4all-upgrade clear-hold && sudo k4all-upgrade resume", u.nodes[i].Name, hostHold)
+	old := false
+	if i := u.stoppedWaiting(); i >= 0 {
+		n := &u.status.Nodes[i]
+		hold := u.endsHold(n.Name)
+		if old = n.Reason == k4allv1alpha1.NodeReasonHostHold; old {
+			if _, fixes, some := strings.Cut(n.Message, fixesInPlace); some {
+				hold += fixesInPlace + fixes
+			}
+			n.Message = cut(hold)
+		}
+		what += "; " + hold
 	}
-	if u.status.Phase == phase || u.status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded {
+	if !old && u.status.Phase == phase || u.status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded {
 		u.status.Message = strings.TrimPrefix(u.status.Message+"; "+what, "; ")
 		return
 	}
 	u.status.Phase, u.status.Message = phase, what
+}
+
+// endsHold says what ends the HOLD of node, where k4all-upgrade waited for the
+// version. Its resume writes the entry again and waits for the version: with one
+// that runs it goes on with the release, and without one it ends in HOLD again.
+func (u triedUpdate) endsHold(node string) string {
+	if u.stopped() || withdrawn(u.in, u.in.Operator.Release) != "" {
+		return fmt.Sprintf("node %s is in %s: %s", node, hostHold, holdWayOut)
+	}
+	return fmt.Sprintf("k4all-upgrade on %s has stopped waiting for k4all-operator %s (%s): once that version runs, "+
+		"run there: sudo k4all-upgrade clear-hold && sudo k4all-upgrade resume", node, u.in.Operator.Version, hostHold)
 }
 
 // withdrawn says why release is offered to no cluster any more, "" when it is,

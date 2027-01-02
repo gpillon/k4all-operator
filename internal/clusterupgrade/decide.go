@@ -322,10 +322,10 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 }
 
 // outcome is what the conditions need besides the status: for a Failed
-// upgrade with no failed node, the reason of the Failed condition (failed);
-// and whether the cluster step waits (stepWaits), to start, or after the
-// node's answer for a release that is not settled, which the condition
-// Blocked says.
+// upgrade with no failed node, or for which the operator's own update failed
+// its last try, the reason of the Failed condition (failed); and whether the
+// cluster step waits (stepWaits), to start, or after the node's answer for a
+// release that is not settled, which the condition Blocked says.
 type outcome struct {
 	failed    string
 	stepWaits bool
@@ -519,7 +519,10 @@ func setConditions(in Input, status *k4allv1alpha1.ClusterUpgradeStatus, why out
 	if status.Phase == k4allv1alpha1.ClusterUpgradeFailed {
 		failed = reason
 		for _, n := range status.Nodes {
-			if n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.Reason != "" {
+			// The HOLD of the node that waited for the operator's version is
+			// not why the upgrade failed: its last try is (operatorTry).
+			if n.Phase == k4allv1alpha1.NodeUpgradeFailed && n.Reason != "" &&
+				(n.Reason != k4allv1alpha1.NodeReasonHostHold || reason != k4allv1alpha1.ConditionOperatorWentBack) {
 				failed = string(n.Reason)
 			}
 		}
