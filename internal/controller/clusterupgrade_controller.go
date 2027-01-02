@@ -658,7 +658,8 @@ func syncInWork(nodes []corev1.Node) string {
 //     component failed or still changes;
 //   - Components, those that are not Installed, and ManifestPaused, when
 //     their states are from before a hop;
-//   - Operator, its status.operator.wentBack.
+//   - Operator, its status.operator.wentBack, while that is what it asks for
+//     or went back from.
 func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *clusterupgrade.Input) error {
 	first, err := r.releaseManifest(ctx)
 	if first == nil || err != nil {
@@ -676,7 +677,9 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil {
 		in.ManifestPaused = c.Status == metav1.ConditionFalse && c.Reason == clusterupgrade.ManifestPausedReason
 	}
-	in.Operator = wentBack(first)
+	if !asksForAnotherOperator(first) {
+		in.Operator = wentBack(first)
+	}
 	in.ManifestRelease = first.Spec.OSImage.ImageTag
 	in.Components = clusterupgrade.Components(first.Status.Components)
 	return nil
@@ -826,13 +829,15 @@ func nodeReady(n *corev1.Node) bool {
 	return false
 }
 
-// run applies one action of Decide to its Node, and TryOperator to the
-// ReleaseManifest. target is the request it was decided for,
+// run applies one action of Decide to its Node, and TryOperator and ForgetTries
+// to the ReleaseManifest. target is the request it was decided for,
 // spec.targetRelease.
 func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action, target string) error {
 	switch a.Kind {
 	case clusterupgrade.TryOperator:
-		return r.allowTry(ctx, a.Release, a.Try)
+		return r.allowTry(ctx, a.Release, retryOperator(a.Release, a.Try))
+	case clusterupgrade.ForgetTries:
+		return r.allowTry(ctx, a.Release, a.Release)
 	case clusterupgrade.Cordon:
 		node := &corev1.Node{}
 		if err := r.Get(ctx, types.NamespacedName{Name: a.Node}, node); err != nil {
@@ -934,19 +939,21 @@ func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Act
 	return fmt.Errorf("unknown action %q", a.Kind)
 }
 
-// allowTry tells the release controller to start the try number try of the
-// operator's version failed, or at zero (0). A person's word to start at zero
-// that it has not read yet stays: the next try does not take its place.
-func (r *ClusterUpgradeReconciler) allowTry(ctx context.Context, failed string, try int32) error {
+// allowTry tells the release controller to start a try of the operator's version
+// failed, or at zero: value is for RetryOperatorAnnotation. A person's word to
+// start at zero that it has not read yet stays: the next try does not take its
+// place, and a retry here does not take the place of the word that asks nothing.
+func (r *ClusterUpgradeReconciler) allowTry(ctx context.Context, failed, value string) error {
 	rm, err := r.releaseManifest(ctx)
 	if rm == nil || err != nil {
 		return err
 	}
-	if try > 0 && version.Same(rm.Annotations[RetryOperatorAnnotation], failed) {
+	unread := rm.Annotations[RetryOperatorAnnotation]
+	if value != failed && (version.Same(unread, failed) || unread == retryOperator(failed, 0)) {
 		return nil
 	}
 	base := rm.DeepCopy()
-	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, retryOperator(failed, try))
+	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, value)
 	return r.Patch(ctx, rm, client.MergeFrom(base))
 }
 

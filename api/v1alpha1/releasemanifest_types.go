@@ -246,6 +246,11 @@ type OperatorWentBack struct {
 	// How many tries have begun. It is written before a try changes
 	// anything. 0: a person asked to start again, and the first has not begun.
 	Tries int32 `json:"tries"`
+	// With tries at 0: a retry of the ClusterUpgrade asked to start again. The
+	// first try begins when the ClusterUpgrade says so, as every other one,
+	// and not when somebody writes the entry again.
+	// +optional
+	WaitsForUpgrade bool `json:"waitsForUpgrade,omitempty"`
 	// Why each try failed, the first one first: one less than tries while a
 	// try runs. It is written before the operator goes back.
 	// +optional

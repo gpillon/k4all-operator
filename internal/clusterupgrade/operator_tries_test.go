@@ -54,7 +54,19 @@ func tryNumber(n int32) Action {
 	return Action{Kind: TryOperator, Node: opNode, Release: badOperator, Try: n}
 }
 
-var fromZero = Action{Kind: TryOperator, Release: badOperator}
+// retried is a person's retry, and anew a new request.
+var (
+	retried = Action{Kind: TryOperator, Release: badOperator}
+	anew    = Action{Kind: ForgetTries, Release: badOperator}
+)
+
+// startedAgain is the update to badOperator that a person's retry of the upgrade
+// started again, and whose first try has not begun.
+func startedAgain() *k4allv1alpha1.OperatorWentBack {
+	o := backAgo(wantedPatch, 0, 0)
+	o.WaitsForUpgrade = true
+	return o
+}
 
 // Between two tries the upgrade is Progressing and says why the last one
 // failed and when the next one starts; that is 15 minutes after the way back.
@@ -64,8 +76,8 @@ func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
 	trying.Tries = 2
 	goingBack := backAgo(wantedPatch, 1, time.Hour)
 	goingBack.DoneAt = nil
-	startedAgain := backAgo(wantedPatch, 0, 0)
-	startedAgain.DoneAt = nil
+	notOver := startedAgain()
+	notOver.DoneAt = nil
 	for _, tc := range []struct {
 		name    string
 		in      Input
@@ -75,7 +87,7 @@ func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
 	}{
 		{"the way back is not over", syncing(t, hostSync, goingBack), k4allv1alpha1.ClusterUpgradeProgressing,
 			[]string{"try 2 of 3", "starts 15 minutes after the way back, which is not over"}, nil},
-		{"the way back is not over, and a person started again", syncing(t, hostSync, startedAgain), k4allv1alpha1.ClusterUpgradeProgressing,
+		{"the way back is not over, and a person started again", syncing(t, hostSync, notOver), k4allv1alpha1.ClusterUpgradeProgressing,
 			[]string{"try 1 of 3 of k4all-operator v0.10.1 starts when the way back is over"}, nil},
 		{"the pause", syncing(t, hostSync, backAgo(wantedPatch, 1, 14*time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
 			[]string{"try 2 of 3 of k4all-operator v0.10.1 starts at 2026-11-21T02:31:00Z"}, nil},
@@ -86,7 +98,7 @@ func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
 		{"a try runs", syncing(t, hostSync, trying), k4allv1alpha1.ClusterUpgradeProgressing, []string{"try 2 of 3", " runs"}, nil},
 		{"the third failed", syncing(t, hostSync, backAgo(wantedPatch, 3, time.Hour)), k4allv1alpha1.ClusterUpgradeFailed,
 			[]string{"not tried again by itself", "k4all.magesgate.com/retry=now"}, nil},
-		{"a person starts again: no pause", syncing(t, hostSync, backAgo(wantedPatch, 0, 0)), k4allv1alpha1.ClusterUpgradeProgressing,
+		{"a person starts again: no pause", syncing(t, hostSync, startedAgain()), k4allv1alpha1.ClusterUpgradeProgressing,
 			[]string{"try 1 of 3"}, []Action{tryNumber(1)}},
 		{"k4all-upgrade by itself, the pause", byHand(t, backAgo("", 1, time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
 			[]string{"try 2 of 3", "starts at"}, nil},
@@ -124,7 +136,6 @@ func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
 // A try that is due asks what a start asks: what holds the upgrade holds it,
 // and it starts when that is over. A release that is blocked gets none.
 func TestDecide_ATryAsksWhatAStartAsks(t *testing.T) {
-	due := func() Input { return syncing(t, hostSync, backAgo(wantedPatch, 1, time.Hour)) }
 	for _, tc := range []struct {
 		name   string
 		change func(*Input)
@@ -152,15 +163,18 @@ func TestDecide_ATryAsksWhatAStartAsks(t *testing.T) {
 				Kind: readiness.KindCephNotHealthy, Severity: k4allv1alpha1.FindingBlocks, Message: "Ceph is HEALTH_ERR"}}}}
 		}, k4allv1alpha1.ClusterUpgradeProgressing, "waits: held by the cluster: "},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			in := due()
-			tc.change(&in)
-			status, actions := Decide(in)
-			if status.Phase != tc.phase || !strings.Contains(status.Message, tc.says) || !strings.Contains(status.Message, whyBad) {
-				t.Errorf("%s: %s, want %s with %q", status.Phase, status.Message, tc.phase, tc.says)
-			}
-			expectActions(t, actions)
-		})
+		// The second try, and the first one after a person's retry.
+		for name, o := range map[string]*k4allv1alpha1.OperatorWentBack{"": backAgo(wantedPatch, 1, time.Hour), ", after a retry": startedAgain()} {
+			t.Run(tc.name+name, func(t *testing.T) {
+				in := syncing(t, hostSync, o)
+				tc.change(&in)
+				status, actions := Decide(in)
+				if status.Phase != tc.phase || !strings.Contains(status.Message, tc.says) || !strings.Contains(status.Message, o.Message) {
+					t.Errorf("%s: %s, want %s with %q", status.Phase, status.Message, tc.phase, tc.says)
+				}
+				expectActions(t, actions)
+			})
+		}
 	}
 
 	// The same for a release that k4all-upgrade took by itself, as far as it
@@ -216,7 +230,7 @@ func TestDecide_TheTriesGoOnWhileTheNodeIsInHold(t *testing.T) {
 	in := hold(3)
 	in.Retry = true
 	_, actions = Decide(in)
-	expectActions(t, actions, fromZero)
+	expectActions(t, actions, retried)
 }
 
 // Only the node that was asked for the release waited for the version. A HOLD of
@@ -259,14 +273,16 @@ func TestDecide_APersonStartsTheTriesAtZero(t *testing.T) {
 		if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
 			t.Errorf("a retry after %d: %s: %s", tries, status.Phase, status.Message)
 		}
-		expectActions(t, actions, fromZero)
+		expectActions(t, actions, retried)
 	}
 
-	for _, before := range []string{wantedPatch, "v2.8.1", ""} {
+	// Also after a retry that was given up before its first try.
+	for _, before := range []*k4allv1alpha1.OperatorWentBack{backAgo(wantedPatch, 3, time.Hour), backAgo("v2.8.1", 3, time.Hour),
+		backAgo("", 3, time.Hour), startedAgain()} {
 		in := clusterStepInput(t)
-		in.Operator = backAgo(before, 3, time.Hour)
+		in.Operator = before
 		_, actions := Decide(in)
-		expectActions(t, actions, fromZero, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
+		expectActions(t, actions, anew, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
 	}
 
 	// A blocked release does not start again.

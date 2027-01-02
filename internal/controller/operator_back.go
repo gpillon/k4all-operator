@@ -73,19 +73,18 @@ import (
 const operatorComponent = "k4all-operator"
 
 // RetryOperatorAnnotation on the ReleaseManifest allows a try of the version of
-// k4all-operator that did not get Ready. A person sets it to that version, and
-// the count starts at zero. The ClusterUpgrade controller does the same for a
-// person who retries there, and adds the number of the try for the next one
-// ("v0.10.1 2"). So a stale annotation allows nothing. The operator removes it
-// when it has read it.
+// k4all-operator that did not get Ready. A person sets it to that version: the
+// count starts at zero, and the entry that failed is applied as soon as it is
+// there. The ClusterUpgrade controller does the same for a new request, and adds
+// a number for its own word (retryOperator). So a stale annotation allows
+// nothing. The operator removes it when it has read it.
 const RetryOperatorAnnotation = "k4all.magesgate.com/retry-operator"
 
-// retryOperator is the value of RetryOperatorAnnotation for the try number try
-// of the version failed, 0 for a start at zero.
+// retryOperator is the value of RetryOperatorAnnotation with which the
+// ClusterUpgrade controller allows the try number try of the version failed
+// ("v0.10.1 2"). With 0, a person's retry there, the count starts at zero and no
+// try begins: the first one comes with its number too, once nothing holds it.
 func retryOperator(failed string, try int32) string {
-	if try == 0 {
-		return failed
-	}
 	return fmt.Sprintf("%s %d", failed, try)
 }
 
@@ -164,7 +163,10 @@ func (r ownUpdate) stays(
 		forgetWayBack(rm)
 		return false
 	}
-	r.readRetry(ctx, spec, hash)
+	if r.readRetry(ctx, spec, hash) {
+		r.stands(st, false)
+		return true
+	}
 	back := wentBack(rm)
 	switch {
 	case back.Trying() && hash == back.Hash:
@@ -196,7 +198,7 @@ func (r ownUpdate) stays(
 			r.stands(st, false)
 		}
 		return false
-	case back.Tries == 0:
+	case back.Tries == 0 && !back.WaitsForUpgrade:
 		// A person said so, and the entry is there: the first try.
 		first := back.DeepCopy()
 		first.Tries = 1
@@ -210,33 +212,48 @@ func (r ownUpdate) stays(
 // zero, or the next try. A number that is not the next one is of a try that was
 // counted already. The entry (spec, hash) has to be of what runs or of the
 // version that failed: a try does not take the place of another version.
-func (r ownUpdate) readRetry(ctx context.Context, spec k4allv1alpha1.ComponentSpec, hash string) {
+//
+// A retry of the ClusterUpgrade (0) also puts the old entry back, where somebody
+// wrote the one that failed again: the first try then begins as every other one
+// does. putBack tells that. When it does not go well, or no old entry is known,
+// the one that failed stays refused until that try.
+func (r ownUpdate) readRetry(ctx context.Context, spec k4allv1alpha1.ComponentSpec, hash string) (putBack bool) {
 	rm, back := r.rm, wentBack(r.rm).DeepCopy()
 	of, try, numbered := strings.Cut(rm.Annotations[RetryOperatorAnnotation], " ")
 	if of == "" || !version.Same(of, back.Version) {
-		return
+		return false
 	}
-	changed := true
+	changed, retried := true, try == "0"
 	switch {
-	case !numbered:
+	case !numbered || retried:
 		r.log.Info("a person starts the operator's version that did not get Ready again", "version", back.Version)
 		// A try that runs is then the first.
 		back.Tries, back.Reasons, back.Message = back.Tries-int32(len(back.Reasons)), nil, ""
+		back.WaitsForUpgrade = retried && back.Tries == 0
 	case !back.Trying() && back.DoneAt != nil && back.Tries < clusterupgrade.OperatorTries &&
 		try == strconv.Itoa(int(back.Tries)+1) && (hash == back.Hash || r.isOldEntry(spec)):
 		back.Tries++
+		back.WaitsForUpgrade = false
 		r.log.Info("the operator's version that did not get Ready is tried again", "version", back.Version, "try", back.Tries)
 	default:
 		changed = false
 	}
 	if changed && !r.write(ctx, rm.Status.Operator.Entry, back) {
-		return
+		return false
+	}
+	if old := notedEntry(rm); retried && back.WaitsForUpgrade && back.DoneAt != nil && hash == back.Hash && old != nil {
+		if err := r.putEntry(ctx, back.Version, *old); err != nil {
+			r.log.Error(err, "the operator's entry of before is not put back: the one that failed waits for its try", "version", back.Version)
+		} else {
+			putBack = true
+		}
 	}
 	if err := removeAnnotations(ctx, r.Client, rm.DeepCopy(), []string{RetryOperatorAnnotation}); err != nil {
 		r.log.Error(err, "the annotation that allowed a try is not removed")
-		return
+		return putBack
 	}
 	delete(rm.Annotations, RetryOperatorAnnotation)
+	return putBack
 }
 
 // write stores back in the status, with the operator's entry that works and the
@@ -268,6 +285,8 @@ func (r ownUpdate) says() string {
 	switch {
 	case back.Trying():
 		return fmt.Sprintf("%s. Try %d of %d runs", back.Message, back.Tries, of)
+	case back.WaitsForUpgrade:
+		return fmt.Sprintf("a person asked to try k4all-operator %s again: the ClusterUpgrade says when that starts, or what holds it", back.Version)
 	case back.Tries == 0:
 		return fmt.Sprintf("a person asked to try k4all-operator %s again", back.Version)
 	case back.Tries < of:
@@ -526,6 +545,18 @@ func notedEntry(rm *k4allv1alpha1.ReleaseManifest) *k4allv1alpha1.ComponentSpec 
 		return nil
 	}
 	return operatorEntry(rm.Status.Operator.Entry)
+}
+
+// asksForAnotherOperator tells whether the release asks for neither the version
+// that went back nor the one that runs: that one is applied, and no try of the
+// one that went back is ahead. false when it cannot be told.
+func asksForAnotherOperator(rm *k4allv1alpha1.ReleaseManifest) bool {
+	back, old := wentBack(rm), notedEntry(rm)
+	if back == nil || old == nil {
+		return false
+	}
+	asked, now := operatorEntry(back.Asked), rm.Spec.Components[operatorComponent]
+	return asked != nil && !equality.Semantic.DeepEqual(&now, old) && !equality.Semantic.DeepEqual(&now, asked)
 }
 
 func operatorEntry(noted *apiextensionsv1.JSON) *k4allv1alpha1.ComponentSpec {

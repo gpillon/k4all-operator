@@ -461,6 +461,12 @@ spec:
                       version:
                         description: The version that did not get Ready.
                         type: string
+                      waitsForUpgrade:
+                        description: |-
+                          With tries at 0: a retry of the ClusterUpgrade asked to start again. The
+                          first try begins when the ClusterUpgrade says so, as every other one,
+                          and not when somebody writes the entry again.
+                        type: boolean
                     required:
                     - at
                     - hash

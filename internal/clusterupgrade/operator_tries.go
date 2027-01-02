@@ -71,8 +71,8 @@ func operatorTry(in Input, nodes []Node, status *k4allv1alpha1.ClusterUpgradeSta
 		}
 		return nil, false, false
 	case u.stopped():
-		if len(o.Reasons) > 0 {
-			u.say(status.Phase, "it is not tried again: nothing asks for "+o.Release+" any more")
+		if len(o.Reasons) > 0 || o.WaitsForUpgrade {
+			u.say(status.Phase, "k4all-operator "+o.Version+" is not tried again: nothing asks for "+o.Release+" any more")
 		}
 		return nil, false, false
 	}
@@ -261,11 +261,12 @@ func withdrawn(in Input, release string) string {
 
 // startsOver is the action that starts the count of the operator's tries at
 // zero, for a request that is made now: whoever asks a node for a release is a
-// person. nil when there is nothing to forget, or nothing is asked.
+// person, and the request just asked what a try asks. nil when there is nothing
+// to forget, or nothing is asked.
 func startsOver(in Input, actions []Action) []Action {
-	if in.Operator == nil || in.Operator.Tries == 0 ||
+	if in.Operator == nil || in.Operator.Tries == 0 && !in.Operator.WaitsForUpgrade ||
 		!slices.ContainsFunc(actions, func(a Action) bool { return a.Kind == SetTarget }) {
 		return nil
 	}
-	return []Action{{Kind: TryOperator, Release: in.Operator.Version}}
+	return []Action{{Kind: ForgetTries, Release: in.Operator.Version}}
 }

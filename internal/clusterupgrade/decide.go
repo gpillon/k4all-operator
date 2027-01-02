@@ -83,16 +83,19 @@ const (
 	ClearRequest ActionKind = "ClearRequest"
 	// TryOperator allows a try of the k4all-operator's version Release that
 	// did not get Ready: Try is its number, and the release controller makes
-	// it. 0 is a person who asks again: the count starts at zero. It changes
-	// no Node.
+	// it. 0 is a person who retries: the count starts at zero, and the first
+	// try then comes with its number, as the others. It changes no Node.
 	TryOperator ActionKind = "TryOperator"
+	// ForgetTries starts that count at zero for a request that is made now:
+	// the entry that its sync writes is the first try. It changes no Node.
+	ForgetTries ActionKind = "ForgetTries"
 )
 
 // Action is one change to one Node.
 type Action struct {
 	Kind    ActionKind
 	Node    string
-	Release string   // SetTarget, NoteAsked, AskDownload and TryOperator only
+	Release string   // SetTarget, NoteAsked, AskDownload, TryOperator and ForgetTries only
 	Try     int32    // TryOperator only
 	Pods    []string // Evict and EvictSelf only: namespace/name
 	// KeepAsked, for a Finish: the node is let go, and the request that it
@@ -206,7 +209,7 @@ type Input struct {
 	ManifestPaused bool
 	// Operator is the version of the k4all-operator that did not get Ready,
 	// with its tries (ReleaseManifest status.operator.wentBack), nil when
-	// there is none: operatorTry.
+	// there is none, or when the release asks for another one now: operatorTry.
 	Operator *k4allv1alpha1.OperatorWentBack
 	// Ceph is what Rook does with Ceph's daemons, nil without a Ceph of
 	// Rook's, and while it does not matter (ReadsCeph): the next node waits

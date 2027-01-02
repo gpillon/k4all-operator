@@ -572,14 +572,23 @@ func (u *operatorTries) pass() k4allv1alpha1.ClusterUpgradeStatus {
 	return cu.Status
 }
 
-// allow is what the ClusterUpgrade controller writes for the try number try.
-func (u *operatorTries) allow(try int) {
+// allow writes RetryOperatorAnnotation: opBad is a person's word, and
+// retryOperator what the ClusterUpgrade controller writes.
+func (u *operatorTries) allow(value string) {
 	u.t.Helper()
 	rm := releaseOf(u.t, u.c)
-	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, retryOperator(opBad, int32(try)))
+	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, value)
 	if err := u.c.Update(context.Background(), rm); err != nil {
 		u.t.Fatal(err)
 	}
+}
+
+// retry is a person's retry of the ClusterUpgrade.
+func (u *operatorTries) retry() {
+	u.t.Helper()
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) {
+		metav1.SetMetaDataAnnotation(&cu.ObjectMeta, k4allv1alpha1.ClusterUpgradeRetryAnnotation, "now")
+	})
 }
 
 // counted checks how many tries began and failed, and whether opBad is what the
@@ -652,7 +661,7 @@ func TestOperatorTries_ThreeAndThenAPerson(t *testing.T) {
 		u.counted(try, try, false)
 
 		// What allowed the try that is over allows no other one.
-		u.allow(try)
+		u.allow(retryOperator(opBad, int32(try)))
 		reconcileRelease(t, u.r)
 		reconcileRelease(t, u.r)
 		u.counted(try, try, false)
@@ -669,9 +678,7 @@ func TestOperatorTries_ThreeAndThenAPerson(t *testing.T) {
 	}
 
 	// A person retries: the count starts at zero, and the first try at once.
-	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) {
-		metav1.SetMetaDataAnnotation(&cu.ObjectMeta, k4allv1alpha1.ClusterUpgradeRetryAnnotation, "now")
-	})
+	u.retry()
 	u.pass()
 	u.counted(0, 0, false)
 	if c := u.condition(); c != nil {
@@ -688,12 +695,10 @@ func TestOperatorTries_APersonIsNotOvertakenByTheNextTry(t *testing.T) {
 		t.Run(where, func(t *testing.T) {
 			u := triedOperator(t)
 			if where == "ClusterUpgrade" {
-				u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) {
-					metav1.SetMetaDataAnnotation(&cu.ObjectMeta, k4allv1alpha1.ClusterUpgradeRetryAnnotation, "now")
-				})
+				u.retry()
 				u.up.reconcile()
 			} else {
-				u.allow(0)
+				u.allow(opBad)
 			}
 			u.ahead = clusterupgrade.OperatorTryPause
 			u.up.reconcile()
@@ -703,6 +708,102 @@ func TestOperatorTries_APersonIsNotOvertakenByTheNextTry(t *testing.T) {
 			u.counted(1, 0, true)
 		})
 	}
+}
+
+// A retry of the ClusterUpgrade while the release has the entry that failed
+// again, as after a sync of k4all-upgrade that went on: the old entry is put
+// back, and the first try begins once nothing holds it. The entry that comes
+// again meanwhile does not start it.
+func TestOperatorTries_ARetryAsksWhatEveryTryAsks(t *testing.T) {
+	pause := func(u *operatorTries, paused bool) {
+		u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) { cu.Spec.Paused = paused })
+	}
+	create := func(u *operatorTries, obj client.Object, status func()) {
+		u.t.Helper()
+		if err := u.c.Create(context.Background(), obj); err != nil {
+			u.t.Fatal(err)
+		}
+		u.t.Cleanup(func() { _ = u.c.Delete(context.Background(), obj) })
+		if status != nil {
+			status()
+			if err := u.c.Status().Update(context.Background(), obj); err != nil {
+				u.t.Fatal(err)
+			}
+		}
+	}
+	remove := func(u *operatorTries, obj client.Object) {
+		u.t.Helper()
+		if err := u.c.Delete(context.Background(), obj); err != nil {
+			u.t.Fatal(err)
+		}
+	}
+	network := &k4allv1alpha1.ClusterNetwork{ObjectMeta: metav1.ObjectMeta{Name: "tries"}, Spec: k4allv1alpha1.ClusterNetworkSpec{Bridge: "br-tries"}}
+	join := &k4allv1alpha1.NodeJoinRequest{ObjectMeta: metav1.ObjectMeta{Name: "tries"}, Spec: k4allv1alpha1.NodeJoinRequestSpec{Role: k4allv1alpha1.NodeJoinControl}}
+	for _, tc := range []struct {
+		name        string
+		hold, allow func(*operatorTries)
+		phase       k4allv1alpha1.ClusterUpgradePhase
+		says        string
+	}{
+		{name: "nothing holds it"},
+		{"paused", func(u *operatorTries) { pause(u, true) }, func(u *operatorTries) { pause(u, false) },
+			k4allv1alpha1.ClusterUpgradePaused, "the upgrade is paused"},
+		{"a network change", func(u *operatorTries) { create(u, network, nil) }, func(u *operatorTries) { remove(u, network) },
+			k4allv1alpha1.ClusterUpgradeProgressing, "until the network change is over"},
+		{"a control plane joins", func(u *operatorTries) {
+			create(u, join, func() {
+				join.Status.Phase, join.Status.ExpiresAt = k4allv1alpha1.NodeJoinReady, ptr.To(metav1.NewTime(time.Now().Add(time.Hour)))
+			})
+		}, func(u *operatorTries) { remove(u, join) }, k4allv1alpha1.ClusterUpgradeProgressing, "waiting for the new control plane"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := triedOperator(t)
+			u.ask(opBad)
+			reconcileRelease(t, u.r)
+			u.counted(1, 1, false)
+			if tc.hold != nil {
+				tc.hold(u)
+			}
+			u.retry()
+			u.pass()
+			u.counted(0, 0, false)
+			rm := releaseOf(t, u.c)
+			if st := rm.Status.Components[operatorComponent]; rm.Spec.Components[operatorComponent].Version != opRuns ||
+				st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != opRuns {
+				t.Errorf("after the retry the entry is %s, and the component %s %s (%s)", rm.Spec.Components[operatorComponent].Version,
+					st.State, st.InstalledVersion, st.Message)
+			}
+			if tc.hold != nil {
+				u.says(u.pass(), tc.phase, "try 1 of 3", tc.says)
+				u.counted(0, 0, false)
+				u.ask(opBad)
+				u.says(u.pass(), tc.phase, "try 1 of 3", tc.says)
+				u.counted(0, 0, false)
+				tc.allow(u)
+			}
+			u.pass()
+			u.counted(1, 0, true)
+		})
+	}
+}
+
+// A person's word on the ReleaseManifest asks nothing: with the entry that
+// failed there, the first try begins at once, also while the ClusterUpgrade is
+// paused, and after a retry there that waits.
+func TestOperatorTries_TheWordOnTheReleaseManifestAsksNothing(t *testing.T) {
+	u := triedOperator(t)
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) { cu.Spec.Paused = true })
+	u.retry()
+	u.pass()
+	u.ask(opBad)
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradePaused, "the upgrade is paused")
+	u.counted(0, 0, false)
+	u.allow(opBad)
+	// A retry of the ClusterUpgrade does not take its place.
+	u.retry()
+	u.up.reconcile()
+	reconcileRelease(t, u.r)
+	u.counted(1, 0, true)
 }
 
 // A try that is counted and whose entry is not written yet, because the
@@ -792,7 +893,7 @@ func TestOperatorTries_AnotherEntryStartsAtZero(t *testing.T) {
 		u.source = tc.source
 		u.ask(tc.version)
 		// The next try of the one before was due just then: it does not begin.
-		u.allow(2)
+		u.allow(retryOperator(opBad, 2))
 		reconcileRelease(t, u.r)
 		if back := wentBack(releaseOf(t, u.c)); back == nil || back.Hash != failed || back.Tries != 1 {
 			t.Fatalf("before %s works: %+v", tc.version, back)
@@ -802,6 +903,11 @@ func TestOperatorTries_AnotherEntryStartsAtZero(t *testing.T) {
 		}
 		if got := webImage(t, u.c); got != webImageAt(tc.version) {
 			t.Fatalf("the Deployment has the image %s", got)
+		}
+		// The ClusterUpgrade does not say that one starts, until this one is there.
+		u.ahead = time.Hour
+		if status := u.up.reconcile().Status; strings.Contains(status.Message, "starts now") || releaseOf(t, u.c).Annotations[RetryOperatorAnnotation] != "" {
+			t.Errorf("while %s from %s rolls out: %s", tc.version, tc.source, status.Message)
 		}
 		u.replicaSet(fmt.Sprintf("web-other-%d", i))
 		u.late(true)
