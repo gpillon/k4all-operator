@@ -220,29 +220,50 @@ type OperatorStatus struct {
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
 	Entry *apiextensionsv1.JSON `json:"entry,omitempty"`
-	// The last version that did not get Ready. It is removed when another
-	// version is Installed, or when a person allows another try.
+	// The last version that did not get Ready, and its tries. It is removed
+	// when another version is Installed, or this one after all.
 	// +optional
 	WentBack *OperatorWentBack `json:"wentBack,omitempty"`
 }
 
-// OperatorWentBack is an update of the operator that was taken back.
+// OperatorWentBack is an update of the operator that was taken back, and its
+// tries. They are counted for one entry (hash): another version, or the same
+// one from another entry, starts at zero.
 type OperatorWentBack struct {
 	// The version that did not get Ready.
 	Version string `json:"version"`
-	// The hash of the entry that asked for it (as appliedHash of a
-	// component): the same entry is not applied again.
+	// The sha256 of the entry that asked for it (as appliedHash of a
+	// component): the same entry is applied for a try only.
 	Hash string `json:"hash"`
-	// When the operator gave it up.
+	// The entry that asked for it. The next try writes it again.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Asked *apiextensionsv1.JSON `json:"asked,omitempty"`
+	// The release that the ClusterUpgrade had asked a node for, whose sync
+	// wrote that entry. Empty when no ClusterUpgrade asked.
+	// +optional
+	Release string `json:"release,omitempty"`
+	// How many tries have begun. It is written before a try changes
+	// anything. 0: a person asked to start again, and the first has not begun.
+	Tries int32 `json:"tries"`
+	// Why each try failed, the first one first: one less than tries while a
+	// try runs. It is written before the operator goes back.
+	// +optional
+	Reasons []string `json:"reasons,omitempty"`
+	// When the last try was given up.
 	At metav1.Time `json:"at"`
-	// When the pod template and the entry of before were in place again. An
-	// operator that restarts in between goes on from here.
+	// When the way back from it was over: the pod template and the entry of
+	// before are in place, and the Deployment is complete on them. An
+	// operator that restarts before that goes on with the way back.
 	// +optional
 	DoneAt *metav1.Time `json:"doneAt,omitempty"`
-	// Why, and how it is tried again.
+	// What failed and what runs, with the reasons.
 	// +optional
 	Message string `json:"message,omitempty"`
 }
+
+// Trying tells whether a try runs: it has begun, and did not fail yet.
+func (w *OperatorWentBack) Trying() bool { return int(w.Tries) > len(w.Reasons) }
 
 // UpgradeStep is one intermediate version of a component's upgradePath.
 type UpgradeStep struct {

@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -103,6 +102,10 @@ func offers(g *upgradegraph.Graph, target string) bool {
 	r, ok := g.Find(target)
 	return ok && !r.Blocked
 }
+
+// operatorTryLook is how often it is asked whether the next try of the
+// operator's own update starts.
+const operatorTryLook = 30 * time.Second
 
 // leavingRequeue is how soon a leader that evicted its own pod looks again,
 // should its pod not be stopped.
@@ -261,6 +264,9 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	after := putBackSoon(requeueAfter(status), base.Status.Remediations, status.Remediations)
+	if clusterupgrade.OperatorTryAhead(in) {
+		after = min(after, operatorTryLook)
+	}
 	if plan.Periodic && status.Readiness != nil {
 		if next := clusterupgrade.NextCheck(status.Readiness).Sub(in.Now); next < after {
 			after = max(next, time.Second)
@@ -272,18 +278,19 @@ func (r *ClusterUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 // runActions runs Decide's actions on the Nodes and notes in status the
 // evictions refused. It returns the checks it ran to read the refusals.
 //
-// Before a cordon, and before it asks a node for a release (a cluster patch
-// cordons none), it reads the network once more: the readiness check took its
-// time since the last look, and a change may have begun
-// (NetworkReconciler.announce). Decide then answers again, with that. A change
-// that waits to be confirmed holds the sync on the node, and the request holds
-// the change on the other nodes: asked for then, neither would end.
+// Before a cordon, before it asks a node for a release (a cluster patch
+// cordons none) and before a try of the operator's own update, it reads the
+// network once more: the readiness check took its time since the last look, and
+// a change may have begun (NetworkReconciler.announce). Decide then answers
+// again, with that. A change that waits to be confirmed holds the sync on the
+// node, and the request holds the change on the other nodes: asked for then,
+// neither would end.
 func (r *ClusterUpgradeReconciler) runActions(ctx context.Context, d drainer, m remediator, in clusterupgrade.Input,
 	plan clusterupgrade.ReadinessPlan, report *readinessCheck, status *k4allv1alpha1.ClusterUpgradeStatus,
 	actions []clusterupgrade.Action) ([]*readinessCheck, error) {
 	log := logf.FromContext(ctx)
 	if slices.ContainsFunc(actions, func(a clusterupgrade.Action) bool {
-		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget
+		return a.Kind == clusterupgrade.Cordon || a.Kind == clusterupgrade.SetTarget || a.Kind == clusterupgrade.TryOperator
 	}) {
 		var err error
 		if in.NetworkBusy, err = r.networkBusy(ctx); err != nil {
@@ -631,24 +638,12 @@ func syncInWork(nodes []corev1.Node) string {
 //   - ManifestUnsettled, the reason and message of that condition while a
 //     component failed or still changes;
 //   - Components, those that are not Installed, and ManifestPaused, when
-//     their states are from before a hop.
-//
-// Read past the cache, as the Nodes: the status must not name a cluster patch
-// before the manifest says it. A cluster has one ReleaseManifest; of several,
-// the first by name counts.
+//     their states are from before a hop;
+//   - Operator, its status.operator.wentBack.
 func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *clusterupgrade.Input) error {
-	list := &k4allv1alpha1.ReleaseManifestList{}
-	if err := r.liveReader().List(ctx, list); err != nil {
-		return fmt.Errorf("list ReleaseManifests: %w", err)
-	}
-	if len(list.Items) == 0 {
-		return nil
-	}
-	first := &list.Items[0]
-	for i := range list.Items {
-		if list.Items[i].Name < first.Name {
-			first = &list.Items[i]
-		}
+	first, err := r.releaseManifest(ctx)
+	if first == nil || err != nil {
+		return err
 	}
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil && c.Status == metav1.ConditionFalse &&
 		c.Reason == clusterupgrade.ManifestHeldReason {
@@ -662,12 +657,37 @@ func (r *ClusterUpgradeReconciler) manifestState(ctx context.Context, in *cluste
 	if c := meta.FindStatusCondition(first.Status.Conditions, manifestReady); c != nil {
 		in.ManifestPaused = c.Status == metav1.ConditionFalse && c.Reason == clusterupgrade.ManifestPausedReason
 	}
-	if c := meta.FindStatusCondition(first.Status.Conditions, k4allv1alpha1.ConditionOperatorWentBack); c != nil && c.Status == metav1.ConditionTrue {
-		in.OperatorWentBack = c.Message
-	}
+	in.Operator = wentBack(first)
 	in.ManifestRelease = first.Spec.OSImage.ImageTag
 	in.Components = clusterupgrade.Components(first.Status.Components)
 	return nil
+}
+
+// releaseManifest is the cluster's ReleaseManifest, nil when there is none.
+// Read past the cache, as the Nodes: the status must not name a cluster patch
+// before the manifest says it. A cluster has one ReleaseManifest; of several,
+// the first by name counts.
+func (r *ClusterUpgradeReconciler) releaseManifest(ctx context.Context) (*k4allv1alpha1.ReleaseManifest, error) {
+	list := &k4allv1alpha1.ReleaseManifestList{}
+	if err := r.liveReader().List(ctx, list); err != nil {
+		return nil, fmt.Errorf("list ReleaseManifests: %w", err)
+	}
+	var first *k4allv1alpha1.ReleaseManifest
+	for i := range list.Items {
+		if first == nil || list.Items[i].Name < first.Name {
+			first = &list.Items[i]
+		}
+	}
+	return first, nil
+}
+
+// wentBack is the update of the operator itself that was taken back, nil when
+// there is none.
+func wentBack(rm *k4allv1alpha1.ReleaseManifest) *k4allv1alpha1.OperatorWentBack {
+	if rm.Status.Operator == nil {
+		return nil
+	}
+	return rm.Status.Operator.WentBack
 }
 
 // announceNotInstalled records an Event when a node was cordoned while
@@ -787,10 +807,19 @@ func nodeReady(n *corev1.Node) bool {
 	return false
 }
 
-// run applies one action of Decide to its Node. target is the request it was
-// decided for, spec.targetRelease.
+// run applies one action of Decide to its Node, and TryOperator to the
+// ReleaseManifest. target is the request it was decided for,
+// spec.targetRelease.
 func (r *ClusterUpgradeReconciler) run(ctx context.Context, a clusterupgrade.Action, target string) error {
 	switch a.Kind {
+	case clusterupgrade.TryOperator:
+		rm, err := r.releaseManifest(ctx)
+		if rm == nil || err != nil {
+			return err
+		}
+		base := rm.DeepCopy()
+		metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, retryOperator(a.Release, a.Try))
+		return r.Patch(ctx, rm, client.MergeFrom(base))
 	case clusterupgrade.Cordon:
 		node := &corev1.Node{}
 		if err := r.Get(ctx, types.NamespacedName{Name: a.Node}, node); err != nil {
@@ -929,21 +958,15 @@ func (r *ClusterUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // wentBackChange passes a change of what the ReleaseManifest says of a way
-// back of the operator's own update.
+// back of the operator's own update, and of its tries.
 var wentBackChange = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return false },
 	DeleteFunc:  func(event.DeleteEvent) bool { return false },
 	GenericFunc: func(event.GenericEvent) bool { return false },
 	UpdateFunc: func(e event.UpdateEvent) bool {
-		said := func(obj client.Object) string {
-			rm, ok := obj.(*k4allv1alpha1.ReleaseManifest)
-			if !ok {
-				return ""
-			}
-			c := meta.FindStatusCondition(rm.Status.Conditions, k4allv1alpha1.ConditionOperatorWentBack)
-			return ptr.Deref(c, metav1.Condition{}).Message
-		}
-		return said(e.ObjectOld) != said(e.ObjectNew)
+		before, okBefore := e.ObjectOld.(*k4allv1alpha1.ReleaseManifest)
+		after, okAfter := e.ObjectNew.(*k4allv1alpha1.ReleaseManifest)
+		return okBefore && okAfter && !equality.Semantic.DeepEqual(wentBack(before), wentBack(after))
 	},
 }
 

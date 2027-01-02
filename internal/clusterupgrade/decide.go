@@ -81,13 +81,19 @@ const (
 	// that was asked for a cluster patch, and touches nothing else there:
 	// that node was never cordoned, marked or labeled for it.
 	ClearRequest ActionKind = "ClearRequest"
+	// TryOperator allows a try of the k4all-operator's version Release that
+	// did not get Ready: Try is its number, and the release controller makes
+	// it. 0 is a person who asks again: the count starts at zero. It changes
+	// no Node.
+	TryOperator ActionKind = "TryOperator"
 )
 
 // Action is one change to one Node.
 type Action struct {
 	Kind    ActionKind
 	Node    string
-	Release string   // SetTarget, NoteAsked and AskDownload only
+	Release string   // SetTarget, NoteAsked, AskDownload and TryOperator only
+	Try     int32    // TryOperator only
 	Pods    []string // Evict and EvictSelf only: namespace/name
 	// KeepAsked, for a Finish: the node is let go, and the request that it
 	// gave up still stands.
@@ -198,10 +204,10 @@ type Input struct {
 	// not looked again since (ManifestPausedReason): Components are from
 	// before that hop.
 	ManifestPaused bool
-	// OperatorWentBack is why the k4all-operator runs the version before the
-	// one that a release asked for (the ReleaseManifest's condition
-	// OperatorWentBack), "" when it does not: sayOperatorWentBack.
-	OperatorWentBack string
+	// Operator is the version of the k4all-operator that did not get Ready,
+	// with its tries (ReleaseManifest status.operator.wentBack), nil when
+	// there is none: operatorTry.
+	Operator *k4allv1alpha1.OperatorWentBack
 	// Ceph is what Rook does with Ceph's daemons, nil without a Ceph of
 	// Rook's, and while it does not matter (ReadsCeph): the next node waits
 	// for it, for a time (waitForCeph).
@@ -253,38 +259,8 @@ func Decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action) {
 	} else if reportIsOver(in, status) {
 		status.Readiness = nil
 	}
-	if sayOperatorWentBack(in, &status) {
-		why.failed = k4allv1alpha1.ConditionOperatorWentBack
-	}
 	setConditions(in, &status, why)
 	return status, actions
-}
-
-// sayOperatorWentBack says in the status that the update of the k4all-operator
-// was taken back, and tells whether the upgrade is Failed for it: with no
-// upgrade asked for here, and while a node syncs the release that asked for
-// that version. k4all-upgrade on that node goes on waiting for the version, up
-// to its own time limit, and then stops in HOLD, which says the same. The
-// request stays on the node until then, as for every sync that runs.
-//
-// An upgrade that Succeeded stays so, since its target was reached; one that
-// is under way for something else says how that goes.
-func sayOperatorWentBack(in Input, status *k4allv1alpha1.ClusterUpgradeStatus) bool {
-	if in.OperatorWentBack == "" {
-		return false
-	}
-	syncs := slices.ContainsFunc(in.Nodes, func(n Node) bool {
-		return n.Annotations[k4allv1alpha1.NodeUpgradePhaseAnnotation] == hostSync
-	})
-	switch {
-	case status.Phase == k4allv1alpha1.ClusterUpgradeIdle,
-		status.Phase == k4allv1alpha1.ClusterUpgradeProgressing && syncs:
-		status.Phase, status.Message = k4allv1alpha1.ClusterUpgradeFailed, in.OperatorWentBack
-		return true
-	case status.Phase == k4allv1alpha1.ClusterUpgradeSucceeded:
-		status.Message = strings.TrimPrefix(status.Message+"; "+in.OperatorWentBack, "; ")
-	}
-	return false
 }
 
 // decide returns the status, the actions and what the conditions need
@@ -325,8 +301,14 @@ func decide(in Input) (k4allv1alpha1.ClusterUpgradeStatus, []Action, outcome) {
 		// They hold nothing, and a drain can take one more of their pods.
 		status.Message = strings.TrimPrefix(status.Message+"; "+note, "; ")
 	}
-	return status, slices.Concat(askedNotes(in, nodes, status, actions), forgetDownloads(in, nodes, status, hop, actions),
-		rm.actions(), actions), why
+	actions = slices.Concat(startsOver(in, actions), askedNotes(in, nodes, status, actions),
+		forgetDownloads(in, nodes, status, hop, actions), rm.actions(), actions)
+	try, failed, waits := operatorTry(in, nodes, &status, rm)
+	if failed {
+		why.failed = k4allv1alpha1.ConditionOperatorWentBack
+	}
+	why.stepWaits = why.stepWaits || waits
+	return status, append(actions, try...), why
 }
 
 // outcome is what the conditions need besides the status: for a Failed

@@ -24,6 +24,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
+	"github.com/gpillon/k4all-operator/internal/upgradegraph"
 )
 
 // The versions of the operator: the one that runs, the one that does not get
@@ -169,6 +171,17 @@ func (u *operatorUpdate) podWaits(name, reason string) {
 	}
 }
 
+// complete is the Deployment controller back at the old ReplicaSet: the way
+// back is over.
+func (u *operatorUpdate) complete() {
+	u.t.Helper()
+	rollOut(u.t, u.c, webKey)
+	reconcileRelease(u.t, u.r)
+	if back := wentBack(releaseOf(u.t, u.c)); back == nil || back.DoneAt == nil {
+		u.t.Fatalf("the way back is not over: %+v", back)
+	}
+}
+
 // fails is an update to opBad that does not get Ready, up to the reconcile
 // that goes back.
 func (u *operatorUpdate) fails() {
@@ -221,15 +234,14 @@ func (u *operatorUpdate) isBack() {
 // An update whose pod never gets Ready: at the Deployment's deadline the old
 // operator puts its pod template and its entry back and says why, and it stays
 // so. The entry that failed, written again, is not applied and not fought
-// over; a person allows it once more, and a later version needs nobody.
+// over; a person starts it again, and a later version needs nobody.
 func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 	u := installedOperator(t)
 	u.fails()
 	reconcileRelease(t, u.r)
 	u.isBack()
 	message := u.component().Message
-	for _, want := range []string{opBad + " did not get Ready", "(" + opRuns + ")", "ImagePullBackOff",
-		"kubectl annotate releasemanifest k4all " + RetryOperatorAnnotation + "=" + opBad} {
+	for _, want := range []string{opBad + " did not get Ready", "(" + opRuns + ")", "ImagePullBackOff", "try 1 of 3"} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the message does not say %q: %s", want, message)
 		}
@@ -243,16 +255,29 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 		t.Errorf("the entry was not put back as %s", releaseFieldManager)
 	}
 
-	// It stays so.
+	// It stays so, and the way back is over when the Deployment is complete on
+	// the old template, which is looked at soon.
 	generation := webDeployment(t, u.c).Generation
-	reconcileRelease(t, u.r)
+	if after := reconcileRelease(t, u.r).RequeueAfter; after > upgradeStepInterval {
+		t.Errorf("the next look at the way back is after %s", after)
+	}
 	u.isBack()
+	if back := wentBack(releaseOf(t, u.c)); back == nil || back.DoneAt != nil {
+		t.Errorf("the way back is over before the Deployment is complete: %+v", back)
+	}
 
 	// The same entry again (a sync that goes on, a GitOps tool): nothing is
-	// applied, the entry is left, and the component says why.
+	// applied, the entry is left, no try is added, and the component says why.
+	// So it is before the way back is over, and after.
 	u.ask(opBad)
-	for range 2 {
+	for over := range 2 {
+		if over == 1 {
+			u.complete()
+		}
 		reconcileRelease(t, u.r)
+		if back := wentBack(releaseOf(t, u.c)); back.Tries != 1 || len(back.Reasons) != 1 {
+			t.Errorf("the entry that failed, again, is a try: %+v", back)
+		}
 		st := u.component()
 		if st.State != k4allv1alpha1.ComponentStateFailed || st.InstalledVersion != opRuns || !strings.HasPrefix(st.Message, operatorRefusedPrefix) {
 			t.Errorf("the entry that failed, again: %s %s (%s)", st.State, st.InstalledVersion, st.Message)
@@ -269,8 +294,8 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 		t.Errorf("the Deployment changed (generation %d, was %d)", got, generation)
 	}
 
-	// A person allows another try of that version; the annotation of another
-	// one allows nothing.
+	// A person starts that version again; the annotation of another one allows
+	// nothing.
 	for _, tc := range []struct{ allowed, image string }{{opLater, opRuns}, {opBad, opBad}} {
 		rm := releaseOf(t, u.c)
 		metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, tc.allowed)
@@ -292,6 +317,10 @@ func TestReconcile_AnOperatorThatDoesNotGetReadyGoesBack(t *testing.T) {
 	u.late(true)
 	reconcileRelease(t, u.r)
 	u.isBack()
+	if back := wentBack(releaseOf(t, u.c)); back.Tries != 1 || len(back.Reasons) != 1 {
+		t.Errorf("a person did not start the count at zero: %+v", back)
+	}
+	u.complete()
 
 	// A later version is applied, and ends all of it once it is Installed.
 	u.ask(opLater)
@@ -338,7 +367,8 @@ func TestReconcile_WhatIsNoReasonToGoBack(t *testing.T) {
 	// Nor does it when the old one had begun to: it got Ready just then.
 	rm := releaseOf(t, u.c)
 	rm.Status.Operator.WentBack = &k4allv1alpha1.OperatorWentBack{
-		Version: opBad, Hash: rm.Status.Components[operatorComponent].AppliedHash, At: metav1.Now(), Message: "given up"}
+		Version: opBad, Hash: rm.Status.Components[operatorComponent].AppliedHash, Tries: 1, Reasons: []string{"late"},
+		At: metav1.Now(), Message: "given up"}
 	if err := u.c.Status().Update(context.Background(), rm); err != nil {
 		t.Fatal(err)
 	}
@@ -421,6 +451,348 @@ func TestReconcile_AWayBackThatIsInterruptedGoesOn(t *testing.T) {
 	u.isBack()
 	if entry := releaseOf(t, u.c).Spec.Components[operatorComponent]; entry.Source != u.source {
 		t.Errorf("the entry has the source %s", entry.Source)
+	}
+}
+
+// The release whose sync brings opBad, and its graph: blocked changes it.
+const opRelease = "v2.5.1"
+
+func opGraph(t *testing.T, blocked bool) staticGraph {
+	t.Helper()
+	doc, err := json.Marshal(map[string]any{
+		"releases": []map[string]any{
+			{"version": "v2.5.0", "kind": "minor", "minFrom": "v2.4.0", "kubernetes": "1.35.10", "crio": "1.35", "fedora": 45}},
+		"clusterPatches": []map[string]any{{"version": opRelease, "imageRelease": "v2.5.0", "blocked": blocked,
+			"manifest": "https://example.invalid/k4all-release.yaml", "manifestSha256": strings.Repeat("a", 64)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := upgradegraph.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return staticGraph{g}
+}
+
+// operatorTries is an operatorUpdate with the ClusterUpgrade that asks for
+// opRelease, and the clock of that controller.
+type operatorTries struct {
+	*operatorUpdate
+	up *upgradeTestbed
+	// ahead is how far that clock is before the real one, which the release
+	// controller writes the end of a way back with.
+	ahead time.Duration
+}
+
+// triedOperator is a cluster where the first try of opBad failed, for the
+// release that the ClusterUpgrade asks for, and its way back is over.
+func triedOperator(t *testing.T) *operatorTries {
+	t.Helper()
+	u := &operatorTries{operatorUpdate: installedOperator(t), up: newUpgradeTestbed(t, upgradeNode("op-cp", "bootstrap", "v2.5.0"))}
+	u.up.r.Graphs = opGraph(t, false)
+	u.restart()
+	u.up.reconcile() // creates the ClusterUpgrade
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) { cu.Spec.TargetRelease = opRelease })
+	u.up.reconcile()
+	if got := u.up.node("op-cp").Annotations[k4allv1alpha1.NodeUpgradeTargetAnnotation]; got != opRelease {
+		t.Fatalf("the node is asked for %q", got)
+	}
+	// k4all-upgrade takes the request, and writes the entry.
+	u.node(k4allv1alpha1.NodeUpgradePhaseAnnotation, "SYNC")
+	u.fails()
+	reconcileRelease(t, u.r)
+	u.isBack()
+	u.complete()
+	if back := wentBack(releaseOf(t, u.c)); back.Release != opRelease {
+		t.Fatalf("the release that asked is %q", back.Release)
+	}
+	return u
+}
+
+// restart is another process of the same operator: nothing but the cluster
+// tells it where the update is.
+func (u *operatorTries) restart() {
+	u.r = &ReleaseReconciler{Client: u.r.Client, Scheme: u.r.Scheme, RestConfig: u.r.RestConfig, Log: logr.Discard(),
+		Self: u.r.Self, Version: u.r.Version, AskPod: u.r.AskPod}
+	u.up.r = &ClusterUpgradeReconciler{Client: u.c, Scheme: u.up.r.Scheme, APIReader: u.c, Graphs: u.up.r.Graphs, Self: u.up.r.Self,
+		Now: func() time.Time { return time.Now().Add(u.ahead) }}
+}
+
+func (u *operatorTries) upgrade(change func(*k4allv1alpha1.ClusterUpgrade)) {
+	u.t.Helper()
+	cu := &k4allv1alpha1.ClusterUpgrade{}
+	if err := u.c.Get(context.Background(), types.NamespacedName{Name: k4allv1alpha1.ClusterUpgradeName}, cu); err != nil {
+		u.t.Fatal(err)
+	}
+	change(cu)
+	if err := u.c.Update(context.Background(), cu); err != nil {
+		u.t.Fatal(err)
+	}
+}
+
+// node is what k4all-upgrade says on its Node.
+func (u *operatorTries) node(annotation, value string) {
+	u.t.Helper()
+	n := u.up.node("op-cp")
+	metav1.SetMetaDataAnnotation(&n.ObjectMeta, annotation, value)
+	if err := u.c.Update(context.Background(), n); err != nil {
+		u.t.Fatal(err)
+	}
+}
+
+// pass is a reconcile of the ClusterUpgrade, and the two that a try takes of
+// the release: it is counted and its entry written, and then it is applied.
+func (u *operatorTries) pass() k4allv1alpha1.ClusterUpgradeStatus {
+	u.t.Helper()
+	cu := u.up.reconcile()
+	reconcileRelease(u.t, u.r)
+	reconcileRelease(u.t, u.r)
+	return cu.Status
+}
+
+// allow is what the ClusterUpgrade controller writes for the try number try.
+func (u *operatorTries) allow(try int) {
+	u.t.Helper()
+	rm := releaseOf(u.t, u.c)
+	metav1.SetMetaDataAnnotation(&rm.ObjectMeta, RetryOperatorAnnotation, retryOperator(opBad, int32(try)))
+	if err := u.c.Update(context.Background(), rm); err != nil {
+		u.t.Fatal(err)
+	}
+}
+
+// counted checks how many tries began and failed, and whether opBad is what the
+// Deployment has now.
+func (u *operatorTries) counted(tries, failed int, runs bool) {
+	u.t.Helper()
+	back := wentBack(releaseOf(u.t, u.c))
+	if back == nil || int(back.Tries) != tries || len(back.Reasons) != failed {
+		u.t.Fatalf("%+v, want %d tries of which %d failed", back, tries, failed)
+	}
+	want := webImageAt(opRuns)
+	if runs {
+		want = webImageAt(opBad)
+	}
+	if got := webImage(u.t, u.c); got != want {
+		u.t.Fatalf("the Deployment has the image %s, want %s", got, want)
+	}
+}
+
+// says checks what the ClusterUpgrade is, and what it says.
+func (u *operatorTries) says(status k4allv1alpha1.ClusterUpgradeStatus, phase k4allv1alpha1.ClusterUpgradePhase, what ...string) {
+	u.t.Helper()
+	if status.Phase != phase {
+		u.t.Errorf("the ClusterUpgrade is %s, want %s: %s", status.Phase, phase, status.Message)
+	}
+	for _, want := range what {
+		if !strings.Contains(status.Message, want) {
+			u.t.Errorf("the ClusterUpgrade does not say %q: %s", want, status.Message)
+		}
+	}
+}
+
+// failsAgain is the try that runs at the Deployment's deadline, for reason, and
+// its way back.
+func (u *operatorTries) failsAgain(reason string) {
+	u.t.Helper()
+	u.podWaits("web-new-1", reason)
+	u.late(true)
+	reconcileRelease(u.t, u.r)
+	u.isBack()
+	u.complete()
+}
+
+// Three tries, 15 minutes after the way back each, with the reason of each one
+// at the end; then only a person. The operator restarts after every step, and
+// neither loses nor adds a try.
+func TestOperatorTries_ThreeAndThenAPerson(t *testing.T) {
+	u := triedOperator(t)
+	for try := 2; try <= 3; try++ {
+		u.restart()
+		u.ahead = clusterupgrade.OperatorTryPause - time.Minute
+		u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "ImagePullBackOff", fmt.Sprintf("try %d of 3", try), "starts at")
+		u.counted(try-1, try-1, false)
+
+		u.ahead = clusterupgrade.OperatorTryPause + time.Minute
+		u.restart()
+		u.pass()
+		u.counted(try, try-1, true)
+		if rm := releaseOf(t, u.c); rm.Annotations[RetryOperatorAnnotation] != "" || rm.Spec.Components[operatorComponent].Version != opBad {
+			t.Errorf("in try %d: annotation %q, entry %s", try, rm.Annotations[RetryOperatorAnnotation], rm.Spec.Components[operatorComponent].Version)
+		}
+
+		// In the middle of it.
+		u.restart()
+		u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, fmt.Sprintf("try %d of 3", try), " runs")
+		u.counted(try, try-1, true)
+
+		u.restart()
+		u.failsAgain([]string{"ImagePullBackOff", "CrashLoopBackOff"}[try-2])
+		u.counted(try, try, false)
+
+		// What allowed the try that is over allows no other one.
+		u.allow(try)
+		reconcileRelease(t, u.r)
+		reconcileRelease(t, u.r)
+		u.counted(try, try, false)
+		if said := releaseOf(t, u.c).Annotations[RetryOperatorAnnotation]; said != "" {
+			t.Errorf("the annotation %q is still there", said)
+		}
+	}
+
+	u.ahead = 24 * time.Hour
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeFailed, "try 1: ", "try 2: ", "try 3: ", "CrashLoopBackOff", "not tried again by itself")
+	u.counted(3, 3, false)
+	if message := u.component().Message; !strings.Contains(message, "kubectl annotate releasemanifest k4all "+RetryOperatorAnnotation+"="+opBad) {
+		t.Errorf("the component does not say how it is tried again: %s", message)
+	}
+
+	// A person retries: the count starts at zero, and the first try at once.
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) {
+		metav1.SetMetaDataAnnotation(&cu.ObjectMeta, k4allv1alpha1.ClusterUpgradeRetryAnnotation, "now")
+	})
+	u.pass()
+	u.counted(0, 0, false)
+	if c := u.condition(); c != nil {
+		t.Errorf("the condition is there after a person started again: %+v", c)
+	}
+	u.pass()
+	u.counted(1, 0, true)
+}
+
+// A try that is counted and whose entry is not written yet, because the
+// operator stopped there, goes on and is counted once.
+func TestOperatorTries_ATryThatIsInterruptedAtItsStart(t *testing.T) {
+	u := triedOperator(t)
+	u.ahead = clusterupgrade.OperatorTryPause
+	watcher, err := client.NewWithWatch(envtestConfig(t), client.Options{Scheme: gateScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.r.Client = interceptor.NewClient(watcher, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if patch.Type() == types.JSONPatchType {
+				return errors.New("the API server went away")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	u.pass()
+	u.counted(2, 1, false)
+
+	u.r.Client = u.c
+	u.restart()
+	u.pass()
+	u.counted(2, 1, true)
+}
+
+// A try that succeeds ends all of it: the new operator leads.
+func TestOperatorTries_TheSecondSucceeds(t *testing.T) {
+	u := triedOperator(t)
+	u.ahead = clusterupgrade.OperatorTryPause
+	u.pass()
+	u.counted(2, 1, true)
+	rollOut(t, u.c, webKey)
+	u.r.Self.Name, u.r.Version = "web-new-1", opBad
+	u.restart()
+	seenTwice(t, u.c, u.r)
+	rm := releaseOf(t, u.c)
+	if st := rm.Status.Components[operatorComponent]; st.State != k4allv1alpha1.ComponentStateInstalled || st.InstalledVersion != opBad ||
+		wentBack(rm) != nil || u.condition() != nil {
+		t.Errorf("the second try: %s %s (%s), %+v, %+v", st.State, st.InstalledVersion, st.Message, wentBack(rm), u.condition())
+	}
+	status := u.up.reconcile().Status
+	u.says(status, k4allv1alpha1.ClusterUpgradeProgressing)
+	if strings.Contains(status.Message, "did not get Ready") {
+		t.Errorf("the ClusterUpgrade still says: %s", status.Message)
+	}
+}
+
+// What holds a try between two of them, and what ends them.
+func TestOperatorTries_BlockedPausedStopped(t *testing.T) {
+	u := triedOperator(t)
+	u.ahead = time.Hour
+
+	u.up.r.Graphs = opGraph(t, true)
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeFailed, "blocks "+opRelease)
+	u.counted(1, 1, false)
+	u.up.r.Graphs = opGraph(t, false)
+
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) { cu.Spec.Paused = true })
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradePaused, "ImagePullBackOff", "paused")
+	u.counted(1, 1, false)
+
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) { cu.Spec.Paused, cu.Spec.TargetRelease = false, "" })
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeProgressing, "stopping after op-cp", "nothing asks for "+opRelease)
+	u.counted(1, 1, false)
+	// k4all-upgrade stops waiting, and the request is taken back.
+	u.node(k4allv1alpha1.NodeUpgradePhaseAnnotation, "HOLD")
+	u.pass()
+	u.says(u.pass(), k4allv1alpha1.ClusterUpgradeIdle, "nothing asks for "+opRelease)
+	u.counted(1, 1, false)
+
+	// A new request is a person's: it starts at zero.
+	u.upgrade(func(cu *k4allv1alpha1.ClusterUpgrade) { cu.Spec.TargetRelease = opRelease })
+	u.pass()
+	u.counted(0, 0, false)
+}
+
+// Another version, and another entry of the same version, start at zero, and a
+// try never takes the place of one.
+func TestOperatorTries_AnotherEntryStartsAtZero(t *testing.T) {
+	u := triedOperator(t)
+	failed := wentBack(releaseOf(t, u.c)).Hash
+	good := u.source
+	for i, tc := range []struct{ version, source string }{{opBad, good + "?other"}, {opLater, good}} {
+		u.source = tc.source
+		u.ask(tc.version)
+		// The next try of the one before was due just then: it does not begin.
+		u.allow(2)
+		reconcileRelease(t, u.r)
+		if back := wentBack(releaseOf(t, u.c)); back == nil || back.Hash != failed || back.Tries != 1 {
+			t.Fatalf("before %s works: %+v", tc.version, back)
+		}
+		if got := releaseOf(t, u.c).Spec.Components[operatorComponent]; got.Version != tc.version || got.Source != tc.source {
+			t.Fatalf("the entry is %s from %s", got.Version, got.Source)
+		}
+		if got := webImage(t, u.c); got != webImageAt(tc.version) {
+			t.Fatalf("the Deployment has the image %s", got)
+		}
+		u.replicaSet(fmt.Sprintf("web-other-%d", i))
+		u.late(true)
+		reconcileRelease(t, u.r)
+		back := wentBack(releaseOf(t, u.c))
+		if back == nil || back.Version != tc.version || back.Hash == failed || back.Tries != 1 || len(back.Reasons) != 1 {
+			t.Fatalf("after %s from %s: %+v", tc.version, tc.source, back)
+		}
+		failed = back.Hash
+		u.complete()
+	}
+}
+
+// The entry of before, written by somebody in the middle of a try, ends that
+// try, and the operator goes back at once. Another version ends all of them.
+func TestOperatorTries_AnotherEntryInTheMiddleOfATry(t *testing.T) {
+	u := triedOperator(t)
+	u.ahead = clusterupgrade.OperatorTryPause
+	u.pass()
+	u.counted(2, 1, true)
+	u.ask(opRuns)
+	reconcileRelease(t, u.r)
+	u.isBack()
+	u.counted(2, 2, false)
+	u.complete()
+	if message := u.component().Message; !strings.Contains(message, "try 2: its entry was taken back") {
+		t.Errorf("the component says: %s", message)
+	}
+
+	u.ahead += time.Minute
+	u.pass()
+	u.counted(3, 2, true)
+	u.ask(opLater)
+	reconcileRelease(t, u.r)
+	if back := wentBack(releaseOf(t, u.c)); back != nil || webImage(t, u.c) != webImageAt(opLater) {
+		t.Errorf("another version in the middle of a try: %+v, image %s", back, webImage(t, u.c))
 	}
 }
 

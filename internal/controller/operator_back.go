@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,11 +27,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/clusterupgrade"
 	"github.com/gpillon/k4all-operator/internal/engine"
 	"github.com/gpillon/k4all-operator/internal/version"
 )
 
-// The way back of the operator's own update (k4all ADR-0029).
+// The way back of the operator's own update, and its tries (k4all ADR-0029).
 //
 // The operator updates itself as any component: it applies the manifest that
 // its entry of the ReleaseManifest names. Its Deployment is a rolling update
@@ -38,30 +40,54 @@ import (
 // (internal/canlead). When the new one is not Ready at the Deployment's
 // deadline, the old operator goes back:
 //
-//  1. it notes that it does, in status.operator.wentBack;
+//  1. it notes why, in status.operator.wentBack;
 //  2. it applies the pod template of its own ReplicaSet;
-//  3. it puts its old entry back into the ReleaseManifest.
+//  3. it puts its old entry back into the ReleaseManifest;
+//  4. it waits until the Deployment is complete on that template.
 //
 // An operator that stops in between goes on from the note. The CRDs and the
 // rights of the newer version stay: the new operator never led, and to take a
 // field away from a CRD deletes what is stored in it.
 //
-// The version that failed is not applied again while the entry that asks for
-// it is the same: whoever writes that entry again (a sync of k4all-upgrade
-// that goes on after an interruption, a GitOps tool) gets a Failed component
-// that says why, and no second try. Another entry is applied as always, and so
-// is the same one after a person said so (RetryOperatorAnnotation).
+// Then the same entry is tried again, three times in all. When the next try
+// starts is the ClusterUpgrade's to say (clusterupgrade.operatorTry): it knows
+// the pause, the graph and what else holds an upgrade. It says so with
+// RetryOperatorAnnotation, and the try begins here:
+//
+//  1. it is counted in the note, before it changes anything;
+//  2. the entry that failed is written into the ReleaseManifest again;
+//  3. it is applied and awaited as any version is.
+//
+// The count is in the ReleaseManifest's status, next to what it counts, and
+// this controller is its only writer. An update that k4all-upgrade starts on a
+// node has no step in the ClusterUpgrade that could have it.
+//
+// Outside of a try that entry is not applied: whoever writes it again (a sync
+// of k4all-upgrade that goes on after an interruption, a GitOps tool) gets a
+// Failed component that says why, and adds no try. Another entry is applied as
+// always.
 //
 // Once the new operator leads there is no way back: nobody is left to do it.
 
 // operatorComponent is the operator's own entry in the ReleaseManifest.
 const operatorComponent = "k4all-operator"
 
-// RetryOperatorAnnotation on the ReleaseManifest allows one more try of the
-// version of k4all-operator that did not get Ready: its value is that version,
-// so a stale annotation allows nothing else. The operator removes it when it
-// uses it.
+// RetryOperatorAnnotation on the ReleaseManifest allows a try of the version of
+// k4all-operator that did not get Ready. A person sets it to that version, and
+// the count starts at zero. The ClusterUpgrade controller does the same for a
+// person who retries there, and adds the number of the try for the next one
+// ("v0.10.1 2"). So a stale annotation allows nothing. The operator removes it
+// when it has read it.
 const RetryOperatorAnnotation = "k4all.magesgate.com/retry-operator"
+
+// retryOperator is the value of RetryOperatorAnnotation for the try number try
+// of version, 0 for a start at zero.
+func retryOperator(version string, try int32) string {
+	if try == 0 {
+		return version
+	}
+	return fmt.Sprintf("%s %d", version, try)
+}
 
 // releaseFieldManager is the field manager of the entry that is put back:
 // k4all-upgrade's, which wrote the one that failed (ADR-0029: the tool and the
@@ -74,8 +100,8 @@ const (
 	// operatorWentBackAction is the action of its Event.
 	operatorWentBackAction = "Update"
 	// operatorRefusedPrefix starts the component's message while the entry
-	// asks again for the version that failed.
-	operatorRefusedPrefix = "not applied again: "
+	// asks for the version that failed, and no try runs.
+	operatorRefusedPrefix = "not applied now: "
 	// askPodWait bounds the question to a pod why it is not Ready.
 	askPodWait = 3 * time.Second
 	// askPodLimit is how much of its answer is kept.
@@ -121,52 +147,155 @@ func (r ownUpdate) awaitWorkloads(ctx context.Context, name string, spec k4allv1
 
 // stays tells whether there is nothing to apply for the operator's own entry
 // (spec, with the applied hash hash) because of a way back: one that is not
-// over yet goes on here, and an entry that asks again for the version that
-// failed is not applied. st is then what the component is.
+// over yet goes on here, a try that begins writes its entry, and an entry that
+// asks again for the version that failed is not applied outside of a try. st is
+// then what the component is.
 func (r ownUpdate) stays(
 	ctx context.Context, spec k4allv1alpha1.ComponentSpec, hash string, st *k4allv1alpha1.ComponentStatus,
 ) bool {
 	rm, log := r.rm, r.log
-	if rm.Status.Operator == nil || rm.Status.Operator.WentBack == nil {
+	if wentBack(rm) == nil {
 		return false
 	}
-	back := rm.Status.Operator.WentBack
-	if r.Version != "" && version.Same(r.Version, back.Version) {
-		// The new operator leads: it got Ready while the old one gave it up,
-		// or a person applied its install.yaml.
+	if failed := wentBack(rm).Version; r.Version != "" && version.Same(r.Version, failed) {
+		// The new operator leads: it got Ready, in this try or while the old
+		// one gave it up, or a person applied its install.yaml.
 		log.Info("this operator is the version that an older one gave up: there is no way back any more", "version", r.Version)
 		forgetWayBack(rm)
 		return false
 	}
-	if back.DoneAt == nil {
+	r.readRetry(ctx, spec, hash)
+	back := wentBack(rm)
+	switch {
+	case back.Trying() && hash == back.Hash:
+		return false
+	case back.Trying() && r.isOldEntry(spec) && st.AppliedHash == hash:
+		if asked := operatorEntry(back.Asked); asked == nil {
+			log.Info("the entry of the version to try is not known: whoever asks for it writes it", "version", back.Version)
+		} else if err := r.putEntry(ctx, spec.Version, *asked); err != nil {
+			log.Error(err, "the try of the operator's version has not begun: its entry is not written", "version", back.Version)
+		}
+		return true
+	case back.Trying() && r.isOldEntry(spec):
+		// Somebody took the entry back in the middle of the try, which ends it:
+		// as a release of an older version, it would be refused.
+		failed := failedTryOf(back, spec.Version, "its entry was taken back in the middle of the try")
+		if !r.write(ctx, rm.Status.Operator.Entry, failed) {
+			return true
+		}
 		return r.finish(ctx, hash, st)
-	}
-	if hash != back.Hash {
-		// The old entry again, after another writer had asked once more for
-		// the version that failed: that is what runs.
-		if strings.HasPrefix(st.Message, operatorRefusedPrefix) && r.isOldEntry(spec) {
-			*st = r.asBefore(back.Message)
+	case back.Trying():
+		// Somebody asked for another version in the middle of the try.
+		forgetWayBack(rm)
+		return false
+	case back.DoneAt == nil:
+		return r.finish(ctx, hash, st)
+	case hash != back.Hash:
+		// The entry of what runs, or another one, which is applied.
+		if r.isOldEntry(spec) && st.AppliedHash == hash {
+			r.stands(st, false)
 		}
 		return false
+	case back.Tries == 0:
+		// A person said so, and the entry is there: the first try.
+		first := back.DeepCopy()
+		first.Tries = 1
+		return !r.write(ctx, rm.Status.Operator.Entry, first)
 	}
-	if asked := rm.Annotations[RetryOperatorAnnotation]; asked != "" && version.Same(asked, back.Version) {
-		if err := removeAnnotations(ctx, r.Client, rm.DeepCopy(), []string{RetryOperatorAnnotation}); err != nil {
-			log.Error(err, "the annotation that allows another try cannot be removed: no try yet")
-		} else {
-			log.Info("a person allows another try of the operator's version that did not get Ready", "version", back.Version)
-			delete(rm.Annotations, RetryOperatorAnnotation)
-			forgetWayBack(rm)
-			return false
-		}
-	}
-	refused := r.asBefore(operatorRefusedPrefix + back.Message)
-	refused.State = k4allv1alpha1.ComponentStateFailed
-	if st.State == refused.State {
-		refused.LastTransitionTime = st.LastTransitionTime
-	}
-	*st = refused
+	r.stands(st, true)
 	return true
 }
+
+// readRetry does what RetryOperatorAnnotation says, and removes it: a start at
+// zero, or the next try. A number that is not the next one is of a try that was
+// counted already. The entry (spec, hash) has to be of what runs or of the
+// version that failed: a try does not take the place of another version.
+func (r ownUpdate) readRetry(ctx context.Context, spec k4allv1alpha1.ComponentSpec, hash string) {
+	rm, back := r.rm, wentBack(r.rm).DeepCopy()
+	of, try, numbered := strings.Cut(rm.Annotations[RetryOperatorAnnotation], " ")
+	if of == "" || !version.Same(of, back.Version) {
+		return
+	}
+	changed := true
+	switch {
+	case !numbered:
+		r.log.Info("a person starts the operator's version that did not get Ready again", "version", back.Version)
+		// A try that runs is then the first.
+		back.Tries, back.Reasons, back.Message = back.Tries-int32(len(back.Reasons)), nil, ""
+	case !back.Trying() && back.DoneAt != nil && back.Tries < clusterupgrade.OperatorTries &&
+		try == strconv.Itoa(int(back.Tries)+1) && (hash == back.Hash || r.isOldEntry(spec)):
+		back.Tries++
+		r.log.Info("the operator's version that did not get Ready is tried again", "version", back.Version, "try", back.Tries)
+	default:
+		changed = false
+	}
+	if changed && !r.write(ctx, rm.Status.Operator.Entry, back) {
+		return
+	}
+	if err := removeAnnotations(ctx, r.Client, rm.DeepCopy(), []string{RetryOperatorAnnotation}); err != nil {
+		r.log.Error(err, "the annotation that allowed a try is not removed")
+		return
+	}
+	delete(rm.Annotations, RetryOperatorAnnotation)
+}
+
+// write stores back in the status, with the operator's entry that works and the
+// condition that says it, before anything else is changed. It tells whether
+// that went well; if not, rm is as it was.
+func (r ownUpdate) write(ctx context.Context, entry *apiextensionsv1.JSON, back *k4allv1alpha1.OperatorWentBack) bool {
+	rm := r.rm
+	operator, conditions := rm.Status.Operator, slices.Clone(rm.Status.Conditions)
+	rm.Status.Operator = &k4allv1alpha1.OperatorStatus{Entry: entry, WentBack: back}
+	if len(back.Reasons) == 0 {
+		meta.RemoveStatusCondition(&rm.Status.Conditions, k4allv1alpha1.ConditionOperatorWentBack)
+	} else {
+		meta.SetStatusCondition(&rm.Status.Conditions, metav1.Condition{
+			Type: k4allv1alpha1.ConditionOperatorWentBack, Status: metav1.ConditionTrue, ObservedGeneration: rm.Generation,
+			Reason: operatorNotReadyReason, Message: r.says()})
+	}
+	if err := r.patchStatus(ctx, rm); err != nil {
+		r.log.Error(err, "the operator's update cannot be noted: nothing is changed yet", "version", back.Version, "try", back.Tries)
+		rm.Status.Operator, rm.Status.Conditions = operator, conditions
+		return false
+	}
+	return true
+}
+
+// says is what the ReleaseManifest says of the version that did not get Ready.
+func (r ownUpdate) says() string {
+	back := wentBack(r.rm)
+	const of = clusterupgrade.OperatorTries
+	switch {
+	case back.Trying():
+		return fmt.Sprintf("%s. Try %d of %d runs", back.Message, back.Tries, of)
+	case back.Tries == 0:
+		return fmt.Sprintf("a person asked to try k4all-operator %s again", back.Version)
+	case back.Tries < of:
+		return fmt.Sprintf("%s. That was try %d of %d: the next one starts %d minutes after the way back, "+
+			"and the ClusterUpgrade says when, or what holds it", back.Message, back.Tries, of, int(clusterupgrade.OperatorTryPause.Minutes()))
+	}
+	return fmt.Sprintf("%s. %s is not tried again by itself; a newer version is. To try it again, once the cause is gone: "+
+		"kubectl annotate releasemanifest %s %s=%s", back.Message, back.Version, r.rm.Name, RetryOperatorAnnotation, back.Version)
+}
+
+// whyEach is why the tries failed: once when each failed for the same reason,
+// whatever its numbers and the names of its pods are.
+func whyEach(reasons []string) string {
+	kind := func(why string) string { return number.ReplaceAllString(podName.ReplaceAllString(why, "pod: "), "#") }
+	out := make([]string, 0, len(reasons))
+	same := true
+	for i, why := range reasons {
+		same = same && kind(why) == kind(reasons[0])
+		out = append(out, fmt.Sprintf("try %d: %s", i+1, why))
+	}
+	if same {
+		return reasons[len(reasons)-1]
+	}
+	return strings.Join(out, "; ")
+}
+
+// podName is the name of a pod in the reason of a rollout that is late.
+var podName = regexp.MustCompile(`\bpod \S+: `)
 
 // goesBack looks at the operator's own rollout, which is awaited, and goes back
 // when it is late, the Deployment gave it up and this operator is the one of
@@ -201,53 +330,81 @@ func (r ownUpdate) goesBack(
 	if runs == "" {
 		runs = "a build with no version"
 	}
-	message := fmt.Sprintf("k4all-operator %s did not get Ready, and the version before it (%s), which still leads, is back: %s. "+
-		"%s is not tried again by itself; a newer version is. To try it again, once the cause is gone: "+
-		"kubectl annotate releasemanifest %s %s=%s, and then ask for the release again (k4all-upgrade resume)",
-		spec.Version, runs, why, spec.Version, rm.Name, RetryOperatorAnnotation, spec.Version)
-	rm.Status.Operator = &k4allv1alpha1.OperatorStatus{Entry: entryJSON(old), WentBack: &k4allv1alpha1.OperatorWentBack{
-		Version: spec.Version, Hash: hash, At: metav1.Now(), Message: message}}
-	meta.SetStatusCondition(&rm.Status.Conditions, metav1.Condition{
-		Type: k4allv1alpha1.ConditionOperatorWentBack, Status: metav1.ConditionTrue, ObservedGeneration: rm.Generation,
-		Reason: operatorNotReadyReason, Message: message})
-	log.Info("the operator's new version did not get Ready: going back", "version", spec.Version, "to", runs, "why", why)
+	back := &k4allv1alpha1.OperatorWentBack{Version: spec.Version, Hash: hash, Asked: entryJSON(&spec), Tries: 1}
+	if was := wentBack(rm); was != nil && was.Hash == hash && was.Trying() {
+		back = was
+	}
+	if len(back.Reasons) == 0 {
+		back.Release = r.asker(ctx)
+	}
+	back = failedTryOf(back, runs, why)
+	log.Info("the operator's new version did not get Ready: going back", "version", spec.Version, "to", runs, "try", back.Tries, "why", why)
 	// Before anything is changed: whoever goes on must know that it does.
-	if err := r.patchStatus(ctx, rm); err != nil {
-		log.Error(err, "the way back cannot be noted: nothing is changed yet")
-		forgetWayBack(rm)
+	if !r.write(ctx, entryJSON(old), back) {
 		return false
 	}
-	r.event(rm, corev1.EventTypeWarning, k4allv1alpha1.ConditionOperatorWentBack, operatorWentBackAction, operatorComponent, message)
+	r.event(rm, corev1.EventTypeWarning, k4allv1alpha1.ConditionOperatorWentBack, operatorWentBackAction, operatorComponent, r.says())
 	r.finish(ctx, hash, st)
 	return true
 }
 
+// failedTryOf is back after its try failed because of why, while the version
+// runs leads.
+func failedTryOf(back *k4allv1alpha1.OperatorWentBack, runs, why string) *k4allv1alpha1.OperatorWentBack {
+	back = back.DeepCopy()
+	back.Reasons = append(back.Reasons, why)
+	back.At, back.DoneAt = metav1.Now(), nil
+	back.Message = fmt.Sprintf("k4all-operator %s did not get Ready, and the version before it (%s), which still leads, is back: %s",
+		back.Version, runs, whyEach(back.Reasons))
+	return back
+}
+
+// asker is the release that the ClusterUpgrade asked a node for, and whose sync
+// wrote the operator's entry, "" when it asked for none.
+func (r ownUpdate) asker(ctx context.Context) string {
+	list := &corev1.NodeList{}
+	if err := r.reader().List(ctx, list); err != nil {
+		r.log.Error(err, "cannot tell which release asked for the operator's version")
+		return ""
+	}
+	nodes := make([]clusterupgrade.Node, 0, len(list.Items))
+	for i := range list.Items {
+		nodes = append(nodes, decideNode(&list.Items[i]))
+	}
+	return clusterupgrade.SyncRequest(nodes)
+}
+
 // finish puts the operator's pod template back, and then its entry, where they
-// are not back yet. st is then what the component is. It tells whether that is
-// all: an entry that somebody wrote meanwhile is still to be applied.
+// are not back yet, and notes when the Deployment is complete on that template:
+// before that, the next try would have less than the whole deadline. st is then
+// what the component is. It tells whether that is all: an entry that somebody
+// wrote meanwhile is still to be applied.
 func (r ownUpdate) finish(ctx context.Context, hash string, st *k4allv1alpha1.ComponentStatus) bool {
-	rm, log, operator := r.rm, r.log, r.rm.Status.Operator
+	rm, log, back := r.rm, r.log, wentBack(r.rm)
 	unfinished := func(what string, err error) bool {
 		log.Error(err, "the way back of the operator is not over", "step", what)
 		if st.State != k4allv1alpha1.ComponentStateFailed {
 			st.State, st.LastTransitionTime = k4allv1alpha1.ComponentStateFailed, metav1.Now()
 		}
-		st.Message = fmt.Sprintf("%s; going back is not over, %s: %v", operator.WentBack.Message, what, err)
+		st.Message = fmt.Sprintf("%s; going back is not over, %s: %v", back.Message, what, err)
 		return true
 	}
 	own, deployment, err := r.ownTemplate(ctx)
 	if err != nil {
 		return unfinished("reading the operator's Deployment", err)
 	}
+	complete := rolledBack(deployment)
 	if !sameTemplate(own.Spec.Template, deployment.Spec.Template) {
 		if err := r.applyTemplate(ctx, own.Spec.Template, deployment); err != nil {
 			return unfinished("applying the pod template of before", err)
 		}
+		complete = false
 		log.Info("the operator's pod template of before is back", "replicaset", own.Name)
 	}
-	asksForFailed := hash == operator.WentBack.Hash
-	if old := notedEntry(rm); asksForFailed && old != nil {
-		switch err := r.putEntryBack(ctx, *old); {
+	asksForFailed := hash == back.Hash
+	// Once: whoever writes the entry that failed again, later, is not fought.
+	if old := notedEntry(rm); asksForFailed && st.AppliedHash == hash && old != nil {
+		switch err := r.putEntry(ctx, back.Version, *old); {
 		case errors.IsInvalid(err):
 			// Another version was asked for meanwhile, which the next
 			// reconcile reads; or the entry is refused, and stays.
@@ -259,25 +416,48 @@ func (r ownUpdate) finish(ctx context.Context, hash string, st *k4allv1alpha1.Co
 			log.Info("the operator's entry of before is back", "version", old.Version)
 		}
 	}
-	operator.WentBack.DoneAt = ptr.To(metav1.Now())
-	*st = r.asBefore(operator.WentBack.Message)
-	if asksForFailed {
-		st.State, st.Message = k4allv1alpha1.ComponentStateFailed, operatorRefusedPrefix+st.Message
-		return true
+	over := asksForFailed || r.isOldEntry(rm.Spec.Components[operatorComponent])
+	if complete || !over {
+		back.DoneAt = ptr.To(metav1.Now())
 	}
-	return r.isOldEntry(rm.Spec.Components[operatorComponent])
+	r.stands(st, asksForFailed)
+	return over
 }
 
-// asBefore is the status of the operator's component at the version
-// that runs: Installed from the old entry. So nothing applies its manifest
-// again, which would bring the old CRDs back.
-func (r ownUpdate) asBefore(message string) k4allv1alpha1.ComponentStatus {
-	st := k4allv1alpha1.ComponentStatus{
-		State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: r.Version, Message: message, LastTransitionTime: metav1.Now()}
-	if old := notedEntry(r.rm); old != nil {
-		st.InstalledVersion, st.AppliedHash = old.Version, r.hash(*old)
+// rolledBack tells whether the Deployment controller has seen the template of
+// the Deployment, and every pod is of it and available.
+func rolledBack(d *appsv1.Deployment) bool {
+	want, st := ptr.Deref(d.Spec.Replicas, 1), d.Status
+	return st.ObservedGeneration >= d.Generation && st.UpdatedReplicas == want && st.Replicas == want && st.AvailableReplicas == want
+}
+
+// soon is how soon a reconcile has to come back for a way back that is not
+// over, or a try whose entry is not written; 0 when there is none.
+func (r ownUpdate) soon() time.Duration {
+	back := wentBack(r.rm)
+	if back != nil && (back.Trying() && r.isOldEntry(r.rm.Spec.Components[operatorComponent]) || !back.Trying() && back.DoneAt == nil) {
+		return upgradeStepInterval
 	}
-	return st
+	return 0
+}
+
+// stands makes st the status of the operator's component at the version that
+// runs: Installed from the old entry, so nothing applies its manifest again,
+// which would bring the old CRDs back. refused: the entry asks for the version
+// that failed, and it is Failed.
+func (r ownUpdate) stands(st *k4allv1alpha1.ComponentStatus, refused bool) {
+	now := k4allv1alpha1.ComponentStatus{
+		State: k4allv1alpha1.ComponentStateInstalled, InstalledVersion: r.Version, Message: r.says(), LastTransitionTime: metav1.Now()}
+	if old := notedEntry(r.rm); old != nil {
+		now.InstalledVersion, now.AppliedHash = old.Version, r.hash(*old)
+	}
+	if refused {
+		now.State, now.Message = k4allv1alpha1.ComponentStateFailed, operatorRefusedPrefix+now.Message
+	}
+	if st.State == now.State {
+		now.LastTransitionTime = st.LastTransitionTime
+	}
+	*st = now
 }
 
 // hash is the applied hash of an entry of the operator. It has no hook, so the
@@ -334,21 +514,26 @@ func (r ownUpdate) note() {
 		rm.Status.Operator = operator
 	}
 	noted := notedEntry(rm)
-	if operator.WentBack != nil && (noted == nil || !version.Same(noted.Version, spec.Version)) {
-		forgetWayBack(rm)
-	}
 	if !equality.Semantic.DeepEqual(noted, &spec) {
+		forgetWayBack(rm)
 		operator.Entry = entryJSON(&spec)
 	}
 }
 
 // notedEntry is status.operator.entry, nil when there is none that can be read.
 func notedEntry(rm *k4allv1alpha1.ReleaseManifest) *k4allv1alpha1.ComponentSpec {
-	if rm.Status.Operator == nil || rm.Status.Operator.Entry == nil {
+	if rm.Status.Operator == nil {
+		return nil
+	}
+	return operatorEntry(rm.Status.Operator.Entry)
+}
+
+func operatorEntry(noted *apiextensionsv1.JSON) *k4allv1alpha1.ComponentSpec {
+	if noted == nil {
 		return nil
 	}
 	entry := &k4allv1alpha1.ComponentSpec{}
-	if err := json.Unmarshal(rm.Status.Operator.Entry.Raw, entry); err != nil || entry.Version == "" {
+	if err := json.Unmarshal(noted.Raw, entry); err != nil || entry.Version == "" {
 		return nil
 	}
 	return entry
@@ -441,14 +626,14 @@ func (r *ReleaseReconciler) applyTemplate(ctx context.Context, template corev1.P
 	return r.Apply(ctx, desired, client.FieldOwner(engine.FieldManager), client.ForceOwnership)
 }
 
-// putEntryBack replaces the operator's entry in the ReleaseManifest, and
-// nothing else, as k4all-upgrade's first step does. An entry of another version
-// than the one that failed is left: the API server then answers Invalid.
-func (r ownUpdate) putEntryBack(ctx context.Context, entry k4allv1alpha1.ComponentSpec) error {
+// putEntry replaces the operator's entry in the ReleaseManifest, and nothing
+// else, as k4all-upgrade's first step does. An entry of another version than
+// from is left: the API server then answers Invalid.
+func (r ownUpdate) putEntry(ctx context.Context, from string, entry k4allv1alpha1.ComponentSpec) error {
 	rm := r.rm
 	const path = "/spec/components/" + operatorComponent
 	patch, err := json.Marshal([]map[string]any{
-		{"op": "test", "path": path + "/version", "value": rm.Status.Operator.WentBack.Version},
+		{"op": "test", "path": path + "/version", "value": from},
 		{"op": "replace", "path": path, "value": entry},
 	})
 	if err != nil {

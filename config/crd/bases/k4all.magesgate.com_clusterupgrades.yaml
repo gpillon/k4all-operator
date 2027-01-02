@@ -178,8 +178,9 @@ spec:
                 type: string
               paused:
                 description: |-
-                  Paused stops the upgrade before the next node. A node already
-                  upgrading finishes its hop.
+                  Paused stops the upgrade before the next node, and before the next try
+                  of the k4all-operator's own update. A node already upgrading finishes
+                  its hop, and a try that runs comes to its end.
                 type: boolean
               targetRelease:
                 description: |-

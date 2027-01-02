@@ -375,7 +375,8 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	maps.DeleteFunc(r.late, func(name string, _ bool) bool { _, isActive := active[name]; return !isActive })
 	keepFailedSince(pass.before, rm)
 	pass.over()
-	ownUpdate{r, log, rm, config.Spec}.note()
+	own := ownUpdate{r, log, rm, config.Spec}
+	own.note()
 	setDowngradeRefused(rm, active)
 	setValuesDropRefused(rm, active)
 	setReadySummary(rm, inactiveOK && activeOK && removedOK, len(active))
@@ -405,6 +406,7 @@ func (r *ReleaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if veleroComingUp(config.Status.Conditions) {
 		requeue = sooner(requeue, veleroReadyPollInterval)
 	}
+	requeue = sooner(requeue, own.soon())
 	requeue = sooner(requeue, r.failedRetry(rm, time.Now()))
 	return ctrl.Result{RequeueAfter: sooner(requeue, hookRequeue)}, nil
 }

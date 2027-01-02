@@ -1,0 +1,271 @@
+package clusterupgrade
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	k4allv1alpha1 "github.com/gpillon/k4all-operator/api/v1alpha1"
+	"github.com/gpillon/k4all-operator/internal/readiness"
+)
+
+// The operator's version that does not get Ready, and why it did not.
+const (
+	badOperator = "v0.10.1"
+	whyBad      = "k4all-operator v0.10.1 did not get Ready: a right is missing"
+)
+
+// backAgo is the update to badOperator after tries tries that failed, whose
+// last way back was over ago before now.
+func backAgo(release string, tries int32, ago time.Duration) *k4allv1alpha1.OperatorWentBack {
+	done := metav1.NewTime(now.Add(-ago))
+	o := &k4allv1alpha1.OperatorWentBack{Version: badOperator, Hash: "abc", Release: release, Tries: tries, At: done, DoneAt: &done}
+	for range tries {
+		o.Reasons, o.Message = append(o.Reasons, "a right is missing"), whyBad
+	}
+	return o
+}
+
+// syncing is the cluster step to wantedPatch whose sync wrote the entry of
+// badOperator, with the node's phase, after o.
+func syncing(t *testing.T, phase string, o *k4allv1alpha1.OperatorWentBack) Input {
+	t.Helper()
+	in := asked(t, k4allv1alpha1.NodeUpgradePhaseAnnotation, phase)
+	in.Previous, _ = Decide(in)
+	in.Now, in.Operator = now, o
+	return in
+}
+
+// byHand is a cluster that nothing is asked of here: k4all-upgrade on a node
+// syncs a release by itself.
+func byHand(t *testing.T, o *k4allv1alpha1.OperatorWentBack) Input {
+	t.Helper()
+	in := clusterStepInput(t)
+	in.Spec, in.Operator = k4allv1alpha1.ClusterUpgradeSpec{}, o
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync)
+	return in
+}
+
+func tryNumber(n int32) Action {
+	return Action{Kind: TryOperator, Node: opNode, Release: badOperator, Try: n}
+}
+
+var fromZero = Action{Kind: TryOperator, Release: badOperator}
+
+// Between two tries the upgrade is Progressing and says why the last one
+// failed and when the next one starts; that is 15 minutes after the way back.
+// After the third it is Failed, and only a person starts it again.
+func TestDecide_TheTriesOfTheOperatorsUpdate(t *testing.T) {
+	trying := backAgo(wantedPatch, 1, time.Hour)
+	trying.Tries = 2
+	goingBack := backAgo(wantedPatch, 1, time.Hour)
+	goingBack.DoneAt = nil
+	for _, tc := range []struct {
+		name    string
+		in      Input
+		phase   k4allv1alpha1.ClusterUpgradePhase
+		says    []string
+		actions []Action
+	}{
+		{"the way back is not over", syncing(t, hostSync, goingBack), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 2 of 3", "is not over"}, nil},
+		{"the pause", syncing(t, hostSync, backAgo(wantedPatch, 1, 14*time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 2 of 3 of k4all-operator v0.10.1 starts at 2026-11-21T02:31:00Z"}, nil},
+		{"the pause is over", syncing(t, hostSync, backAgo(wantedPatch, 1, 15*time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 2 of 3 of k4all-operator v0.10.1 starts now"}, []Action{tryNumber(2)}},
+		{"the third", syncing(t, hostSync, backAgo(wantedPatch, 2, 15*time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 3 of 3"}, []Action{tryNumber(3)}},
+		{"a try runs", syncing(t, hostSync, trying), k4allv1alpha1.ClusterUpgradeProgressing, []string{"try 2 of 3", " runs"}, nil},
+		{"the third failed", syncing(t, hostSync, backAgo(wantedPatch, 3, time.Hour)), k4allv1alpha1.ClusterUpgradeFailed,
+			[]string{"not tried again by itself", "k4all.magesgate.com/retry=now"}, nil},
+		{"a person starts again: no pause", syncing(t, hostSync, backAgo(wantedPatch, 0, 0)), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 1 of 3"}, []Action{tryNumber(1)}},
+		{"k4all-upgrade by itself, the pause", byHand(t, backAgo("", 1, time.Minute)), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 2 of 3", "starts at"}, nil},
+		{"k4all-upgrade by itself, due", byHand(t, backAgo("", 1, time.Hour)), k4allv1alpha1.ClusterUpgradeProgressing,
+			[]string{"try 2 of 3"}, []Action{tryNumber(2)}},
+		{"k4all-upgrade by itself, the third failed", byHand(t, backAgo("", 3, time.Hour)), k4allv1alpha1.ClusterUpgradeFailed,
+			[]string{"not tried again by itself"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, actions := Decide(tc.in)
+			if status.Phase != tc.phase {
+				t.Errorf("phase %s, want %s", status.Phase, tc.phase)
+			}
+			if tc.in.Operator.Message != "" {
+				tc.says = append(tc.says, whyBad)
+			}
+			for _, want := range tc.says {
+				if !strings.Contains(status.Message, want) {
+					t.Errorf("the message does not say %q: %s", want, status.Message)
+				}
+			}
+			expectActions(t, actions, tc.actions...)
+			c := condition(status, k4allv1alpha1.ConditionFailed)
+			if failed := tc.phase == k4allv1alpha1.ClusterUpgradeFailed; c == nil || (c.Status == metav1.ConditionTrue) != failed ||
+				failed && c.Reason != k4allv1alpha1.ConditionOperatorWentBack {
+				t.Errorf("condition Failed: %+v", c)
+			}
+			if due := len(tc.actions) > 0; (PlanReadiness(tc.in).Sync == opNode) != due {
+				t.Errorf("the readiness check before a try: %+v, want one %v", PlanReadiness(tc.in), due)
+			}
+		})
+	}
+}
+
+// A try that is due asks what a start asks: what holds the upgrade holds it,
+// and it starts when that is over. A release that is blocked gets none.
+func TestDecide_ATryAsksWhatAStartAsks(t *testing.T) {
+	due := func() Input { return syncing(t, hostSync, backAgo(wantedPatch, 1, time.Hour)) }
+	for _, tc := range []struct {
+		name   string
+		change func(*Input)
+		phase  k4allv1alpha1.ClusterUpgradePhase
+		says   string
+	}{
+		{"blocked", func(in *Input) {
+			in.Graph = stream28(t, cp("v2.8.1", imageRelease, false), cp(wantedPatch, imageRelease, true))
+		}, k4allv1alpha1.ClusterUpgradeFailed, "not tried again: the upgrade graph blocks v2.8.2 now"},
+		{"not in the graph any more", func(in *Input) { in.Graph = stream28(t, cp("v2.8.1", imageRelease, false)) },
+			k4allv1alpha1.ClusterUpgradeFailed, "no longer lists v2.8.2"},
+		{"no graph", func(in *Input) { in.Graph, in.GraphErr = nil, errors.New("no route") },
+			k4allv1alpha1.ClusterUpgradeProgressing, "waits: cannot read the upgrade graph: no route"},
+		{"paused", func(in *Input) { in.Spec.Paused = true }, k4allv1alpha1.ClusterUpgradePaused, "the upgrade is paused"},
+		{"stopped", func(in *Input) { in.Spec.TargetRelease = "" }, k4allv1alpha1.ClusterUpgradeProgressing, "nothing asks for v2.8.2 any more"},
+		{"another target", func(in *Input) { in.Spec.TargetRelease = "v2.8.1" }, k4allv1alpha1.ClusterUpgradeProgressing, "nothing asks for v2.8.2 any more"},
+		{"a node is not Ready", func(in *Input) { in.Nodes[0].Ready = false }, k4allv1alpha1.ClusterUpgradeProgressing, "waits: waiting for w-0 to be Ready"},
+		{"a node joined on an older release", func(in *Input) {
+			in.Nodes[0].Annotations[k4allv1alpha1.NodeReleaseAnnotation] = "v2.7.8"
+		}, k4allv1alpha1.ClusterUpgradeProgressing, "waits: node w-0 reports v2.7.8"},
+		{"a network change", func(in *Input) { in.NetworkBusy = "NetworkBridge br-main changes" }, k4allv1alpha1.ClusterUpgradeProgressing, "waits: NetworkBridge br-main changes"},
+		{"a control plane joins", func(in *Input) { in.JoinBusy = "cp-3 joins" }, k4allv1alpha1.ClusterUpgradeProgressing, "waits: cp-3 joins"},
+		{"a finding of the cluster that blocks", func(in *Input) {
+			in.Readiness = &readiness.Result{Cluster: []readiness.Finding{{Finding: k4allv1alpha1.Finding{
+				Kind: readiness.KindCephNotHealthy, Severity: k4allv1alpha1.FindingBlocks, Message: "Ceph is HEALTH_ERR"}}}}
+		}, k4allv1alpha1.ClusterUpgradeProgressing, "waits: held by the cluster: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := due()
+			tc.change(&in)
+			status, actions := Decide(in)
+			if status.Phase != tc.phase || !strings.Contains(status.Message, tc.says) || !strings.Contains(status.Message, whyBad) {
+				t.Errorf("%s: %s, want %s with %q", status.Phase, status.Message, tc.phase, tc.says)
+			}
+			expectActions(t, actions)
+		})
+	}
+
+	// The same for a release that k4all-upgrade took by itself, as far as it
+	// is known here.
+	in := byHand(t, backAgo("", 1, time.Hour))
+	in.Spec.Paused = true
+	status, actions := Decide(in)
+	if status.Phase != k4allv1alpha1.ClusterUpgradePaused {
+		t.Errorf("paused, with nothing asked for: %s (%s)", status.Phase, status.Message)
+	}
+	expectActions(t, actions)
+}
+
+// The manifest of a node release is synced by the first node that runs it: the
+// others are behind, and that holds no try.
+func TestDecide_ATryInTheSyncOfAHop(t *testing.T) {
+	in := clusterStepInput(t)
+	in.Spec = target(nodePatch)
+	in.Nodes = nodesAt(nodePatch, imageRelease, imageRelease)
+	in.Operator = backAgo(nodePatch, 1, time.Hour)
+	annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeTargetAnnotation, nodePatch, k4allv1alpha1.NodeUpgradePhaseAnnotation, hostSync,
+		k4allv1alpha1.NodeUpgradeCordonedAnnotation, k4allv1alpha1.NodeCordonReleased)
+	status, actions := Decide(in)
+	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(status.Message, "try 2 of 3") {
+		t.Errorf("%s: %s", status.Phase, status.Message)
+	}
+	expectActions(t, actions, tryNumber(2))
+}
+
+// k4all-upgrade stops waiting before the third try, in HOLD. The tries go on,
+// and the upgrade says what is left to do there; after the last one it is
+// Failed, and a retry starts at zero.
+func TestDecide_TheTriesGoOnWhileTheNodeIsInHold(t *testing.T) {
+	hold := func(tries int32) Input {
+		in := syncing(t, hostHold, backAgo(wantedPatch, tries, time.Hour))
+		in.Now = in.Now.Add(2 * time.Minute) // the agent has read the request
+		annotate(t, &in, opNode, k4allv1alpha1.NodeUpgradeMessageAnnotation, "k4all-operator v0.10.1 not running after 45 minutes")
+		return in
+	}
+	status, actions := Decide(hold(2))
+	if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || !strings.Contains(status.Message, "run there: sudo k4all-upgrade clear-hold && sudo k4all-upgrade resume") {
+		t.Errorf("before the third try: %s: %s", status.Phase, status.Message)
+	}
+	expectActions(t, actions, tryNumber(3))
+
+	status, actions = Decide(hold(3))
+	if status.Phase != k4allv1alpha1.ClusterUpgradeFailed || !strings.Contains(status.Message, "after 45 minutes") ||
+		!strings.Contains(status.Message, whyBad) {
+		t.Errorf("after the third: %s: %s", status.Phase, status.Message)
+	}
+	expectActions(t, actions)
+
+	in := hold(3)
+	in.Retry = true
+	_, actions = Decide(in)
+	expectActions(t, actions, fromZero)
+}
+
+// A person starts at zero: with a retry, and with a new request, which comes
+// before the node is asked.
+func TestDecide_APersonStartsTheTriesAtZero(t *testing.T) {
+	for _, tries := range []int32{1, 3} {
+		in := syncing(t, hostSync, backAgo(wantedPatch, tries, time.Minute))
+		in.Retry = true
+		status, actions := Decide(in)
+		if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing {
+			t.Errorf("a retry after %d: %s: %s", tries, status.Phase, status.Message)
+		}
+		expectActions(t, actions, fromZero)
+	}
+
+	for _, before := range []string{wantedPatch, "v2.8.1", ""} {
+		in := clusterStepInput(t)
+		in.Operator = backAgo(before, 3, time.Hour)
+		_, actions := Decide(in)
+		expectActions(t, actions, fromZero, Action{Kind: SetTarget, Node: opNode, Release: wantedPatch})
+	}
+
+	// A blocked release does not start again.
+	in := syncing(t, hostSync, backAgo(wantedPatch, 3, time.Hour))
+	in.Retry, in.Graph = true, stream28(t, cp(wantedPatch, imageRelease, true))
+	status, actions := Decide(in)
+	if status.Phase != k4allv1alpha1.ClusterUpgradeFailed {
+		t.Errorf("a retry of a blocked release: %s: %s", status.Phase, status.Message)
+	}
+	expectActions(t, actions)
+}
+
+// What is not about the tries says nothing of them: a request that has not
+// started, and a sync of another release. An upgrade that Succeeded stays so.
+func TestDecide_AnUpgradeThatTheTriesAreNotOf(t *testing.T) {
+	notStarted := asked(t)
+	notStarted.Operator = backAgo(wantedPatch, 0, time.Hour)
+	other := syncing(t, hostSync, backAgo("v2.8.1", 1, time.Hour))
+	byItself := syncing(t, hostSync, backAgo("", 1, time.Hour))
+	for name, in := range map[string]Input{"not started": notStarted, "another release": other, "an earlier sync of k4all-upgrade": byItself} {
+		status, actions := Decide(in)
+		if status.Phase != k4allv1alpha1.ClusterUpgradeProgressing || strings.Contains(status.Message, badOperator) {
+			t.Errorf("%s: %s: %s", name, status.Phase, status.Message)
+		}
+		expectActions(t, actions)
+	}
+
+	succeeded := asked(t, k4allv1alpha1.NodeUpgradeDoneAnnotation, wantedPatch)
+	succeeded.ManifestRelease, succeeded.Operator = wantedPatch, backAgo("", 3, time.Hour)
+	for _, n := range succeeded.Nodes {
+		delete(n.Annotations, k4allv1alpha1.NodeUpgradeTargetAnnotation)
+		delete(n.Annotations, k4allv1alpha1.NodeUpgradeDoneAnnotation)
+	}
+	if status, _ := Decide(succeeded); status.Phase != k4allv1alpha1.ClusterUpgradeSucceeded || !strings.Contains(status.Message, whyBad) {
+		t.Errorf("the target was reached before: %s: %s", status.Phase, status.Message)
+	}
+}
